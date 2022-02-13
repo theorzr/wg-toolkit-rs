@@ -1,13 +1,10 @@
 //! Compiled Space module
-//!
-//! Credits to SkepticalFox at https://bitbucket.org/SkepticalFox/wot-space.bin-utils/src/master/
 
 pub mod section;
 
 use std::io::{self, Read, Seek, SeekFrom};
-use std::collections::HashMap;
 
-use section::{Section, SectionId, BWTB};
+use section::{Section, BWTB};
 
 
 /// A structure representing a full compiled space.
