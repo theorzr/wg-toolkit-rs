@@ -1,497 +1,886 @@
 //! Packet structure definition with synchronization methods.
 
-use std::fmt::{Debug, Formatter};
-use byteorder::{ReadBytesExt, WriteBytesExt, LittleEndian};
-use std::io::{Cursor, Read};
+use std::io::{Cursor, Read, Write, Seek};
+use std::collections::VecDeque;
+use std::fmt;
 
-use super::PacketFlags;
+use byteorder::{ReadBytesExt, WriteBytesExt, LE};
+
+use crate::util::BytesFmt;
 
 
 /// The largest UDP payload of an Ethernet frame is `1500 - 28 = 1472`, the 4-bytes prefix
 /// included.
-pub const PACKET_MAX_LEN: usize = 1472;
-/// The room kept at the end of a packet for its footer.
-pub const PACKET_MAX_FOOTER_LEN: usize = 35;
-/// Flags are u16.
-pub const PACKET_FLAGS_LEN: usize = 2;
+pub const PACKET_MAX_LEN: usize = 1300;
+// pub const PACKET_MAX_LEN: usize = 1472;
 /// The length of the unknown 4-byte prefix.
 pub const PACKET_PREFIX_LEN: usize = 4;
+/// Flags are u16.
+pub const PACKET_FLAGS_LEN: usize = 2;
+/// Minimum length of a raw packet, containing prefix and flags.
+pub const PACKET_MIN_LEN: usize = PACKET_PREFIX_LEN + PACKET_FLAGS_LEN;
+
+/// Maximum size that can possibly taken by the footer.
+/// - 8 for sequence range
+/// - 4 for first request offset
+/// - 4 for sequence number
+/// - 1 for single acks count
+/// - 4 * 1 for at least one single acks
+/// - 4 for cumulative ack
+/// - 8 for indexed channel (not yet supported in sync data/state)
+/// - 4 for checksum
+pub const PACKET_MAX_FOOTER_LEN: usize = 8 + 4 + 4 + 1 + 4 + 4 + 8 + 4;
+
 /// The theoretical maximum length for the body, if maximum length is used by header + footer.
-pub const PACKET_MAX_BODY_LEN: usize =
-    PACKET_MAX_LEN -
-    PACKET_MAX_FOOTER_LEN -
-    PACKET_FLAGS_LEN -
-    PACKET_PREFIX_LEN;
+pub const PACKET_MAX_BODY_LEN: usize = PACKET_MAX_LEN - PACKET_MIN_LEN - PACKET_MAX_FOOTER_LEN;
 
 
-pub struct Packet {
-    /// Raw data of the packet, header and footer data is not valid until
-    /// finalization of the packet. This first 4 bytes are always reserved for
-    /// prefix, but are used only if `has_prefix` is set to true.
+/// Raw packet layout with only data and length. This structure provides functions for
+/// growing and shrinking data, retrieving and modifying its length. Other states such
+/// are footer offset or first request offset are not saved in this structure, because
+/// this structure is intended to be used as backend of the [`Packet`] structure which
+/// contains such state.
+/// 
+/// The internal data is split in multiple slices that are accessible through the API:
+/// 
+/// - *Raw data*, it contains the full internal data with max data length, this should
+///   be used for receiving datagram from the network;
+/// 
+/// - *Data*, it contains all the data up to the packet's length;
+/// 
+/// - *Body*, it contains all the data starting with the packet's flags up to the
+///   packet's length.
+/// 
+#[derive(Clone)]
+pub struct RawPacket {
+    /// Full raw data of the packet.
     data: [u8; PACKET_MAX_LEN],
-    /// Length of data currently used in the data array, this also includes the
-    /// packet's header (flags) and footer (when finalized), but not the length
-    /// of of the prefix.
+    /// Length of the packet, must not be lower than minimum length which
+    /// contains the prefix and the flags.
     len: usize,
-    /// Some optional prefix in the first 4 bytes in `data`, if none the first 4
-    /// bytes are unused.
-    prefix: Option<u32>,
-    // /// If the data contains a 4-bytes prefix.
-    // has_prefix: bool,
-    /// Offset of the footer when the packet is finalized or loaded.
+}
+
+impl RawPacket {
+
+    #[inline]
+    pub fn new() -> Self {
+        Self { 
+            data: [0; PACKET_MAX_LEN], 
+            len: PACKET_MIN_LEN,
+        }
+    }
+
+    /// Get a slice to the full raw data, this means that this isn't 
+    /// constrained by the length of the packet.
+    #[inline]
+    pub fn raw_data(&self) -> &[u8] {
+        &self.data[..]
+    }
+
+    /// Get a mutable slice to the full raw data, this means that this isn't 
+    /// constrained by the length of the packet.
+    /// 
+    /// This mutable slice can be used to receive data from an UDP datagram.
+    #[inline]
+    pub fn raw_data_mut(&mut self) -> &mut [u8] {
+        &mut self.data[..]
+    }
+
+    /// Return the maximum size of a packet.
+    #[inline]
+    pub fn data_max_len(&self) -> usize {
+        self.data.len()
+    }
+
+    /// Return the length of this packet.
+    #[inline]
+    pub fn data_len(&self) -> usize {
+        self.len
+    }
+
+    /// Return the available length in this packet.
+    #[inline]
+    pub fn data_available_len(&self) -> usize {
+        self.data_max_len() - self.data_len()
+    }
+
+    /// Set the length of this packet. The function panics if the length
+    /// is not at least `PACKET_MIN_LEN` or at most `PACKET_MAX_LEN`.
+    #[inline]
+    pub fn set_data_len(&mut self, len: usize) {
+        assert!(len >= PACKET_MIN_LEN, "given length too small");
+        assert!(len <= PACKET_MAX_LEN, "given length too high");
+        self.len = len;
+    }
+
+    /// Get a slice to the data, with the packet's length.
+    /// 
+    /// This slice can be used to send data as an UDP datagram for exemple.
+    #[inline]
+    pub fn data(&self) -> &[u8] {
+        &self.data[..self.len]
+    }
+
+    /// Get a mutable slice to the data, with the packet's length.
+    #[inline]
+    pub fn data_mut(&mut self) -> &mut [u8] {
+        &mut self.data[..self.len]
+    }
+
+    /// Return the maximum size of the body of a packet.
+    #[inline]
+    pub fn max_body_len(&self) -> usize {
+        self.data_max_len() - PACKET_PREFIX_LEN
+    }
+
+    /// Return the length of this packet.
+    #[inline]
+    pub fn body_len(&self) -> usize {
+        self.data_len() - PACKET_PREFIX_LEN
+    }
+
+    /// Get a slice to the data from after the prefix to the end.
+    #[inline]
+    pub fn body(&self) -> &[u8] {
+        &self.data[PACKET_PREFIX_LEN..self.len]
+    }
+
+    /// Get a mutable slice to the data from after the prefix to the end.
+    #[inline]
+    pub fn body_mut(&mut self) -> &mut [u8] {
+        &mut self.data[PACKET_PREFIX_LEN..self.len]
+    }
+
+    /// Reset this packet's length, flags and prefix.
+    #[inline]
+    pub fn reset(&mut self) {
+        self.len = PACKET_MIN_LEN;
+        self.data[..PACKET_MIN_LEN].fill(0);
+    }
+
+    /// Grow the packet's data by a given amount of bytes, and return a
+    /// mutable slice to the newly allocated data.
+    /// 
+    /// This function panics if the available length is smaller than
+    /// requested length.
+    #[inline]
+    pub fn grow(&mut self, len: usize) -> &mut [u8] {
+        assert!(self.data_available_len() >= len, "not enough available data");
+        let ptr = &mut self.data[self.len..][..len];
+        self.len += len;
+        ptr
+    }
+
+    /// Grow the packet's data by a given amount of bytes, and return
+    /// a writer to the given data. This writer can be used to write
+    /// new data to the newly allocated data.
+    /// 
+    /// This function panics if the available length is smaller than
+    /// requested length.
+    #[inline]
+    pub fn grow_write(&mut self, len: usize) -> impl Write + Seek + '_ {
+        Cursor::new(self.grow(len))
+    }
+
+    /// Shrink the packet's data by a given amount of bytes, and return
+    /// a slice to the deallocated data. The slice is not mutable because
+    /// returned data is no longer contained in packet's data.
+    /// 
+    /// The discarded data is left untouched, which mean that you can 
+    /// rollback to the previous length to recover the data.
+    /// 
+    /// This function panics if the length after shrink is lower than
+    /// prefix (4 bytes) + flags (2) bytes.
+    #[inline]
+    pub fn shrink(&mut self, len: usize) -> &[u8] {
+        assert!(self.len - len >= PACKET_MIN_LEN, "not enough data to shrink");
+        self.len -= len;
+        &self.data[self.len..][..len]
+    }
+
+    /// Shrink the packet's data by a given amount of bytes, and return
+    /// a reader to the freed data.
+    /// 
+    /// This function panics if the length after shrink is lower than
+    /// prefix (4 bytes) + flags (2) bytes.
+    #[inline]
+    pub fn shrink_read(&mut self, len: usize) -> impl Read + '_ {
+        Cursor::new(self.shrink(len))
+    }
+
+    /// Read the prefix of this packet. 
+    #[inline]
+    pub fn read_prefix(&self) -> u32 {
+        u32::from_le_bytes(self.data[..PACKET_PREFIX_LEN].try_into().unwrap())
+    }
+
+    /// Write the prefix of this packet.
+    #[inline]
+    pub fn write_prefix(&mut self, prefix: u32) {
+        self.data[..PACKET_PREFIX_LEN].copy_from_slice(&prefix.to_le_bytes())
+    }
+
+    /// Read the flags of this packet.
+    #[inline]
+    pub fn read_flags(&self) -> u16 {
+        u16::from_le_bytes(self.data[PACKET_PREFIX_LEN..][..PACKET_FLAGS_LEN].try_into().unwrap())
+    }
+
+    /// Write the flags of this packet.
+    #[inline]
+    pub fn write_flags(&mut self, flags: u16) {
+        self.data[PACKET_PREFIX_LEN..][..PACKET_FLAGS_LEN].copy_from_slice(&flags.to_le_bytes())
+    }
+
+}
+
+impl fmt::Debug for RawPacket {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RawPacket")
+            .field("raw_data", &format_args!("{:X}", BytesFmt(self.raw_data())))
+            .field("data", &format_args!("{:X}", BytesFmt(self.data())))
+            .field("len", &self.len)
+            .finish()
+    }
+}
+
+
+/// Represent a [`RawPacket`] with additional state. The additional state keeps
+/// track of different offsets in the packet's raw data. Like footer and first
+/// request element offsets. This structure also provides functions for
+/// synchronizing data from the state and vice-versa.
+/// 
+/// This structure only expose a single slice of data which contain the content
+/// data, starting after the flags and ending before the footer. To access more
+/// low-level slices you can should use the raw packet.
+#[derive(Clone)]
+pub struct Packet {
+    /// The internal raw packet used for data manipulation.
+    raw: RawPacket,
+    /// Offset of the footer when the packet is finalized or loaded. The footer
+    /// size if the difference between the raw packet's length and this footer
+    /// offset.
     footer_offset: usize,
-    /// The first request's offset in the packet. Zero if no request in the packet.
-    request_first_offset: usize,
-    /// Sequence number of the first packet of the chain where the owning packet is.
-    seq_first: u32,
-    /// Sequence number of the last packet of the chain where the owning packet is.
-    ///
-    /// If it is less or equals to `seq_first` then
-    seq_last: u32,
-    /// Sequence number of the owning packet.
-    seq: u32,
-    /// Enable or disable checksum.
-    has_checksum: bool,
+    /// The offset of the first element (see bundle) that is also a request in 
+    /// the packet. If there are more requests in the packet, their offset is
+    /// written in a link manner in the N-1 element.
+    first_request_offset: usize,
 }
 
 impl Packet {
 
-    pub fn new(has_prefix: bool) -> Self {
+    /// Create a new packet instance.
+    #[inline]
+    pub fn new() -> Self {
         Self {
-            data: [0; PACKET_MAX_LEN],
-            len: PACKET_FLAGS_LEN,
-            prefix: if has_prefix { Some(0) } else { None },
-            footer_offset: PACKET_FLAGS_LEN,
-            request_first_offset: 0,
-            seq_first: 0,
-            seq_last: 0,
-            seq: 0,
-            has_checksum: false,
+            raw: RawPacket::new(),
+            footer_offset: PACKET_MIN_LEN,
+            first_request_offset: 0,
         }
     }
 
-    pub fn new_boxed(has_prefix: bool) -> Box<Self> {
-        Box::new(Self::new(has_prefix))
+    /// Create a new packet instance on the heap and returns the box containing it.
+    pub fn new_boxed() -> Box<Self> {
+        Box::new(Self::new())
     }
 
-    // Prefix
-
-    /// Returns true if the first 4 bytes are used.
+    /// Return a shared reference to the internal raw packet.
     #[inline]
-    pub fn has_prefix(&self) -> bool {
-        self.prefix.is_some()
+    pub fn raw(&self) -> &RawPacket {
+        &self.raw
     }
 
+    /// Return a mutable reference to the internal raw packet.
+    /// 
+    /// **You should** be really careful when manipulating the internal data and
+    /// always prefer using methods of this structure over manipulating the raw
+    /// data from external modules.
     #[inline]
-    pub fn get_prefix(&self) -> Option<u32> {
-        self.prefix
+    pub fn raw_mut(&mut self) -> &mut RawPacket {
+        &mut self.raw
     }
 
+    /// Return the maximum content length.
     #[inline]
-    pub fn set_prefix(&mut self, prefix: Option<u32>) {
-        self.prefix = prefix;
+    pub fn content_max_len(&self) -> usize {
+        // Subtract length of prefix + flags + max footer.
+        self.raw.data_max_len() - PACKET_MIN_LEN - PACKET_MAX_FOOTER_LEN
     }
 
-    // Various lengths
-
-    /// Return the length of this packet.
+    /// Return the length of the content.
     #[inline]
-    pub fn len(&self) -> usize {
-        self.len
+    pub fn content_len(&self) -> usize {
+        self.footer_offset - PACKET_MIN_LEN
     }
 
-    /// Return the raw length of this packet, including reserved first 4 bytes.
+    /// Return the available body length for writing elements. The rest of the
+    /// length might be used for the footer.
     #[inline]
-    pub fn raw_len(&self) -> usize {
-        self.len + PACKET_PREFIX_LEN
+    pub fn content_available_len(&self) -> usize {
+        self.content_max_len() - self.content_len()
     }
 
-    /// Return the free length available in this packet.
+    /// Return a slice to the content of this packet. The content starts after
+    /// the flags and finish before the footer.
     #[inline]
-    pub fn available_len(&self) -> usize {
-        self.data.len() - self.len - PACKET_MAX_FOOTER_LEN - PACKET_PREFIX_LEN
+    pub fn content(&self) -> &[u8] {
+        &self.raw.raw_data()[PACKET_MIN_LEN..self.footer_offset]
     }
 
-    /// Return the size of the body.
+    /// Return a mutable slice to the content of this packet. The content starts
+    /// after the flags and finish before the footer.
     #[inline]
-    pub fn body_len(&self) -> usize {
-        self.get_footer_offset() - PACKET_FLAGS_LEN
+    pub fn content_mut(&mut self) -> &mut [u8] {
+        &mut self.raw.raw_data_mut()[PACKET_MIN_LEN..self.footer_offset]
     }
 
-    /// Return the offset of the first raw data in the internal data array.
-    /// If this packet has a prefix, the raw offset is 0, if not it's 4.
+    /// Grow this packet's content by the given size. You must ensure that there
+    /// is enough space for such size, you can obtain remaining length using the 
+    /// `content_available_len` function.
+    /// 
+    /// Note that because growing the body might overwrite the footer, this
+    /// function reset the footer to zero length. Calling `footer_len()` after
+    /// this function returns 0.
     #[inline]
-    pub fn get_raw_offset(&self) -> usize {
-        // If we have a prefix, the raw data starts immediately (offset 0).
-        if self.has_prefix() { 0 } else { PACKET_PREFIX_LEN }
+    pub fn grow(&mut self, len: usize) -> &mut [u8] {
+        assert!(self.content_available_len() >= len, "not enough available data");
+        // Reset length to footer offset, so we overwrite the footer.
+        self.raw.set_data_len(self.footer_offset);
+        // Advance the footer by the same amount raw.grow will do.
+        self.footer_offset += len;
+        // Grow should not panic because we checked available length.
+        self.raw.grow(len)
     }
 
-    /// Returns the offset in data to the footer, 0 if not yet defined.
+    /// Grow this packet's content by the given size and return a writer to the
+    /// location to write. See `grow` function for more information.
     #[inline]
-    pub fn get_footer_offset(&self) -> usize {
-        self.footer_offset
+    pub fn grow_write(&mut self, len: usize) -> impl Write + '_ {
+        Cursor::new(self.grow(len))
     }
-
-    /*/// Returns the offset in data to the flags, varying between 0
-    /// and `PACKET_PREFIX_LEN` if the packet has prefix.
+    
+    /// Return the length of the footer. It should not exceed `PACKET_MAX_FOOTER_LEN`.
     #[inline]
-    pub fn get_flags_offset(&self) -> usize {
-        // if self.has_prefix { PACKET_PREFIX_LEN } else { 0 }
-        PACKET_PREFIX_LEN
+    pub fn footer_len(&self) -> usize {
+        self.raw.data_len() - self.footer_offset
     }
 
-    /// Returns the offset in data to the body (just after flags).
+    /// Return the available length remaining in the footer.
     #[inline]
-    pub fn get_body_offset(&self) -> usize {
-        self.get_flags_offset() + PACKET_FLAGS_LEN
-    }*/
+    pub fn footer_available_len(&self) -> usize {
+        PACKET_MAX_FOOTER_LEN - self.footer_len()
+    }
 
-    // Raw data
-
-    /// Return a slice to the raw data, optionally including the prefix.
-    /// This slice has no upper bound, to get the raw length, call `raw_len`.
+    /// Return the offset of the next request element in this packet. Because
+    /// this offset cannot be equal to 0 or 1 (which points to packet's flags),
+    /// such values are sentinels that fill returns `None`.
     #[inline]
-    pub fn get_raw_data(&self) -> &[u8] {
-        let off = self.get_raw_offset();
-        &self.data[off..]
+    pub fn first_request_offset(&self) -> Option<usize> {
+        (self.first_request_offset >= PACKET_FLAGS_LEN).then_some(self.first_request_offset)
     }
 
-    /// Return a slice to the raw data, optionally including the prefix.
-    /// This slice has no upper bound, to get the raw length, call `raw_len`.
-    ///
-    /// You can use this to received datagram's data on, and then
-    /// call `sync_state` with the received length.
+    /// Set the first offset of the next request element in this packet. Refer
+    /// to `first_request_offset` function for limitations.
     #[inline]
-    pub fn get_raw_data_mut(&mut self) -> &mut [u8] {
-        let off = self.get_raw_offset();
-        &mut self.data[off..]
+    pub fn set_first_request_offset(&mut self, offset: usize) {
+        assert!(offset >= PACKET_FLAGS_LEN, "invalid request offset");
+        self.first_request_offset = offset;
     }
 
-    // Data
-
-    /// Return a slice to the data, this doesn't contains the prefix.
+    /// Clear the first request offset.
     #[inline]
-    pub fn get_data(&self) -> &[u8] {
-        &self.data[PACKET_PREFIX_LEN..][..self.len]
+    pub fn clear_first_request_offset(&mut self) {
+        self.first_request_offset = 0;
     }
 
-    /// Return a mutable slice to the data, this doesn't contains the prefix
-    /// and has the length as the upper bound. This is used for example by
-    /// bundles to write elements.
-    #[inline]
-    pub fn get_data_mut(&mut self) -> &mut [u8] {
-        &mut self.data[PACKET_PREFIX_LEN..][..self.len]
-    }
+    /// Write the given configuration to this packet's flags and footer. This function 
+    /// takes a configuration that will be applied to the packet, the configuration must
+    /// be mutable because the function will try to put the maximum number of
+    /// acks in the footer, the remaining acks will be left over in the config.
+    pub fn write_config(&mut self, config: &mut PacketConfig) {
 
-    /// Return a slice to the body part of the internal data, starting after
-    /// the flags header and ending before existing footers.
-    #[inline]
-    pub fn get_body_data(&self) -> &[u8] {
-        &self.get_data()[PACKET_FLAGS_LEN..self.get_footer_offset()]
-    }
-
-    // Data reservation
-
-    /// Internal method used to increment the length and return a mutable
-    /// slice to the reserved data.
-    pub fn reserve_unchecked(&mut self, len: usize) -> &mut [u8] {
-        debug_assert!(self.len + len <= self.data.len() - PACKET_PREFIX_LEN, "Reserve overflow.");
-        let ptr = &mut self.data[PACKET_PREFIX_LEN + self.len..][..len];
-        self.len += len;
-        self.footer_offset = self.len; // As we may overwrite the footer.
-        ptr
-    }
-
-    /// Clear all this packet and restart from after the flags.
-    pub fn clear(&mut self) {
-        self.len = PACKET_FLAGS_LEN;
-        self.footer_offset = self.len;
-        self.clear_seq();
-        self.clear_requests();
-    }
-
-    // Requests
-
-    /// Clear requests.
-    #[inline]
-    pub fn clear_requests(&mut self) {
-        self.request_first_offset = 0;
-    }
-
-    /// Returns `true` if this packet contains any request.
-    #[inline]
-    pub fn has_requests(&self) -> bool {
-        self.request_first_offset != 0
-    }
-
-    #[inline]
-    pub fn set_request_first_offset(&mut self, offset: usize) {
-        debug_assert!(offset <= self.len - 7); // -1 (flag) -6 (request header) = -7
-        self.request_first_offset = offset;
-    }
-
-    /// Return the offset where the next request message is in this packet.
-    /// Return `0` if there is no request in this packet.
-    #[inline]
-    pub fn get_request_first_offset(&self) -> usize {
-        self.request_first_offset
-    }
-
-    // Sequences
-
-    /// Clear sequence number for this packet.
-    pub fn clear_seq(&mut self) {
-        self.seq_first = 0;
-        self.seq_last = 0;
-    }
-
-    /// Returns `true` if this packet has sequence number.
-    /// This also ensure that at least two fragments are required.
-    pub fn has_seq(&self) -> bool {
-        self.seq_first < self.seq_last
-    }
-
-    /// Set a sequence number for this packet.
-    pub fn set_seq(&mut self, seq_first: u32, seq_last: u32, seq: u32) {
-        debug_assert!(seq_first < seq_last, "At least two packet must be in the sequence range.");
-        debug_assert!(seq >= seq_first && seq <= seq_last, "The given sequence number is not in the sequence range.");
-        self.seq_first = seq_first;
-        self.seq_last = seq_last;
-        self.seq = seq;
-    }
-
-    pub fn get_seq(&self) -> (u32, u32, u32) {
-        (self.seq_first, self.seq_last, self.seq)
-    }
-
-    // Checksum
-
-    pub fn has_checksum(&self) -> bool {
-        self.has_checksum
-    }
-
-    pub fn set_checksum(&mut self, enabled: bool) {
-        self.has_checksum = enabled;
-    }
-
-    /// Generic function to calculate the checksum from a reader and
-    /// a given number of bytes available.
-    fn calc_checksum<R: Read>(reader: &mut R, mut len: u64) -> u32 {
-        let mut checksum = 0;
-        while len >= 4 {
-            checksum ^= reader.read_u32::<LittleEndian>().unwrap();
-            len -= 4;
-        }
-        checksum
-    }
-
-    // Data and state synchronization
-
-    /// Synchronize internal packet's data from its state.
-    /// This can be called multiple times, the result is stable.
-    pub fn sync_data(&mut self) {
-
-        // If footer offset is less than length, then we know that a
-        // footer is already existing so we want to overwrite it.
-        if self.footer_offset < self.len {
-            self.len = self.footer_offset;
+        // If the footer is already filled
+        if self.footer_offset < self.raw.data_len() {
+            self.raw.set_data_len(self.footer_offset);
         }
 
-        // We need to get seq here to avoid &mut self/&self interference.
-        let has_seq = self.has_seq();
-
-        let mut cursor = Cursor::new(&mut self.data[..]);
-
-        // Immediately write the prefix if needed.
-        if let Some(prefix) = self.prefix {
-            cursor.write_u32::<LittleEndian>(prefix).unwrap();
-        }
-
-        // Go to the end of the packet.
-        cursor.set_position((PACKET_PREFIX_LEN + self.len) as u64);
+        // Note that in this function we are intentionally using the function 
+        // 'self.raw.grow[_write]'. This will cause the raw length to grow 
+        // without the footer offset, which will increase the footer length.
 
         let mut flags = 0u16;
 
-        if has_seq {
-            flags |= PacketFlags::IS_FRAGMENT;
-            flags |= PacketFlags::HAS_SEQUENCE_NUMBER;
-            cursor.write_u32::<LittleEndian>(self.seq_first).unwrap();
-            cursor.write_u32::<LittleEndian>(self.seq_last).unwrap();
+        if config.reliable() { flags |= flags::IS_RELIABLE; }
+        if config.on_channel() { flags |= flags::ON_CHANNEL; }
+        
+        if let Some((first_num, last_num)) = config.sequence_range() {
+            flags |= flags::IS_FRAGMENT;
+            let mut cursor = self.raw.grow_write(8);
+            cursor.write_u32::<LE>(first_num).unwrap();
+            cursor.write_u32::<LE>(last_num).unwrap();
         }
 
-        if self.request_first_offset != 0 {
-            flags |= PacketFlags::HAS_REQUESTS;
-            cursor.write_u16::<LittleEndian>(self.request_first_offset as u16).unwrap();
+        if let Some(request_offset) = self.first_request_offset() {
+            flags |= flags::HAS_REQUESTS;
+            self.raw.grow_write(2).write_u16::<LE>(request_offset as u16).unwrap();
         }
 
-        if has_seq {
-            cursor.write_u32::<LittleEndian>(self.seq).unwrap();
+        if let Some(val) = config.unk_1000() {
+            flags |= flags::UNK_1000;
+            self.raw.grow_write(4).write_u32::<LE>(val).unwrap();
         }
 
-        // TODO: Acks
-
-        // Set the length, just before the checksum if enabled.
-        self.len = cursor.position() as usize - PACKET_PREFIX_LEN;
-
-        if self.has_checksum {
-            flags |= PacketFlags::HAS_CHECKSUM;
+        if config.reliable() || config.sequence_range().is_some() {
+            flags |= flags::HAS_SEQUENCE_NUMBER;
+            self.raw.grow_write(4).write_u32::<LE>(config.sequence_num()).unwrap();
         }
 
-        // let prefix_len = if self.has_prefix { PACKET_PREFIX_LEN as u64 } else { 0 };
+        if !config.single_acks().is_empty() {
 
-        // Finally, write flags.
-        cursor.set_position(PACKET_PREFIX_LEN as u64);
-        cursor.write_u16::<LittleEndian>(flags).unwrap();
+            flags |= flags::HAS_ACKS;
 
-        // Calculate checksum and write it if enabled.
-        // Placed here to take flags into checksum.
-        if self.has_checksum {
-            cursor.set_position(PACKET_PREFIX_LEN as u64);
-            let checksum = Self::calc_checksum(&mut cursor, self.len as u64);
-            cursor.write_u32::<LittleEndian>(checksum).unwrap();
-            self.len += 4;
+            // Compute the remaining footer length for acks.
+            let available_len = self.footer_available_len()
+                - if config.cumulative_ack().is_some() { 4 } else { 0 }
+                - if config.indexed_channel().is_some() { 8 } else { 0 }
+                - if config.has_checksum() { 4 } else { 0 }
+                - 1; // Acks count
+
+            let mut count = 0;
+            while let Some(ack) = config.single_acks_mut().pop_front() {
+                if available_len < 4 {
+                    break
+                } else {
+                    self.raw.grow_write(4).write_u32::<LE>(ack).unwrap();
+                    count += 1;
+                }
+            }
+
+            debug_assert!(count != 0);
+            self.raw.grow(1)[0] = count as _;
+
+        }
+
+        if let Some(num) = config.cumulative_ack() {
+            flags |= flags::HAS_CUMULATIVE_ACK;
+            self.raw.grow_write(4).write_u32::<LE>(num).unwrap();
+        }
+
+        if let Some((id, version)) = config.indexed_channel() {
+            flags |= flags::INDEXED_CHANNEL;
+            let mut cursor = self.raw.grow_write(8);
+            cursor.write_u32::<LE>(version).unwrap();
+            cursor.write_u32::<LE>(id).unwrap();
+        }
+
+        if config.has_checksum() {
+            flags |= flags::HAS_CHECKSUM;
+        }
+
+        // Finally, write flags just before computing checksum (if needed).
+        self.raw.write_flags(flags);
+
+        // If checksum enabled, compute the checksum of the whole body of the packet,
+        // which range from flags to the end of the footer. The checksum will be
+        // appended to the footer after computing the checksum.
+        if config.has_checksum() {
+            let checksum = calc_checksum(Cursor::new(self.raw.body()));
+            self.raw.grow_write(4).write_u32::<LE>(checksum).unwrap();
         }
 
     }
 
-    /// Synchronize internal packet's state from its data.
-    /// This can be called multiple times, the result is stable.
-    /// If this packet has prefix, the length given to this method must count additional 4.
+    /// Read the configuration from this packet's flags and footer.
+    /// 
+    /// *Note that* the given length must account for the prefix.
     ///
-    /// *If this function returns an error, the integrity of the internal state is not guaranteed.*
-    pub fn sync_state(&mut self, len: usize/*, has_prefix: bool*/) -> Result<(), PacketSyncError> {
+    /// *If this function returns an error, the integrity of the configuration is not 
+    /// guaranteed.*
+    pub fn read_config(&mut self, len: usize, config: &mut PacketConfig) -> Result<(), PacketConfigError> {
 
-        // Fix length if it contains a 4-bytes prefix.
-        let real_len = len - if self.has_prefix() { PACKET_PREFIX_LEN } else { 0 };
+        // We set the length of the raw packet, it allow us to use 
+        // 'shrink_read' on it to read each footer element.
+        self.raw.set_data_len(len);
 
-        let mut cursor = Cursor::new(&mut self.data[..]);
+        // Start by reading flags.
+        let flags = self.raw.read_flags();
 
-        // If we have a prefix, read it, if not just seek after it.
-        if let Some(ref mut prefix) = self.prefix {
-            *prefix = cursor.read_u32::<LittleEndian>().unwrap();
-        } else {
-            cursor.set_position(PACKET_PREFIX_LEN as u64);
-        }
-
-        let flags = cursor.read_u16::<LittleEndian>().unwrap();
-
+        // This list of flags contains all flags supported by this function.
         const KNOWN_FLAGS: u16 =
-            PacketFlags::HAS_CHECKSUM |
-            PacketFlags::HAS_SEQUENCE_NUMBER |
-            PacketFlags::HAS_REQUESTS |
-            PacketFlags::IS_FRAGMENT;
+            flags::HAS_CHECKSUM |
+            flags::INDEXED_CHANNEL |
+            flags::HAS_CUMULATIVE_ACK |
+            flags::HAS_ACKS |
+            flags::HAS_SEQUENCE_NUMBER |
+            flags::UNK_1000 |
+            flags::HAS_REQUESTS |
+            flags::IS_FRAGMENT |
+            flags::ON_CHANNEL |
+            flags::IS_RELIABLE;
 
         if flags & !KNOWN_FLAGS != 0 {
-            return Err(PacketSyncError::UnknownFlags(flags & !KNOWN_FLAGS));
+            return Err(PacketConfigError::UnknownFlags(flags & !KNOWN_FLAGS));
         }
 
-        self.has_checksum = flags & PacketFlags::HAS_CHECKSUM != 0;
-        let has_seq = flags & PacketFlags::HAS_SEQUENCE_NUMBER != 0;
-        let has_requests = flags & PacketFlags::HAS_REQUESTS != 0;
+        if flags & flags::HAS_CHECKSUM != 0 {
 
-        if has_seq && flags & PacketFlags::IS_FRAGMENT == 0 {
-            return Err(PacketSyncError::MissingFragmentFlag);
-        }
+            // We shrink the packet to read the checksum and then compute the checksum 
+            // from the body data, which no longer contains the checksum itself!
+            let expected_checksum = self.raw.shrink_read(4).read_u32::<LE>().unwrap();
+            let computed_checksum = calc_checksum(Cursor::new(self.raw.body()));
 
-        let footer_len =
-            if self.has_checksum { 4 } else { 0 } +
-            if has_seq { 12 } else { 0 } +
-            if has_requests { 2 } else { 0 };
-
-        if real_len < footer_len + PACKET_FLAGS_LEN {
-            return Err(PacketSyncError::TooShort);
-        }
-
-        self.len = real_len;
-        // self.has_prefix = has_prefix;
-        self.footer_offset = real_len - footer_len;
-
-        cursor.set_position((PACKET_PREFIX_LEN + self.footer_offset) as u64);
-
-        if has_seq {
-            self.seq_first = cursor.read_u32::<LittleEndian>().unwrap();
-            self.seq_last = cursor.read_u32::<LittleEndian>().unwrap();
-        } else {
-            self.seq_last = 0;  // Clear sequence number.
-        }
-
-        // self.request_previous_link_offset = 0;
-        if has_requests {
-            self.request_first_offset = cursor.read_u16::<LittleEndian>().unwrap() as usize;
-        } else {
-            self.request_first_offset = 0;  // Clear requests.
-        }
-
-        if has_seq {
-            self.seq = cursor.read_u32::<LittleEndian>().unwrap();
-        }
-
-        // TODO: Acks
-
-        if self.has_checksum {
-            let pos = cursor.position();
-            let checksum = cursor.read_u32::<LittleEndian>().unwrap();
-            cursor.set_position(PACKET_PREFIX_LEN as u64);
-            let real_checksum = Self::calc_checksum(&mut cursor, pos);
-            if checksum != real_checksum {
-                return Err(PacketSyncError::InvalidChecksum);
+            if expected_checksum != computed_checksum {
+                return Err(PacketConfigError::InvalidChecksum)
             }
-            cursor.set_position(pos + 4);
+
         }
 
-        debug_assert_eq!(cursor.position(), len as u64, "Wrong calculated footer size.");
+        if flags & flags::INDEXED_CHANNEL != 0 {
+            let mut cursor = self.raw.shrink_read(8);
+            let version = cursor.read_u32::<LE>().unwrap();
+            let id = cursor.read_u32::<LE>().unwrap();
+            config.set_indexed_channel(id, version);
+        } else {
+            config.clear_indexed_channel();
+        }
+
+        if flags & flags::HAS_CUMULATIVE_ACK != 0 {
+            config.set_cumulative_ack(self.raw.shrink_read(4).read_u32::<LE>().unwrap());
+        } else {
+            config.clear_cumulative_ack();
+        }
+
+        if flags & flags::HAS_ACKS != 0 {
+
+            let count = self.raw.shrink(1)[0];
+            if count == 0 {
+                return Err(PacketConfigError::Corrupted)
+            }
+
+            for _ in 0..count {
+                config.single_acks_mut().push_back(self.raw.shrink_read(4).read_u32::<LE>().unwrap());
+            }
+
+        }
+
+        // let mut has_sequence_num = false;
+        if flags & flags::HAS_SEQUENCE_NUMBER != 0 {
+            config.set_sequence_num(self.raw.shrink_read(4).read_u32::<LE>().unwrap());
+        } else {
+            config.set_sequence_num(0);
+        }
+
+        if flags & flags::UNK_1000 != 0 {
+            config.set_unk_1000(self.raw.shrink_read(4).read_u32::<LE>().unwrap());
+        } else {
+            config.clear_unk_1000();
+        }
+
+        if flags & flags::HAS_REQUESTS != 0 {
+            let offset = self.raw.shrink_read(2).read_u16::<LE>().unwrap() as usize;
+            if offset < PACKET_FLAGS_LEN {
+                return Err(PacketConfigError::Corrupted)
+            } else {
+                self.set_first_request_offset(offset);
+            }
+        } else {
+            self.clear_first_request_offset();
+        }
+
+        if flags & flags::IS_FRAGMENT != 0 {
+            let mut cursor = self.raw.shrink_read(8);
+            let first_num = cursor.read_u32::<LE>().unwrap();
+            let last_num = cursor.read_u32::<LE>().unwrap();
+            if first_num >= last_num {
+                return Err(PacketConfigError::Corrupted)
+            } else {
+                config.set_sequence_range(first_num, last_num);
+            }
+        } else {
+            config.clear_sequence_range();
+        }
+
+        config.set_reliable(flags & flags::IS_RELIABLE != 0);
+        config.set_on_channel(flags & flags::ON_CHANNEL != 0);
+
+        // Now that we shrunk all the footer, set the footer offset.
+        self.footer_offset = self.raw.data_len();
+        // Rollback the length.
+        self.raw.set_data_len(len);
+
+        // Check that the footer length is coherent.
+        debug_assert!(self.footer_len() <= PACKET_MAX_FOOTER_LEN);
+
         Ok(())
 
     }
 
 }
 
-impl Debug for Packet {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-
-        let mut s = f.debug_struct("Packet");
-
-        s.field("len", &self.len());
-        s.field("raw_len", &self.raw_len());
-        s.field("body_len", &self.body_len());
-
-        s.field("body", &crate::util::get_hex_str_from(self.get_body_data(), 24));
-
-        if let Some(prefix) = self.prefix {
-            s.field("prefix", &format!("{:08X}", prefix));
-        }
-
-        if self.footer_offset < self.len {
-            s.field("footer_offset", &self.footer_offset);
-            s.field("footer_len", &(self.len - self.footer_offset));
-        }
-
-        if self.has_requests() {
-            s.field("request_offset", &self.request_first_offset);
-        }
-
-        if self.has_seq() {
-            s.field("seq_first", &self.seq_first);
-            s.field("seq", &self.seq);
-            s.field("seq_last", &self.seq_last);
-        }
-
-        s.finish()
-
+impl fmt::Debug for Packet {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Packet")
+            .field("content", &format_args!("{:X}", BytesFmt(self.content())))
+            .field("content_len", &self.content_len())
+            .field("footer_len", &self.footer_len())
+            .field("first_request_offset", &self.first_request_offset())
+            .finish()
     }
 }
 
 
-/// Packet synchronization error.
-#[derive(Debug)]
-pub enum PacketSyncError {
+/// Describe a packet configuration that can be used when synchronizing data or 
+/// state of a packet.
+#[derive(Debug, Clone)]
+pub struct PacketConfig {
+    /// The sequence number of this packet, it is used if reliable mode is enabled
+    /// **and/or** if the packet is a fragment of a chain of packet.
+    sequence_num: u32,
+    /// If this packet is a fragment (defined just after), this contains the
+    /// sequence number of the first packet in the chain.
+    /// 
+    /// A packet is considered to be a fragment of a chain only if `seq_first < 
+    /// seq_last`.
+    sequence_first_num: u32,
+    /// If this packet is a fragment (defined in `seq_first` doc), this contains 
+    /// the sequence number of the last packet in the chain.
+    sequence_last_num: u32,
+    /// Set to true if the sender of this packet requires an acknowledgment from
+    /// the receiver upon successful receipt of this packet.
+    reliable: bool,
+    /// The cumulative ack number. This number is sent for acknowledging that
+    /// all sequence numbers up to (but excluding) this ack have been received.
+    /// 
+    /// The cumulative ack 0 is apparently used when opening a channel.
+    cumulative_ack: Option<u32>,
+    /// Individual acks to send.
+    single_acks: VecDeque<u32>,
+    /// Set to true when this packet is being transferred on a channel.
+    on_channel: bool,
+    /// Indexed channel is a combination of the channel id and version.
+    indexed_channel: Option<(u32, u32)>,
+    /// Enable or disable checksum.
+    has_checksum: bool,
+    /// The usage of this value and flag 0x1000 is unknown. It will be
+    /// renamed in the future if its purpose is discovered.
+    unk_1000: Option<u32>,
+}
+
+impl PacketConfig {
+
+    /// Create a new packet configuration with default values.
+    #[inline]
+    pub fn new() -> Self {
+        Self {
+            sequence_num: 0,
+            sequence_first_num: 0,
+            sequence_last_num: 0,
+            reliable: false,
+            cumulative_ack: None,
+            single_acks: VecDeque::new(),
+            on_channel: false,
+            indexed_channel: None,
+            has_checksum: false,
+            unk_1000: None,
+        }
+    }
+
+    /// Returns the sequence number of this packet. It is actually used only if
+    /// this packet is marked as reliable **and/or** if the packet is a fragment.
+    /// 
+    /// It is set to 0 by default.
+    #[inline]
+    pub fn sequence_num(&self) -> u32 {
+        self.sequence_num
+    }
+
+    /// Set the sequence number of this packet. Read `sequence_num` doc for 
+    /// explanation of the usage of the sequence number.
+    #[inline]
+    pub fn set_sequence_num(&mut self, num: u32) {
+        self.sequence_num = num;
+    }
+
+    /// Returns the range of sequence number in case this packet is a fragment
+    /// of a packet chain. Both bounds are included.
+    #[inline]
+    pub fn sequence_range(&self) -> Option<(u32, u32)> {
+        if self.sequence_first_num < self.sequence_last_num {
+            Some((self.sequence_first_num, self.sequence_last_num))
+        } else {
+            None
+        }
+    }
+
+    /// Set the range of sequence number if this packet is a fragment of a
+    /// packet chain. Both bounds are included and `last` should be greater
+    /// than `first`, this function panics if this condition is not met.
+    /// 
+    /// See also `clear_sequence_range` if you want to clear the range.
+    /// 
+    /// *Note that* the sequence number is not checked to be in bounds.
+    #[inline]
+    pub fn set_sequence_range(&mut self, first: u32, last: u32) {
+        assert!(first < last, "invalid range");
+        self.sequence_first_num = first;
+        self.sequence_last_num = last;
+    }
+
+    /// Clear the range of sequence number. After calling this, the packet 
+    /// is no longer a fragment in a packet chain.
+    #[inline]
+    pub fn clear_sequence_range(&mut self) {
+        self.sequence_first_num = 0;
+        self.sequence_last_num = 0;
+    }
+
+    /// Returns true if the sender of this packet requires an acknowledgment from 
+    /// the receiver upon successful receipt of this packet.
+    #[inline]
+    pub fn reliable(&self) -> bool {
+        self.reliable
+    }
+
+    /// Read `reliable` doc for explanation of this value.
+    #[inline]
+    pub fn set_reliable(&mut self, reliable: bool) {
+        self.reliable = reliable
+    }
+
+    /// This number is sent for acknowledging that all sequence numbers up to (but 
+    /// excluding) this ack have been received.
+    #[inline]
+    pub fn cumulative_ack(&self) -> Option<u32> {
+        self.cumulative_ack
+    }
+
+    /// Set the cumulative ack if this packet. Because this value is an excluded
+    /// bound, you should not set this to 0. If you want to reset the cumulative
+    /// ack, use `clear_cumulative_ack` instead.
+    #[inline]
+    pub fn set_cumulative_ack(&mut self, num: u32) {
+        assert_ne!(num, 0, "cumulative ack is exclusive so it cannot be zero");
+        self.cumulative_ack = Some(num);
+    }
+
+    /// Clear the cumulative ack from this packet.
+    #[inline]
+    pub fn clear_cumulative_ack(&mut self) {
+        self.cumulative_ack = None;
+    }
+
+    #[inline]
+    pub fn single_acks(&self) -> &VecDeque<u32> {
+        &self.single_acks
+    }
+
+    #[inline]
+    pub fn single_acks_mut(&mut self) -> &mut VecDeque<u32> {
+        &mut self.single_acks
+    }
+
+    #[inline]
+    pub fn on_channel(&self) -> bool {
+        self.on_channel
+    }
+
+    /// Return the indexed channel, if existing, using tuple `(id, version)`.
+    #[inline]
+    pub fn indexed_channel(&self) -> Option<(u32, u32)> {
+        self.indexed_channel
+    }
+
+    #[inline]
+    pub fn set_indexed_channel(&mut self, id: u32, version: u32) {
+        self.indexed_channel = Some((id, version))
+    }
+
+    #[inline]
+    pub fn clear_indexed_channel(&mut self) {
+        self.indexed_channel = None;
+    }
+
+    #[inline]
+    pub fn set_on_channel(&mut self, on_channel: bool) {
+        self.on_channel = on_channel;
+    }
+
+    #[inline]
+    pub fn has_checksum(&self) -> bool {
+        self.has_checksum
+    }
+
+    #[inline]
+    pub fn set_checksum(&mut self, enabled: bool) {
+        self.has_checksum = enabled;
+    }
+
+    /// The usage of this value and flag 0x1000 is unknown. It will be
+    /// renamed in the future if its purpose is discovered.
+    #[inline]
+    pub fn unk_1000(&self) -> Option<u32> {
+        self.unk_1000
+    }
+
+    /// The usage of this value and flag 0x1000 is unknown. It will be
+    /// renamed in the future if its purpose is discovered.
+    #[inline]
+    pub fn set_unk_1000(&mut self, val: u32) {
+        self.unk_1000 = Some(val);
+    }
+
+    /// The usage of this value and flag 0x1000 is unknown. It will be
+    /// renamed in the future if its purpose is discovered.
+    #[inline]
+    pub fn clear_unk_1000(&mut self) {
+        self.unk_1000 = None;
+    }
+
+}
+
+
+/// Generic function to calculate the checksum from a reader and
+/// a given number of bytes available.
+fn calc_checksum(mut reader: impl Read) -> u32 {
+    let mut checksum = 0;
+    while let Ok(num) = reader.read_u32::<LE>() {
+        checksum ^= num;
+    }
+    checksum
+}
+
+
+/// Internal module defining flags for packets.
+#[allow(unused)]
+mod flags {
+    pub const HAS_REQUESTS: u16         = 0x0001;
+    pub const HAS_PIGGYBACKS: u16       = 0x0002;
+    pub const HAS_ACKS: u16             = 0x0004;
+    pub const ON_CHANNEL: u16           = 0x0008;
+    pub const IS_RELIABLE: u16          = 0x0010;
+    pub const IS_FRAGMENT: u16          = 0x0020;
+    pub const HAS_SEQUENCE_NUMBER: u16  = 0x0040;
+    pub const INDEXED_CHANNEL: u16      = 0x0080;
+    pub const HAS_CHECKSUM: u16         = 0x0100;
+    pub const CREATE_CHANNEL: u16       = 0x0200;
+    pub const HAS_CUMULATIVE_ACK: u16   = 0x0400;
+    pub const UNK_0800: u16             = 0x0800;
+    pub const UNK_1000: u16             = 0x1000;
+}
+
+
+/// Packet error when reading invalid config from a packet.
+#[derive(Debug, Clone, thiserror::Error)]
+pub enum PacketConfigError {
     /// Unknown flags are used, the packet can't be decoded because this usually
     /// increase length of the footer.
+    #[error("unknown flags: {0:04X}")]
     UnknownFlags(u16),
-    /// The packet has sequence number but is not is missing fragment flag.
-    MissingFragmentFlag,
-    /// Not enough length available to decode this packet's footers correctly.
-    TooShort,
-    /// The packet has checksum and the calculated checksum doesn't correspond.
+    /// The packet is corrupted, the footer might be too short or an invalid bit
+    /// pattern has been read.
+    #[error("corrupted")]
+    Corrupted,
+    /// The packet checksum and calculated checksum aren't equal.
+    #[error("invalid checksum")]
     InvalidChecksum
 }

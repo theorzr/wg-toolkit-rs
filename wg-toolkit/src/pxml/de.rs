@@ -6,7 +6,7 @@ use glam::{Affine3A, Vec3A};
 use smallvec::SmallVec;
 use thiserror::Error;
 
-use crate::util::io::{WgReadExt, WgReadSeekExt};
+use crate::util::io::WgReadExt;
 
 use super::{MAGIC, Element, Value, DataType};
 
@@ -14,7 +14,7 @@ use super::{MAGIC, Element, Value, DataType};
 /// Read a packed XML data from an readable and seekable object.
 /// 
 /// *The content will be read starting from the inital position
-/// of the writer.*
+/// of the reader.*
 pub fn from_reader<R: Read + Seek>(mut reader: R) -> Result<Box<Element>, DeError> {
 
     // Validate file's magic
@@ -46,7 +46,7 @@ pub fn from_bytes<B: AsRef<[u8]>>(data: B) -> Result<Box<Element>, DeError> {
 fn read_dictionary<R: Read + Seek>(reader: &mut R) -> Result<Vec<String>, DeError> {
     let mut dict = Vec::new();
     loop {
-        let string = reader.read_cstring_fast()?;
+        let string = reader.read_cstring_variable()?;
         if string.is_empty() {
             return Ok(dict)
         }
@@ -142,7 +142,7 @@ fn read_string<R: Read>(reader: &mut R, len: usize) -> Result<String, DeError> {
 
 /// Internal function that reads a compressed string.
 fn read_compressed_string<R: Read>(reader: &mut R, len: usize) -> Result<String, DeError> {
-    let data = reader.read_vec(len)?;
+    let data = reader.read_blob(len)?;
     Ok(base64::encode(&data[..]))
 }
 
@@ -225,7 +225,7 @@ pub enum DeError {
     /// Invalid vector length, not a multiple a 4 bytes (f32).
     #[error("invalid data length of {0} bytes for a vector")]
     InvalidVectorLen(usize),
-    /// IO error will unpacking.
+    /// IO error while unpacking.
     #[error("io error: {0}")]
     Io(#[from] io::Error),
 }

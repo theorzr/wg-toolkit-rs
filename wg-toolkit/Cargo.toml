@@ -1,10 +1,9 @@
 [package]
 name = "wg-toolkit"
-version = "0.3.0"
+version = "0.4.0"
 authors = ["Théo Rozier <contact@theorozier.fr>"]
 edition = "2021"
 license = "MIT"
-license-file = "../LICENSE"
 description = "Toolkit for various binary and text formats distributed by Wargaming.net (BigWorld, Core engine)."
 categories = ["games", "parsing", "data-structures"]
 homepage = "https://github.com/mindstorm38/wg-toolkit-rs"
@@ -12,19 +11,28 @@ repository = "https://github.com/mindstorm38/wg-toolkit-rs"
 readme = "../README.md"
 
 [dependencies]
-byteorder = "1.4"
-glam = "0.21"
-smallvec = "1.10"
-base64 = "0.13"
-thiserror = "1.0"
-rsa = { version = "0.5", optional = true }
-rand = { version = "0.8", optional = true }
-sha1 = { version = "0.10", optional = true }
-mio = { version = "0.8", features = ["net", "os-poll"], optional = true }
+thiserror = "1.0"       # User for defining custom error types.
+byteorder = "1.4"       # Used for codecs read/writing.
+smallvec = "1.10"       # Used by pxml codec.
+base64 = "0.13"         # Used by pxml codec.
+glam = "0.21"           # Used for math vec types.
+indexmap = "2.2"        # Used for res filesystem.
+
+# Used for codecs read/writing.
+serde = "1.0"
+serde-pickle = "1.0"
+
+# The following dependencies are used for network sub module.
+mio = { version = "0.8", features = ["net", "os-poll"] }
+crypto-common = "0.1"
+blowfish = "0.9"
+sha2 = "0.10"
+sha1 = "0.10"
+rand = "0.8"
+rsa = "0.8"
 
 [features]
 default = []
-network = ["dep:mio", "dep:sha1", "dep:rand", "dep:rsa"]
 
 [lib]
 name = "wgtk"

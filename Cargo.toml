@@ -1,2 +1,7 @@
 [workspace]
-members = ["wg-toolkit", "wg-toolkit-cli"]
+resolver = "2"
+members = [
+    "wg-toolkit",
+    "wg-toolkit-cli",
+    "wot-cli",
+]

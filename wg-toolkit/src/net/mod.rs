@@ -1,27 +1,40 @@
-//! BigWorld/Core network protocol.
+//! BigWorld/Core network protocol and applications definition.
+//! 
+//! # Protocol
+//! 
+//! The network protocol is quite complex, the API proposed in this modules use following
+//! terminology:
+//! 
+//! - Element: It's the smallest unit of the protocol, it has an ID and a data content
+//!   that depends on the ID. A request ID can also be attached to an element, to be
+//!   later answered using a (not so) special reply element.
+//! 
+//! - Bundle: An ordered sequence of elements that should be received in order on the 
+//!   client side. A bundle automatically use multiple datagram packets if there are
+//!   too much elements.
+//! 
+//! - Packet: Represents the payload sent in a single UDP datagram, it can be interpreted
+//!   as-is because it contains all informations about itself, including its sequence 
+//!   number if part of a bundle to be reconstructed.
+//! 
+//! # Applications
+//! 
+//! The network protocol works with applications. The following application
+//! are internally defined in the engine:
+//! 
+//! - Login app, it receives the initial connection request from the client
+//!   with initial RSA encryption and transfers the client to the base app
+//!   once it's successful.
+//! - Client app, this is the client-side application.
+//! - Base app, the application used for garage.
+//! - Cell app, the application used for games.
 
 pub mod packet;
 pub mod element;
 pub mod bundle;
-// pub mod interface;
-pub mod proxy;
 pub mod filter;
+pub mod cuckoo;
 
+pub mod socket;
 
-/// Packet's flags.
-#[repr(transparent)]
-pub struct PacketFlags(());
-
-impl PacketFlags {
-    const HAS_REQUESTS: u16        = 0x0001;
-    const HAS_PIGGYBACKS: u16      = 0x0002;
-    const HAS_ACKS: u16            = 0x0004;
-    const ON_CHANNEL: u16          = 0x0008;
-    const IS_RELIABLE: u16         = 0x0010;
-    const IS_FRAGMENT: u16         = 0x0020;
-    const HAS_SEQUENCE_NUMBER: u16 = 0x0040;
-    const INDEXED_CHANNEL: u16     = 0x0080;
-    const HAS_CHECKSUM: u16        = 0x0100;
-    const CREATE_CHANNEL: u16      = 0x0200;
-    const HAS_CUMULATIVE_ACK: u16  = 0x0400;
-}
+// pub mod interface;

@@ -12,5 +12,6 @@ pub mod pxml;
 pub mod space;
 pub mod model;
 
-#[cfg(feature = "network")]
+pub mod res;
+
 pub mod net;
