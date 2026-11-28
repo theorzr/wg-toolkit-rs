@@ -133,6 +133,10 @@ pub struct BattleVehicle {
     damage_stickers: Vec<HitPoint>,
     /// Its fire, with the game time it goes out at, see [`FIRE_DURATION`].
     fire: Option<(ComponentKey<Fire>, f64)>,
+    /// The damage each hit deals it instead of its shell's, if it is invincible: then
+    /// it never loses its last health point, nor drowns, see [`Self::take_damage`] and
+    /// [`Self::drowns`]. A dev's `/invincible`.
+    pub invincible: Option<i64>,
     /// Its crew's stun, see [`Self::stun`].
     stun: Option<CrewStun>,
     /// Its siege mode, if it has one, and where it is in switching it.
@@ -287,6 +291,7 @@ impl BattleVehicle {
             scroll: Vec::new(),
             damage_stickers: Vec::new(),
             fire: None,
+            invincible: None,
             stun: None,
             siege: loadout.siege.clone().map(|siege| Siege::new(siege, loadout.mobility.clone())),
             under_water: None,
@@ -354,6 +359,7 @@ impl BattleVehicle {
             scroll: Vec::new(),
             damage_stickers: Vec::new(),
             fire: None,
+            invincible: None,
             stun: None,
             siege: def.siege.clone().map(|siege| Siege::new(siege, def.mobility.clone())),
             under_water: None,
@@ -627,12 +633,12 @@ impl BattleVehicle {
     /// Whether it drowns at game time `now`, `driven` in the world: once its turret is
     /// under water, see `Turret::under_water`, it is counted down [`DROWN_TIME`], see
     /// [`Self::show_water`]; out of it before, the countdown stops. It drowns once the
-    /// countdown ends, see [`Self::drown`].
+    /// countdown ends, see [`Self::drown`], unless it is invincible.
     pub fn drowns(&mut self, app: &mut base::App, battle: u32, driven: &Vehicle, now: f64) -> io::Result<bool> {
 
         let under = driven.turret.under_water();
         if under == self.under_water.is_some() {
-            return Ok(self.under_water.is_some_and(|since| now >= since + DROWN_TIME));
+            return Ok(self.invincible.is_none() && self.under_water.is_some_and(|since| now >= since + DROWN_TIME));
         }
 
         self.under_water = under.then_some(now);
@@ -850,7 +856,8 @@ impl BattleVehicle {
     /// [`DAMAGE_SPREAD`] either way: its health drops, in its `OwnVehicle` too when a
     /// client drives it, and the clients see the hit, as the captured server shows one.
     /// A damaging hit sets it on fire, which a kill puts out. A wreck takes none, its
-    /// clients only see the hit. The damage it took.
+    /// clients only see the hit; an invincible vehicle its own, down to 1 health point
+    /// at least, see [`Self::invincible`]. The damage it took.
     pub fn take_damage(
         &mut self,
         app: &mut base::App,
@@ -862,8 +869,12 @@ impl BattleVehicle {
     ) -> io::Result<i64> {
 
         let entity_id = self.entity.id();
-        let amount = if self.alive() { spread_damage(shell_hit.damage) } else { 0 };
         let old_health = self.health;
+        let amount = match self.invincible {
+            _ if !self.alive() => 0,
+            Some(damage) => damage.min(old_health - 1).max(0),
+            None => spread_damage(shell_hit.damage),
+        };
         self.health = (old_health - amount).max(0);
         let new_health = self.health;
         let killed = new_health == 0;

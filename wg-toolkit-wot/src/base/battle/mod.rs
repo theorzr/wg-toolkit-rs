@@ -703,6 +703,9 @@ impl Battle {
     ///   /route ...             the route bots follow, see `route_command`
     ///   /reload [<s>|on|off]   its gun reloading this fast, its shells not counted, see
     ///                          `reload_command`
+    ///   /invincible [<n>|on|off]
+    ///                          its vehicle taking no damage, or n a hit, see
+    ///                          `invincible_command`
     /// ```
     fn command(&mut self, app: &mut base::App, from: usize, line: &str) -> io::Result<()> {
 
@@ -712,6 +715,7 @@ impl Battle {
             Some("bot") => self.bot_command(from, words),
             Some("route") => self.route_command(from, words),
             Some("reload") => self.reload_command(from, words),
+            Some("invincible") => self.invincible_command(from, words),
             Some(name) => Err(format!("Unknown command: /{name}")),
             None => Err("No command after /".to_string()),
         };
@@ -1124,6 +1128,47 @@ impl Battle {
         match time {
             Some(seconds) => Ok(format!("Reload: {seconds} s, shells not counted")),
             None => Ok("Reload: as long as it should".to_string()),
+        }
+
+    }
+
+    /// The `/invincible` command of a participant, with the words after it, see
+    /// [`Self::command`], for devs only: whether its vehicle is invincible after it, and
+    /// the damage a hit deals it then, see `BattleVehicle::invincible`, else what is
+    /// wrong.
+    ///
+    /// ```text
+    ///   /invincible            no damage if it wasn't invincible, else no more
+    ///   /invincible on         no damage
+    ///   /invincible <n>        n a hit, never its last health point
+    ///   /invincible off        as its shells deal
+    /// ```
+    fn invincible_command<'a>(&mut self, from: usize, mut words: impl Iterator<Item = &'a str>) -> Result<String, String> {
+
+        if !self.participants[from].dev {
+            return Err("Only devs may use /invincible".to_string());
+        }
+
+        let vehicle = &mut self.vehicles[self.participants[from].vehicle];
+        let invincible = match words.next() {
+            None if vehicle.invincible.is_some() => None,
+            None |
+            Some("on") => Some(0),
+            Some("off") => None,
+            Some(word) => {
+                let damage = word.parse::<i64>()
+                    .ok()
+                    .filter(|&damage| damage >= 0)
+                    .ok_or_else(|| format!("Not a damage: {word}, or on, off"))?;
+                Some(damage)
+            }
+        };
+
+        vehicle.invincible = invincible;
+        info!(battle = self.id, entity_id = %vehicle.entity.id(), ?invincible, "Changed a vehicle's invincibility");
+        match invincible {
+            Some(damage) => Ok(format!("Invincible: {damage} damage a hit")),
+            None => Ok("Invincible: off".to_string()),
         }
 
     }
