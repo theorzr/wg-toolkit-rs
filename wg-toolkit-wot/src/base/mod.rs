@@ -960,7 +960,7 @@ impl BaseThread {
         if let Some((_, call)) = app.decode::<AvatarCell>(entity, call) {
             battle.avatar_call(app, client, call);
         } else if let Some((_, call)) = app.decode::<VehicleCell>(entity, call) {
-            battle.vehicle_call(client, call);
+            battle.vehicle_call(app, client, call);
         } else {
             debug!(%client, %entity, "Ignored a cell method call: {call:?}");
         }

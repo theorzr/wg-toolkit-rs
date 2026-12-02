@@ -15,6 +15,9 @@ use super::bundle::Bundle;
 
 /// The (currently hardcoded) timeout on bundle fragments.
 const FRAGMENT_TIMEOUT: Duration = Duration::from_secs(10);
+/// How much of each new sample of a peer's round trip its smoothed round trip takes, as
+/// a divisor, see [`OffChannelData::sample_round_trip`]: TCP's 1/8.
+const ROUND_TRIP_SMOOTHING: u32 = 8;
 
 
 /// A protocol tracker for an interface, providing support for accepting and preparing
@@ -88,6 +91,13 @@ impl Protocol {
             }
         }
 
+    }
+
+    /// The smoothed time the peer at this address takes to acknowledge a reliable packet
+    /// sent on its channel, of this index if any, once it acknowledged one: the time to
+    /// it and back, and until the peer next sends a packet to carry its ack.
+    pub fn round_trip(&self, addr: SocketAddr, index: Option<NonZero<u32>>) -> Option<Duration> {
+        self.channels.get(&(addr, index))?.off.round_trip
     }
 
     /// Return a handle to a channel associated with the given address, optionally 
@@ -257,14 +267,14 @@ impl Protocol {
                 return Err(packet.destruct().0);
             }
 
-            channel.off.ack_out_reliable_packet_cumulative(cumulative_ack);
+            channel.off.ack_out_reliable_packet_cumulative(cumulative_ack, time);
 
         }
 
         // Immediately handle single acks because this packet may be buffered to be 
         // processed in-order.
         for &ack in packet.config().single_acks() {
-            channel.off.ack_out_reliable_packet(ack);
+            channel.off.ack_out_reliable_packet(ack, time);
         }
 
         // Reliable packet must be acknowledged later.
@@ -573,6 +583,9 @@ struct OffChannelData {
     in_fragments: HashMap<Seq, Fragments>,
     /// Buffered bundles that can be retrieved by the client!
     in_bundles: VecDeque<Bundle>,
+    /// The smoothed time the peer takes to acknowledge a reliable packet, once it
+    /// acknowledged one, see [`Self::sample_round_trip`].
+    round_trip: Option<Duration>,
 }
 
 /// A reliable packet that we sent at given time and waiting for an acknowledgment.
@@ -597,6 +610,7 @@ impl OffChannelData {
             in_reliable_packets: VecDeque::new(),
             in_fragments: HashMap::new(),
             in_bundles: VecDeque::new(),
+            round_trip: None,
         }
     }
 
@@ -649,8 +663,9 @@ impl OffChannelData {
 
     }
 
-    /// When a single ack is received on a packet, this can be called to 
-    fn ack_out_reliable_packet(&mut self, sequence_num: Seq) {
+    /// When a single ack is received on a packet at `now`, this can be called to stop
+    /// waiting for it, and to sample the round trip.
+    fn ack_out_reliable_packet(&mut self, sequence_num: Seq, now: Instant) {
 
         // Naive search for now, because Seq is complicated!
         let index = self.out_reliable_packets.iter()
@@ -659,6 +674,7 @@ impl OffChannelData {
         if let Some(index) = index {
             let reliable_packet = self.out_reliable_packets.remove(index);
             trace!("Single ack for reliable packet: {sequence_num} after {:?}", reliable_packet.time.elapsed());
+            self.sample_round_trip(&reliable_packet, now);
         }
 
     }
@@ -666,7 +682,10 @@ impl OffChannelData {
     /// When a cumulative ack is received, this can be used to acknowledge all sequences
     /// up to, but excluding, the given sequence number. Not supported off-channel but
     /// still present here.
-    fn ack_out_reliable_packet_cumulative(&mut self, sequence_num: Seq) {
+    ///
+    /// Received at `now`, it samples the round trip on the newest packet it acknowledges:
+    /// the older ones waited for the peer to send, not only for the way there and back.
+    fn ack_out_reliable_packet_cumulative(&mut self, sequence_num: Seq, now: Instant) {
 
         // Naive search for now, because Seq is complicated!
         // Using '.le' because it's cumulative ack is exclusive!
@@ -675,10 +694,31 @@ impl OffChannelData {
             .unwrap_or(self.out_reliable_packets.len());
 
         debug!("Cumulative ack for reliable packets: ..{sequence_num}");
-        for reliable_packet in self.out_reliable_packets.drain(..drain_len) {
-            trace!("Cumulative ack for a previous packet: {}, after: {:?}", 
-                reliable_packet.sequence_num, reliable_packet.time.elapsed());
+        let newest = self.out_reliable_packets.drain(..drain_len)
+            .inspect(|reliable_packet| trace!("Cumulative ack for a previous packet: {}, after: {:?}",
+                reliable_packet.sequence_num, reliable_packet.time.elapsed()))
+            .last();
+        if let Some(newest) = newest {
+            self.sample_round_trip(&newest, now);
         }
+
+    }
+
+    /// Take the time a reliable packet acknowledged at `now` took into the smoothed round
+    /// trip, by [`ROUND_TRIP_SMOOTHING`], unless it was sent again: its ack may answer
+    /// either send.
+    fn sample_round_trip(&mut self, reliable_packet: &OutReliablePacket, now: Instant) {
+
+        if reliable_packet.sent != reliable_packet.time {
+            return;
+        }
+
+        let sample = now.saturating_duration_since(reliable_packet.time);
+        self.round_trip = Some(match self.round_trip {
+            Some(round_trip) if sample >= round_trip => round_trip + (sample - round_trip) / ROUND_TRIP_SMOOTHING,
+            Some(round_trip) => round_trip - (round_trip - sample) / ROUND_TRIP_SMOOTHING,
+            None => sample,
+        });
 
     }
 

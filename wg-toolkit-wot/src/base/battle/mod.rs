@@ -61,10 +61,11 @@ use crate::base::{
 use crate::base::ballistics::shot::{Shot, ShotLanding, ShotObstacles, ShotTarget, DEBUG_SHOT_SECONDS};
 use crate::base::debug::{self, DebugChannel, DebugChannels, DebugFrame};
 use crate::base::physics::{ground_at, Vehicle, VehicleId, World};
+use crate::game::collision::{VehicleIntersection, VehiclePart};
 use crate::base::ballistics::ricochet::{self, GroundMaterial};
 use crate::base::ballistics::impact::{self, ImpactOutcome};
+use crate::base::ballistics::history::ShotTargetHistory;
 use crate::game::item_defs::{ShellKind, VehicleDef};
-use crate::game::collision::{VehicleIntersection, VehiclePart};
 use crate::game::arena_defs::ArenaTypeDef;
 use crate::base::garage::player::Player;
 
@@ -99,6 +100,13 @@ const GATHER_WAIT: Duration = Duration::from_secs(20);
 /// the vehicle there, in metres, see [`Battle::marked_spot`]: the client gives a point
 /// on its surface.
 const MARKED_DEPTH: f32 = 2.0;
+
+/// How long after the vehicles move a client shows them moved, besides its round trip, in
+/// seconds, see [`view_delay`]: BigWorld's avatar filter blends their moves over two
+/// updates, 0.2 s at our tick; the real server takes a client's relative aim from where
+/// its vehicle was 0.22 s before, as captured, its round trip a few hundredths of a
+/// second.
+const CLIENT_VIEW_DELAY: f32 = 0.2;
 
 /// How a shell's hit on a vehicle is drawn to be debugged, in [`DebugChannel::Shells`],
 /// see [`debug_hit`]: a text this many metres above where it hit, white.
@@ -140,8 +148,9 @@ pub struct Battle {
     areas: DestructibleAreas,
     /// What it draws in its clients' world to be debugged, if its options say so.
     debug: Option<DebugFrame>,
-    /// What shells hit, refilled as they fly, kept to reuse its memory.
-    targets: Vec<ShotTarget>,
+    /// Its vehicles as they were on its last ticks, which shells fly against as their
+    /// shooters saw them, and clients aim from.
+    history: ShotTargetHistory,
     /// Whether a client has its vehicle: it runs from then on.
     running: bool,
 }
@@ -365,7 +374,7 @@ impl Battle {
             shells: Shells::default(),
             areas,
             debug: Some(debug),
-            targets: Vec::new(),
+            history: ShotTargetHistory::default(),
             running: false,
         })
 
@@ -430,12 +439,17 @@ impl Battle {
             .map(|participant| participant.vehicle)
     }
 
-    /// The vehicles an explosion can reach: every one alive, its shooter's own too.
-    fn explosion_targets(&self) -> Vec<ShotTarget> {
-        self.vehicles.iter()
-            .filter(|vehicle| vehicle.alive())
-            .map(|vehicle| vehicle.shot_target(&self.world))
-            .collect()
+    /// The vehicles an explosion can reach, as they were at game time `seen`, see
+    /// [`ShotTargetHistory::at`]: every one alive, its shooter's own too.
+    fn explosion_targets(&self, seen: f64) -> Vec<ShotTarget> {
+
+        let mut targets = Vec::new();
+        self.history.at(seen, &mut targets);
+        targets.retain(|target| {
+            self.vehicles.iter().any(|vehicle| vehicle.entity.id() == target.entity_id && vehicle.alive())
+        });
+        targets
+
     }
 
     // -- Its clients --
@@ -550,11 +564,20 @@ impl Battle {
             debug!(%client, "Refused a shot: its gun is locked or under water");
             return Ok(());
         }
-        let Some(shot) = own.gun.fire(now, position, velocity, dispersion) else {
+        let Some(mut shot) = own.gun.fire(now, position, velocity, dispersion) else {
             debug!(%client, "Refused a shot: not loaded, or out of shells");
             return Ok(());
         };
-        info!(%client, shot = shot.id, burst = shot.burst, "Fired a shell from {:?} at {:?}", shot.start, shot.start_velocity);
+        shot.rewind = view_delay(app, client);
+        info!(
+            %client,
+            shot = shot.id,
+            burst = shot.burst,
+            rewind = shot.rewind,
+            "Fired a shell from {:?} at {:?}",
+            shot.start,
+            shot.start_velocity,
+        );
         own.fired(now);
         own.show_gun(app, now)?;
         show_shot(app, &avatars, own.entity, &shot)?;
@@ -616,21 +639,29 @@ impl Battle {
         participant.auto_aim(app, &self.vehicles, target)
     }
 
-    /// A cell method of its vehicle a client called.
-    pub fn vehicle_call(&mut self, client: ClientKey, call: VehicleCell) {
+    /// A cell method of its vehicle a client called. Its gun tracks a point given from
+    /// where the client shows its vehicle, which is where it was [`view_delay`] ago, see
+    /// [`ShotTargetHistory::position_at`].
+    pub fn vehicle_call(&mut self, app: &base::App, client: ClientKey, call: VehicleCell) {
 
-        let Some(driven) = self.own_vehicle_mut(client) else {
+        let now = self.game_time();
+        let Some(own) = self.own(client) else {
             warn!(%client, "Ignored a cell method call without a vehicle: {call:?}");
             return;
         };
+        let id = self.vehicles[own].id;
+        let entity_id = self.vehicles[own].entity.id();
 
         match call {
             VehicleCell::TrackRelativePointWithGun { point } => {
-                let Vehicle { hull, turret } = driven;
-                debug!(%client, "Tracked a point with the gun: {point:?}, from {:?}", hull.position);
-                turret.track(hull.position + point);
+                let delay = view_delay(app, client);
+                let seen = self.history.position_at(entity_id, now - f64::from(delay));
+                let Vehicle { hull, turret } = self.world.vehicle_mut(id);
+                let seen = seen.unwrap_or(hull.position);
+                debug!(%client, delay, "Tracked a point with the gun: {point:?}, from {seen:?}, now at {:?}", hull.position);
+                turret.track(seen + point);
             }
-            VehicleCell::StopTrackingWithGun { yaw, pitch } => hold_gun(client, driven, yaw, pitch),
+            VehicleCell::StopTrackingWithGun { yaw, pitch } => hold_gun(client, self.world.vehicle_mut(id), yaw, pitch),
         }
 
     }
@@ -1177,9 +1208,9 @@ impl Battle {
 
     /// End a tick: go to its next period when due, over once a team is exterminated, see
     /// [`Self::exterminated`], step it, once a client has its vehicle, fly its shells on
-    /// against its vehicles where they are now, see [`Shells::step`], breaking what they
-    /// get through and landing those that hit something, then tell what broke. All
-    /// drawing to be debugged, see the `debug` module.
+    /// against its vehicles as their shooters saw them, see [`Shells::step`], breaking
+    /// what they get through and landing those that hit something, then tell what broke.
+    /// All drawing to be debugged, see the `debug` module.
     pub fn tick(&mut self, app: &mut base::App) {
 
         let id = self.id;
@@ -1209,13 +1240,12 @@ impl Battle {
         let now = self.game_time();
         loop {
 
-            let Self { shells, world, vehicles, targets, .. } = self;
-            fill_targets(targets, vehicles, world);
+            let Self { shells, world, history, .. } = self;
             let obstacles = ShotObstacles {
                 space: world.space(),
                 rubble: world.rubble(),
             };
-            let (through, landed) = shells.step(now, obstacles, targets);
+            let (through, landed) = shells.step(now, obstacles, history);
 
             for (piece, yaw) in through {
                 self.world.break_shot(piece.instance, piece.piece, yaw);
@@ -1249,7 +1279,8 @@ impl Battle {
     /// Step it by a tick: every vehicle moves as its driver drives it, a bot as it is
     /// ordered, see [`Bot::drive`], its fire order dropped once its target is destroyed,
     /// a wreck or one nobody drives stopping where it was shoved, and those that ran into
-    /// each other are pushed apart, see [`World::step`]. Then the bots' route gets where
+    /// each other are pushed apart, see [`World::step`], and are kept as they end it, see
+    /// [`ShotTargetHistory::record`]. Then the bots' route gets where
     /// its recorder is, see [`BotRoute::record`], each team spots the other's vehicles,
     /// see [`Spotting`], each client is shown those its team spots, and each vehicle
     /// fires the rest of its burst, a bot as it is ordered too, while the battle fights,
@@ -1261,7 +1292,7 @@ impl Battle {
         let now = self.game_time();
         let fighting = self.period.fighting();
         let avatars = self.avatars();
-        let Self { participants, vehicles, world, spotting, route, shells, .. } = self;
+        let Self { participants, vehicles, world, spotting, route, shells, history, .. } = self;
         let vehicles_infos: Vec<_> = participants.iter().map(|participant| participant.vehicles_info).collect();
 
         for vehicle in vehicles.iter_mut() {
@@ -1293,6 +1324,7 @@ impl Battle {
 
         }
         world.step(TICK.as_secs_f32());
+        history.record(now, vehicles.iter().map(|vehicle| vehicle.shot_target(world)));
 
         if let Some(recorder) = route.recorder {
             let recording = &vehicles[participants[recorder].vehicle];
@@ -1363,8 +1395,17 @@ impl Battle {
                 }
             }
 
-            if let Some(shot) = shot {
-                info!(battle = id, entity_id = %vehicle.entity.id(), shot = shot.id, "Fired a shell from {:?} at {:?}", shot.start, shot.start_velocity);
+            if let Some(mut shot) = shot {
+                shot.rewind = vehicle.client_driver().map_or(0.0, |driver| view_delay(app, driver.client()));
+                info!(
+                    battle = id,
+                    entity_id = %vehicle.entity.id(),
+                    shot = shot.id,
+                    rewind = shot.rewind,
+                    "Fired a shell from {:?} at {:?}",
+                    shot.start,
+                    shot.start_velocity,
+                );
                 vehicle.fired(now);
                 vehicle.show_burst(app)?;
                 show_shot(app, &avatars, vehicle.entity, &shot)?;
@@ -1397,9 +1438,11 @@ impl Battle {
         landing: ShotLanding,
     ) -> io::Result<()> {
 
-        // What it lost on the way it loses now, see `Shot::impact`.
+        // What it lost on the way it loses now, see `Shot::impact`. It explodes beside the
+        // vehicles as its shooter saw them.
         shot.impact();
         let shot = &*shot;
+        let seen = at - f64::from(shot.rewind);
         let id = self.id;
         let avatars = self.avatars();
         debug!(battle = id, shot = shot.id, "Landed a shell at {:?} after {:.2} s", shot.end, shot.flight_time);
@@ -1449,7 +1492,7 @@ impl Battle {
                     let velocity = ricochet::off_armor(shot.end_velocity, impact.hit.normal);
                     self.ricochet(app, at, shooter, shot, velocity)?;
                 } else {
-                    self.stun(app, shot, &mut results)?;
+                    self.stun(app, seen, shot, &mut results)?;
                 }
 
                 self.show_shot_results(app, shooter, &results)
@@ -1494,8 +1537,8 @@ impl Battle {
                 if let Some(velocity) = skims {
                     self.ricochet(app, at, shooter, shot, velocity)?;
                 } else if def.kind() == ShellKind::HighExplosive {
-                    let mut results = self.splash(app, shooter, shot)?;
-                    self.stun(app, shot, &mut results)?;
+                    let mut results = self.splash(app, seen, shooter, shot)?;
+                    self.stun(app, seen, shot, &mut results)?;
                     self.show_shot_results(app, shooter, &results)?;
                 }
                 
@@ -1572,23 +1615,23 @@ impl Battle {
 
     /// A stunning shell explodes where it ended, see
     /// [`StunDef`](crate::game::item_defs::StunDef): the crews of the vehicles alive
-    /// with main armour within its stun's radius, the shooter's own too, are stunned,
+    /// with main armour within its stun's radius as they were at game time `seen`, see
+    /// [`Self::explosion_targets`], the shooter's own too, are stunned,
     /// each for the share of the shell's damage it took, as `results` has it, see
     /// [`StunDef::of_damage`](crate::game::item_defs::StunDef::of_damage). Each newly
     /// stunned has its result flag the stun's start, a result of its own if undamaged.
-    fn stun(&mut self, app: &mut base::App, shot: &Shot, results: &mut Vec<ShellHitResult>) -> io::Result<()> {
+    fn stun(&mut self, app: &mut base::App, seen: f64, shot: &Shot, results: &mut Vec<ShellHitResult>) -> io::Result<()> {
 
         let Some(stun) = &shot.def.stun else { return Ok(()) };
         let now = self.game_time();
         let id = self.id;
+        let targets = self.explosion_targets(seen);
 
         for vehicle in &mut self.vehicles {
 
-            if !vehicle.alive() {
+            let Some(target) = targets.iter().find(|target| target.entity_id == vehicle.entity.id()) else {
                 continue;
-            }
-
-            let target = vehicle.shot_target(&self.world);
+            };
             let closest = target.collision.closest_point(&target.transforms, shot.end, |group| {
                 group.material.is_some_and(|material| material.is_main_armor())
             });
@@ -1636,11 +1679,12 @@ impl Battle {
 
     }
 
-    /// An HE shell explodes on the ground: the vehicles in its reach take its damage,
-    /// the shooter's own too. What each alive took, see [`Self::hit`].
-    fn splash(&mut self, app: &mut base::App, shooter: EntityId, shot: &Shot) -> io::Result<Vec<ShellHitResult>> {
+    /// An HE shell explodes on the ground: the vehicles in its reach as they were at game
+    /// time `seen`, see [`Self::explosion_targets`], take its damage, the shooter's own
+    /// too. What each alive took, see [`Self::hit`].
+    fn splash(&mut self, app: &mut base::App, seen: f64, shooter: EntityId, shot: &Shot) -> io::Result<Vec<ShellHitResult>> {
 
-        let explosions: Vec<_> = self.explosion_targets().into_iter()
+        let explosions: Vec<_> = self.explosion_targets(seen).into_iter()
             .filter_map(|target| {
                 let explosion = impact::explosion(&shot.def, shot.end, &target.collision, &target.transforms)?;
                 let reached = target.transforms[explosion.hit.part as usize].transform_point3(explosion.hit.local_point);
@@ -1660,6 +1704,12 @@ impl Battle {
 
     }
 
+}
+
+/// How late a client shows the battle's vehicles, in seconds: its round trip and
+/// [`CLIENT_VIEW_DELAY`].
+fn view_delay(app: &base::App, client: ClientKey) -> f32 {
+    app.round_trip(client).unwrap_or_default().as_secs_f32() + CLIENT_VIEW_DELAY
 }
 
 /// Where a player's vehicle looks, to draw the foliage in its view, see
@@ -1727,13 +1777,6 @@ fn allies_of(vehicles: &[BattleVehicle], world: &World, index: usize) -> Vec<Bot
             }
         })
         .collect()
-}
-
-/// Replace `targets` with the vehicles shells can hit, reusing its memory: every one,
-/// wrecks included, which stop them, see [`Battle::hit`].
-fn fill_targets(targets: &mut Vec<ShotTarget>, vehicles: &[BattleVehicle], world: &World) {
-    targets.clear();
-    targets.extend(vehicles.iter().map(|vehicle| vehicle.shot_target(world)));
 }
 
 /// The entity id of the battle's vehicle of this id, if any, for its debug drawing.

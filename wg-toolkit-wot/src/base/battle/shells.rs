@@ -1,13 +1,14 @@
-//! A battle's shells in flight, flown on each tick against its vehicles where they are
-//! then, what they fly through breaking as they get there; and their tracers, as the
-//! clients are shown them.
+//! A battle's shells in flight, flown on each tick against its vehicles where their
+//! shooters saw them, what they fly through breaking as they get there; and their
+//! tracers, as the clients are shown them.
 
 use std::io;
 
 use wgtk::app::entity::{EntityId, EntityKey};
 use wgtk::app::base;
 
-use crate::base::ballistics::shot::{Shot, ShotLanding, ShotObstacles, ShotPiece, ShotTarget};
+use crate::base::ballistics::shot::{Shot, ShotLanding, ShotObstacles, ShotPiece};
+use crate::base::ballistics::history::ShotTargetHistory;
 use crate::game::schema::{self, Avatar};
 use crate::base::NO_PREFAB_EFFECTS;
 
@@ -27,15 +28,15 @@ impl Shells {
         self.flying.push((fired, shooter, shot));
     }
 
-    /// Fly the shells on until game time `now`, see [`Shot::fly`], against these
-    /// vehicles, where they are now: what they flew through since, each with the yaw its
+    /// Fly the shells on until game time `now`, see [`Shot::fly`], against the vehicles
+    /// as their shooters saw them: what they flew through since, each with the yaw its
     /// shell went, and those that landed, each with the game time it landed at, who fired
     /// it, and what it landed on.
     pub fn step(
         &mut self,
         now: f64,
         obstacles: ShotObstacles,
-        vehicles: &[ShotTarget],
+        history: &ShotTargetHistory,
     ) -> (Vec<(ShotPiece, f32)>, Vec<(f64, EntityId, Shot, ShotLanding)>) {
 
         let mut through = Vec::new();
@@ -46,7 +47,7 @@ impl Shells {
 
             let (fired, shooter, shot) = &mut self.flying[index];
             let crossed = shot.through.len();
-            let landing = shot.fly((now - *fired) as f32, Some(obstacles), vehicles, *shooter);
+            let landing = shot.fly((now - *fired) as f32, *fired, Some(obstacles), history, *shooter);
 
             let yaw = shot.start_velocity.x.atan2(shot.start_velocity.z);
             through.extend(shot.through[crossed..].iter().map(|&piece| (piece, yaw)));

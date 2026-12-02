@@ -4,12 +4,14 @@
 //! ```text
 //!   gun        its ammunition, magazine, bursts and reloads, and its dispersion
 //!   shot       a shell's flight, step by step as the battle goes, until it lands
+//!   history    the vehicles as they were on the last ticks, which shells fly against
 //!   speed      a shell's speed, and the armour it pierces at it
 //!   impact     what a shell does to a vehicle: pierced, stopped, off it, its damage
 //!   ricochet   the way and the speed a shell goes off armour or the ground at
 //! ```
 
 pub mod gun;
+pub mod history;
 pub mod shot;
 pub mod speed;
 pub mod impact;

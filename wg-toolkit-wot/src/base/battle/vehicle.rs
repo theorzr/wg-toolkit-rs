@@ -963,6 +963,11 @@ impl BattleVehicle {
 
 impl ClientDriver {
 
+    /// Its client.
+    pub fn client(&self) -> ClientKey {
+        self.client
+    }
+
     /// The avatar of its client.
     pub fn avatar(&self) -> EntityKey<Avatar> {
         self.avatar

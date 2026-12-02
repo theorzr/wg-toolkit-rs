@@ -1493,6 +1493,13 @@ impl App {
         Ok(())
     }
 
+    /// The smoothed time a client takes to acknowledge what it is sent, once it
+    /// acknowledged something: its way here and back, and until it next sends a packet,
+    /// see [`Protocol::round_trip`].
+    pub fn round_trip(&self, client: ClientKey) -> Option<Duration> {
+        self.protocol.round_trip(client.addr, None)
+    }
+
     /// How many ticks a client got in its space: its game time, in ticks.
     pub fn ticks(&self, client: ClientKey) -> Option<u32> {
         Some(self.client(client).ok()?.witness.as_ref()?.ticks)

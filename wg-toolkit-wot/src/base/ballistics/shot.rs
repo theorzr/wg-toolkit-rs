@@ -3,14 +3,16 @@
 //!
 //! It flies the parabola the client draws, in steps of [`FLIGHT_STEP`], each a segment
 //! tested against all that may stop it, the nearest along it winning: the vehicles, as
-//! they are when it gets there, the static models and the terrain. Destructibles weak
+//! its shooter saw them when it gets there, see [`super::history`], the static models
+//! and the terrain. Destructibles weak
 //! enough it flies through, breaking them, see [`ShotPiece`]. It flies at the speed it
 //! has, and only loses what the air's drag and what it flew through took of it as it
 //! hits something, see [`Shot::impact`] and [`super::speed`].
 //!
 //! ```text
 //!   fired           Shot::new, at its gun
-//!   each tick       Shot::fly, up to the battle's time
+//!   each tick       Shot::fly, up to the battle's time, its rewind before for the
+//!                   vehicles
 //!     each step     its next segment, gravity bending its way
 //!       first met   a vehicle, but its shooter's, a static model, or the terrain
 //!       before      the destructibles it flies through
@@ -21,7 +23,7 @@
 
 use std::sync::Arc;
 
-use glam::{Affine3A, Vec3, Vec4};
+use glam::{Affine3A, Quat, Vec3, Vec4};
 
 use wgtk::space::statics::BodyKind;
 use wgtk::app::entity::EntityId;
@@ -32,6 +34,7 @@ use crate::base::physics::{DestructiblePiece, Rubble};
 use crate::game::item_defs::{ShellKind, ShotDef};
 use crate::base::debug::{self, DebugChannel};
 
+use super::history::ShotTargetHistory;
 use super::speed;
 
 
@@ -74,6 +77,10 @@ pub struct Shot {
     pub burst: Option<u32>,
     /// The times it ricocheted.
     pub ricochets: u32,
+    /// How long before the battle's time it meets the vehicles, in seconds, see
+    /// [`ShotTargetHistory`]: as late as its shooter's client shows them, 0 for a bot's.
+    /// The same off its ricochets.
+    pub rewind: f32,
     /// Where it flies from: its gun's muzzle, or just before where it ricocheted off.
     pub start: Vec3,
     /// Its velocity at `start`, in m/s, which its tracer is shown with.
@@ -212,22 +219,28 @@ impl Shot {
         Self::launch(id, def, launch, 0)
     }
 
-    /// Fly it on until `time` seconds after its start, step by step, against the
-    /// vehicles where they are now, but its shooter's, of this entity id, and the map's
-    /// obstacles, if any, see the module's documentation. What it lands on, once it
-    /// does. Drawn to be debugged as it goes, lasting, see [`DEBUG_SHOT_SECONDS`].
+    /// Fly it on until `time` seconds after its start, at game time `started`, step by
+    /// step, against the vehicles, but its shooter's, of this entity id, each step as
+    /// they were then, [`Self::rewind`] before, see [`ShotTargetHistory::at`], and the
+    /// map's obstacles, if any, see the module's documentation. What it lands on, once
+    /// it does. Drawn to be debugged as it goes, lasting, see [`DEBUG_SHOT_SECONDS`].
     pub fn fly(
         &mut self,
         time: f32,
+        started: f64,
         obstacles: Option<ShotObstacles>,
-        vehicles: &[ShotTarget],
+        history: &ShotTargetHistory,
         shooter: EntityId,
     ) -> Option<ShotLanding> {
+
+        let seen = started - f64::from(self.rewind);
+        let mut vehicles = Vec::new();
 
         debug::lasting(DEBUG_SHOT_SECONDS, || {
 
             while (self.steps + 1) as f32 * FLIGHT_STEP <= time {
-                if let Some(landing) = self.step(obstacles, vehicles, shooter) {
+                history.at(seen + f64::from(self.flight_time), &mut vehicles);
+                if let Some(landing) = self.step(obstacles, &vehicles, shooter) {
                     return Some(landing);
                 }
             }
@@ -395,7 +408,10 @@ impl Shot {
             drag: self.drag,
         };
 
-        Some(Self::launch(self.id, self.def.clone(), launch, self.ricochets + 1))
+        Some(Self {
+            rewind: self.rewind,
+            ..Self::launch(self.id, self.def.clone(), launch, self.ricochets + 1)
+        })
 
     }
 
@@ -407,6 +423,7 @@ impl Shot {
             def,
             burst: None,
             ricochets,
+            rewind: 0.0,
             start,
             start_velocity: velocity,
             flown,
@@ -441,6 +458,30 @@ impl Shot {
     /// How far it flew from its gun to `end`, in metres.
     pub fn distance(&self) -> f32 {
         self.flown + self.start.distance(self.end)
+    }
+
+}
+
+impl ShotTarget {
+
+    /// It `share` of the way to `newer`, the same vehicle later, see
+    /// [`ShotTargetHistory::at`]: each part turned and moved between the two.
+    pub fn lerp(&self, newer: &ShotTarget, share: f32) -> ShotTarget {
+
+        let transforms = std::array::from_fn(|part| {
+            let old = &self.transforms[part];
+            let new = &newer.transforms[part];
+            let rotation = Quat::from_mat3a(&old.matrix3).slerp(Quat::from_mat3a(&new.matrix3), share);
+            let translation = old.translation.lerp(new.translation, share);
+            Affine3A::from_rotation_translation(rotation, translation.into())
+        });
+
+        ShotTarget {
+            entity_id: newer.entity_id,
+            collision: newer.collision.clone(),
+            transforms,
+        }
+
     }
 
 }
@@ -595,7 +636,7 @@ mod tests {
     #[test]
     fn flies_its_range() {
         let mut shot = fired(shell());
-        assert_eq!(shot.fly(f32::INFINITY, None, &[], EntityId(0)), Some(ShotLanding::Range));
+        assert_eq!(shot.fly(f32::INFINITY, 0.0, None, &ShotTargetHistory::default(), EntityId(0)), Some(ShotLanding::Range));
         assert!((shot.end.length() - 720.0).abs() < 5.0, "{}", shot.end);
     }
 
@@ -606,14 +647,15 @@ mod tests {
         let mut shot = fired(shell());
         shot.end = Vec3::Z * 100.0;
         shot.end_velocity = Vec3::Z * 800.0;
+        shot.rewind = 0.25;
 
         let mut off = shot.ricochet(Vec3::X * 600.0).unwrap();
-        assert_eq!((off.id, off.ricochets, off.flown), (shot.id, 1, 100.0));
+        assert_eq!((off.id, off.ricochets, off.flown, off.rewind), (shot.id, 1, 100.0, 0.25));
         assert!(off.start.distance(shot.end) < 0.01 && off.start.z < 100.0, "{}", off.start);
         assert!((off.start_velocity - Vec3::X * 600.0).length() < 1e-3, "{}", off.start_velocity);
         assert!((off.range - 620.0).abs() < 0.1, "{}", off.range);
         assert_eq!(off.speed_factor, 0.75);
-        assert_eq!(off.fly(f32::INFINITY, None, &[], EntityId(0)), Some(ShotLanding::Range));
+        assert_eq!(off.fly(f32::INFINITY, 0.0, None, &ShotTargetHistory::default(), EntityId(0)), Some(ShotLanding::Range));
 
         // Out of range where it ends, else at most `MAX_RICOCHETS` times.
         assert!(off.ricochet(-Vec3::X * 600.0).is_none());
@@ -641,6 +683,13 @@ mod tests {
         }
     }
 
+    /// The vehicles shells fly against: these, from game time 0 on.
+    fn still(vehicles: Vec<ShotTarget>) -> ShotTargetHistory {
+        let mut history = ShotTargetHistory::default();
+        history.record(0.0, vehicles);
+        history
+    }
+
     /// A vehicle of entity id 7 at `x`, 100 m ahead, its hull a plate 3 m in front of
     /// its origin.
     fn vehicle_at(x: f32) -> ShotTarget {
@@ -663,7 +712,7 @@ mod tests {
     #[test]
     fn hits_a_vehicle_in_its_way() {
         let mut shot = fired(shell());
-        let landing = shot.fly(f32::INFINITY, None, &[vehicle_at(0.0)], EntityId(0));
+        let landing = shot.fly(f32::INFINITY, 0.0, None, &still(vec![vehicle_at(0.0)]), EntityId(0));
         let Some(ShotLanding::Vehicle { entity_id: EntityId(7), hit, .. }) = landing else { panic!("missed: {landing:?}") };
         assert_eq!(hit.part, VehiclePart::Hull);
         assert_eq!(hit.material_kind, 1);
@@ -674,25 +723,44 @@ mod tests {
     #[test]
     fn hits_vehicles_where_they_are_as_it_flies() {
 
-        // It gets 97 m on in 0.12 s: 40 m on by 0.05 s.
-        let ahead = vehicle_at(0.0);
-        let away = vehicle_at(50.0);
+        // It gets 97 m on in 0.12 s, by when one crossing its way at 100 m/s is 12 m on.
+        let mut out = ShotTargetHistory::default();
+        out.record(0.0, [vehicle_at(0.0)]);
+        out.record(1.0, [vehicle_at(100.0)]);
+        let mut into = ShotTargetHistory::default();
+        into.record(0.0, [vehicle_at(-12.0)]);
+        into.record(1.0, [vehicle_at(88.0)]);
 
-        // One that drove out of its way it misses.
+        // One that drove out of its way it misses, one that drove into it it hits.
         let mut shot = fired(shell());
-        assert_eq!(shot.fly(0.05, None, std::slice::from_ref(&ahead), EntityId(0)), None);
-        assert!((shot.end.z - 40.0).abs() < 0.1, "{}", shot.end);
-        assert_eq!(shot.fly(f32::INFINITY, None, std::slice::from_ref(&away), EntityId(0)), Some(ShotLanding::Range));
-
-        // One that drove into its way it hits.
+        assert_eq!(shot.fly(f32::INFINITY, 0.0, None, &out, EntityId(0)), Some(ShotLanding::Range));
         let mut shot = fired(shell());
-        assert_eq!(shot.fly(0.05, None, std::slice::from_ref(&away), EntityId(0)), None);
-        let landing = shot.fly(f32::INFINITY, None, std::slice::from_ref(&ahead), EntityId(0));
+        let landing = shot.fly(f32::INFINITY, 0.0, None, &into, EntityId(0));
         assert!(matches!(landing, Some(ShotLanding::Vehicle { entity_id: EntityId(7), .. })), "{landing:?}");
 
         // Its shooter's own it flies through.
         let mut shot = fired(shell());
-        assert_eq!(shot.fly(f32::INFINITY, None, &[ahead], EntityId(7)), Some(ShotLanding::Range));
+        let own = still(vec![vehicle_at(0.0)]);
+        assert_eq!(shot.fly(f32::INFINITY, 0.0, None, &own, EntityId(7)), Some(ShotLanding::Range));
+
+    }
+
+    #[test]
+    fn meets_vehicles_where_its_shooter_saw_them() {
+
+        // One in its way until game time 0.2, 50 m off from 0.3 on.
+        let mut history = ShotTargetHistory::default();
+        history.record(0.0, [vehicle_at(0.0)]);
+        history.record(0.2, [vehicle_at(0.0)]);
+        history.record(0.3, [vehicle_at(50.0)]);
+
+        // Fired at 0.3, it misses it, unless its shooter saw it 0.3 s late.
+        let mut shot = fired(shell());
+        assert_eq!(shot.fly(f32::INFINITY, 0.3, None, &history, EntityId(0)), Some(ShotLanding::Range));
+        let mut shot = Shot { rewind: 0.3, ..fired(shell()) };
+        assert_eq!(shot.fly(0.05, 0.3, None, &history, EntityId(0)), None);
+        let landing = shot.fly(f32::INFINITY, 0.3, None, &history, EntityId(0));
+        assert!(matches!(landing, Some(ShotLanding::Vehicle { entity_id: EntityId(7), .. })), "{landing:?}");
 
     }
 
@@ -701,7 +769,7 @@ mod tests {
 
         // 400 m on, its penetration from 250 down to 240 mm from 50 to 500 m.
         let mut shot = fired(shell());
-        assert_eq!(shot.fly(0.5, None, &[], EntityId(0)), None);
+        assert_eq!(shot.fly(0.5, 0.0, None, &ShotTargetHistory::default(), EntityId(0)), None);
         let distance = shot.distance();
         let before = shot.end_velocity;
 
@@ -776,7 +844,7 @@ mod tests {
             rubble,
         };
         let mut shot = fired(def);
-        let landing = shot.fly(f32::INFINITY, Some(obstacles), &[], EntityId(0)).unwrap();
+        let landing = shot.fly(f32::INFINITY, 0.0, Some(obstacles), &ShotTargetHistory::default(), EntityId(0)).unwrap();
         (shot, landing)
     }
 
