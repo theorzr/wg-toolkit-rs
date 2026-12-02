@@ -1109,9 +1109,9 @@ fn postmortem_settings() -> PickleValue {
 ///
 /// The configs that the client deserializes into models must be there, with their
 /// required fields, else reading them raises: they are the captured server's, without
-/// their optional fields and with empty lists. Story mode, fort rush and the newbie
-/// hints (accounts have no battles yet) are disabled, and the dates are the captured
-/// ones.
+/// their optional fields and with empty lists. Story mode, fort rush, the Grinch event
+/// and the newbie hints (accounts have no battles yet) are disabled, and the dates are
+/// the captured ones.
 fn server_settings() -> Pickle {
     Pickle(wgtk::pickle!({
         "file_server": {},
@@ -1155,10 +1155,13 @@ fn server_settings() -> Pickle {
                 "tokenLimit": 1,
             },
         },
+        "grinch_config": {"isEnabled": false},
+        "grinch_progression_config": {"isEnabled": false},
         "halloween_anomalies_config": {"anomalies": {"anomaly": []}, "recipes": {"recipe": []}},
         "halloween_bestiary_config": {"enemies": {"enemy": []}},
         "halloween_gsw_config": {"cards": {"card": []}},
         "halloween_loot_config": {"loot": []},
+        "ho_config": {"general_config": {"atmosphereLevelLimits": []}},
         "newbie_battle_hints_config": {"enabled": false},
         "newbie_prebattle_hints_config": {"enabled": false, "hintDisplayCount": 2},
         "oit_availability_config": {},
