@@ -101,12 +101,18 @@ const GATHER_WAIT: Duration = Duration::from_secs(20);
 /// on its surface.
 const MARKED_DEPTH: f32 = 2.0;
 
+/// How many updates late BigWorld's avatar filter shows the vehicles, see
+/// [`CLIENT_VIEW_DELAY`]: its `s_latencyFrames_`.
+const AVATAR_FILTER_UPDATES: f32 = 2.0;
+/// The least BigWorld's avatar filter shows the vehicles late by, in seconds, see
+/// [`CLIENT_VIEW_DELAY`]: its `s_latencyMinimum_`.
+const AVATAR_FILTER_MINIMUM: f32 = 0.1;
 /// How long after the vehicles move a client shows them moved, besides its round trip, in
-/// seconds, see [`view_delay`]: BigWorld's avatar filter blends their moves over two
-/// updates, 0.2 s at our tick; the real server takes a client's relative aim from where
-/// its vehicle was 0.22 s before, as captured, its round trip a few hundredths of a
-/// second.
-const CLIENT_VIEW_DELAY: f32 = 0.2;
+/// seconds, see [`view_delay`]: as long as BigWorld's avatar filter blends their moves
+/// over, [`AVATAR_FILTER_UPDATES`] of our ticks, at least [`AVATAR_FILTER_MINIMUM`]. At
+/// 10 Hz, the real server takes a client's relative aim from where its vehicle was
+/// 0.22 s before, as captured, its round trip a few hundredths of a second.
+const CLIENT_VIEW_DELAY: f32 = f32::max(AVATAR_FILTER_UPDATES * TICK.as_secs_f32(), AVATAR_FILTER_MINIMUM);
 
 /// How a shell's hit on a vehicle is drawn to be debugged, in [`DebugChannel::Shells`],
 /// see [`debug_hit`]: a text this many metres above where it hit, white.
