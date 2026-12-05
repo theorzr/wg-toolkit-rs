@@ -42,8 +42,8 @@
 //! name alone: `Hawthorn_01: ""` say. The client's native `wg_checkDestructibleIsBush`
 //! reads it: a bush the server tells fallen isn't felled but switched off, gone. Tanks
 //! drive through bushes in the game, so the server never breaks one, see
-//! [`Destructible::bush`]. The list isn't all the trees of 3 health: `Hawthorn_03` and
-//! `BrokenTree_01` aren't on it, and fall.
+//! [`DestructibleDef::bush`]. The list isn't all the trees of 3 health: `Hawthorn_03`
+//! and `BrokenTree_01` aren't on it, and fall.
 //!
 //! # A structure's modules
 //!
@@ -61,27 +61,28 @@
 //!   n_wood0_2_1    2    1       74              n_wood0_1 (73)
 //! ```
 //!
-//! [`Module::depends`] is what the client's `destroyDepends` is: the modules a module
-//! lists, and theirs, as far as the chain goes, each breaking with it. The client also
-//! keeps the inverse, `inversedDestroyDepends`. No capture has shown yet which of the
-//! two the real server applies when a module breaks.
+//! [`DestructibleModuleDef::depends`] is what the client's `destroyDepends` is: the
+//! modules a module lists, and theirs, as far as the chain goes, each breaking with it.
+//! The client also keeps the inverse, `inversedDestroyDepends`. No capture has shown
+//! yet which of the two the real server applies when a module breaks.
 //!
 //! # Health
 //!
 //! A destructible's health is at a scale of 1. A model placed larger is stronger, by
 //! the square of its scale, see [`scaled_health`]. A vehicle's ram damage is measured
-//! in units of [`Destructibles::unit_vehicle_mass`], so a 35 t tank and a 70 t tank
+//! in units of [`DestructibleDefs::unit_vehicle_mass`], so a 35 t tank and a 70 t tank
 //! break things in the ratio of their weights.
 //!
 //! # Shells
 //!
 //! A shell ignores a body its collision flags say shells pass, see
-//! [`crate::havok::collision::CollisionBody::shells_pass`]: every light fence's. It flies
-//! through a destructible of no more than [`Destructibles::shoot_through_health`] (19),
-//! breaking it, and loses [`Destructibles::shoot_through_loss`] of its penetration
-//! (25 mm), unless it is HE, APHE or HEAT, which explode on it. A stronger one, a
-//! house's wall, stops it whole and takes its damage. With modules of 10 to 80 health
-//! and shells of 100 or more, a module breaks at the first shell.
+//! [`crate::havok::collision::CollisionBody::shells_pass`]: every light fence's. It
+//! flies through a destructible of no more than
+//! [`DestructibleDefs::shoot_through_health`] (19), breaking it, and loses
+//! [`DestructibleDefs::shoot_through_loss`] of its penetration (25 mm), unless it is
+//! HE, APHE or HEAT, which explode on it. A stronger one, a house's wall, stops it
+//! whole and takes its damage. With modules of 10 to 80 health and shells of 100 or
+//! more, a module breaks at the first shell.
 
 use std::collections::{HashMap, HashSet};
 use std::io;
@@ -105,8 +106,8 @@ pub const FIRST_MODULE_MATERIAL_KIND: u8 = 73;
 /// resource paths are: the same for their `.model`, as listed, and their `.havok`
 /// collision.
 #[derive(Debug, Default)]
-pub struct Destructibles {
-    models: HashMap<String, Destructible>,
+pub struct DestructibleDefs {
+    models: HashMap<String, DestructibleDef>,
     /// The weight of a vehicle that the destructibles' health is measured against, in
     /// kilograms.
     pub unit_vehicle_mass: f32,
@@ -137,20 +138,20 @@ impl PenetrationLoss {
 
 }
 
-/// A destructible model, see [`Destructibles`].
+/// A destructible model, see [`DestructibleDefs`].
 #[derive(Debug, Clone)]
-pub struct Destructible {
+pub struct DestructibleDef {
     pub kind: DestructibleKind,
     /// Its health at a scale of 1, whole, see [`scaled_health`]; a structure's is its
     /// modules'.
     pub health: f32,
     /// A structure's modules, by their body's name.
-    pub modules: HashMap<String, Module>,
+    pub modules: HashMap<String, DestructibleModuleDef>,
     /// How much a tree's foliage hides what is behind it, of 1: its `density`, 0.5 for
     /// one in leaf, 0.25 for a dry, bare or burnt one; none for another kind.
     pub density: f32,
     /// How a tree or a falling atom falls, if its entry says.
-    pub fall: Option<FallParams>,
+    pub fall: Option<DestructibleFallDef>,
     /// Whether it is a tree the game lists as a bush, which nothing breaks, see the
     /// module's documentation.
     pub bush: bool,
@@ -161,7 +162,7 @@ pub struct Destructible {
 /// its `_DestructiblesAnimator` uses them. It falls as a rod hinged at its foot, under
 /// gravity, its branches a spring once it tips within `spring_angle` of the ground.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
-pub struct FallParams {
+pub struct DestructibleFallDef {
     /// Its mass, in kg, scaled by its scale cubed.
     pub mass: f32,
     /// Its height, in metres, scaled by its scale.
@@ -192,9 +193,9 @@ pub enum DestructibleKind {
     Structure = 3,
 }
 
-/// A module of a structure, see [`Destructible::modules`].
+/// A module of a structure, see [`DestructibleDef::modules`].
 #[derive(Debug, Clone)]
-pub struct Module {
+pub struct DestructibleModuleDef {
     /// Its material kind, from [`FIRST_MODULE_MATERIAL_KIND`] in the order of its
     /// structure's module ids.
     pub material_kind: u8,
@@ -204,7 +205,7 @@ pub struct Module {
     pub depends: Vec<u8>,
 }
 
-impl Destructibles {
+impl DestructibleDefs {
 
     /// Read the game's destructibles.
     pub fn load(fs: &ResFilesystem) -> io::Result<Self> {
@@ -234,7 +235,7 @@ impl Destructibles {
                 let Some(model) = model(entry) else { continue };
                 let health = number(entry, "health").unwrap_or(0.0);
                 let bush = kind == DestructibleKind::Tree && bushes.contains(file_name(&model));
-                destructibles.models.insert(model, Destructible {
+                destructibles.models.insert(model, DestructibleDef {
                     kind,
                     health,
                     modules: HashMap::new(),
@@ -247,7 +248,7 @@ impl Destructibles {
 
         for entry in entries(&root, "structures") {
             let Some(model) = model(entry) else { continue };
-            destructibles.models.insert(model, Destructible {
+            destructibles.models.insert(model, DestructibleDef {
                 kind: DestructibleKind::Structure,
                 health: 0.0,
                 modules: modules(entry),
@@ -262,7 +263,7 @@ impl Destructibles {
     }
 
     /// A model's destructible, by any of its paths, its `.havok` say.
-    pub fn get(&self, model: &str) -> Option<&Destructible> {
+    pub fn get(&self, model: &str) -> Option<&DestructibleDef> {
         self.models.get(&stem(model))
     }
 
@@ -286,10 +287,10 @@ pub fn scaled_health(scale: f32, health: f32) -> f32 {
     (scale * scale * health - 1e-3).ceil()
 }
 
-/// A structure's modules, see [`Destructible::modules`]: each named
+/// A structure's modules, see [`DestructibleDef::modules`]: each named
 /// `<type>_<surface>_<id>[_<depends>…]`, numbered in the order of their ids, those that
 /// don't parse left out, as `_parseMaterialName` does.
-fn modules(entry: &Element) -> HashMap<String, Module> {
+fn modules(entry: &Element) -> HashMap<String, DestructibleModuleDef> {
 
     let mut parsed = Vec::new();
     for module in entry.get_child_element("modules").into_iter().flat_map(|modules| modules.iter_children("module")) {
@@ -313,7 +314,7 @@ fn modules(entry: &Element) -> HashMap<String, Module> {
     let mut modules = HashMap::new();
     for (name, id, _, health) in parsed {
         let Some(kind) = material_kind(&ids, id) else { continue };
-        modules.insert(name, Module {
+        modules.insert(name, DestructibleModuleDef {
             material_kind: kind,
             health,
             depends: reached(kind, &direct),
@@ -346,8 +347,8 @@ fn reached(root: u8, direct: &HashMap<u8, Vec<u8>>) -> Vec<u8> {
 }
 
 /// What flying through a destructible costs a shell, see
-/// [`Destructibles::shoot_through_loss`]: its `ground` entry, `"0\t25"` say, the factor
-/// then the minimum.
+/// [`DestructibleDefs::shoot_through_loss`]: its `ground` entry, `"0\t25"` say, the
+/// factor then the minimum.
 fn penetration_loss(root: &Element) -> Option<PenetrationLoss> {
     let value = root.get_child_element("projectilePiercingPowerReduction")?.get_child_string("ground")?;
     let mut numbers = value.split_whitespace().map(str::parse::<f32>);
@@ -364,8 +365,8 @@ fn number(element: &Element, key: &str) -> Option<f32> {
     element.get_child_integer(key).map(|value| value as f32).or_else(|| element.get_child_float(key))
 }
 
-/// An entry's `physicParams`, its seven numbers, see [`FallParams`].
-fn fall_params(entry: &Element) -> Option<FallParams> {
+/// An entry's `physicParams`, its seven numbers, see [`DestructibleFallDef`].
+fn fall_params(entry: &Element) -> Option<DestructibleFallDef> {
     let numbers = entry.get_child_string("physicParams")?
         .split_whitespace()
         .map(str::parse::<f32>)
@@ -374,7 +375,7 @@ fn fall_params(entry: &Element) -> Option<FallParams> {
     let [mass, height, spring_angle, spring_stiffness, spring_resist, air_resist, bury_depth] = numbers[..] else {
         return None;
     };
-    Some(FallParams {
+    Some(DestructibleFallDef {
         mass,
         height,
         spring_angle,
@@ -406,17 +407,17 @@ fn entries<'a>(root: &'a Element, kind: &str) -> impl Iterator<Item = &'a Elemen
         .filter_map(|entry| entry.as_element())
 }
 
-/// An entry's model, as [`Destructibles`] keys it, see [`stem`].
+/// An entry's model, as [`DestructibleDefs`] keys it, see [`stem`].
 fn model(entry: &Element) -> Option<String> {
     entry.get_child_string("filename").map(stem)
 }
 
-/// The file's name of a model, as [`Destructibles`] keys it: its last part.
+/// The file's name of a model, as [`DestructibleDefs`] keys it: its last part.
 fn file_name(model: &str) -> &str {
     model.rsplit_once('/').map_or(model, |(_, name)| name)
 }
 
-/// A model's path as [`Destructibles`] keys it: without its extension, in lower case.
+/// A model's path as [`DestructibleDefs`] keys it: without its extension, in lower case.
 fn stem(path: &str) -> String {
     path.rsplit_once('.').map_or(path, |(stem, _)| stem).to_lowercase()
 }

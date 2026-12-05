@@ -16,7 +16,7 @@ use glam::Vec3;
 use rand::Rng;
 
 use crate::game::item_defs::{MagazineDef, ShotDef};
-use crate::base::physics::Dispersion;
+use crate::base::physics::GunDispersion;
 
 use super::shot::Shot;
 
@@ -65,14 +65,14 @@ pub struct GunLoader {
     /// reload; it takes a whole reload unless within 0 and 1.
     quick_change_factor: f32,
     /// The reload going on, between two shots of the magazine too.
-    reload: Option<Reload>,
+    reload: Option<GunReload>,
     /// The id the next shell fired takes.
     next_shot_id: i32,
 }
 
 /// A reload going on.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Reload {
+pub struct GunReload {
     /// Its length, in seconds: the magazine's interval between two of its shots. The
     /// client takes it as `baseTime`, and only takes the reload as just started, and
     /// lets the player fire again once it ends, when its time left is the same: else it
@@ -146,7 +146,7 @@ impl GunLoader {
         now: f64,
         start: Vec3,
         direction: Vec3,
-        dispersion: Dispersion,
+        dispersion: GunDispersion,
     ) -> Option<Shot> {
 
         self.settle(now);
@@ -181,7 +181,7 @@ impl GunLoader {
         now: f64,
         start: Vec3,
         direction: Vec3,
-        dispersion: Dispersion,
+        dispersion: GunDispersion,
     ) -> Option<Shot> {
 
         let (left, at) = self.burst_shells.filter(|&(_, at)| now >= at)?;
@@ -205,7 +205,7 @@ impl GunLoader {
     }
 
     /// Fire a shell of the magazine, without waiting or reloading: it starts flying.
-    fn shoot(&mut self, start: Vec3, direction: Vec3, dispersion: Dispersion) -> Option<Shot> {
+    fn shoot(&mut self, start: Vec3, direction: Vec3, dispersion: GunDispersion) -> Option<Shot> {
 
         if self.magazine_shells == 0 {
             return None;
@@ -360,7 +360,7 @@ impl GunLoader {
     }
 
     /// The reload going on.
-    pub fn reload(&self) -> Option<Reload> {
+    pub fn reload(&self) -> Option<GunReload> {
         self.reload
     }
 
@@ -413,7 +413,7 @@ impl GunLoader {
 
     /// Start a reload of this many seconds at game time `now`.
     fn start_reload(&mut self, now: f64, time: f32) {
-        self.reload = Some(Reload {
+        self.reload = Some(GunReload {
             base_time: time,
             end: now + f64::from(time),
         });
@@ -440,7 +440,7 @@ fn first_left(ammo: &[(ShotDef, u32)]) -> Option<usize> {
 
 /// A direction off `direction` within the dispersion's angle, as far off as
 /// [`dispersed_share`] says, any way around.
-fn disperse(direction: Vec3, dispersion: Dispersion, rng: &mut impl Rng) -> Vec3 {
+fn disperse(direction: Vec3, dispersion: GunDispersion, rng: &mut impl Rng) -> Vec3 {
 
     // How far off, and which way around.
     let off = dispersion.angle * dispersed_share(dispersion.focus, rng);
@@ -491,7 +491,7 @@ mod tests {
     use super::*;
 
     /// No dispersion: shots go where the gun points.
-    const AIMED: Dispersion = Dispersion {
+    const AIMED: GunDispersion = GunDispersion {
         angle: 0.0,
         focus: 1.0,
     };
@@ -520,8 +520,8 @@ mod tests {
     }
 
     /// A reload of this length, ending at this game time.
-    fn reloading(base_time: f32, end: f64) -> Option<Reload> {
-        Some(Reload {
+    fn reloading(base_time: f32, end: f64) -> Option<GunReload> {
+        Some(GunReload {
             base_time,
             end,
         })
@@ -771,7 +771,7 @@ mod tests {
     fn dispersion_stays_within_its_angle() {
         let mut rng = rand::thread_rng();
         for focus in [0.0, 0.5, 1.0] {
-            let dispersion = Dispersion {
+            let dispersion = GunDispersion {
                 angle: 0.01,
                 focus,
             };

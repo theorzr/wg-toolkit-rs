@@ -5,16 +5,16 @@ use crate::util::io::WgReadExt;
 use super::SpaceSection;
 
 
-/// `BWAL`: assets the space uses.
+/// `Bwal`: assets the space uses.
 #[derive(Debug)]
-pub struct BWAL {
+pub struct Bwal {
     pub assets: Vec<AssetInfo>,
 }
 
 #[derive(Debug)]
 pub struct AssetInfo {
     pub asset_type: AssetType,
-    /// Its path, as a [`BWST`](super::BWST) hash.
+    /// Its path, as a [`Bwst`](super::Bwst) hash.
     pub string_fnv: u32,
 }
 
@@ -28,7 +28,7 @@ pub enum AssetType {
     Unknown(u32),
 }
 
-impl SpaceSection for BWAL {
+impl SpaceSection for Bwal {
 
     const ID: [u8; 4] = *b"BWAL";
 

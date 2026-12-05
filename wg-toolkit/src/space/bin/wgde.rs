@@ -5,20 +5,20 @@ use crate::util::io::WgReadExt;
 use super::{invalid, SpaceSection, SpeedTreeId};
 
 
-/// The bit of an instance index that makes it a speed tree's, in `SPTR`.
+/// The bit of an instance index that makes it a speed tree's, in `Sptr`.
 pub const TREE_INSTANCE: u32 = 1 << 31;
 
 
-/// `WGDE`: the space's destructibles as the client numbers them, by the 100 m chunk
+/// `Wgde`: the space's destructibles as the client numbers them, by the 100 m chunk
 /// they are in then their index in it: what the server's `AreaDestructibles` entity of
 /// a chunk lists as destroyed, see the client's `AreaDestructibles.py`. Each is placed
-/// static models of [`super::BSMI`], a speed tree of [`super::SPTR`], or nothing.
+/// static models of [`super::Bsmi`], a speed tree of [`super::Sptr`], or nothing.
 ///
 /// Its first vector holds each chunk's id, `(x + 127) << 8 | (z + 127)` of its grid
 /// indexes, then the first of its destructibles in the second vector and how many it
 /// has; the second each destructible's first and last instance in the third, inclusive,
 /// none when the last comes before the first; the third the instances' indexes in
-/// `BSMI`, or with their top bit set, in `SPTR`: a tree, alone in its destructible. On
+/// `Bsmi`, or with their top bit set, in `Sptr`: a tree, alone in its destructible. On
 /// Malinovka, 4739 of its 6140 speed trees are numbered so, each in the chunk it
 /// stands in but 5 at their edge.
 ///
@@ -41,24 +41,24 @@ pub const TREE_INSTANCE: u32 = 1 << 31;
 /// Zeppelin capture: the six things the real server said a driving Pershing broke all
 /// matched.
 #[derive(Debug)]
-pub struct WGDE {
-    pub destructibles: Vec<Destructible>,
+pub struct Wgde {
+    pub destructibles: Vec<WgdeDestructible>,
 }
 
-/// A destructible of the space, see [`WGDE`].
+/// A destructible of the space, see [`Wgde`].
 #[derive(Debug, Clone)]
-pub struct Destructible {
+pub struct WgdeDestructible {
     /// The id of the chunk it is in.
     pub chunk_id: u16,
     /// Its index in its chunk.
     pub index: u16,
-    /// Its static model instances, their indexes in `BSMI`.
+    /// Its static model instances, their indexes in `Bsmi`.
     pub instances: Vec<u32>,
     /// Its speed trees: one at most, and no instance then.
     pub trees: Vec<SpeedTreeId>,
 }
 
-impl SpaceSection for WGDE {
+impl SpaceSection for Wgde {
 
     const ID: [u8; 4] = *b"WGDE";
 
@@ -89,7 +89,7 @@ impl SpaceSection for WGDE {
                         }
                     }
                 }
-                destructibles.push(Destructible {
+                destructibles.push(WgdeDestructible {
                     chunk_id,
                     index: index as u16,
                     instances: own,

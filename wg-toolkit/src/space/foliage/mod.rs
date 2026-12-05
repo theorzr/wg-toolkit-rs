@@ -1,8 +1,8 @@
 //! A space's foliage: its speed trees, trees and bushes alike, each the hull of its
 //! foliage, which hides what is behind it as much as its kind's `density` says, see
-//! [`super::destructibles::Destructible::density`].
+//! [`super::destructibles::DestructibleDef::density`].
 //!
-//! A plant is a speed tree of [`SPTR`](super::bin::SPTR), numbered by the client as a
+//! A plant is a speed tree of [`Sptr`](super::bin::Sptr), numbered by the client as a
 //! destructible or not: a young pine or a hawthorn the client doesn't number hides as
 //! much as a maple. Its hull is its kind's, as its `.srt` file gives it, see
 //! [`SpeedTree::hull`](crate::speedtree::SpeedTree::hull), placed by its transform: a
@@ -40,7 +40,7 @@ use std::sync::Arc;
 
 use glam::{Affine3A, BVec3, Vec2, Vec3, Vec3Swizzles};
 
-use super::destructibles::Destructibles;
+use super::destructibles::DestructibleDefs;
 use super::files::SpaceFiles;
 use super::bin::SpeedTreeId;
 use super::grid::SpaceGrid;
@@ -54,8 +54,8 @@ const GRID_CELL: f32 = 25.0;
 /// See the module's documentation.
 #[derive(Debug)]
 pub struct Foliage {
-    /// Its plants, in [`SPTR`](super::bin::SPTR)'s order.
-    plants: Vec<Plant>,
+    /// Its plants, in [`Sptr`](super::bin::Sptr)'s order.
+    plants: Vec<FoliagePlant>,
     /// The indexes in [`Self::plants`] of those reaching over each cell, [`GRID_CELL`]
     /// wide.
     grid: SpaceGrid,
@@ -63,9 +63,9 @@ pub struct Foliage {
 
 /// A speed tree as foliage, see the module's documentation.
 #[derive(Debug, Clone)]
-pub struct Plant {
+pub struct FoliagePlant {
     /// Its speed tree, which the client numbers a destructible tree by, see
-    /// [`super::bin::WGDE`].
+    /// [`super::bin::Wgde`].
     pub tree: SpeedTreeId,
     /// Its placement in the world: its scaled axes, then the point it stands on.
     pub transform: Affine3A,
@@ -75,12 +75,12 @@ pub struct Plant {
     pub density: f32,
 }
 
-/// Where a line crosses a plant, see [`Plant::crossing`].
+/// Where a line crosses a plant, see [`FoliagePlant::crossing`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FoliageCrossing {
-    /// The plant's [`Plant::tree`].
+    /// The plant's [`FoliagePlant::tree`].
     pub tree: SpeedTreeId,
-    /// Its [`Plant::density`].
+    /// Its [`FoliagePlant::density`].
     pub density: f32,
     /// How far along the line it enters the plant's box, and leaves it, in metres from
     /// its start: 0 for a line starting in it, its length for one ending in it.
@@ -102,7 +102,7 @@ impl Foliage {
     /// [`super::visibility_mask`], their kinds' densities from these destructibles. A
     /// space without speed trees has none; a kind whose `.srt` fails to read is left
     /// out, and logged.
-    pub fn load(files: &mut SpaceFiles, destructibles: &Destructibles, visibility_mask: u32) -> Self {
+    pub fn load(files: &mut SpaceFiles, destructibles: &DestructibleDefs, visibility_mask: u32) -> Self {
 
         // Each kind's hull and density, made once for all its plants.
         let mut kinds: HashMap<u32, Option<(Arc<FoliageHull>, f32)>> = HashMap::new();
@@ -124,7 +124,7 @@ impl Foliage {
             });
 
             let Some((hull, density)) = kind else { continue };
-            plants.push(Plant {
+            plants.push(FoliagePlant {
                 tree: SpeedTreeId(index as u32),
                 transform,
                 hull: hull.clone(),
@@ -137,9 +137,9 @@ impl Foliage {
 
     }
 
-    /// Foliage of these plants, sorted by their [`Plant::tree`], each listed in the grid
-    /// cells its hull reaches over.
-    pub fn new(mut plants: Vec<Plant>) -> Self {
+    /// Foliage of these plants, sorted by their [`FoliagePlant::tree`], each listed in
+    /// the grid cells its hull reaches over.
+    pub fn new(mut plants: Vec<FoliagePlant>) -> Self {
 
         plants.sort_by_key(|plant| plant.tree);
 
@@ -153,13 +153,13 @@ impl Foliage {
 
     }
 
-    /// Its plants, sorted by their [`Plant::tree`].
-    pub fn plants(&self) -> &[Plant] {
+    /// Its plants, sorted by their [`FoliagePlant::tree`].
+    pub fn plants(&self) -> &[FoliagePlant] {
         &self.plants
     }
 
     /// Its plant of this speed tree, if its kind is known.
-    pub fn plant(&self, tree: SpeedTreeId) -> Option<&Plant> {
+    pub fn plant(&self, tree: SpeedTreeId) -> Option<&FoliagePlant> {
         let index = self.plants.binary_search_by_key(&tree, |plant| plant.tree).ok()?;
         Some(&self.plants[index])
     }
@@ -184,7 +184,7 @@ impl Foliage {
 
 }
 
-impl Plant {
+impl FoliagePlant {
 
     /// Where the line from `from` to `to` crosses its hull, if it does.
     pub fn crossing(&self, from: Vec3, to: Vec3) -> Option<FoliageCrossing> {
@@ -241,9 +241,9 @@ mod tests {
     use super::*;
 
     /// A bush 6 m wide and 4 m high standing at `at`, a box, of SpTr index `tree`.
-    fn bush(tree: u32, at: Vec3) -> Plant {
+    fn bush(tree: u32, at: Vec3) -> FoliagePlant {
         let hull = FoliageHull::cuboid(Vec3::new(-3.0, 0.0, -3.0), Vec3::new(3.0, 4.0, 3.0));
-        Plant {
+        FoliagePlant {
             tree: SpeedTreeId(tree),
             transform: Affine3A::from_translation(at),
             hull: Arc::new(hull),

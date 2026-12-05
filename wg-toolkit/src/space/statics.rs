@@ -1,5 +1,5 @@
 //! A space's static models, what its `space.bin` places: each placed model of
-//! [`BSMI`] is one of [`BSMO`]'s, whose [`Collision`], when it has one, is a `.havok`
+//! [`Bsmi`] is one of [`Bsmo`]'s, whose [`Collision`], when it has one, is a `.havok`
 //! file. Models without one are decor nothing collides with, fallen branches or bricks.
 //! See the [`super`] module for how this fits with the other sources.
 //!
@@ -10,22 +10,23 @@
 //! - **Triangles**: every triangle of every body of every placed model visible in the
 //!   battle, moved into the world by its placement's transform. Each [`StaticTriangle`]
 //!   keeps its bounds and normal, computed once, and where it came from: its placed
-//!   model (`instance`, its index in [`BSMI`]), its body's material kind and its
-//!   [`BodyKind`]. Malinovka has about 1.2 million.
-//! - **Grids**: one per [`BodyKind`], so a test asks only for the kind it cares about.
-//!   Each maps a square cell of the ground plane, `GRID_CELL` (8 m) wide, to the triangles
-//!   whose bounds overlap it. A triangle across several cells is in each of them.
-//! - **Destructibles**: a [`PlacedDestructible`] for each placed model that is
-//!   destructible, keyed by its `BSMI` index, the same as a triangle's `instance`.
+//!   model (`instance`, its index in [`Bsmi`]), its body's material kind and its
+//!   [`StaticBodyKind`]. Malinovka has about 1.2 million.
+//! - **Grids**: one per [`StaticBodyKind`], so a test asks only for the kind it cares
+//!   about. Each maps a square cell of the ground plane, `GRID_CELL` (8 m) wide, to the
+//!   triangles whose bounds overlap it. A triangle across several cells is in each of
+//!   them.
+//! - **Destructibles**: a [`DestructibleModel`] for each placed model that is
+//!   destructible, keyed by its `Bsmi` index, the same as a triangle's `instance`.
 //!   From a triangle a vehicle touches, it gives the client's number for what the
 //!   triangle is a part of, its kind and its health at the scale it is placed at.
-//! - **Trees**: a [`DestructibleTree`] for each speed tree of
-//!   [`SPTR`](super::bin::SPTR) the client numbers as a destructible, but bushes,
-//!   which nothing breaks (see
-//!   [`Destructible::bush`](super::destructibles::Destructible::bush)): its placement,
-//!   its number, its health at its scale and how it falls. Speed trees have no havok
-//!   collision: each is given its model's trunk, the `.srt`'s tetrahedra stacked up its
-//!   curve, or an upright prism of our own for a model without one, see
+//! - **Trees**: a [`DestructibleSpeedTree`] for each speed tree of
+//!   [`Sptr`](super::bin::Sptr) the client numbers as a destructible, but bushes, which
+//!   nothing breaks (see
+//!   [`DestructibleDef::bush`](super::destructibles::DestructibleDef::bush)): its
+//!   placement, its number, its health at its scale and how it falls. Speed trees have
+//!   no havok collision: each is given its model's trunk, the `.srt`'s tetrahedra
+//!   stacked up its curve, or an upright prism of our own for a model without one, see
 //!   [`StaticTriangle::trunk`], destructible, that shells pass. Its triangles'
 //!   `instance` is its [`SpeedTreeId::instance`], its destructible keyed the same.
 //!
@@ -33,18 +34,18 @@
 //!   StaticTriangle { vertices, bounds, normal, instance, material_kind, kind, shells_pass,
 //!                    vehicles_pass }
 //!          │                                       │          │           │
-//!          │ found through grids[kind]             │          │           └─ BodyKind
+//!          │ found through grids[kind]             │          │           └─ StaticBodyKind
 //!          │ by the cells a box covers             ▼          │
 //!          │                      destructibles[instance] ────┤
-//!          │                      PlacedDestructible          │ a house: which
+//!          │                      DestructibleModel           │ a house: which
 //!          │                      { chunk_id, index, kind,    │ module, by its
 //!          │                        health, modules } ────────┘ material kind
 //! ```
 //!
 //! # How bodies are sorted
 //!
-//! A `.havok` model has several bodies; [`BodyKind::of`] gives each a kind, by its name
-//! and whether [`Destructibles`] lists its model:
+//! A `.havok` model has several bodies; [`StaticBodyKind::of`] gives each a kind, by
+//! its name and whether [`DestructibleDefs`] lists its model:
 //!
 //! | Body                                              | Kind           | For a vehicle            |
 //! |---------------------------------------------------|----------------|--------------------------|
@@ -88,8 +89,10 @@ use tracing::warn;
 use crate::havok::collision::Collision;
 use crate::speedtree::SpeedTree;
 
-use super::destructibles::{scaled_health, Destructibles, DestructibleKind, FallParams, Module};
-use super::bin::{SpeedTreeId, BSMI, BSMO, WGDE};
+use super::destructibles::{
+    scaled_health, DestructibleDefs, DestructibleFallDef, DestructibleKind, DestructibleModuleDef,
+};
+use super::bin::{SpeedTreeId, Bsmi, Bsmo, Wgde};
 use super::files::SpaceFiles;
 use super::grid::SpaceGrid;
 
@@ -112,20 +115,20 @@ const TRUNK_SIDES: usize = 3;
 #[derive(Debug)]
 pub struct Statics {
     triangles: Vec<StaticTriangle>,
-    /// For each [`BodyKind`], the triangles whose bounds overlap each cell, by index,
-    /// [`GRID_CELL`] wide.
+    /// For each [`StaticBodyKind`], the triangles whose bounds overlap each cell, by
+    /// index, [`GRID_CELL`] wide.
     grids: [SpaceGrid; 4],
-    /// The placed models that are destructible, by their index in [`BSMI`].
-    destructibles: HashMap<u32, PlacedDestructible>,
-    /// The speed trees that are destructible, in [`SPTR`](super::bin::SPTR)'s order.
-    trees: Vec<DestructibleTree>,
+    /// The placed models that are destructible, by their index in [`Bsmi`].
+    destructibles: HashMap<u32, DestructibleModel>,
+    /// The speed trees that are destructible, in [`Sptr`](super::bin::Sptr)'s order.
+    trees: Vec<DestructibleSpeedTree>,
 }
 
 /// A destructible placed model, as the client numbers it and as it is destroyed, see
-/// [`WGDE`] and [`Destructibles`].
+/// [`Wgde`] and [`DestructibleDefs`].
 #[derive(Debug, Clone)]
-pub struct PlacedDestructible {
-    /// The id of the 100 m chunk it is in, see [`WGDE`].
+pub struct DestructibleModel {
+    /// The id of the 100 m chunk it is in, see [`Wgde`].
     pub chunk_id: u16,
     /// Its index in its chunk.
     pub index: u16,
@@ -133,13 +136,13 @@ pub struct PlacedDestructible {
     /// Its health, whole, scaled with it, see [`scaled_health`].
     pub health: f32,
     /// A structure's modules, their health scaled with it.
-    pub modules: Vec<Module>,
+    pub modules: Vec<DestructibleModuleDef>,
 }
 
-impl PlacedDestructible {
+impl DestructibleModel {
 
     /// One of a structure's modules, by its material kind.
-    pub fn module(&self, material_kind: u8) -> Option<&Module> {
+    pub fn module(&self, material_kind: u8) -> Option<&DestructibleModuleDef> {
         self.modules.iter().find(|module| module.material_kind == material_kind)
     }
 
@@ -154,15 +157,15 @@ impl PlacedDestructible {
 
 }
 
-/// A destructible speed tree of [`SPTR`](super::bin::SPTR), as the client numbers it,
-/// see [`WGDE`], and as it falls, see [`Destructibles`].
+/// A destructible speed tree of [`Sptr`](super::bin::Sptr), as the client numbers it,
+/// see [`Wgde`], and as it falls, see [`DestructibleDefs`].
 #[derive(Debug, Clone)]
-pub struct DestructibleTree {
-    /// The id of the 100 m chunk it is in, see [`WGDE`].
+pub struct DestructibleSpeedTree {
+    /// The id of the 100 m chunk it is in, see [`Wgde`].
     pub chunk_id: u16,
     /// Its index in its chunk.
     pub index: u16,
-    /// Its speed tree, its plant's, see [`super::foliage::Plant::tree`].
+    /// Its speed tree, its plant's, see [`super::foliage::FoliagePlant::tree`].
     pub tree: SpeedTreeId,
     /// Its placement in the world: its scaled axes, then the point it stands on, the
     /// bottom of its trunk.
@@ -173,7 +176,7 @@ pub struct DestructibleTree {
     /// Its health, scaled with it, see [`scaled_health`].
     pub health: f32,
     /// How it falls, at a scale of 1, as its kind's entry says.
-    pub fall: Option<FallParams>,
+    pub fall: Option<DestructibleFallDef>,
 }
 
 /// A triangle of a placed static model.
@@ -184,12 +187,12 @@ pub struct StaticTriangle {
     pub bounds: [Vec3; 2],
     /// Its unit normal, its vertices' winding deciding its side; zero if degenerate.
     pub normal: Vec3,
-    /// Which placed model it is of, its index in [`BSMI`], or which tree's trunk, its
+    /// Which placed model it is of, its index in [`Bsmi`], or which tree's trunk, its
     /// [`SpeedTreeId::instance`].
     pub instance: u32,
     /// Its body's material kind, see [`crate::havok::collision::CollisionBody`].
     pub material_kind: u32,
-    pub kind: BodyKind,
+    pub kind: StaticBodyKind,
     /// Whether shells fly through it untouched, as its body's flags say, see
     /// [`CollisionBody::shells_pass`](crate::havok::collision::CollisionBody::shells_pass).
     /// False unless set.
@@ -202,12 +205,12 @@ pub struct StaticTriangle {
 
 /// What a static model's body is to what drives into it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BodyKind {
+pub enum StaticBodyKind {
     /// It stops what drives into it.
     Solid = 0,
     /// It is driven up, a house's floor, `s_ramp_0`, say.
     Ramp = 1,
-    /// It breaks or falls when driven into, as [`Destructibles`] lists it, or as its
+    /// It breaks or falls when driven into, as [`DestructibleDefs`] lists it, or as its
     /// `n_` name says.
     Destructible = 2,
     /// What a destructible leaves once destroyed, nothing until then: a car crushed, its
@@ -216,11 +219,16 @@ pub enum BodyKind {
     Remains = 3,
 }
 
-impl BodyKind {
+impl StaticBodyKind {
 
     /// The kind of a body of a model, by the model's path and the body's name and
     /// material kind, see [`crate::havok::collision::CollisionBody`].
-    pub fn of(destructibles: &Destructibles, model: &str, body: &str, material_kind: u32) -> Self {
+    pub fn of(
+        destructibles: &DestructibleDefs,
+        model: &str,
+        body: &str,
+        material_kind: u32,
+    ) -> Self {
         let destructible = destructibles.is_destructible(model, body, material_kind);
         let ramp = body.starts_with("s_ramp");
         if ramp && destructible {
@@ -240,7 +248,12 @@ impl BodyKind {
 
 impl StaticTriangle {
 
-    pub fn new(vertices: [Vec3; 3], instance: u32, material_kind: u32, kind: BodyKind) -> Self {
+    pub fn new(
+        vertices: [Vec3; 3],
+        instance: u32,
+        material_kind: u32,
+        kind: StaticBodyKind,
+    ) -> Self {
         let [a, b, c] = vertices;
         Self {
             vertices,
@@ -263,7 +276,7 @@ impl StaticTriangle {
         own.into_iter()
             .map(|vertices| StaticTriangle {
                 shells_pass: true,
-                ..StaticTriangle::new(vertices.map(|vertex| transform.transform_point3(vertex)), instance, 0, BodyKind::Destructible)
+                ..StaticTriangle::new(vertices.map(|vertex| transform.transform_point3(vertex)), instance, 0, StaticBodyKind::Destructible)
             })
             .collect()
     }
@@ -300,21 +313,22 @@ impl Statics {
 
     /// Load the static models of a space, those visible in a visibility mask, see [`super::visibility_mask`], their bodies' kinds from these
     /// destructibles. A model whose collision fails to load is left out, and logged.
-    pub fn load(files: &mut SpaceFiles, definitions: &Destructibles, visibility_mask: u32) -> io::Result<Self> {
+    pub fn load(files: &mut SpaceFiles, definitions: &DestructibleDefs, visibility_mask: u32) -> io::Result<Self> {
 
         let space_dir = files.dir;
-        let instances = files.bin.read_section::<BSMI>()
+        let instances = files.bin.read_section::<Bsmi>()
             .map_err(|e| io::Error::new(e.kind(), format!("{space_dir}/space.bin: {e}")))?;
-        let models = files.bin.read_section::<BSMO>()
+        let models = files.bin.read_section::<Bsmo>()
             .map_err(|e| io::Error::new(e.kind(), format!("{space_dir}/space.bin: {e}")))?;
-        let numbered = files.bin.read_section::<WGDE>()
+        let numbered = files.bin.read_section::<Wgde>()
             .inspect_err(|e| warn!(space = space_dir, "Failed to read the destructibles' numbering: {e}"))
             .map(|section| section.destructibles)
             .unwrap_or_default();
 
         // Each model's collision, loaded once for all its placements, with its bodies'
         // kinds.
-        let mut collisions: HashMap<u32, Option<(Arc<Collision>, Vec<BodyKind>)>> = HashMap::new();
+        let mut collisions: HashMap<u32, Option<(Arc<Collision>, Vec<StaticBodyKind>)>> =
+            HashMap::new();
         let mut triangles = Vec::new();
         for (index, instance) in instances.instances.iter().enumerate() {
             if instance.visibility_mask & visibility_mask == 0 {
@@ -329,7 +343,7 @@ impl Statics {
                 let collision = Collision::load(files.fs, path)
                     .inspect_err(|e| warn!(space = space_dir, path, "Failed to load a static model's collision: {e}"))
                     .ok()?;
-                let kinds = collision.bodies.iter().map(|body| BodyKind::of(definitions, path, &body.name, body.material_kind)).collect();
+                let kinds = collision.bodies.iter().map(|body| StaticBodyKind::of(definitions, path, &body.name, body.material_kind)).collect();
                 Some((Arc::new(collision), kinds))
             });
             let Some((collision, kinds)) = collision else { continue };
@@ -377,7 +391,7 @@ impl Statics {
                 let instance = id.instance();
                 let model = files.speed_tree(srt_fnv).unwrap_or_default();
                 triangles.extend(StaticTriangle::trunk(&model, transform, instance));
-                destructibles.insert(instance, PlacedDestructible {
+                destructibles.insert(instance, DestructibleModel {
                     chunk_id: numbered.chunk_id,
                     index: numbered.index,
                     kind: destructible.kind,
@@ -385,7 +399,7 @@ impl Statics {
                     modules: Vec::new(),
                 });
 
-                trees.push(DestructibleTree {
+                trees.push(DestructibleSpeedTree {
                     chunk_id: numbered.chunk_id,
                     index: numbered.index,
                     tree: id,
@@ -413,13 +427,13 @@ impl Statics {
                 
                 let scale = instance.transform.matrix3.x_axis.length();
                 let modules = destructible.modules.values()
-                    .map(|module| Module {
+                    .map(|module| DestructibleModuleDef {
                         health: scaled_health(scale, module.health),
                         ..module.clone()
                     })
                     .collect();
 
-                destructibles.insert(index, PlacedDestructible {
+                destructibles.insert(index, DestructibleModel {
                     chunk_id: numbered.chunk_id,
                     index: numbered.index,
                     kind: destructible.kind,
@@ -438,24 +452,24 @@ impl Statics {
 
     }
 
-    /// Make a placed model destructible, by its index in [`BSMI`]: for statics built of
+    /// Make a placed model destructible, by its index in [`Bsmi`]: for statics built of
     /// triangles, see [`Self::from_triangles`].
-    pub fn add_destructible(&mut self, instance: u32, destructible: PlacedDestructible) {
+    pub fn add_destructible(&mut self, instance: u32, destructible: DestructibleModel) {
         self.destructibles.insert(instance, destructible);
     }
 
-    /// A placed model's destructible, by its index in [`BSMI`], if it is one.
-    pub fn destructible(&self, instance: u32) -> Option<&PlacedDestructible> {
+    /// A placed model's destructible, by its index in [`Bsmi`], if it is one.
+    pub fn destructible(&self, instance: u32) -> Option<&DestructibleModel> {
         self.destructibles.get(&instance)
     }
 
     /// Every destructible speed tree.
-    pub fn trees(&self) -> &[DestructibleTree] {
+    pub fn trees(&self) -> &[DestructibleSpeedTree] {
         &self.trees
     }
 
-    /// Every destructible placed model, by its index in [`BSMI`].
-    pub fn destructibles(&self) -> impl Iterator<Item = (u32, &PlacedDestructible)> {
+    /// Every destructible placed model, by its index in [`Bsmi`].
+    pub fn destructibles(&self) -> impl Iterator<Item = (u32, &DestructibleModel)> {
         self.destructibles.iter().map(|(&instance, destructible)| (instance, destructible))
     }
 
@@ -485,7 +499,7 @@ impl Statics {
 
     /// The triangles of a body kind whose bounds overlap a box, minimum then maximum,
     /// each once: each cell reports those whose overlap with the box starts in it.
-    pub fn triangles_in(&self, kind: BodyKind, min: Vec3, max: Vec3) -> impl Iterator<Item = &StaticTriangle> {
+    pub fn triangles_in(&self, kind: StaticBodyKind, min: Vec3, max: Vec3) -> impl Iterator<Item = &StaticTriangle> {
         let grid = &self.grids[kind as usize];
         let first = grid.cell_of(min.xz());
         grid.cells_in(min.xz(), max.xz())
@@ -500,7 +514,7 @@ impl Statics {
 
     /// The triangles of a body kind above or below a point of the ground plane, each
     /// with its height there.
-    pub fn triangles_at(&self, kind: BodyKind, point: Vec2) -> impl Iterator<Item = (&StaticTriangle, f32)> {
+    pub fn triangles_at(&self, kind: StaticBodyKind, point: Vec2) -> impl Iterator<Item = (&StaticTriangle, f32)> {
         let min = Vec3::new(point.x, f32::MIN, point.y);
         let max = Vec3::new(point.x, f32::MAX, point.y);
         self.triangles_in(kind, min, max)
@@ -544,19 +558,19 @@ mod tests {
     /// in a box beside it or above it.
     #[test]
     fn finds_each_triangle_once() {
-        let triangle = StaticTriangle::new([Vec3::new(-10.0, 0.0, -10.0), Vec3::new(10.0, 0.0, -10.0), Vec3::new(10.0, 5.0, 10.0)], 0, 0, BodyKind::Solid);
+        let triangle = StaticTriangle::new([Vec3::new(-10.0, 0.0, -10.0), Vec3::new(10.0, 0.0, -10.0), Vec3::new(10.0, 5.0, 10.0)], 0, 0, StaticBodyKind::Solid);
         let statics = Statics::from_triangles(vec![triangle]);
-        assert_eq!(statics.triangles_in(BodyKind::Solid, Vec3::splat(-20.0), Vec3::splat(20.0)).count(), 1);
-        assert_eq!(statics.triangles_in(BodyKind::Solid, Vec3::new(5.0, 1.0, 5.0), Vec3::new(30.0, 2.0, 30.0)).count(), 1);
-        assert_eq!(statics.triangles_in(BodyKind::Ramp, Vec3::splat(-20.0), Vec3::splat(20.0)).count(), 0);
-        assert_eq!(statics.triangles_in(BodyKind::Solid, Vec3::new(11.0, 0.0, -20.0), Vec3::new(30.0, 5.0, 20.0)).count(), 0);
-        assert_eq!(statics.triangles_in(BodyKind::Solid, Vec3::new(-20.0, 6.0, -20.0), Vec3::new(20.0, 9.0, 20.0)).count(), 0);
+        assert_eq!(statics.triangles_in(StaticBodyKind::Solid, Vec3::splat(-20.0), Vec3::splat(20.0)).count(), 1);
+        assert_eq!(statics.triangles_in(StaticBodyKind::Solid, Vec3::new(5.0, 1.0, 5.0), Vec3::new(30.0, 2.0, 30.0)).count(), 1);
+        assert_eq!(statics.triangles_in(StaticBodyKind::Ramp, Vec3::splat(-20.0), Vec3::splat(20.0)).count(), 0);
+        assert_eq!(statics.triangles_in(StaticBodyKind::Solid, Vec3::new(11.0, 0.0, -20.0), Vec3::new(30.0, 5.0, 20.0)).count(), 0);
+        assert_eq!(statics.triangles_in(StaticBodyKind::Solid, Vec3::new(-20.0, 6.0, -20.0), Vec3::new(20.0, 9.0, 20.0)).count(), 0);
         assert!((statics.triangles[0].normal.length() - 1.0).abs() < 1e-5);
         // Its height above points of the ground plane, inside it, and none outside.
-        let heights: Vec<f32> = statics.triangles_at(BodyKind::Solid, Vec2::new(5.0, 0.0)).map(|(_, height)| height).collect();
+        let heights: Vec<f32> = statics.triangles_at(StaticBodyKind::Solid, Vec2::new(5.0, 0.0)).map(|(_, height)| height).collect();
         assert_eq!(heights.len(), 1);
         assert!((heights[0] - 2.5).abs() < 1e-5, "{heights:?}");
-        assert_eq!(statics.triangles_at(BodyKind::Solid, Vec2::new(-5.0, 5.0)).count(), 0);
+        assert_eq!(statics.triangles_at(StaticBodyKind::Solid, Vec2::new(-5.0, 5.0)).count(), 0);
     }
 
     /// A model's trunk placed by a tree's transform, scaled, turned and moved, its
@@ -578,7 +592,7 @@ mod tests {
         assert!(foot.abs_diff_eq(Vec3::new(100.0, 5.0, 50.0), 1e-4));
         assert!(side.abs_diff_eq(Vec3::new(100.0, 5.0, 48.0), 1e-4));
         assert!(top.abs_diff_eq(Vec3::new(100.0, 21.0, 50.0), 1e-4));
-        assert_eq!((trunk[0].instance, trunk[0].kind, trunk[0].shells_pass), (7, BodyKind::Destructible, true));
+        assert_eq!((trunk[0].instance, trunk[0].kind, trunk[0].shells_pass), (7, StaticBodyKind::Destructible, true));
         // A model without one gets our prism, its sides only.
         assert_eq!(StaticTriangle::trunk(&SpeedTree::default(), transform, 7).len(), 2 * TRUNK_SIDES);
     }
@@ -591,7 +605,7 @@ mod tests {
     fn real_statics() {
         let Ok(res) = std::env::var("WGT_RES_PATH") else { return };
         let fs = ResFilesystem::new(res).unwrap();
-        let destructibles = Destructibles::load(&fs).unwrap();
+        let destructibles = DestructibleDefs::load(&fs).unwrap();
         let mut files = SpaceFiles::open(&fs, "spaces/02_malinovka").unwrap();
         assert_eq!(Statics::load(&mut files, &destructibles, u32::MAX).unwrap().len(), 1_295_620);
 
@@ -599,7 +613,7 @@ mod tests {
         let statics = Statics::load(&mut files, &destructibles, u32::MAX).unwrap();
         // The hull's centre when it stops against the hangar, heading -z.
         let center = Vec3::new(148.4, 15.7, 480.2);
-        let ahead = statics.triangles_in(BodyKind::Solid, center - Vec3::new(4.0, 0.3, 4.0), center + Vec3::new(4.0, 3.0, 4.0))
+        let ahead = statics.triangles_in(StaticBodyKind::Solid, center - Vec3::new(4.0, 0.3, 4.0), center + Vec3::new(4.0, 3.0, 4.0))
             .flat_map(|triangle| triangle.vertices)
             .filter(|vertex| (center.y - 0.3..center.y + 3.0).contains(&vertex.y))
             .map(|vertex| (vertex - center).xz().length())
@@ -607,7 +621,7 @@ mod tests {
         assert!((2.6..3.0).contains(&ahead), "{ahead}");
         // The lamp post it hits next, 0.6 m from its centre then.
         let lamp_post = Vec3::new(156.2, 15.6, 479.8);
-        let near = statics.triangles_in(BodyKind::Destructible, lamp_post - Vec3::splat(2.0), lamp_post + Vec3::splat(2.0)).count();
+        let near = statics.triangles_in(StaticBodyKind::Destructible, lamp_post - Vec3::splat(2.0), lamp_post + Vec3::splat(2.0)).count();
         assert!(near > 0);
         // What the real server named as the captured Pershing knocked them down: the
         // lamp post it fell, then the box it broke, in the chunk it drove in.

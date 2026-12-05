@@ -25,7 +25,7 @@ use std::sync::Arc;
 
 use glam::{Affine3A, Quat, Vec3, Vec4};
 
-use wgtk::space::statics::BodyKind;
+use wgtk::space::statics::StaticBodyKind;
 use wgtk::app::entity::EntityId;
 use wgtk::space::Space;
 
@@ -143,17 +143,17 @@ pub enum ShotLanding {
 }
 
 /// A destructible a shell meets. One of no more health than
-/// [`Destructibles::shoot_through_health`] is flown through, breaking, the shell losing
-/// some of its penetration, see [`Destructibles::shoot_through_loss`], as speed, see
-/// [`Shot::slowed`]; a stronger one stops it, see [`ShotLanding::Static`]. An HE, APHE or
-/// HEAT shell explodes on whatever it meets, its fuze set off by a fence too, and flies
-/// through nothing.
+/// [`DestructibleDefs::shoot_through_health`] is flown through, breaking, the shell
+/// losing some of its penetration, see [`DestructibleDefs::shoot_through_loss`], as
+/// speed, see [`Shot::slowed`]; a stronger one stops it, see [`ShotLanding::Static`].
+/// An HE, APHE or HEAT shell explodes on whatever it meets, its fuze set off by a fence
+/// too, and flies through nothing.
 ///
-/// [`Destructibles::shoot_through_health`]: wgtk::space::destructibles::Destructibles::shoot_through_health
-/// [`Destructibles::shoot_through_loss`]: wgtk::space::destructibles::Destructibles::shoot_through_loss
+/// [`DestructibleDefs::shoot_through_health`]: wgtk::space::destructibles::DestructibleDefs::shoot_through_health
+/// [`DestructibleDefs::shoot_through_loss`]: wgtk::space::destructibles::DestructibleDefs::shoot_through_loss
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ShotPiece {
-    /// The placed model of the triangle it met, its index in `BSMI`.
+    /// The placed model of the triangle it met, its index in `Bsmi`.
     pub instance: u32,
     /// The destructible, and its module for a house's.
     pub piece: DestructiblePiece,
@@ -537,17 +537,23 @@ fn meet_statics(
         ShellKind::HighExplosive | ShellKind::ArmorPiercingHe | ShellKind::HollowCharge,
     );
 
-    for kind in [BodyKind::Solid, BodyKind::Ramp, BodyKind::Destructible, BodyKind::Remains] {
+    let kinds = [
+        StaticBodyKind::Solid,
+        StaticBodyKind::Ramp,
+        StaticBodyKind::Destructible,
+        StaticBodyKind::Remains,
+    ];
+    for kind in kinds {
         for triangle in statics.triangles_in(kind, min, max) {
 
-            if triangle.shells_pass || kind == BodyKind::Remains && !rubble.left(statics, triangle) {
+            if triangle.shells_pass || kind == StaticBodyKind::Remains && !rubble.left(statics, triangle) {
                 continue;
             }
             let Some((t, normal)) = segment_triangle(from, to - from, &triangle.vertices) else { continue };
 
             // A destructible weak enough it flies through, else it stops on it.
             let mut met = None;
-            if kind == BodyKind::Destructible {
+            if kind == StaticBodyKind::Destructible {
                 let Some((piece, destructible)) = rubble.standing(statics, triangle) else { continue };
                 let piece_met = ShotPiece {
                     instance: triangle.instance,
@@ -611,8 +617,8 @@ fn debug_landing(at: Vec3, landing: &ShotLanding) {
 #[cfg(test)]
 mod tests {
 
-    use wgtk::space::destructibles::{DestructibleKind, Module, PenetrationLoss};
-    use wgtk::space::statics::{PlacedDestructible, Statics, StaticTriangle};
+    use wgtk::space::destructibles::{DestructibleKind, DestructibleModuleDef, PenetrationLoss};
+    use wgtk::space::statics::{DestructibleModel, Statics, StaticTriangle};
 
     use crate::game::collision::{ArmorGroup, CollisionModel, VehiclePart};
     use crate::base::physics::World;
@@ -793,7 +799,7 @@ mod tests {
     /// A wall 4 m wide across the way at z = 50, of this kind, as two triangles of
     /// the placed model 0; destructible with this health when it is one, the 2nd of its
     /// chunk, a fence or a house's module; one shells pass if `shells_pass`.
-    fn wall(kind: BodyKind, health: f32, house: bool, shells_pass: bool) -> Space {
+    fn wall(kind: StaticBodyKind, health: f32, house: bool, shells_pass: bool) -> Space {
 
         let a = Vec3::new(-2.0, -2.0, 50.0);
         let b = Vec3::new(2.0, -2.0, 50.0);
@@ -809,7 +815,7 @@ mod tests {
 
         let mut statics = Statics::from_triangles(triangles);
         let modules = if house {
-            vec![Module {
+            vec![DestructibleModuleDef {
                 material_kind: 73,
                 health,
                 depends: Vec::new(),
@@ -817,7 +823,7 @@ mod tests {
         } else {
             Vec::new()
         };
-        statics.add_destructible(0, PlacedDestructible {
+        statics.add_destructible(0, DestructibleModel {
             chunk_id: 0x7f7f,
             index: 1,
             kind: if house { DestructibleKind::Structure } else { DestructibleKind::Fragile },
@@ -854,7 +860,7 @@ mod tests {
 
         // A wall, or a ramp, stops it where it meets it, facing it.
         let rubble = Rubble::default();
-        for kind in [BodyKind::Solid, BodyKind::Ramp] {
+        for kind in [StaticBodyKind::Solid, StaticBodyKind::Ramp] {
             let (shot, landed) = fire_at(&wall(kind, 0.0, false, false), &rubble, shell());
             let landing = ShotLanding::Static {
                 normal: -Vec3::Z,
@@ -866,7 +872,7 @@ mod tests {
         }
 
         // A fence of 10 health it flies through, breaking it, as it gets there.
-        let (shot, landed) = fire_at(&wall(BodyKind::Destructible, 10.0, false, false), &rubble, shell());
+        let (shot, landed) = fire_at(&wall(StaticBodyKind::Destructible, 10.0, false, false), &rubble, shell());
         assert_eq!(landed, ShotLanding::Range);
         assert_eq!(shot.through.len(), 1);
         assert_eq!((shot.through[0].instance, shot.through[0].piece.index), (0, 1));
@@ -888,14 +894,14 @@ mod tests {
             ..shell()
         };
         for def in [he.clone(), heat.clone()] {
-            let (shot, landed) = fire_at(&wall(BodyKind::Destructible, 10.0, false, false), &rubble, def);
+            let (shot, landed) = fire_at(&wall(StaticBodyKind::Destructible, 10.0, false, false), &rubble, def);
             let ShotLanding::Static { piece: Some(hit), .. } = landed else { panic!("{:?}", landed) };
             assert_eq!(hit.piece.index, 1);
             assert!(shot.through.is_empty());
         }
 
         // A light fence shells pass, neither stops nor breaks, whatever the shell.
-        let light = wall(BodyKind::Destructible, 1.0, false, true);
+        let light = wall(StaticBodyKind::Destructible, 1.0, false, true);
         for def in [shell(), he, heat] {
             let (shot, landed) = fire_at(&light, &rubble, def);
             assert_eq!(landed, ShotLanding::Range);
@@ -903,13 +909,13 @@ mod tests {
         }
 
         // A house's module of 50 health stops it, hit.
-        let (shot, landed) = fire_at(&wall(BodyKind::Destructible, 50.0, true, false), &rubble, shell());
+        let (shot, landed) = fire_at(&wall(StaticBodyKind::Destructible, 50.0, true, false), &rubble, shell());
         let ShotLanding::Static { piece: Some(hit), .. } = landed else { panic!("{:?}", landed) };
         assert_eq!((hit.instance, hit.piece.module), (0, Some(73)));
         assert!(shot.through.is_empty());
 
         // Shells' damage adds up on it: 30 then 30 of its 50 break it, once.
-        let space = wall(BodyKind::Destructible, 50.0, true, false);
+        let space = wall(StaticBodyKind::Destructible, 50.0, true, false);
         let mut world = World::new(Arc::new(space), None);
         assert!(world.shoot(0, hit.piece, 30.0, 0.0).is_empty());
         assert_eq!(world.shoot(0, hit.piece, 30.0, 0.0).len(), 1);

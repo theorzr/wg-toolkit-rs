@@ -31,11 +31,11 @@
 //!                               ▼
 //!                    statics::Statics
 //!                    ├─ triangles, in the world, each with its BSMI instance,
-//!                    │  material kind and BodyKind (solid, ramp, destructible, remains)
-//!                    ├─ a grid of 8 m cells per BodyKind, to find them near a box
-//!                    ├─ PlacedDestructible by BSMI instance: the client's
+//!                    │  material kind and StaticBodyKind (solid, ramp, destructible, remains)
+//!                    ├─ a grid of 8 m cells per StaticBodyKind, to find them near a box
+//!                    ├─ DestructibleModel by BSMI instance: the client's
 //!                    │  (chunk id, index), kind, scaled health, modules
-//!                    └─ DestructibleTree: the client's (chunk id, index), where
+//!                    └─ DestructibleSpeedTree: the client's (chunk id, index), where
 //!                       it stands, scale, scaled health
 //! ```
 //!
@@ -45,22 +45,22 @@
 //! Each step, in order:
 //!
 //! 1. [`bin`] reads the sections of `space.bin`. A string is referenced by its hash
-//!    in [`bin::BWST`]. A model of [`bin::BSMO`] gives its `.havok` collision's path
+//!    in [`bin::Bwst`]. A model of [`bin::Bsmo`] gives its `.havok` collision's path
 //!    that way, or none for decor nothing collides with. A placed model of
-//!    [`bin::BSMI`] is one of those models, with a transform and the gameplay types
+//!    [`bin::Bsmi`] is one of those models, with a transform and the gameplay types
 //!    it exists in, see [`visibility_mask`].
 //! 2. [`crate::havok::collision::Collision`] reads each model's `.havok` once: its
 //!    *bodies*, each a set of triangles with a name (`s_wall_1`, `n_wood0_1`,
 //!    `s_ramp_0`) and a material kind.
-//! 3. [`destructibles::Destructibles`] reads `scripts/destructibles.xml`: which models
-//!    are destructible, of which kind, with which health, and a house's modules.
-//! 4. [`statics::BodyKind::of`] sorts each body by its name and its model's entry.
+//! 3. [`destructibles::DestructibleDefs`] reads `scripts/destructibles.xml`: which
+//!    models are destructible, of which kind, with which health, and a house's modules.
+//! 4. [`statics::StaticBodyKind::of`] sorts each body by its name and its model's entry.
 //!    Every triangle of every placed model visible in the battle goes into the statics,
 //!    in the world's frame.
-//! 5. [`bin::WGDE`] gives each destructible the number the client knows it by, which
+//! 5. [`bin::Wgde`] gives each destructible the number the client knows it by, which
 //!    the server must use to say it broke: its 100 m chunk's id and its index there.
 //!    One destructible can be several placed models, all numbered the same, or one
-//!    speed tree of [`bin::SPTR`], its kind its `.srt` file's in `destructibles.xml`.
+//!    speed tree of [`bin::Sptr`], its kind its `.srt` file's in `destructibles.xml`.
 //!
 //! # Foliage
 //!
@@ -84,8 +84,8 @@
 //!                   foliage::Plant { tree, transform, hull, density }
 //! ```
 //!
-//! A tree the client numbers is also a [`statics::DestructibleTree`], with its model's
-//! trunk, see [`statics::StaticTriangle::trunk`]; a bush only a plant.
+//! A tree the client numbers is also a [`statics::DestructibleSpeedTree`], with its
+//! model's trunk, see [`statics::StaticTriangle::trunk`]; a bush only a plant.
 //!
 //! # Contacts
 //!
@@ -111,9 +111,9 @@ use crate::res::fs::ResFilesystem;
 use crate::pxml;
 
 use contact::{box_triangle, keep_deepest, ray_triangle, spanning, sphere_triangle};
-use contact::{Contact, Contacts, Cuboid, Hit, Surface};
-use statics::{BodyKind, StaticTriangle, Statics};
-use destructibles::Destructibles;
+use contact::{SpaceContact, SpaceContacts, SpaceCuboid, SpaceHit, SpaceSurface};
+use statics::{StaticBodyKind, StaticTriangle, Statics};
+use destructibles::DestructibleDefs;
 use files::SpaceFiles;
 use foliage::Foliage;
 use terrain::Terrain;
@@ -131,10 +131,15 @@ pub const GAMEPLAY_NAMES: &[&str] = &[
 /// How many of a visibility mask's low bits are the server's, the gameplay types', see
 /// `SpaceVisibilityFlags._SERVER_FLAGS_NUMBER`.
 const SERVER_VISIBILITY_BITS: u32 = 20;
-/// The static models' bodies that a shape can touch, see [`BodyKind`]: all of them, as
-/// its query's `keep` keeps them, a destructible only while it stands and its remains
-/// only once it broke.
-const TOUCHED: [BodyKind; 4] = [BodyKind::Solid, BodyKind::Ramp, BodyKind::Destructible, BodyKind::Remains];
+/// The static models' bodies that a shape can touch, see [`StaticBodyKind`]: all of
+/// them, as its query's `keep` keeps them, a destructible only while it stands and its
+/// remains only once it broke.
+const TOUCHED: [StaticBodyKind; 4] = [
+    StaticBodyKind::Solid,
+    StaticBodyKind::Ramp,
+    StaticBodyKind::Destructible,
+    StaticBodyKind::Remains,
+];
 
 
 /// A space as what moves in it needs it: its terrain, its static models' collision, its
@@ -150,7 +155,7 @@ pub struct Space {
     /// What of the game's models is destructible, the space's or not: what the
     /// destructibles of [`Self::statics`] were read from, and the settings that apply to
     /// all of them.
-    pub destructibles: Destructibles,
+    pub destructibles: DestructibleDefs,
 }
 
 impl Space {
@@ -160,7 +165,7 @@ impl Space {
     /// destructible as the game lists it, its water's shoreline on its terrain.
     pub fn load(fs: &ResFilesystem, space_dir: &str, gameplay: &str) -> io::Result<Self> {
 
-        let destructibles = Destructibles::load(fs)?;
+        let destructibles = DestructibleDefs::load(fs)?;
         let mask = visibility_mask(fs, space_dir, gameplay)?;
         let terrain = Terrain::load(fs, space_dir)?;
         let mut files = SpaceFiles::open(fs, space_dir)?;
@@ -192,18 +197,18 @@ impl Space {
         min: Vec3,
         max: Vec3,
         keep: &impl Fn(&StaticTriangle) -> bool,
-        mut each: impl FnMut([Vec3; 3], Vec3, Surface<'a>),
+        mut each: impl FnMut([Vec3; 3], Vec3, SpaceSurface<'a>),
     ) {
         self.terrain.triangles_in(min.xz(), max.xz(), |triangle| {
             let [a, b, c] = triangle;
             if a.y.min(b.y).min(c.y) <= max.y && a.y.max(b.y).max(c.y) >= min.y {
-                each(triangle, (b - a).cross(c - a).normalize_or(Vec3::Y), Surface::Terrain);
+                each(triangle, (b - a).cross(c - a).normalize_or(Vec3::Y), SpaceSurface::Terrain);
             }
         });
         for kind in TOUCHED {
             for triangle in self.statics.triangles_in(kind, min, max) {
                 if triangle.normal != Vec3::ZERO && keep(triangle) {
-                    each(triangle.vertices, triangle.normal, Surface::Static(triangle));
+                    each(triangle.vertices, triangle.normal, SpaceSurface::Static(triangle));
                 }
             }
         }
@@ -211,7 +216,7 @@ impl Space {
 
     /// The first surface a ray from `origin` along `direction`, a unit vector, crosses
     /// within `length`, of those `keep` keeps: the terrain only from above.
-    pub fn ray<'a>(&'a self, origin: Vec3, direction: Vec3, length: f32, keep: &impl Fn(&StaticTriangle) -> bool) -> Option<Hit<'a>> {
+    pub fn ray<'a>(&'a self, origin: Vec3, direction: Vec3, length: f32, keep: &impl Fn(&StaticTriangle) -> bool) -> Option<SpaceHit<'a>> {
         self.ray_through(origin, direction, length, keep, true)
     }
 
@@ -219,23 +224,23 @@ impl Space {
     /// vector, crosses within `length`, of those `keep` keeps, see [`Self::ray`]: the
     /// terrain left out, a ray from under it, a tree's from its buried foot say, not
     /// stopped by it.
-    pub fn static_ray<'a>(&'a self, origin: Vec3, direction: Vec3, length: f32, keep: &impl Fn(&StaticTriangle) -> bool) -> Option<Hit<'a>> {
+    pub fn static_ray<'a>(&'a self, origin: Vec3, direction: Vec3, length: f32, keep: &impl Fn(&StaticTriangle) -> bool) -> Option<SpaceHit<'a>> {
         self.ray_through(origin, direction, length, keep, false)
     }
 
     /// The first surface a ray crosses, see [`Self::ray`], the terrain's from above if
     /// it counts.
-    fn ray_through<'a>(&'a self, origin: Vec3, direction: Vec3, length: f32, keep: &impl Fn(&StaticTriangle) -> bool, terrain: bool) -> Option<Hit<'a>> {
+    fn ray_through<'a>(&'a self, origin: Vec3, direction: Vec3, length: f32, keep: &impl Fn(&StaticTriangle) -> bool, terrain: bool) -> Option<SpaceHit<'a>> {
         let end = origin + direction * length;
-        let mut first: Option<Hit<'a>> = None;
+        let mut first: Option<SpaceHit<'a>> = None;
         self.surfaces_in(origin.min(end), origin.max(end), keep, |triangle, normal, surface| {
             let facing = direction.dot(normal);
-            if matches!(surface, Surface::Terrain) && (!terrain || facing >= 0.0) {
+            if matches!(surface, SpaceSurface::Terrain) && (!terrain || facing >= 0.0) {
                 return;
             }
             let Some(distance) = ray_triangle(origin, direction, triangle) else { return };
             if distance <= length && first.is_none_or(|first| distance < first.distance) {
-                first = Some(Hit {
+                first = Some(SpaceHit {
                     point: origin + direction * distance,
                     normal: if facing > 0.0 { -normal } else { normal },
                     distance,
@@ -248,15 +253,15 @@ impl Space {
 
     /// Where a sphere touches the surfaces `keep` keeps, grown by `margin`: one contact
     /// for each way out of them, the deepest, `KEPT_CONTACTS` at most, see [`contact`].
-    pub fn sphere<'a>(&'a self, center: Vec3, radius: f32, margin: f32, keep: &impl Fn(&StaticTriangle) -> bool) -> Contacts<'a> {
+    pub fn sphere<'a>(&'a self, center: Vec3, radius: f32, margin: f32, keep: &impl Fn(&StaticTriangle) -> bool) -> SpaceContacts<'a> {
         let reach = Vec3::splat(radius + margin);
-        let mut contacts = Contacts::new();
+        let mut contacts = SpaceContacts::new();
         self.surfaces_in(center - reach, center + reach, keep, |triangle, normal, surface| {
             let Some((point, normal, depth)) = sphere_triangle(center, radius, triangle, normal, surface) else { return };
             if depth < -margin {
                 return;
             }
-            let contact = Contact {
+            let contact = SpaceContact {
                 point,
                 normal,
                 depth,
@@ -274,7 +279,7 @@ impl Space {
 
     /// Where a box touches the surfaces `keep` keeps, grown by `margin`: for each face of
     /// them, `MANIFOLD` points at most, `KEPT_CONTACTS` at most of all, see [`contact`].
-    pub fn cuboid<'a>(&'a self, cuboid: &Cuboid, margin: f32, keep: &impl Fn(&StaticTriangle) -> bool) -> Contacts<'a> {
+    pub fn cuboid<'a>(&'a self, cuboid: &SpaceCuboid, margin: f32, keep: &impl Fn(&StaticTriangle) -> bool) -> SpaceContacts<'a> {
 
         // Every point of every surface it is in, of those within its bounds: each world
         // axis reaches as far as its own axes do along it. A triangle's points all go
@@ -285,9 +290,9 @@ impl Space {
             cuboid.half.dot(axes.row(1).abs()),
             cuboid.half.dot(axes.row(2).abs()),
         );
-        let mut ways: Vec<Contacts<'a>> = Vec::new();
+        let mut ways: Vec<SpaceContacts<'a>> = Vec::new();
         self.surfaces_in(cuboid.center - reach, cuboid.center + reach, keep, |triangle, normal, surface| {
-            let mut points = Contacts::new();
+            let mut points = SpaceContacts::new();
             box_triangle(cuboid, margin, triangle, normal, surface, &mut points);
             let Some(first) = points.first() else { return };
             match ways.iter_mut().find(|way| way[0].same_face(first)) {
@@ -297,7 +302,7 @@ impl Space {
         });
 
         // For each face, the points spanning the most of it.
-        let mut contacts = Contacts::new();
+        let mut contacts = SpaceContacts::new();
         for way in &ways {
             contacts.extend(spanning(way));
         }
@@ -351,7 +356,7 @@ mod tests {
     /// A space of these static triangles, solid, no terrain.
     fn space_of(triangles: &[[Vec3; 3]]) -> Space {
         let triangles = triangles.iter()
-            .map(|&vertices| StaticTriangle::new(vertices, 0, 0, BodyKind::Solid))
+            .map(|&vertices| StaticTriangle::new(vertices, 0, 0, StaticBodyKind::Solid))
             .collect();
         Space {
             statics: Statics::from_triangles(triangles),
@@ -410,7 +415,7 @@ mod tests {
         let contacts = space.sphere(Vec3::new(50.0, 1.7, 50.0), 0.5, 0.0, &all);
         assert!(contacts.len() == 1 && contacts[0].normal.distance(Vec3::Y) < 1e-5, "{contacts:?}");
         assert!((contacts[0].depth - 0.8).abs() < 1e-4 && (contacts[0].point.y - 2.0).abs() < 1e-4, "{contacts:?}");
-        let cuboid = Cuboid {
+        let cuboid = SpaceCuboid {
             center: Vec3::new(50.0, 1.8, 50.0),
             rotation: Quat::from_rotation_y(0.4),
             half: Vec3::new(1.0, 0.5, 2.0),
@@ -423,14 +428,14 @@ mod tests {
         // A ray from under it goes through.
         assert!(space.ray(Vec3::new(50.0, 1.0, 50.0), Vec3::Y, 5.0, &all).is_none());
         let hit = space.ray(Vec3::new(50.0, 3.0, 50.0), Vec3::NEG_Y, 5.0, &all).unwrap();
-        assert!((hit.distance - 1.0).abs() < 1e-4 && matches!(hit.surface, Surface::Terrain), "{hit:?}");
+        assert!((hit.distance - 1.0).abs() < 1e-4 && matches!(hit.surface, SpaceSurface::Terrain), "{hit:?}");
     }
 
     #[test]
     fn boxes_rest_on_faces_and_meet_walls() {
         let space = floor();
         // Sunk 0.1 m into it, level: out up, at its bottom's corners, 0.1 m deep.
-        let cuboid = Cuboid {
+        let cuboid = SpaceCuboid {
             center: Vec3::new(0.3, 0.4, 0.2),
             rotation: Quat::IDENTITY,
             half: Vec3::new(1.0, 0.5, 2.0),
@@ -441,7 +446,7 @@ mod tests {
             assert!(contact.normal.distance(Vec3::Y) < 1e-4 && (contact.depth - 0.1).abs() < 1e-4, "{contact:?}");
         }
         // Tilted onto a corner, it touches at the corner, deepest.
-        let cuboid = Cuboid {
+        let cuboid = SpaceCuboid {
             center: Vec3::new(0.0, 1.0, 0.0),
             rotation: Quat::from_rotation_z(0.3) * Quat::from_rotation_x(0.2),
             half: Vec3::new(1.0, 0.5, 2.0),
@@ -454,7 +459,7 @@ mod tests {
             [Vec3::new(-5.0, 0.0, 2.0), Vec3::new(5.0, 0.0, 2.0), Vec3::new(5.0, 5.0, 2.0)],
             [Vec3::new(-5.0, 0.0, 2.0), Vec3::new(5.0, 5.0, 2.0), Vec3::new(-5.0, 5.0, 2.0)],
         ]);
-        let cuboid = Cuboid {
+        let cuboid = SpaceCuboid {
             center: Vec3::new(0.0, 1.0, 0.2),
             rotation: Quat::IDENTITY,
             half: Vec3::new(1.0, 0.5, 2.0),

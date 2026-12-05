@@ -6,7 +6,7 @@ use glam::Vec3;
 
 use wgtk::app::entity::EntityId;
 
-use crate::base::ballistics::impact::{Impact, Explosion, ImpactOutcome};
+use crate::base::ballistics::impact::{ShellImpact, ShellExplosion, ShellOutcome};
 use crate::game::collision::VehicleIntersection;
 use crate::base::ballistics::shot::Shot;
 use crate::game::schema::HitPoint;
@@ -78,13 +78,13 @@ impl ShellHitResult {
 impl ShellHit {
 
     /// A shell's impact on a vehicle, by its outcome on the armour it hit.
-    pub fn of_impact(impact: &Impact) -> Self {
+    pub fn of_impact(impact: &ShellImpact) -> Self {
         let main = impact.hit.material.is_some_and(|material| material.is_main_armor());
         let (effect, flags) = match impact.outcome {
-            ImpactOutcome::Pierced => (HIT_EFFECT_ARMOR_PIERCED, HIT_FLAGS_PIERCED),
-            ImpactOutcome::Ricochet => (HIT_EFFECT_FINAL_RICOCHET, HIT_FLAG_DIRECT | HIT_FLAG_RICOCHET),
-            ImpactOutcome::Screens => (HIT_EFFECT_ARMOR_PIERCED_NO_DAMAGE, HIT_FLAG_DIRECT | HIT_FLAG_SCREEN_PIERCED),
-            ImpactOutcome::NotPierced => {
+            ShellOutcome::Pierced => (HIT_EFFECT_ARMOR_PIERCED, HIT_FLAGS_PIERCED),
+            ShellOutcome::Ricochet => (HIT_EFFECT_FINAL_RICOCHET, HIT_FLAG_DIRECT | HIT_FLAG_RICOCHET),
+            ShellOutcome::Screens => (HIT_EFFECT_ARMOR_PIERCED_NO_DAMAGE, HIT_FLAG_DIRECT | HIT_FLAG_SCREEN_PIERCED),
+            ShellOutcome::NotPierced => {
                 let stopped = if main { HIT_FLAG_ARMOR_NOT_PIERCED } else { HIT_FLAG_SCREEN_NOT_PIERCED };
                 let exploded = if impact.damage > 0.0 { HIT_FLAG_ARMOR_PIERCED_BY_EXPLOSION } else { 0 };
                 (HIT_EFFECT_ARMOR_NOT_PIERCED, HIT_FLAG_DIRECT | stopped | exploded)
@@ -100,7 +100,7 @@ impl ShellHit {
     }
 
     /// An HE shell's explosion beside a vehicle.
-    pub fn of_explosion(explosion: &Explosion) -> Self {
+    pub fn of_explosion(explosion: &ShellExplosion) -> Self {
         let exploded = if explosion.damage > 0.0 { HIT_FLAG_ARMOR_PIERCED_BY_EXPLOSION } else { 0 };
         Self {
             hit: explosion.hit,

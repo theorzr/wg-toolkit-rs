@@ -79,7 +79,7 @@
 //! Nothing in a tick allocates, once the world's lists of bodies and of where they touch
 //! have grown: boxes, outlines and polygons live on the stack
 //! ([`SmallVec`](smallvec::SmallVec)), and vehicles are in a slab
-//! ([`Slots`](wgtk::app::slots::Slots)).
+//! ([`Slots`]).
 //!
 //! # Conventions
 //!
@@ -185,31 +185,31 @@ mod drive_replay;
 
 use std::collections::HashMap;
 use std::vec::Drain;
-use std::sync::Arc;
 use std::ops::Deref;
+use std::sync::Arc;
 
 use glam::{Affine3A, EulerRot, Quat, Vec2, Vec3, Vec3Swizzles, Vec4};
 use tracing::{info, warn};
 
-use wgtk::space::foliage::{FoliageCrossing, Plant};
+use wgtk::space::foliage::{FoliageCrossing, FoliagePlant};
 use wgtk::space::destructibles::DestructibleKind;
 use wgtk::space::statics::StaticTriangle;
 use wgtk::app::slots::{SlotKey, Slots};
-use wgtk::space::terrain::Ground;
+use wgtk::space::terrain::GroundKind;
 use wgtk::space::Space;
 
-use crate::game::item_defs::{AimingDef, MobilityDef};
 use crate::base::debug::{self, DebugChannel, DebugPlace};
+use crate::game::item_defs::{AimingDef, MobilityDef};
 
-use self::body::{blocking, Step, Tick, CONTACT_MARGIN, CONTACT_PASSES, SUBSTEPS};
-use self::collision::{hold_apart, touching, Pose, Solid, Touching};
-use self::contacts::{contacts_of, Contacts, MAX_CONTACTS};
+use self::body::{blocking, HullStep, HullTick, CONTACT_MARGIN, CONTACT_PASSES, SUBSTEPS};
+use self::collision::{hold_apart, touching, HullPose, HullSolid, HullTouching};
+use self::contacts::{contacts_of, HullContacts, MAX_CONTACTS};
 use self::nav::NavGrid;
 
-pub use self::rubble::{Breakage, DestructiblePiece, Rubble};
-pub use self::turret::{Dispersion, Turret};
+pub use self::rubble::{DestructibleBreakage, DestructiblePiece, Rubble};
+pub use self::turret::{GunDispersion, Turret};
+pub use self::fall::DestructibleFall;
 pub use self::ground::ground_at;
-pub use self::fall::TreeFall;
 
 
 /// The `vehicle_moveWith` flags, `MOVEMENT_FLAGS` in the client's `Avatar.py`.
@@ -266,17 +266,17 @@ pub struct VehicleId(SlotKey);
 #[derive(Debug)]
 struct Placed {
     vehicle: Vehicle,
-    pose: Pose,
-    tick: Option<Tick>,
+    pose: HullPose,
+    tick: Option<HullTick>,
     moving: bool,
-    step: Step,
+    step: HullStep,
     stepping: bool,
 }
 
 impl Placed {
 
     /// Its hull and its step under way, if it moves.
-    fn body(&mut self) -> Option<(&mut Hull, &mut Step)> {
+    fn body(&mut self) -> Option<(&mut Hull, &mut HullStep)> {
         if self.stepping { Some((&mut self.vehicle.hull, &mut self.step)) } else { None }
     }
 
@@ -298,13 +298,13 @@ pub struct World<S = Arc<Space>> {
     rubble: Rubble,
     /// Its space's destructible trees, their indexes in its statics' by their chunk's
     /// id and their index there, and those that fell, by piece, as the clients show
-    /// them falling, see [`TreeFall`].
+    /// them falling, see [`DestructibleFall`].
     trees: HashMap<(u16, u16), usize>,
-    falls: HashMap<DestructiblePiece, TreeFall>,
+    falls: HashMap<DestructiblePiece, DestructibleFall>,
     /// The bodies of the vehicles moving, in a step, for each other to touch.
-    solids: Vec<Solid>,
+    solids: Vec<HullSolid>,
     /// Where they touch, in a step.
-    touching: Vec<Touching>,
+    touching: Vec<HullTouching>,
     /// Where tanks drive within its bounds, see [`Self::path`]; none without bounds.
     nav: Option<NavGrid>,
     /// How many pieces its rubble had broken when its way grid last looked: once more
@@ -404,7 +404,7 @@ impl<S: Deref<Target = Space>> World<S> {
     /// Where the line between two points crosses the map's foliage as it is now, as the
     /// players see it, see `wgtk::space::foliage`: its plants standing, but the trees
     /// knocked down, which hide where they fall, as far as they fell yet, see
-    /// [`TreeFall::transform`]. In no order.
+    /// [`DestructibleFall::transform`]. In no order.
     pub fn foliage(&self, from: Vec3, to: Vec3) -> Vec<FoliageCrossing> {
 
         let foliage = &self.space.foliage;
@@ -424,11 +424,11 @@ impl<S: Deref<Target = Space>> World<S> {
     /// Put a vehicle in the world.
     pub fn add(&mut self, vehicle: Vehicle) -> VehicleId {
         VehicleId(self.vehicles.insert(Placed {
-            pose: Pose::of(&vehicle.hull),
+            pose: HullPose::of(&vehicle.hull),
             vehicle,
             tick: None,
             moving: false,
-            step: Step::default(),
+            step: HullStep::default(),
             stepping: false,
         }))
     }
@@ -459,7 +459,7 @@ impl<S: Deref<Target = Space>> World<S> {
 
     /// Advance every vehicle by `dt` seconds, see [`Self::step`], on this `ground` if any,
     /// whatever the terrain's: the tests'.
-    fn step_on(&mut self, dt: f32, ground: Option<Ground>) {
+    fn step_on(&mut self, dt: f32, ground: Option<GroundKind>) {
 
         // 1. Where each vehicle starts the tick, to tell jumps.
         self.remember();
@@ -508,7 +508,7 @@ impl<S: Deref<Target = Space>> World<S> {
     }
 
     /// Start the fall of each tree broken since the clients were last told, see
-    /// [`TreeFall::new`], the way and as fast as its breaker went.
+    /// [`DestructibleFall::new`], the way and as fast as its breaker went.
     fn fell_trees(&mut self) {
 
         let statics = &self.space.statics;
@@ -519,22 +519,22 @@ impl<S: Deref<Target = Space>> World<S> {
             }
 
             let Some(&at) = self.trees.get(&(breakage.piece.chunk_id, breakage.piece.index)) else { continue };
-            let Some(fall) = TreeFall::new(&statics.trees()[at], &self.space, &self.rubble, breakage.yaw, breakage.speed) else { continue };
+            let Some(fall) = DestructibleFall::new(&statics.trees()[at], &self.space, &self.rubble, breakage.yaw, breakage.speed) else { continue };
             self.falls.insert(breakage.piece, fall);
             
         }
 
     }
 
-    /// The fall of a tree knocked down, see [`TreeFall`].
-    pub fn tree_fall(&self, piece: DestructiblePiece) -> Option<&TreeFall> {
+    /// The fall of a tree knocked down, see [`DestructibleFall`].
+    pub fn tree_fall(&self, piece: DestructiblePiece) -> Option<&DestructibleFall> {
         self.falls.get(&piece)
     }
 
     /// Remember where every vehicle is, as a step starts, to tell jumps after.
     pub fn remember(&mut self) {
         for (_, placed) in self.vehicles.iter_mut() {
-            placed.pose = Pose::of(&placed.vehicle.hull);
+            placed.pose = HullPose::of(&placed.vehicle.hull);
         }
     }
 
@@ -580,7 +580,7 @@ impl<S: Deref<Target = Space>> World<S> {
         self.solids.clear();
         for (key, placed) in self.vehicles.iter() {
             if placed.moving {
-                self.solids.push(Solid::of(key, &placed.vehicle.hull));
+                self.solids.push(HullSolid::of(key, &placed.vehicle.hull));
             }
         }
 
@@ -696,12 +696,12 @@ impl<S: Deref<Target = Space>> World<S> {
     }
 
     /// Damage a piece a shell hit and stopped on, see [`Rubble::shoot`]. What broke.
-    pub fn shoot(&mut self, instance: u32, piece: DestructiblePiece, damage: f32, yaw: f32) -> &[Breakage] {
+    pub fn shoot(&mut self, instance: u32, piece: DestructiblePiece, damage: f32, yaw: f32) -> &[DestructibleBreakage] {
         self.rubble.shoot(&self.space.statics, instance, piece, damage, yaw)
     }
 
     /// The destructibles broken since last taken, for the battle to tell its clients.
-    pub fn take_breakages(&mut self) -> Drain<'_, Breakage> {
+    pub fn take_breakages(&mut self) -> Drain<'_, DestructibleBreakage> {
         self.rubble.take_breakages()
     }
 
@@ -755,7 +755,7 @@ impl<S: Deref<Target = Space>> World<S> {
             near.sort_by(|(a, _), (b, _)| a.total_cmp(b));
 
             for (_, plant) in near.into_iter().take(DEBUG_FOLIAGE_PLANTS) {
-                if !drawn.iter().any(|drawn: &&Plant| drawn.tree == plant.tree) {
+                if !drawn.iter().any(|drawn: &&FoliagePlant| drawn.tree == plant.tree) {
                     drawn.push(plant);
                 }
             }
@@ -828,9 +828,9 @@ pub struct Hull {
     pub slide: f32,
     /// Turning speed about the vertical, in rad/s, positive to the right, as `speed` is.
     pub yaw_rate: f32,
-    /// Each of its tracks' speed, a pair by `drive::Side`, in m/s, positive forward: its
-    /// belts', rolling with the ground under them, or spinning where they slip or touch
-    /// nothing, see [`Self::solve_pass`].
+    /// Each of its tracks' speed, a pair by `drive::TrackSide`, in m/s, positive
+    /// forward: its belts', rolling with the ground under them, or spinning where they
+    /// slip or touch nothing, see [`Self::solve_pass`].
     pub tracks: [f32; 2],
     /// The turning speed its steering pushes it toward, in rad/s, positive to the right,
     /// see [`Self::drive`].
@@ -856,7 +856,7 @@ pub struct Hull {
     depths: [f32; MAX_CONTACTS],
     /// Where its suspension and its body touch the ground, in its own frame, made once
     /// from its mobility, see [`contacts::contacts_of`].
-    contacts: Contacts,
+    contacts: HullContacts,
     /// The latest `vehicle_moveWith` flags.
     pub flags: u8,
     pub mobility: MobilityDef,
@@ -905,7 +905,7 @@ impl Hull {
         space: &Space,
         bounds: Option<(Vec2, Vec2)>,
         rubble: &mut Rubble,
-        ground: Option<Ground>,
+        ground: Option<GroundKind>,
     ) -> bool {
         let mut world = World::new(space, bounds);
         std::mem::swap(&mut world.rubble, rubble);
@@ -922,7 +922,7 @@ impl Hull {
     /// The start of a tick of `dt` seconds, on this `ground`: the drive model says how
     /// hard its engine, its brakes and its steering push it, for its tracks to pass on
     /// where they grip, and what holds of its body over the tick.
-    pub fn start(&mut self, dt: f32, ground: Ground) -> Tick {
+    pub fn start(&mut self, dt: f32, ground: GroundKind) -> HullTick {
         let drive = self.drive(dt, ground);
         self.tick(dt, drive)
     }
@@ -1095,7 +1095,7 @@ pub fn wrap_angle(angle: f32) -> f32 {
 #[cfg(test)]
 mod tests {
 
-    use wgtk::space::statics::{BodyKind, Statics};
+    use wgtk::space::statics::{StaticBodyKind, Statics};
 
     use super::fixtures::blocks;
     use super::*;
@@ -1111,7 +1111,7 @@ mod tests {
         ];
         let triangles = [[a, b, c], [a, c, d]].map(|points| StaticTriangle {
             shells_pass,
-            ..StaticTriangle::new(points, 1, 0, BodyKind::Solid)
+            ..StaticTriangle::new(points, 1, 0, StaticBodyKind::Solid)
         });
         Space {
             statics: Statics::from_triangles(triangles.to_vec()),

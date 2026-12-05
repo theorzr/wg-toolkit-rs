@@ -30,7 +30,7 @@ use std::fmt;
 
 use glam::{Vec3, Vec4};
 
-use crate::base::physics::{movement_flag, wrap_angle, Dispersion, Vehicle, VehicleId, World};
+use crate::base::physics::{movement_flag, wrap_angle, GunDispersion, Vehicle, VehicleId, World};
 use crate::base::debug::{self, DebugChannel, DebugPlace};
 use crate::game::collision::VehiclePart;
 use crate::base::TICK;
@@ -230,7 +230,7 @@ impl Bot {
     /// Whether its vehicle's aim is settled enough to fire at `distance` metres with this
     /// `dispersion`: its shells landing within [`FIT_RADIUS`] of its aim, or, too far for
     /// that, its dispersion within [`SETTLED_AIM`] of its gun's best.
-    fn aimed(vehicle: &Vehicle, dispersion: Dispersion, distance: f32) -> bool {
+    fn aimed(vehicle: &Vehicle, dispersion: GunDispersion, distance: f32) -> bool {
         let best = vehicle.turret.aiming.dispersion_angle;
         dispersion.angle.tan() * distance <= FIT_RADIUS || dispersion.angle <= best * SETTLED_AIM
     }

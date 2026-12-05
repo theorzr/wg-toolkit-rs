@@ -1,5 +1,5 @@
 //! A space's water: each body of it a flat surface, as its triangles cover the map, see
-//! [`BWWA`]. The triangles reach over the land around it, where the client draws them
+//! [`Bwwa`]. The triangles reach over the land around it, where the client draws them
 //! hidden under the terrain: there is water only where the ground is under the surface.
 //! Where a body's surface lies over the ground plane, [`Water::level_at`], is looked for
 //! in a grid of [`GRID_CELL`] wide cells, each listing the triangles over it.
@@ -22,7 +22,7 @@ use std::io;
 
 use glam::{Vec2, Vec3, Vec3Swizzles};
 
-use super::bin::{SpaceSection, BWWA};
+use super::bin::{SpaceSection, Bwwa};
 use super::files::SpaceFiles;
 use super::grid::SpaceGrid;
 
@@ -68,17 +68,17 @@ impl Water {
     /// say.
     pub fn load(files: &mut SpaceFiles, ground: impl Fn(f32, f32) -> Option<f32>) -> io::Result<Self> {
 
-        if files.bin.section(BWWA::ID).is_none() {
+        if files.bin.section(Bwwa::ID).is_none() {
             return Ok(Self::default());
         }
 
-        Ok(Self::new(&files.bin.read_section::<BWWA>()?, ground))
+        Ok(Self::new(&files.bin.read_section::<Bwwa>()?, ground))
 
     }
 
     /// The water of a compiled space's section, its triangles in their grid, its
     /// shoreline traced on the ground, as in [`Self::load`].
-    pub fn new(section: &BWWA, ground: impl Fn(f32, f32) -> Option<f32>) -> Self {
+    pub fn new(section: &Bwwa, ground: impl Fn(f32, f32) -> Option<f32>) -> Self {
 
         let mut triangles = Vec::new();
         for body in &section.bodies {
@@ -236,7 +236,7 @@ mod tests {
     #[test]
     fn square() {
 
-        let section = BWWA {
+        let section = Bwwa {
             bodies: vec![WaterBody {
                 bounds: [Vec3::new(0.0, 4.0, 0.0), Vec3::new(20.0, 4.0, 20.0)],
                 position: Vec3::new(10.0, 4.0, 10.0),

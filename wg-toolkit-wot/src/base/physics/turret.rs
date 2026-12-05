@@ -7,7 +7,7 @@
 //! it, [`Turret::ballistic_direction`]) or fixed angles on the hull. It also keeps the
 //! gun's dispersion: it jumps up when the hull moves or turns or the turret turns, and
 //! shrinks back over the aiming time. Its shots gather toward the centre when the hull
-//! is stopped, and spread uniformly once it moves, see [`Dispersion`].
+//! is stopped, and spread uniformly once it moves, see [`GunDispersion`].
 //!
 //! It is locked, as the game locks a gun, on its roof, the hull resting on its turret
 //! (see [`TURRET_UPRIGHT`]), and under water, its ring under the surface (see
@@ -29,12 +29,12 @@ use super::{wrap_angle, Hull};
 const TURRET_UPRIGHT: f32 = 0.0;
 
 /// How fast a hull goes, in m/s, for its shots to spread uniformly over the dispersion's
-/// disc, see [`Dispersion::focus`]. Our choice, 20 km/h.
+/// disc, see [`GunDispersion::focus`]. Our choice, 20 km/h.
 const UNIFORM_SPEED: f32 = 20.0 / 3.6;
 
 /// How a gun's shots stray from where it points, see [`Turret::gun_marker`].
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Dispersion {
+pub struct GunDispersion {
     /// The angle they stay within, in radians.
     pub angle: f32,
     /// How much they gather toward the centre, from 1 (stopped, most centred) to 0
@@ -255,13 +255,13 @@ impl Turret {
     /// `getCurShotPosition` gives them, and the current dispersion: its angle, what the
     /// server's gun marker shows, and how centred its shots are by the hull's speed on
     /// the ground plane, full when stopped and none from [`UNIFORM_SPEED`].
-    pub fn gun_marker(&self, hull: &Hull) -> (Vec3, Vec3, Dispersion) {
+    pub fn gun_marker(&self, hull: &Hull) -> (Vec3, Vec3, GunDispersion) {
 
         // Turret yaw, then gun pitch (positive downward), on the hull.
         let gun = Quat::from_rotation_y(self.yaw) * Quat::from_rotation_x(self.pitch);
         let direction = hull.rotation() * gun * Vec3::Z;
 
-        let dispersion = Dispersion {
+        let dispersion = GunDispersion {
             angle: self.aiming.dispersion_angle * self.dispersion_factor,
             focus: 1.0 - (hull.speed.hypot(hull.slide) / UNIFORM_SPEED).min(1.0),
         };

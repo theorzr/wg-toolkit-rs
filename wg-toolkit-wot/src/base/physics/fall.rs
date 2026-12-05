@@ -3,12 +3,12 @@
 //!
 //! The server tells the clients three things of a fall, see `fallenTrees`: the way it
 //! falls, the vehicle's; how fast it starts, of 4 steps of the vehicle's speed; and how
-//! far it may tip, [`TreeFall::limit`], where its top meets the terrain or its trunk a
-//! static model, a house or a rock say, see [`fall_limit`]. The client does
-//! the rest, `_DestructiblesAnimator` in its `AreaDestructibles.py`, which this is a port
+//! far it may tip, [`DestructibleFall::limit`], where its top meets the terrain or its
+//! trunk a static model, a house or a rock say, see [`fall_limit`]. The client does the
+//! rest, `_DestructiblesAnimator` in its `AreaDestructibles.py`, which this is a port
 //! of: the tree is a rod hinged at its foot, of its kind's mass and height
-//! ([`FallParams`]) scaled by its scale, falling under gravity and the air's drag, its
-//! branches a damped spring once it tips within `spring_angle` of its limit.
+//! ([`DestructibleFallDef`]) scaled by its scale, falling under gravity and the air's
+//! drag, its branches a damped spring once it tips within `spring_angle` of its limit.
 //!
 //! ```text
 //!   each step, of at most MAX_STEP:
@@ -21,21 +21,21 @@
 //!     pitch += dt·pitch_speed
 //! ```
 //!
-//! It lies where gravity and its branches balance, `wg_solveDestructibleFallPitch` for a
-//! client that didn't see it fall: a maple of the most common parameters, falling on
+//! It lies where gravity and its branches balance, `wg_solveDestructibleFallPitch` for
+//! a client that didn't see it fall: a maple of the most common parameters, falling on
 //! flat ground, lies at about 80°, held up by its crown. Its placement then is its own
 //! turned by its pitch about the level axis across its fall, its foot sunk
-//! `bury_depth · sin(pitch)`, see [`TreeFall::transform`]. The client steps by its
-//! frames, a step each at 60 fps; the server by its ticks, five of 0.02 s: where it
+//! `bury_depth · sin(pitch)`, see [`DestructibleFall::transform`]. The client steps by
+//! its frames, a step each at 60 fps; the server by its ticks, five of 0.02 s: where it
 //! lies is the same.
 
 use std::f32::consts::PI;
 
 use glam::{Affine3A, Mat3A, Quat, Vec3, Vec3A};
 
-use wgtk::space::statics::{DestructibleTree, StaticTriangle};
+use wgtk::space::statics::{DestructibleSpeedTree, StaticTriangle};
+use wgtk::space::destructibles::DestructibleFallDef;
 use wgtk::space::bin::{SpeedTreeId, TREE_INSTANCE};
-use wgtk::space::destructibles::FallParams;
 use wgtk::space::Space;
 
 use super::body::blocking;
@@ -72,8 +72,9 @@ const TRUNK_CLEARANCE: f32 = 1.0;
 
 /// A tree falling, or lying, see the module's documentation.
 #[derive(Debug, Clone)]
-pub struct TreeFall {
-    /// The tree's speed tree, its plant's, see `wgtk::space::foliage::Plant::tree`.
+pub struct DestructibleFall {
+    /// The tree's speed tree, its plant's, see
+    /// `wgtk::space::foliage::FoliagePlant::tree`.
     pub tree: SpeedTreeId,
     /// The way it falls, the yaw of its fall, in radians: the vehicle's.
     pub yaw: f32,
@@ -100,13 +101,13 @@ pub struct TreeFall {
     placement: Affine3A,
 }
 
-impl TreeFall {
+impl DestructibleFall {
 
     /// A tree knocked down by a vehicle going `speed` in m/s toward `yaw`, falling in
     /// `space` against what of it stands, see [`fall_limit`], as it falls:
     /// `showFallTree`. None for a tree whose kind doesn't say how it falls.
-    pub fn new(tree: &DestructibleTree, space: &Space, rubble: &Rubble, yaw: f32, speed: f32) -> Option<Self> {
-        let fall: FallParams = tree.fall?;
+    pub fn new(tree: &DestructibleSpeedTree, space: &Space, rubble: &Rubble, yaw: f32, speed: f32) -> Option<Self> {
+        let fall: DestructibleFallDef = tree.fall?;
         let scale = tree.scale;
         let height = fall.height * scale;
         let speed = ((speed / FALL_SPEED_STEP) as u8).min(3);
@@ -258,15 +259,15 @@ mod tests {
     use super::*;
 
     /// A tree of the most common kind's way of falling, standing at `foot`.
-    fn maple(foot: Vec3) -> DestructibleTree {
-        DestructibleTree {
+    fn maple(foot: Vec3) -> DestructibleSpeedTree {
+        DestructibleSpeedTree {
             chunk_id: 0x7f7f,
             index: 3,
             tree: SpeedTreeId(12),
             transform: Affine3A::from_translation(foot),
             scale: 1.0,
             health: 120.0,
-            fall: Some(FallParams {
+            fall: Some(DestructibleFallDef {
                 mass: 800.0,
                 height: 10.0,
                 spring_angle: 0.26,
@@ -284,7 +285,7 @@ mod tests {
         // On flat ground, it may tip a quarter turn, and lies short of it, held up by
         // its crown, where the client's solver puts it.
         let space = Space::default();
-        let mut fall = TreeFall::new(&maple(Vec3::ZERO), &space, &Rubble::default(), 0.0, 10.0).unwrap();
+        let mut fall = DestructibleFall::new(&maple(Vec3::ZERO), &space, &Rubble::default(), 0.0, 10.0).unwrap();
         assert!((fall.limit - FRAC_PI_2).abs() < 1e-3, "{}", fall.limit);
         assert_eq!(fall.speed, 3);
         let mut ticks = 0;
@@ -313,10 +314,10 @@ mod tests {
         // A wall 3 m high at z = 10, a tree 10 m high 6 m in front of it falling its
         // way: its trunk meets the wall's top at atan(6 / 3) from upright.
         let space = wall(3.0);
-        let fall = TreeFall::new(&maple(Vec3::new(0.0, 0.0, 4.0)), &space, &Rubble::default(), 0.0, 10.0).unwrap();
+        let fall = DestructibleFall::new(&maple(Vec3::new(0.0, 0.0, 4.0)), &space, &Rubble::default(), 0.0, 10.0).unwrap();
         assert!((fall.limit - 2.0f32.atan()).abs() < 0.01, "{}", fall.limit);
         // Falling away from it, it lies on the ground.
-        let fall = TreeFall::new(&maple(Vec3::new(0.0, 0.0, 4.0)), &space, &Rubble::default(), PI, 10.0).unwrap();
+        let fall = DestructibleFall::new(&maple(Vec3::new(0.0, 0.0, 4.0)), &space, &Rubble::default(), PI, 10.0).unwrap();
         assert!((fall.limit - FRAC_PI_2).abs() < 0.01, "{}", fall.limit);
     }
 

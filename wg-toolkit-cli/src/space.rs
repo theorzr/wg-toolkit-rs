@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::io::Cursor;
 
-use wgtk::space::bin::{SpaceBin, SpaceSection, BSMI, BSMO, BWAL, BWCS, BWSG, BWST, BWT2};
+use wgtk::space::bin::{SpaceBin, SpaceSection, Bsmi, Bsmo, Bwal, Bwcs, Bwsg, Bwst, Bwt2};
 
 use super::{read_input, CliOptions, CliResult, SpaceArgs, SpaceCommand, SpaceVectorsArgs};
 
@@ -19,14 +19,14 @@ pub fn cmd_space(opts: CliOptions, args: SpaceArgs) -> CliResult<()> {
         SpaceCommand::Sections => {
             // What the sections decoded are, as `wgtk::space::bin` names them.
             let known = [
-                (BWST::ID, "BWST, string table"),
-                (BWAL::ID, "BWAL, asset list"),
-                (BWCS::ID, "BWCS, compiled space settings"),
-                (BWSG::ID, "BWSG, static geometry"),
+                (Bwst::ID, "BWST, string table"),
+                (Bwal::ID, "BWAL, asset list"),
+                (Bwcs::ID, "BWCS, compiled space settings"),
+                (Bwsg::ID, "BWSG, static geometry"),
                 (*b"BSGD", "static geometry data, BWSG's"),
-                (BWT2::ID, "BWT2, terrain"),
-                (BSMO::ID, "BSMO, static models"),
-                (BSMI::ID, "BSMI, static model instances"),
+                (Bwt2::ID, "BWT2, terrain"),
+                (Bsmo::ID, "BSMO, static models"),
+                (Bsmi::ID, "BSMI, static model instances"),
             ];
             if opts.human {
                 println!("id        offset       size  decoded as");
@@ -132,8 +132,8 @@ fn cmd_vectors(opts: &CliOptions, space: &mut Bin, content: &[u8], args: SpaceVe
 fn cmd_models(opts: &CliOptions, space: &mut Bin) -> CliResult<()> {
 
     let strings = strings(space)?;
-    let models: BSMO = space.read_section().map_err(|e| format!("Failed to read the static models: {e}"))?;
-    let instances: BSMI = space.read_section().map_err(|e| format!("Failed to read the static model instances: {e}"))?;
+    let models: Bsmo = space.read_section().map_err(|e| format!("Failed to read the static models: {e}"))?;
+    let instances: Bsmi = space.read_section().map_err(|e| format!("Failed to read the static model instances: {e}"))?;
 
     let mut placed = HashMap::<u32, usize>::new();
     for instance in &instances.instances {
@@ -176,13 +176,13 @@ fn cmd_models(opts: &CliOptions, space: &mut Bin) -> CliResult<()> {
 /// A compiled space read whole from the input.
 type Bin<'a> = SpaceBin<Cursor<&'a [u8]>>;
 
-fn strings(space: &mut Bin) -> CliResult<BWST> {
+fn strings(space: &mut Bin) -> CliResult<Bwst> {
     space.read_section().map_err(|e| format!("Failed to read the string table: {e}"))
 }
 
 /// A 32-bit word as what it most likely is: the string it is the hash of, -1, a small
 /// integer, a float, else its hexadecimal.
-fn describe_word(word: u32, strings: Option<&BWST>) -> String {
+fn describe_word(word: u32, strings: Option<&Bwst>) -> String {
     if let Some(string) = strings.and_then(|strings| strings.get_string(word)) {
         return format!("\"{string}\"");
     }
@@ -205,7 +205,7 @@ fn word(bytes: &[u8]) -> u32 {
 }
 
 /// The string of a hash, `?` if it has none.
-fn name(strings: &BWST, hash: u32) -> String {
+fn name(strings: &Bwst, hash: u32) -> String {
     strings.get_string(hash).unwrap_or("?").to_string()
 }
 

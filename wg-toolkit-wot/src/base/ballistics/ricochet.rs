@@ -31,7 +31,7 @@ use std::f32::consts::FRAC_PI_2;
 use glam::{Quat, Vec3};
 use rand::Rng;
 
-use wgtk::space::terrain::Ground;
+use wgtk::space::terrain::GroundKind;
 
 use crate::game::item_defs::{ShellKind, ShotDef};
 
@@ -91,12 +91,12 @@ impl GroundMaterial {
 
     /// The material of this kind of ground, see [`FIRM_GROUND`]: unpainted, firm, as
     /// vehicles drive it.
-    pub fn of(ground: Ground) -> Self {
+    pub fn of(ground: GroundKind) -> Self {
         match ground {
-            Ground::None |
-            Ground::Firm => FIRM_GROUND,
-            Ground::Medium => MEDIUM_GROUND,
-            Ground::Soft => SOFT_GROUND,
+            GroundKind::None |
+            GroundKind::Firm => FIRM_GROUND,
+            GroundKind::Medium => MEDIUM_GROUND,
+            GroundKind::Soft => SOFT_GROUND,
         }
     }
 

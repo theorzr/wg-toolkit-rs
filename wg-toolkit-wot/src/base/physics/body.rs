@@ -217,15 +217,15 @@ use glam::{Mat3, Quat, Vec3, Vec4};
 use smallvec::SmallVec;
 
 use wgtk::space::statics::StaticTriangle;
-use wgtk::space::contact::Cuboid;
+use wgtk::space::contact::SpaceCuboid;
 use wgtk::space::Space;
 
 use crate::base::debug::{self, DebugChannel};
 
-use super::contacts::{Contact, Shape, MAX_CONTACTS};
-use super::collision::Solid;
-use super::drive::{DriveForces, Side};
+use super::contacts::{HullContact, HullContactShape, MAX_CONTACTS};
 use super::{approach, Hull, Rubble, GRAVITY};
+use super::drive::{DriveForces, TrackSide};
+use super::collision::HullSolid;
 
 
 /// How many steps a tick's motion of a hull's body is integrated in: 10 ms each, short
@@ -379,9 +379,9 @@ impl Hull {
     }
 
     /// What holds of its body over a tick of `dt` seconds, its tracks pushed by `drive`,
-    /// see [`Tick`].
-    pub fn tick(&self, dt: f32, drive: DriveForces) -> Tick {
-        Tick {
+    /// see [`HullTick`].
+    pub fn tick(&self, dt: f32, drive: DriveForces) -> HullTick {
+        HullTick {
             mass: self.mobility.weight,
             center: self.center_of_mass(),
             inertia: self.inertia(),
@@ -408,7 +408,7 @@ impl Hull {
     /// Begin a step of its body, one of [`SUBSTEPS`] in a tick, see `World::step`: where
     /// it touches the space and the `others`' bodies, but its `own` among them, its weight
     /// and its springs accelerating it, and how its contacts are to be held, into `step`,
-    /// see [`Step`], then [`Self::solve_pass`] and [`Self::end_step`]. Its body is under its weight at
+    /// see [`HullStep`], then [`Self::solve_pass`] and [`Self::end_step`]. Its body is under its weight at
     /// its centre of mass and its suspension at its contacts, see the `contacts` module: a
     /// spring and a damper under each road wheel, pushing it up from what its ray down
     /// finds, as far as it sinks. Its velocity and its spin carry on from a step to the
@@ -442,12 +442,12 @@ impl Hull {
     /// read back, see [`Self::speeds_from_body`].
     pub fn begin_step(
         &mut self,
-        tick: &Tick,
+        tick: &HullTick,
         space: &Space,
         keep: &impl Fn(&StaticTriangle) -> bool,
-        others: &[Solid],
+        others: &[HullSolid],
         own: Option<usize>,
-        step: &mut Step,
+        step: &mut HullStep,
     ) {
 
         // 1. Where its centre of mass is as the step starts.
@@ -472,7 +472,7 @@ impl Hull {
         );
         let world_inertia = Mat3::from_quat(rotation) * Mat3::from_diagonal(tick.inertia) * Mat3::from_quat(rotation.inverse());
         let inverse_inertia = world_inertia.inverse();
-        let body = Mass {
+        let body = HullMass {
             mass: tick.mass,
             inverse_inertia,
         };
@@ -483,7 +483,7 @@ impl Hull {
             && space.ray(mass_center, Vec3::NEG_Y, GROUND_SEARCH, keep).is_none();
         let gripping = loads.tracks_touching && (rotation * Vec3::Y).y > TRACKS_UPRIGHT;
         let traction = self.traction(&tick.drive, gripping, loads.tracks_normal);
-        *step = Step {
+        *step = HullStep {
             mass_center,
             rotation,
             body,
@@ -547,10 +547,10 @@ impl Hull {
         suspension: &Suspension,
         mass_center: Vec3,
         step: f32,
-        others: &[Solid],
+        others: &[HullSolid],
         own: Option<usize>,
         touches: &mut Vec<Touch>,
-        reactions: &mut Vec<Reaction>,
+        reactions: &mut Vec<HullReaction>,
     ) -> Loads {
 
         touches.clear();
@@ -568,10 +568,10 @@ impl Hull {
         //    vehicle, whichever is nearer.
         let hits = self.contacts.iter()
             .map(|contact| match contact.shape {
-                Shape::Spring { point, height } => {
+                HullContactShape::Spring { point, height } => {
                     let from = self.position + self.orientation * (point + Vec3::Y * height);
                     let length = height + suspension.sag;
-                    let ground = space.ray(from, down, length, keep).map(|hit| Ground {
+                    let ground = space.ray(from, down, length, keep).map(|hit| SpringHit {
                         point: hit.point,
                         normal: hit.normal,
                         distance: hit.distance,
@@ -580,7 +580,7 @@ impl Hull {
                     let vehicle = others.iter()
                         .enumerate()
                         .filter(|&(index, _)| Some(index) != own)
-                        .filter_map(|(index, solid)| solid.ray(from, down, length).map(|(distance, normal)| Ground {
+                        .filter_map(|(index, solid)| solid.ray(from, down, length).map(|(distance, normal)| SpringHit {
                             point: from + down * distance,
                             normal,
                             distance,
@@ -656,7 +656,7 @@ impl Hull {
             touches.push(Touch::new(arm, normal, contact.side, push * step, hold));
             debug_spring(hit.point - down * hit.distance, hit.point, past > 0.0);
             if let Some(other) = hit.on {
-                reactions.push(Reaction {
+                reactions.push(HullReaction {
                     other,
                     impulse: -normal * push * step,
                     point: hit.point,
@@ -670,13 +670,13 @@ impl Hull {
         //    hold them off, see the `collision` module.
         for contact in &self.contacts {
             let touched = match contact.shape {
-                Shape::Spring { .. } => continue,
-                Shape::Sphere { center, radius, follows } => {
+                HullContactShape::Spring { .. } => continue,
+                HullContactShape::Sphere { center, radius, follows } => {
                     let center = center + Vec3::Y * risen(follows, &self.depths, suspension);
                     space.sphere(self.position + self.orientation * center, radius, CONTACT_MARGIN, keep)
                 }
-                Shape::Box { center, half } => {
-                    let cuboid = Cuboid {
+                HullContactShape::Box { center, half } => {
+                    let cuboid = SpaceCuboid {
                         center: self.position + self.orientation * center,
                         rotation: self.orientation,
                         half,
@@ -695,7 +695,7 @@ impl Hull {
                 // straight down.
                 let arm = touch.point - mass_center;
                 let (normal, depth) = match contact.shape {
-                    Shape::Sphere { .. } if touch.normal.y >= ROLLER_FLAT.cos() => (Vec3::Y, touch.depth / touch.normal.y),
+                    HullContactShape::Sphere { .. } if touch.normal.y >= ROLLER_FLAT.cos() => (Vec3::Y, touch.depth / touch.normal.y),
                     _ => (touch.normal, touch.depth),
                 };
 
@@ -705,7 +705,7 @@ impl Hull {
                 // touch pushes as a spring, as far as it gives; each is stopped past it.
                 // Its boxes don't give.
                 let travel = match contact.shape {
-                    Shape::Sphere { follows, .. } => {
+                    HullContactShape::Sphere { follows, .. } => {
                         let share = follows.map_or(0.0, |(_, share)| share);
                         SUSPENSION_TRAVEL * share * normal.dot(-down).max(0.0)
                     }
@@ -761,7 +761,7 @@ impl Hull {
         let speed = speed + ((target - speed) * mass).clamp(low * step, high * step) / mass;
         self.angular_velocity = Vec3::Y * drive.steer;
         self.linear_velocity = heading * speed - self.angular_velocity.cross(origin);
-        self.tracks = Side::BOTH.map(|side| {
+        self.tracks = TrackSide::BOTH.map(|side| {
             if drive.blocked[side.index()] { 0.0 } else { speed - side.way() * drive.steer * drive.half_gauge }
         });
 
@@ -769,7 +769,7 @@ impl Hull {
 
     /// The water it is in drags it in a step, see "In water" in the module's
     /// documentation, never past stopping it.
-    fn drag_in_water(&mut self, space: &Space, body: &Mass, step: f32) {
+    fn drag_in_water(&mut self, space: &Space, body: &HullMass, step: f32) {
 
         let Some(level) = space.water.level_at(self.position.x, self.position.z) else { return };
         let [min, max] = self.mobility.bounds;
@@ -797,7 +797,7 @@ impl Hull {
     /// The ground's rolling friction at a contact of a track, for a step: against the
     /// hull's motion along the track there, as much as `rolling` of how hard the contact
     /// is pressed, never past stopping it.
-    fn roll_on(&mut self, touch: &Touch, heading: Vec3, rolling: f32, body: &Mass) {
+    fn roll_on(&mut self, touch: &Touch, heading: Vec3, rolling: f32, body: &HullMass) {
         let (along, _) = ground_axes(heading, touch.normal);
         let rolled = (self.linear_velocity + self.angular_velocity.cross(touch.arm)).dot(along);
         let stopping = rolled / body.per_impulse(touch.arm, along);
@@ -813,7 +813,7 @@ impl Hull {
 
     /// End a step of its body: its belts' speeds set, see [`Self::spin_tracks`], it moves
     /// at its velocity, and by what pushed its contacts out.
-    pub fn end_step(&mut self, tick: &Tick, step: &Step) {
+    pub fn end_step(&mut self, tick: &HullTick, step: &HullStep) {
         if !step.unheld {
             self.spin_tracks(&step.touches, &step.traction, &step.pushed, tick.step);
         }
@@ -830,7 +830,7 @@ impl Hull {
 
         let Traction { drive, gripping, heading, track_mass, .. } = *traction;
 
-        for side in Side::BOTH {
+        for side in TrackSide::BOTH {
             let index = side.index();
             let ground = self.ground_speed(touches, side, heading).filter(|_| gripping);
             if drive.blocked[index] {
@@ -851,7 +851,7 @@ impl Hull {
 
     /// The ground's speed under a track, along it, the middle of its contacts' touching
     /// it: none if none does.
-    fn ground_speed(&self, touches: &[Touch], side: Side, heading: Vec3) -> Option<f32> {
+    fn ground_speed(&self, touches: &[Touch], side: TrackSide, heading: Vec3) -> Option<f32> {
         let (count, sum) = touches.iter()
             .filter(|touch| touch.side == Some(side))
             .fold((0, 0.0), |(count, sum), touch| {
@@ -890,9 +890,9 @@ impl Hull {
     ///           than its gap
     ///   out     wanted  = min(STOP_RECOVERY · past / step, STOP_SPEED)
     /// ```
-    pub fn solve_pass(&mut self, tick: &Tick, step: &mut Step, pass: usize) {
+    pub fn solve_pass(&mut self, tick: &HullTick, step: &mut HullStep, pass: usize) {
 
-        let Step {
+        let HullStep {
             body,
             touches,
             traction,
@@ -1002,7 +1002,7 @@ impl Hull {
         drive: &DriveForces,
         (along, across): (Vec3, Vec3),
         normal: Vec3,
-        body: &Mass,
+        body: &HullMass,
         step: f32,
         pushed: &mut Pushed,
     ) {
@@ -1064,7 +1064,7 @@ impl Hull {
         touch: &mut Touch,
         blocked: bool,
         (along, across): (Vec3, Vec3),
-        body: &Mass,
+        body: &HullMass,
         pressed: f32,
     ) {
 
@@ -1102,7 +1102,7 @@ impl Hull {
     /// what it touches, along its `heading`, toward its belt's speed, within
     /// [`CLIMB_GRIP`] of how hard it is held off it so far. Its impulse so far is the
     /// touch's own. Without, a track's end meeting a step would only be held back off it.
-    fn climb(&mut self, touch: &mut Touch, heading: Vec3, body: &Mass) {
+    fn climb(&mut self, touch: &mut Touch, heading: Vec3, body: &HullMass) {
         let Some(side) = touch.side else { return };
         let up = (heading - touch.normal * heading.dot(touch.normal)).normalize_or_zero();
         if heading.dot(touch.normal) >= 0.0 || up.y <= 0.0 {
@@ -1118,7 +1118,7 @@ impl Hull {
 
     /// Take an impulse, in kg·m/s, at `arm` from its centre of mass: its velocity and its
     /// spin change, as its `body` says.
-    pub fn take(&mut self, impulse: Vec3, arm: Vec3, body: &Mass) {
+    pub fn take(&mut self, impulse: Vec3, arm: Vec3, body: &HullMass) {
         self.linear_velocity += impulse / body.mass;
         self.angular_velocity += body.inverse_inertia * arm.cross(impulse);
     }
@@ -1147,7 +1147,7 @@ pub fn blocking<'a>(space: &'a Space, rubble: &'a Rubble) -> impl Fn(&StaticTria
 /// of mass and its inertia in its own frame, its springs, how its drive pushes its
 /// tracks, and how long each of its steps is, in seconds.
 #[derive(Debug, Clone, Copy)]
-pub struct Tick {
+pub struct HullTick {
     mass: f32,
     center: Vec3,
     inertia: Vec3,
@@ -1164,10 +1164,10 @@ pub struct Tick {
 /// Its hull keeps it from a step to the next, see `World::step`, its lists' room reused:
 /// a step allocates nothing once they have grown.
 #[derive(Debug, Default)]
-pub struct Step {
+pub struct HullStep {
     pub mass_center: Vec3,
     rotation: Quat,
-    pub body: Mass,
+    pub body: HullMass,
     unheld: bool,
     touches: Vec<Touch>,
     traction: Traction,
@@ -1177,13 +1177,13 @@ pub struct Step {
     pushed: Pushed,
     pub push_velocity: Vec3,
     pub push_spin: Vec3,
-    pub reactions: Vec<Reaction>,
+    pub reactions: Vec<HullReaction>,
 }
 
 /// A spring's push on another vehicle in a step, which pushes it back: the other, by
 /// its place among the bodies the step was given, the impulse, and where.
 #[derive(Debug, Clone, Copy)]
-pub struct Reaction {
+pub struct HullReaction {
     pub other: usize,
     pub impulse: Vec3,
     pub point: Vec3,
@@ -1192,7 +1192,7 @@ pub struct Reaction {
 /// What a spring's ray hits: the space, or another vehicle, by its place among the
 /// bodies its step was given.
 #[derive(Debug, Clone, Copy)]
-struct Ground {
+struct SpringHit {
     point: Vec3,
     normal: Vec3,
     distance: f32,
@@ -1213,8 +1213,8 @@ impl Suspension {
 
     /// The springs of a hull of this mass, on these contacts, at [`SUSPENSION_FREQUENCY`]
     /// and [`SUSPENSION_DAMPING`].
-    fn of(mass: f32, contacts: &[Contact]) -> Self {
-        let springs = contacts.iter().filter(|contact| matches!(contact.shape, Shape::Spring { .. })).count().max(1) as f32;
+    fn of(mass: f32, contacts: &[HullContact]) -> Self {
+        let springs = contacts.iter().filter(|contact| matches!(contact.shape, HullContactShape::Spring { .. })).count().max(1) as f32;
         let omega = std::f32::consts::TAU * SUSPENSION_FREQUENCY;
         let sag = GRAVITY / (omega * omega);
         Self {
@@ -1239,7 +1239,7 @@ struct Loads {
     tracks_normal: Vec3,
 }
 
-/// A [`Contact`] touching the space in a step, see [`Hull::solve_pass`]: where it is from the
+/// A [`HullContact`] touching the space in a step, see [`Hull::solve_pass`]: where it is from the
 /// hull's centre of mass, the normal of what it touches, its springs' together for a
 /// spring, which track it is of, if any, how hard its spring pushed it out in the step,
 /// as an impulse, and how it is held off what it touches; then the impulses held at it
@@ -1249,7 +1249,7 @@ struct Loads {
 struct Touch {
     arm: Vec3,
     normal: Vec3,
-    side: Option<Side>,
+    side: Option<TrackSide>,
     load: f32,
     hold: Hold,
     stop: f32,
@@ -1261,7 +1261,7 @@ struct Touch {
 impl Touch {
 
     /// A contact touching the space, none of its impulses held yet.
-    fn new(arm: Vec3, normal: Vec3, side: Option<Side>, load: f32, hold: Hold) -> Self {
+    fn new(arm: Vec3, normal: Vec3, side: Option<TrackSide>, load: f32, hold: Hold) -> Self {
         Self {
             arm,
             normal,
@@ -1355,12 +1355,12 @@ impl Pushed {
 /// A hull's body against impulses, in a step: its mass, and its inertia's inverse in the
 /// world.
 #[derive(Debug, Clone, Copy, Default)]
-pub struct Mass {
+pub struct HullMass {
     pub mass: f32,
     pub inverse_inertia: Mat3,
 }
 
-impl Mass {
+impl HullMass {
 
     /// How much an impulse along `axis` at `arm` from its centre of mass changes the
     /// velocity there along it, per unit: the inverse of its effective mass there.
@@ -1717,9 +1717,9 @@ mod tests {
         hull.contacts
             .iter()
             .map(|contact| match contact.shape {
-                Shape::Spring { point, .. } => place(point).y,
-                Shape::Sphere { center, radius, .. } => place(center).y - radius,
-                Shape::Box { center, half } => {
+                HullContactShape::Spring { point, .. } => place(point).y,
+                HullContactShape::Sphere { center, radius, .. } => place(center).y - radius,
+                HullContactShape::Box { center, half } => {
                     let axes = Mat3::from_quat(hull.orientation);
                     let reach = half.x * axes.x_axis.y.abs() + half.y * axes.y_axis.y.abs() + half.z * axes.z_axis.y.abs();
                     place(center).y - reach

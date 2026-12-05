@@ -3,7 +3,7 @@
 //! ([`Space::sphere`](super::Space::sphere)), or a box
 //! ([`Space::cuboid`](super::Space::cuboid)). Each contact has a point on the surface,
 //! its normal out of it toward the shape, and how deep the shape is in it, with what it
-//! touched ([`Surface`]): the terrain, or a static model's triangle.
+//! touched ([`SpaceSurface`]): the terrain, or a static model's triangle.
 //!
 //! # Surfaces
 //!
@@ -14,7 +14,7 @@
 //! side it is nearer. The terrain is one-sided: a
 //! shape under it is pushed up, whatever its depth. What a query is given to `keep`
 //! decides which static triangles count: not those of a destructible broken, say, nor
-//! its remains until it breaks, see [`BodyKind::Remains`](super::statics::BodyKind::Remains).
+//! its remains until it breaks, see [`StaticBodyKind::Remains`](super::statics::StaticBodyKind::Remains).
 //!
 //! # Shapes
 //!
@@ -60,8 +60,8 @@ const SAME_FACE: f32 = 0.95;
 const MANIFOLD: usize = 4;
 /// The most contacts a sphere or a box keeps, the deepest, see [`keep_deepest`]: a box
 /// in a rock or a pile of debris, of many faces each a different way, would keep a
-/// hundred or more. Our choice: two faces' worth, as many as [`Contacts`] holds on the
-/// stack.
+/// hundred or more. Our choice: two faces' worth, as many as [`SpaceContacts`] holds on
+/// the stack.
 const KEPT_CONTACTS: usize = 2 * MANIFOLD;
 /// How much deeper than the least deep way out of a triangle, in metres, a box is moved
 /// out along the triangle's own normal: its edges may be inside a face of many
@@ -70,7 +70,7 @@ const FACE_BIAS: f32 = 0.05;
 
 /// What a contact touched.
 #[derive(Debug, Clone, Copy)]
-pub enum Surface<'a> {
+pub enum SpaceSurface<'a> {
     Terrain,
     Static(&'a StaticTriangle),
 }
@@ -79,52 +79,52 @@ pub enum Surface<'a> {
 /// surface, its normal out of it toward the shape, and how deep the shape is in it,
 /// negative short of it within the query's margin.
 #[derive(Debug, Clone, Copy)]
-pub struct Contact<'a> {
+pub struct SpaceContact<'a> {
     pub point: Vec3,
     pub normal: Vec3,
     pub depth: f32,
-    pub surface: Surface<'a>,
+    pub surface: SpaceSurface<'a>,
 }
 
 /// Where a ray first crosses a surface: the point, the surface's normal against the
 /// ray, and how far along the ray.
 #[derive(Debug, Clone, Copy)]
-pub struct Hit<'a> {
+pub struct SpaceHit<'a> {
     pub point: Vec3,
     pub normal: Vec3,
     pub distance: f32,
-    pub surface: Surface<'a>,
+    pub surface: SpaceSurface<'a>,
 }
 
 /// A box in the world: its centre, how it is turned, and its half sizes along its own
 /// axes.
 #[derive(Debug, Clone, Copy)]
-pub struct Cuboid {
+pub struct SpaceCuboid {
     pub center: Vec3,
     pub rotation: Quat,
     pub half: Vec3,
 }
 
-impl Contact<'_> {
+impl SpaceContact<'_> {
 
     /// Whether it is the same way out of the same surface as another, their normals alike
     /// within [`SAME_WAY`].
-    pub(crate) fn same_way(&self, other: &Contact) -> bool {
+    pub(crate) fn same_way(&self, other: &SpaceContact) -> bool {
         self.same_surface(other) && self.normal.dot(other.normal) > SAME_WAY
     }
 
     /// Whether it is on the same face of the same surface as another, as a box groups
     /// them, their normals alike within [`SAME_FACE`].
-    pub(crate) fn same_face(&self, other: &Contact) -> bool {
+    pub(crate) fn same_face(&self, other: &SpaceContact) -> bool {
         self.same_surface(other) && self.normal.dot(other.normal) > SAME_FACE
     }
 
     /// Whether it is of the same surface as another: the terrain, or the same placed
     /// model.
-    fn same_surface(&self, other: &Contact) -> bool {
+    fn same_surface(&self, other: &SpaceContact) -> bool {
         match (self.surface, other.surface) {
-            (Surface::Terrain, Surface::Terrain) => true,
-            (Surface::Static(a), Surface::Static(b)) => a.instance == b.instance,
+            (SpaceSurface::Terrain, SpaceSurface::Terrain) => true,
+            (SpaceSurface::Static(a), SpaceSurface::Static(b)) => a.instance == b.instance,
             _ => false,
         }
     }
@@ -132,7 +132,7 @@ impl Contact<'_> {
 }
 
 /// A shape's contacts, on the stack for most.
-pub type Contacts<'a> = SmallVec<[Contact<'a>; 8]>;
+pub type SpaceContacts<'a> = SmallVec<[SpaceContact<'a>; 8]>;
 
 /// How far along a ray, `direction` a unit vector, it crosses a triangle, either side,
 /// see [`line_triangle`]. None if it misses it, or crosses it behind its origin.
@@ -168,10 +168,10 @@ pub(crate) fn line_triangle(origin: Vec3, direction: Vec3, [a, b, c]: [Vec3; 3])
 /// Where a sphere touches a triangle, its `normal` its winding's: the point on it nearest
 /// the centre, the way out from there, and how deep the sphere is. Under the terrain,
 /// whose triangles are one-sided, it is pushed up whatever its depth.
-pub(crate) fn sphere_triangle(center: Vec3, radius: f32, triangle: [Vec3; 3], normal: Vec3, surface: Surface) -> Option<(Vec3, Vec3, f32)> {
+pub(crate) fn sphere_triangle(center: Vec3, radius: f32, triangle: [Vec3; 3], normal: Vec3, surface: SpaceSurface) -> Option<(Vec3, Vec3, f32)> {
     let above = (center - triangle[0]).dot(normal);
     let nearest = nearest_on_triangle(center, triangle);
-    if matches!(surface, Surface::Terrain) && above < 0.0 {
+    if matches!(surface, SpaceSurface::Terrain) && above < 0.0 {
         // Under it: out along its normal, from where the centre is under it if it is.
         let inside = (nearest - center).dot(normal).abs() <= -above + 1e-4;
         let point = if inside { center - normal * above } else { nearest };
@@ -245,14 +245,14 @@ fn nearest_on_triangle(point: Vec3, [a, b, c]: [Vec3; 3]) -> Vec3 {
 ///      ╲____╲              back    = r − low      (out to −a)
 ///                          forward = high + r     (out to +a)
 /// ```
-pub(crate) fn box_triangle<'a>(cuboid: &Cuboid, margin: f32, triangle: [Vec3; 3], normal: Vec3, surface: Surface<'a>, out: &mut Contacts<'a>) {
+pub(crate) fn box_triangle<'a>(cuboid: &SpaceCuboid, margin: f32, triangle: [Vec3; 3], normal: Vec3, surface: SpaceSurface<'a>, out: &mut SpaceContacts<'a>) {
 
     // 1. The triangle in the box's frame.
     let inverse = cuboid.rotation.inverse();
     let local = triangle.map(|vertex| inverse * (vertex - cuboid.center));
     let own = inverse * normal;
     let grown = cuboid.half + margin;
-    let one_sided = matches!(surface, Surface::Terrain);
+    let one_sided = matches!(surface, SpaceSurface::Terrain);
 
     // 2. The way out, the least deep: none if an axis separates them. Its own normal's,
     //    unless another is shallower by FACE_BIAS: its edges may be inside a face of
@@ -301,7 +301,7 @@ pub(crate) fn box_triangle<'a>(cuboid: &Cuboid, margin: f32, triangle: [Vec3; 3]
     }
     let reach = cuboid.half.dot(way.abs());
     for point in inside {
-        out.push(Contact {
+        out.push(SpaceContact {
             point: cuboid.center + cuboid.rotation * point,
             normal: cuboid.rotation * way,
             depth: point.dot(way) + reach,
@@ -343,9 +343,11 @@ fn clip(polygon: &[Vec3], normal: Vec3, at: f32) -> Polygon {
 /// [`MANIFOLD`] of these contacts at most, those spanning the most of them: the
 /// deepest, the one furthest from it, the one furthest from the line between, then the
 /// one furthest from their middle.
-pub(crate) fn spanning<'a>(contacts: &[Contact<'a>]) -> SmallVec<[Contact<'a>; MANIFOLD]> {
+pub(crate) fn spanning<'a>(
+    contacts: &[SpaceContact<'a>],
+) -> SmallVec<[SpaceContact<'a>; MANIFOLD]> {
 
-    let mut kept: SmallVec<[Contact<'a>; MANIFOLD]> = SmallVec::new();
+    let mut kept: SmallVec<[SpaceContact<'a>; MANIFOLD]> = SmallVec::new();
     if contacts.len() <= MANIFOLD {
         kept.extend(contacts.iter().copied());
         return kept;
@@ -368,7 +370,10 @@ pub(crate) fn spanning<'a>(contacts: &[Contact<'a>]) -> SmallVec<[Contact<'a>; M
 }
 
 /// The contact scoring the most, of some.
-fn furthest<'a>(contacts: &[Contact<'a>], score: impl Fn(&Contact) -> f32) -> Contact<'a> {
+fn furthest<'a>(
+    contacts: &[SpaceContact<'a>],
+    score: impl Fn(&SpaceContact) -> f32,
+) -> SpaceContact<'a> {
     contacts.iter()
         .copied()
         .max_by(|a, b| score(a).total_cmp(&score(b)))
@@ -377,7 +382,7 @@ fn furthest<'a>(contacts: &[Contact<'a>], score: impl Fn(&Contact) -> f32) -> Co
 
 /// Keep [`KEPT_CONTACTS`] of these contacts at most, the deepest: those left out are the
 /// shallowest, what a shape only nears, which it meets next if it goes on.
-pub(crate) fn keep_deepest(contacts: &mut Contacts) {
+pub(crate) fn keep_deepest(contacts: &mut SpaceContacts) {
     if contacts.len() > KEPT_CONTACTS {
         contacts.sort_unstable_by(|a, b| b.depth.total_cmp(&a.depth));
         contacts.truncate(KEPT_CONTACTS);

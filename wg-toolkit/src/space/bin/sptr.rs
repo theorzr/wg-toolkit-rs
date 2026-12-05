@@ -8,7 +8,7 @@ use super::{SpaceSection, TREE_INSTANCE};
 
 
 /// `SpTr`: the speed trees placed in the space, trees and bushes alike, which aren't
-/// static models: the client draws them with SpeedTree. [`super::WGDE`] numbers the
+/// static models: the client draws them with SpeedTree. [`super::Wgde`] numbers the
 /// destructible ones by their index here.
 ///
 /// It holds two vectors of as many elements, one per tree: first each tree's
@@ -17,20 +17,20 @@ use super::{SpaceSection, TREE_INSTANCE};
 /// last); then 52 bytes of each one's destruction parameters, a hash then numbers as
 /// `destructibles.xml` gives its kind, which this doesn't read.
 #[derive(Debug)]
-pub struct SPTR {
+pub struct Sptr {
     pub trees: Vec<SpeedTreeInstance>,
 }
 
-/// A speed tree of [`SPTR`], by its index there.
+/// A speed tree of [`Sptr`], by its index there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SpeedTreeId(pub u32);
 
-/// A speed tree placed in the space, see [`SPTR`].
+/// A speed tree placed in the space, see [`Sptr`].
 #[derive(Debug, Clone)]
 pub struct SpeedTreeInstance {
     /// Its placement in the world: its scaled axes, then the point it stands on.
     pub transform: Affine3A,
-    /// The hash of its `.srt` file's path, see [`super::BWST`]: its kind, as
+    /// The hash of its `.srt` file's path, see [`super::Bwst`]: its kind, as
     /// `destructibles.xml` lists trees.
     pub srt_fnv: u32,
     /// The seed its look is varied by.
@@ -51,14 +51,14 @@ impl SpeedTreeId {
 
 }
 
-impl SpaceSection for SPTR {
+impl SpaceSection for Sptr {
 
     const ID: [u8; 4] = *b"SpTr";
 
     fn decode<R: Read + Seek>(read: &mut R) -> io::Result<Self> {
 
         // A row-major matrix of its scaled axes then its translation, as glam reads
-        // columns, as `BSMI`'s, then its fields.
+        // columns, as `Bsmi`'s, then its fields.
         let trees = read.read_vector(|buf| {
             let mut values = [0.0; 16];
             for value in &mut values {

@@ -13,7 +13,7 @@ use wgtk::space::destructibles::DestructibleKind;
 use wgtk::space::statics::Statics;
 use wgtk::app::entity::EntityKey;
 
-use crate::base::physics::{wrap_angle, Breakage, DestructiblePiece, World};
+use crate::base::physics::{wrap_angle, DestructibleBreakage, DestructiblePiece, World};
 use crate::game::schema::AreaDestructibles;
 
 
@@ -48,10 +48,11 @@ struct Area {
     /// fell and how fast, see [`FALL_SPEED_STEP`].
     columns: Vec<[u8; 3]>,
     /// Its `fallenTrees`: each tree knocked down, by its index, then how far it may tip
-    /// on 16 bits, then the way it fell and how fast, as columns do, see [`TreeFall`]:
-    /// `encodeFallenTree` in the client's `DestructiblesCache.py`.
+    /// on 16 bits, then the way it fell and how fast, as columns do, see
+    /// [`DestructibleFall`]: `encodeFallenTree` in the client's
+    /// `DestructiblesCache.py`.
     ///
-    /// [`TreeFall`]: crate::base::physics::TreeFall
+    /// [`DestructibleFall`]: crate::base::physics::DestructibleFall
     trees: Vec<[u8; 5]>,
 }
 
@@ -100,7 +101,7 @@ impl DestructibleAreas {
     /// Tell the clients of this battle what broke, rammed or shot, in its `world`, which
     /// falls its trees: each list once, however much of it broke, a house bringing down
     /// a dozen modules at once.
-    pub fn show(&mut self, app: &mut base::App, battle: u32, breakages: impl IntoIterator<Item = Breakage>, world: &World) -> io::Result<()> {
+    pub fn show(&mut self, app: &mut base::App, battle: u32, breakages: impl IntoIterator<Item = DestructibleBreakage>, world: &World) -> io::Result<()> {
         let mut broken = HashSet::new();
         for breakage in breakages {
             if let Some(list) = self.record(battle, breakage, world) {
@@ -116,9 +117,9 @@ impl DestructibleAreas {
     /// List a destructible broken in its chunk's entity, encoded as its kind is, see
     /// [`AreaDestructibles`], a tree as it falls in `world`: the list it changed, by its
     /// chunk's id and its kind.
-    fn record(&mut self, battle: u32, breakage: Breakage, world: &World) -> Option<(u16, DestructibleKind)> {
+    fn record(&mut self, battle: u32, breakage: DestructibleBreakage, world: &World) -> Option<(u16, DestructibleKind)> {
 
-        let Breakage { piece, kind, yaw, speed, shot } = breakage;
+        let DestructibleBreakage { piece, kind, yaw, speed, shot } = breakage;
         let Some(area) = self.areas.get_mut(&piece.chunk_id) else {
             warn!(battle, chunk_id = piece.chunk_id, index = piece.index, "Failed to tell of a destructible broken out of the areas");
             return None;

@@ -54,9 +54,9 @@ const EXPLOSION_STANDOFF: f32 = 0.01;
 
 /// What a shell does when it hits a vehicle.
 #[derive(Debug, Clone, PartialEq)]
-pub struct Impact {
+pub struct ShellImpact {
     /// Whether it pierced, stopped, ricocheted, or went through screens only.
-    pub outcome: ImpactOutcome,
+    pub outcome: ShellOutcome,
     /// Where the outcome happens: the armour it pierces, stops on or ricochets off.
     pub hit: VehicleIntersection,
     /// The damage it deals, before its spread: the shell's when it pierces, its
@@ -71,7 +71,7 @@ pub struct Impact {
 
 /// How a shell meets a vehicle's armour.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ImpactOutcome {
+pub enum ShellOutcome {
     /// Through its main armour: the vehicle takes its damage.
     Pierced,
     /// Stopped by its armour, a screen's or the main armour's.
@@ -84,15 +84,15 @@ pub enum ImpactOutcome {
 
 /// The damage an explosion deals a vehicle, see [`explosion`].
 #[derive(Debug, Clone, PartialEq)]
-pub struct Explosion {
+pub struct ShellExplosion {
     /// The damage it deals, before its spread, the armour on its way taken.
     pub damage: f32,
     /// Where it reaches the vehicle's main armour.
     pub hit: VehicleIntersection,
     /// How far from the main armour it explodes, in metres.
     pub distance: f32,
-    /// How it went, to be debugged, as [`Impact::trace`]: its falloff and the damage the
-    /// armour absorbed.
+    /// How it went, to be debugged, as [`ShellImpact::trace`]: its falloff and the
+    /// damage the armour absorbed.
     pub trace: Vec<String>,
 }
 
@@ -111,7 +111,7 @@ pub fn hit(
     collision: &VehicleCollision,
     transforms: &[Affine3A; 4],
     rng: &mut impl Rng,
-) -> Option<Impact> {
+) -> Option<ShellImpact> {
 
     // Its way through the vehicle, from just before where it first hits it.
     let direction = direction.normalize();
@@ -133,28 +133,28 @@ pub fn hit(
 
     // Its damage once pierced, as much as the armour it pierced lets through.
     let damage = match outcome {
-        ImpactOutcome::Pierced => {
+        ShellOutcome::Pierced => {
             let factor = hit.material.map_or(1.0, |material| material.vehicle_damage_factor);
             shot.damage_at(distance) * factor
         }
         _ => 0.0,
     };
 
-    let impact = Impact {
+    let impact = ShellImpact {
         outcome,
         hit,
         damage,
         exploded: false,
         trace,
     };
-    if shot.kind() != ShellKind::HighExplosive || outcome == ImpactOutcome::Pierced {
+    if shot.kind() != ShellKind::HighExplosive || outcome == ShellOutcome::Pierced {
         return Some(impact);
     }
 
     // An HE shell explodes on the armour that stops it, just before it.
     let center = from + direction * (hit.distance - EXPLOSION_STANDOFF);
     let Some(explosion) = explosion(shot, center, collision, transforms) else {
-        return Some(Impact {
+        return Some(ShellImpact {
             exploded: true,
             ..impact
         });
@@ -162,7 +162,7 @@ pub fn hit(
 
     let mut trace = impact.trace;
     trace.extend(explosion.trace);
-    Some(Impact {
+    Some(ShellImpact {
         damage: explosion.damage,
         exploded: true,
         trace,
@@ -181,7 +181,7 @@ pub fn explosion(
     center: Vec3,
     collision: &VehicleCollision,
     transforms: &[Affine3A; 4],
-) -> Option<Explosion> {
+) -> Option<ShellExplosion> {
 
     // The nearest of its main armour, within its radius.
     let radius = shot.explosion_radius;
@@ -228,7 +228,7 @@ pub fn explosion(
         ));
     }
 
-    Some(Explosion {
+    Some(ShellExplosion {
         damage,
         hit: reached?,
         distance,
@@ -240,14 +240,15 @@ pub fn explosion(
 /// Follow a shell of this penetration through the armour it meets along `direction`,
 /// `hits`, nearest first, as `__shotResultDefault` does, see the module's
 /// documentation: the outcome, and the index in `hits` where it happens, each armour
-/// met told in `trace`, if any, see [`Impact::trace`]. None when it meets no armour.
+/// met told in `trace`, if any, see [`ShellImpact::trace`]. None when it meets no
+/// armour.
 fn penetrate(
     shot: &ShotDef,
     mut pen: f32,
     direction: Vec3,
     hits: &[VehicleIntersection],
     mut trace: Option<&mut Vec<String>>,
-) -> Option<(ImpactOutcome, usize)> {
+) -> Option<(ShellOutcome, usize)> {
 
     let mut seen = HashSet::<(VehiclePart, usize)>::new();
     // Where a HEAT shell's jet started, once through a screen.
@@ -286,7 +287,7 @@ fn penetrate(
             if let Some(trace) = &mut trace {
                 trace.push(debug_ricochet(shot, hit, &material, hit_angle_cos));
             }
-            return Some((ImpactOutcome::Ricochet, index));
+            return Some((ShellOutcome::Ricochet, index));
         }
 
         // Through it if it pierces its thickness along its way.
@@ -297,10 +298,10 @@ fn penetrate(
 
         pen -= thickness;
         if pen < 0.0 {
-            return Some((ImpactOutcome::NotPierced, index));
+            return Some((ShellOutcome::NotPierced, index));
         }
         if material.is_main_armor() {
-            return Some((ImpactOutcome::Pierced, index));
+            return Some((ShellOutcome::Pierced, index));
         }
 
         // Through a screen, a HEAT shell goes on as a jet.
@@ -310,7 +311,7 @@ fn penetrate(
 
     }
 
-    last.map(|index| (ImpactOutcome::Screens, index))
+    last.map(|index| (ShellOutcome::Screens, index))
 
 }
 
@@ -353,9 +354,9 @@ fn penetration_armor(shot: &ShotDef, material: &ArmorMaterial, hit_angle_cos: f3
 
 // -- Its trace, to be debugged --
 
-/// A line of a shell's trace, see [`Impact::trace`]: its kind, the distance it flew,
-/// its speed, of its speed from its gun, when it pierces by it, its penetration rolled,
-/// then its average there.
+/// A line of a shell's trace, see [`ShellImpact::trace`]: its kind, the distance it
+/// flew, its speed, of its speed from its gun, when it pierces by it, its penetration
+/// rolled, then its average there.
 fn debug_pen(shot: &ShotDef, distance: f32, speed_factor: f32, average: f32, pen: f32) -> String {
 
     let kind = match shot.kind() {
@@ -378,8 +379,8 @@ fn debug_pen(shot: &ShotDef, distance: f32, speed_factor: f32, average: f32, pen
 
 }
 
-/// A line of a shell's trace, see [`Impact::trace`]: armour it ricocheted off, at this
-/// angle from its normal, over the shell's ricochet angle.
+/// A line of a shell's trace, see [`ShellImpact::trace`]: armour it ricocheted off, at
+/// this angle from its normal, over the shell's ricochet angle.
 fn debug_ricochet(
     shot: &ShotDef,
     hit: &VehicleIntersection,
@@ -394,9 +395,9 @@ fn debug_ricochet(
     )
 }
 
-/// A line of a shell's trace, see [`Impact::trace`]: armour it meets, at this angle from
-/// its normal, then normalized, and `thickness` that way, then the penetration it has
-/// left of `pen`, or how much it fell short.
+/// A line of a shell's trace, see [`ShellImpact::trace`]: armour it meets, at this
+/// angle from its normal, then normalized, and `thickness` that way, then the
+/// penetration it has left of `pen`, or how much it fell short.
 fn debug_armor(
     shot: &ShotDef,
     hit: &VehicleIntersection,
@@ -507,7 +508,7 @@ mod tests {
 
     /// A shell coming down `z` at this angle from the plates' normal, at full speed,
     /// onto the origin's plate at `z`.
-    fn impact(shot: &ShotDef, angle: f32, z: f32, plates: Vec<ArmorGroup>) -> Option<Impact> {
+    fn impact(shot: &ShotDef, angle: f32, z: f32, plates: Vec<ArmorGroup>) -> Option<ShellImpact> {
         let (collision, transforms) = vehicle(plates);
         let direction = Vec3::new(angle.to_radians().sin(), 0.0, -angle.to_radians().cos());
         let point = Vec3::new(0.0, 0.0, z);
@@ -518,9 +519,9 @@ mod tests {
     fn pierces_thinner_armour_and_stops_on_thicker() {
         let ap = shot(ShellKind::ArmorPiercing, 120.0, 200.0);
         let pierced = impact(&ap, 0.0, 1.0, vec![plate(1.0, material(150.0, true))]).unwrap();
-        assert_eq!((pierced.outcome, pierced.damage), (ImpactOutcome::Pierced, 400.0));
+        assert_eq!((pierced.outcome, pierced.damage), (ShellOutcome::Pierced, 400.0));
         let stopped = impact(&ap, 0.0, 1.0, vec![plate(1.0, material(250.0, true))]).unwrap();
-        assert_eq!((stopped.outcome, stopped.damage), (ImpactOutcome::NotPierced, 0.0));
+        assert_eq!((stopped.outcome, stopped.damage), (ShellOutcome::NotPierced, 0.0));
     }
 
     #[test]
@@ -531,11 +532,11 @@ mod tests {
         let mut rng = StdRng::seed_from_u64(1);
 
         let fast = hit(&ap, 100.0, 1.0, Vec3::Z, -Vec3::Z, &collision, &transforms, &mut rng).unwrap();
-        assert_eq!((fast.outcome, fast.damage), (ImpactOutcome::Pierced, 400.0));
+        assert_eq!((fast.outcome, fast.damage), (ShellOutcome::Pierced, 400.0));
 
         // At 82% of its speed, 135 mm.
         let slow = hit(&ap, 100.0, 0.818, Vec3::Z, -Vec3::Z, &collision, &transforms, &mut rng).unwrap();
-        assert_eq!(slow.outcome, ImpactOutcome::NotPierced);
+        assert_eq!(slow.outcome, ShellOutcome::NotPierced);
 
     }
 
@@ -544,7 +545,7 @@ mod tests {
         let ap = shot(ShellKind::ArmorPiercing, 120.0, 200.0);
         // 120 mm at 60°, 55° once normalized: about 209 mm.
         let impact = impact(&ap, 60.0, 1.0, vec![plate(1.0, material(120.0, true))]).unwrap();
-        assert_eq!(impact.outcome, ImpactOutcome::NotPierced);
+        assert_eq!(impact.outcome, ShellOutcome::NotPierced);
         let thickness = penetration_armor(&ap, &material(120.0, true), 60f32.to_radians().cos());
         assert!((thickness - 209.2).abs() < 0.5, "{thickness}");
     }
@@ -554,18 +555,18 @@ mod tests {
 
         let ap = shot(ShellKind::ArmorPiercing, 120.0, 400.0);
         let off = impact(&ap, 75.0, 1.0, vec![plate(1.0, material(50.0, true))]).unwrap();
-        assert_eq!(off.outcome, ImpactOutcome::Ricochet);
+        assert_eq!(off.outcome, ShellOutcome::Ricochet);
 
         // A caliber of more than 3 times the armour; exactly 3 times still ricochets.
         let thrice = impact(&ap, 75.0, 1.0, vec![plate(1.0, material(40.0, true))]).unwrap();
-        assert_eq!(thrice.outcome, ImpactOutcome::Ricochet);
+        assert_eq!(thrice.outcome, ShellOutcome::Ricochet);
         let overmatched = impact(&ap, 75.0, 1.0, vec![plate(1.0, material(39.0, true))]).unwrap();
-        assert_eq!(overmatched.outcome, ImpactOutcome::Pierced);
+        assert_eq!(overmatched.outcome, ShellOutcome::Pierced);
 
         // HEAT checks no caliber.
         let heat = shot(ShellKind::HollowCharge, 120.0, 400.0);
         let off = impact(&heat, 75.0, 1.0, vec![plate(1.0, material(40.0, true))]).unwrap();
-        assert_eq!(off.outcome, ImpactOutcome::Ricochet);
+        assert_eq!(off.outcome, ShellOutcome::Ricochet);
 
     }
 
@@ -576,11 +577,11 @@ mod tests {
         // lost.
         let heat = shot(ShellKind::HollowCharge, 120.0, 200.0);
         let plates = vec![plate(2.0, material(10.0, false)), plate(1.0, material(150.0, true))];
-        assert_eq!(impact(&heat, 0.0, 2.0, plates.clone()).unwrap().outcome, ImpactOutcome::NotPierced);
+        assert_eq!(impact(&heat, 0.0, 2.0, plates.clone()).unwrap().outcome, ShellOutcome::NotPierced);
 
         // An AP shell loses nothing.
         let ap = shot(ShellKind::ArmorPiercing, 120.0, 200.0);
-        assert_eq!(impact(&ap, 0.0, 2.0, plates).unwrap().outcome, ImpactOutcome::Pierced);
+        assert_eq!(impact(&ap, 0.0, 2.0, plates).unwrap().outcome, ShellOutcome::Pierced);
 
     }
 
@@ -588,7 +589,7 @@ mod tests {
     fn misses_the_main_armour_through_screens() {
         let ap = shot(ShellKind::ArmorPiercing, 120.0, 200.0);
         let impact = impact(&ap, 0.0, 1.0, vec![plate(1.0, material(10.0, false))]).unwrap();
-        assert_eq!((impact.outcome, impact.damage), (ImpactOutcome::Screens, 0.0));
+        assert_eq!((impact.outcome, impact.damage), (ShellOutcome::Screens, 0.0));
     }
 
     #[test]
@@ -597,14 +598,14 @@ mod tests {
         // Half its damage, less 1.3 per millimetre of the 100 mm it stops on.
         let he = shot(ShellKind::HighExplosive, 152.0, 40.0);
         let exploded = impact(&he, 0.0, 1.0, vec![plate(1.0, material(100.0, true))]).unwrap();
-        assert_eq!(exploded.outcome, ImpactOutcome::NotPierced);
+        assert_eq!(exploded.outcome, ShellOutcome::NotPierced);
         assert!(exploded.exploded);
         let falloff = 1.0 - 0.95 * EXPLOSION_STANDOFF / he.explosion_radius;
         assert!((exploded.damage - (200.0 * falloff - 130.0)).abs() < 0.1, "{}", exploded.damage);
 
         // Pierced, the whole damage.
         let pierced = impact(&he, 0.0, 1.0, vec![plate(1.0, material(30.0, true))]).unwrap();
-        assert_eq!((pierced.outcome, pierced.damage), (ImpactOutcome::Pierced, 400.0));
+        assert_eq!((pierced.outcome, pierced.damage), (ShellOutcome::Pierced, 400.0));
 
     }
 
@@ -638,7 +639,7 @@ mod tests {
     }
 
     /// A shell fired from 100 m ahead at this height onto a vehicle, at full speed.
-    fn fire_at(shot: &ShotDef, at: &VehicleDef, height: f32) -> Impact {
+    fn fire_at(shot: &ShotDef, at: &VehicleDef, height: f32) -> ShellImpact {
         let transforms = placed(at);
         let from = Vec3::new(0.0, height, 100.0);
         let to = Vec3::new(0.0, height, -10.0);
@@ -660,7 +661,7 @@ mod tests {
 
         for shot in &pz1.shots {
             let impact = fire_at(shot, &chieftain, 1.2);
-            assert_ne!(impact.outcome, ImpactOutcome::Pierced, "{shot:?}: {impact:?}");
+            assert_ne!(impact.outcome, ShellOutcome::Pierced, "{shot:?}: {impact:?}");
             assert_eq!(impact.damage, 0.0, "{shot:?}: {impact:?}");
         }
 

@@ -5,10 +5,10 @@ use crate::util::io::WgReadExt;
 use super::{expect_single, skip_vector, SpaceSection};
 
 
-/// `BWT2`: the terrain's settings and chunks, whose heights and grounds are in their
+/// `Bwt2`: the terrain's settings and chunks, whose heights and grounds are in their
 /// `cdata_processed` archives, see [`crate::space::terrain`].
 #[derive(Debug)]
-pub struct BWT2 {
+pub struct Bwt2 {
     pub settings1: TerrainSettings1,
     pub settings2: TerrainSettings2,
     pub chunks: Vec<TerrainChunk>,
@@ -17,7 +17,7 @@ pub struct BWT2 {
     pub tiles_fnv: Vec<u32>,
 }
 
-/// The [`BWT2`]'s first settings.
+/// The [`Bwt2`]'s first settings.
 #[derive(Debug)]
 pub struct TerrainSettings1 {
     /// `space.settings/chunkSize`, or 100 by default.
@@ -43,7 +43,7 @@ pub struct TerrainChunk {
     pub loc_y: i16,
 }
 
-/// The [`BWT2`]'s second settings, from the space's `space.settings/terrain`.
+/// The [`Bwt2`]'s second settings, from the space's `space.settings/terrain`.
 #[derive(Debug)]
 pub struct TerrainSettings2 {
     /// `version`.
@@ -106,7 +106,7 @@ pub struct OutlandCascade {
     pub tile_scale: f32,
 }
 
-impl SpaceSection for BWT2 {
+impl SpaceSection for Bwt2 {
 
     const ID: [u8; 4] = *b"BWT2";
 

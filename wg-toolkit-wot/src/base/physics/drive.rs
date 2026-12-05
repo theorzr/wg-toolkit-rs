@@ -143,7 +143,7 @@
 //! firm ground, captured with its setup; a stock Type 64, 528 hp for 23 t, on Live Oaks'
 //! mostly medium ground), or our own choice.
 
-use wgtk::space::terrain::Ground;
+use wgtk::space::terrain::GroundKind;
 
 use crate::game::item_defs::GeneralWheels;
 
@@ -250,7 +250,7 @@ impl Hull {
     /// The drive model, for `dt` seconds on this ground: how hard its engine and brakes
     /// push it and its steering turns it, see [`DriveForces`]. It moves nothing:
     /// [`Self::integrate`] does, its tracks passing the pushes on as they grip.
-    pub fn drive(&mut self, dt: f32, ground: Ground) -> DriveForces {
+    pub fn drive(&mut self, dt: f32, ground: GroundKind) -> DriveForces {
 
         // 1. What the flags ask, and how fast it turns on this ground.
         let ground = ground_index(ground);
@@ -278,7 +278,7 @@ impl Hull {
         let (coasting, braking) = if wheeled { (WHEEL_BRAKING, WHEEL_BRAKING) } else { (COASTING, BRAKING) };
         let mut blocked = [false; 2];
         if controls.handbrake {
-            for side in Side::BOTH {
+            for side in TrackSide::BOTH {
                 blocked[side.index()] = controls.turn() == 0.0 || !controls.tracked || side == controls.inner();
             }
         }
@@ -425,7 +425,8 @@ impl Hull {
     #[cfg(test)]
     pub fn match_tracks(&mut self) {
         let half_gauge = self.mobility.carrying_point.x;
-        self.tracks = Side::BOTH.map(|side| self.speed - self.yaw_rate * side.way() * half_gauge);
+        self.tracks = TrackSide::BOTH
+            .map(|side| self.speed - self.yaw_rate * side.way() * half_gauge);
         self.steer = self.yaw_rate;
         if let Some(wheels) = self.mobility.general_wheels.filter(|_| self.speed.abs() >= ON_SPOT_SPEED) {
             self.wheels_steer = wheels.steering_for(self.yaw_rate / self.speed);
@@ -436,12 +437,12 @@ impl Hull {
 
 /// One of a hull's two tracks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Side {
+pub enum TrackSide {
     Left,
     Right,
 }
 
-impl Side {
+impl TrackSide {
 
     /// Both, left then right, the order a pair of anything of theirs is in.
     pub const BOTH: [Self; 2] = [Self::Left, Self::Right];
@@ -551,7 +552,7 @@ impl DriveForces {
 
     /// The speed it asks of a track, in m/s: the speed asked less its steering's share,
     /// none if blocked.
-    pub fn track_goal(&self, side: Side) -> f32 {
+    pub fn track_goal(&self, side: TrackSide) -> f32 {
         if self.blocked[side.index()] {
             return 0.0;
         }
@@ -598,20 +599,20 @@ impl Controls {
     }
 
     /// Its inner track as it turns: turning right, backing up or not, its right one.
-    fn inner(&self) -> Side {
+    fn inner(&self) -> TrackSide {
         let turn = self.turn();
-        if turn * self.way > 0.0 || (self.way == 0.0 && turn > 0.0) { Side::Right } else { Side::Left }
+        if turn * self.way > 0.0 || (self.way == 0.0 && turn > 0.0) { TrackSide::Right } else { TrackSide::Left }
     }
 
 }
 
 /// A ground's index in a vehicle's per-ground mobility, firm, medium then soft.
-fn ground_index(ground: Ground) -> usize {
+fn ground_index(ground: GroundKind) -> usize {
     match ground {
-        Ground::Firm => 0,
-        Ground::Medium |
-        Ground::None => 1,
-        Ground::Soft => 2,
+        GroundKind::Firm => 0,
+        GroundKind::Medium |
+        GroundKind::None => 1,
+        GroundKind::Soft => 2,
     }
 }
 
@@ -639,7 +640,7 @@ mod tests {
         // Quickly at first, its torque's cap, slower as the engine's power spreads over
         // the speed, step by step of its body: the ground's rolling friction holds it back
         // once it rolls, from its second step.
-        tick(&mut hull, 0.1, Ground::Firm);
+        tick(&mut hull, 0.1, GroundKind::Firm);
         let first = hull.speed;
         let mobility = &hull.mobility;
         let power = POWER_FACTOR * mobility.engine_power / mobility.weight;
@@ -652,13 +653,13 @@ mod tests {
         }
         assert!((first - expected).abs() < 1e-3, "{first} for {expected}");
         for _ in 0..300 {
-            tick(&mut hull, 0.1, Ground::Firm);
+            tick(&mut hull, 0.1, GroundKind::Firm);
         }
         // At top speed after accelerating, heading south-east as captured.
         assert!((hull.speed - 40.0 / 3.6).abs() < 1e-3, "{}", hull.speed);
         // Short of it on soft ground, where its power only holds it at P / (m · μ · g).
         for _ in 0..300 {
-            tick(&mut hull, 0.1, Ground::Soft);
+            tick(&mut hull, 0.1, GroundKind::Soft);
         }
         let mobility = &hull.mobility;
         let held = POWER_FACTOR * mobility.engine_power / (mobility.weight * mobility.rolling_friction[2] * GRAVITY);
@@ -671,10 +672,10 @@ mod tests {
     fn stops_and_turns() {
         let mut hull = chieftain();
         hull.flags = movement_flag::FORWARD;
-        tick(&mut hull, 1.0, Ground::Firm);
+        tick(&mut hull, 1.0, GroundKind::Firm);
         hull.flags = movement_flag::ROTATE_RIGHT;
         for _ in 0..20 {
-            tick(&mut hull, 0.1, Ground::Firm);
+            tick(&mut hull, 0.1, GroundKind::Firm);
         }
         // Stopped, then turning on the spot at full speed, its tracks going opposite ways.
         assert!(hull.speed.abs() < 1e-4, "{}", hull.speed);
@@ -684,13 +685,13 @@ mod tests {
         // less of its engine's power, and it turns less.
         hull.flags = movement_flag::FORWARD | movement_flag::ROTATE_RIGHT;
         for _ in 0..40 {
-            tick(&mut hull, 0.1, Ground::Firm);
+            tick(&mut hull, 0.1, GroundKind::Firm);
         }
         assert!((hull.yaw_rate - 28f32.to_radians() * ROTATION_ON_MOVE).abs() < 1e-4, "{}", hull.yaw_rate);
         // Backing up while steering right turns the hull the other way, soon.
         hull.flags = movement_flag::BACKWARD | movement_flag::ROTATE_RIGHT;
         for _ in 0..5 {
-            tick(&mut hull, 0.1, Ground::Firm);
+            tick(&mut hull, 0.1, GroundKind::Firm);
         }
         assert!(hull.yaw_rate < 0.0);
         // Standing still with no input, it soon rests.

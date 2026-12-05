@@ -5,13 +5,13 @@ use crate::util::io::WgReadExt;
 use super::{expect_single, SpaceSection};
 
 
-/// `BWCS`: the compiled space's settings, of unknown meaning.
+/// `Bwcs`: the compiled space's settings, of unknown meaning.
 #[derive(Debug)]
-pub struct BWCS {
+pub struct Bwcs {
     pub values: [f32; 6],
 }
 
-impl SpaceSection for BWCS {
+impl SpaceSection for Bwcs {
 
     const ID: [u8; 4] = *b"BWCS";
 

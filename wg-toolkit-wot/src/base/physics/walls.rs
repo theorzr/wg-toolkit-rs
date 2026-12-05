@@ -17,11 +17,11 @@
 use glam::{Quat, Vec2, Vec3, Vec3Swizzles};
 use smallvec::SmallVec;
 
-use wgtk::space::statics::{BodyKind, StaticTriangle};
-use wgtk::space::contact::{Cuboid, Surface};
+use wgtk::space::statics::{StaticBodyKind, StaticTriangle};
+use wgtk::space::contact::{SpaceCuboid, SpaceSurface};
 use wgtk::space::Space;
 
-use super::contacts::Shape;
+use super::contacts::HullContactShape;
 use super::{Hull, Rubble};
 
 
@@ -44,14 +44,14 @@ impl Hull {
         let cuboid = self.hull_box(position, orientation);
         let keep = |triangle: &StaticTriangle| {
             !triangle.vehicles_pass
-                && triangle.kind == BodyKind::Destructible
+                && triangle.kind == StaticBodyKind::Destructible
                 && rubble.standing(&space.statics, triangle).is_some()
         };
         space.cuboid(&cuboid, reach, &keep)
             .into_iter()
             .filter_map(|contact| match contact.surface {
-                Surface::Static(triangle) => Some((triangle, -contact.normal.xz())),
-                Surface::Terrain => None,
+                SpaceSurface::Static(triangle) => Some((triangle, -contact.normal.xz())),
+                SpaceSurface::Terrain => None,
             })
             .collect()
     }
@@ -60,15 +60,17 @@ impl Hull {
     /// touches with but its springs, its boxes, its belly's, its upper hull's and its
     /// turret's, and the spheres of its wheels, a wheeled hull's sticking out of its
     /// sides, see the `contacts` module.
-    fn hull_box(&self, position: Vec3, orientation: Quat) -> Cuboid {
+    fn hull_box(&self, position: Vec3, orientation: Quat) -> SpaceCuboid {
         let (low, high) = self.contacts.iter()
             .filter_map(|contact| match contact.shape {
-                Shape::Box { center, half } => Some((center - half, center + half)),
-                Shape::Sphere { center, radius, .. } => Some((center - radius, center + radius)),
-                Shape::Spring { .. } => None,
+                HullContactShape::Box { center, half } => Some((center - half, center + half)),
+                HullContactShape::Sphere { center, radius, .. } => {
+                    Some((center - radius, center + radius))
+                }
+                HullContactShape::Spring { .. } => None,
             })
             .fold((Vec3::INFINITY, Vec3::NEG_INFINITY), |(low, high), (min, max)| (low.min(min), high.max(max)));
-        Cuboid {
+        SpaceCuboid {
             center: position + orientation * ((low + high) / 2.0),
             rotation: orientation,
             half: (high - low) / 2.0,

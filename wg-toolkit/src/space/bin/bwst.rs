@@ -6,13 +6,13 @@ use crate::util::io::WgReadExt;
 use super::{get_hash, invalid, SpaceSection};
 
 
-/// `BWST`: the strings the other sections reference, by their [`get_hash`].
+/// `Bwst`: the strings the other sections reference, by their [`get_hash`].
 #[derive(Debug)]
-pub struct BWST {
+pub struct Bwst {
     pub strings: HashMap<u32, String>,
 }
 
-impl BWST {
+impl Bwst {
 
     /// Try to get a string from its hash.
     pub fn get_string(&self, hash: u32) -> Option<&str> {
@@ -21,7 +21,7 @@ impl BWST {
 
 }
 
-impl SpaceSection for BWST {
+impl SpaceSection for Bwst {
 
     const ID: [u8; 4] = *b"BWST";
 

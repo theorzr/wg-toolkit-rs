@@ -3,15 +3,15 @@
 //! archive whose `terrain2/heights` holds the chunk's height map, as BigWorld's
 //! `TerrainHeightMap2` reads it, and `terrain2/dominanttextures` its ground map.
 
-use std::collections::HashMap;
 use std::io::{self, Cursor, Read};
+use std::collections::HashMap;
 
 use byteorder::{LittleEndian as LE, ReadBytesExt};
 use flate2::read::ZlibDecoder;
 use glam::{IVec2, Vec2, Vec3};
 
-use crate::res::fs::ResFilesystem;
 use crate::res::package::PackageReader;
+use crate::res::fs::ResFilesystem;
 
 
 /// `HeightMapHeader::MAGIC`, "hmp\0".
@@ -171,13 +171,13 @@ pub struct GroundMap {
     width: usize,
     height: usize,
     /// Row-major grounds.
-    grounds: Vec<Ground>,
+    grounds: Vec<GroundKind>,
 }
 
 /// A ground, as World of Tanks paints it on the terrain, `GROUND_TYPE_BY_NAME` in its
 /// `constants.py`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Ground {
+pub enum GroundKind {
     /// Unpainted, mostly beyond the battle's bounds.
     None,
     Firm,
@@ -221,10 +221,10 @@ impl GroundMap {
 
         let grounds = cells.into_iter()
             .map(|cell| match cell >> 4 {
-                1 => Ground::Firm,
-                2 => Ground::Medium,
-                3 => Ground::Soft,
-                _ => Ground::None,
+                1 => GroundKind::Firm,
+                2 => GroundKind::Medium,
+                3 => GroundKind::Soft,
+                _ => GroundKind::None,
             })
             .collect();
 
@@ -233,7 +233,7 @@ impl GroundMap {
     }
 
     /// The ground at a position relative to the chunk's corner.
-    pub fn ground_at(&self, x: f32, z: f32, chunk_size: f32) -> Ground {
+    pub fn ground_at(&self, x: f32, z: f32, chunk_size: f32) -> GroundKind {
         let column = ((x / chunk_size * self.width as f32).max(0.0) as usize).min(self.width - 1);
         let row = ((z / chunk_size * self.height as f32).max(0.0) as usize).min(self.height - 1);
         self.grounds[row * self.width + column]
@@ -319,7 +319,7 @@ impl Terrain {
     }
 
     /// The ground at a world position, if it has a chunk there with its grounds.
-    pub fn ground_at(&self, x: f32, z: f32) -> Option<Ground> {
+    pub fn ground_at(&self, x: f32, z: f32) -> Option<GroundKind> {
         let (chunk, x, z) = self.chunk_at(x, z)?;
         Some(chunk.grounds.as_ref()?.ground_at(x, z, self.chunk_size))
     }
@@ -445,10 +445,10 @@ mod tests {
         file.extend(encoder.finish().unwrap());
 
         let map = GroundMap::decode(&file[..]).unwrap();
-        assert_eq!(map.ground_at(10.0, 10.0, 100.0), Ground::Firm);
-        assert_eq!(map.ground_at(60.0, 10.0, 100.0), Ground::Soft);
-        assert_eq!(map.ground_at(10.0, 60.0, 100.0), Ground::Medium);
-        assert_eq!(map.ground_at(100.0, 100.0, 100.0), Ground::None);
+        assert_eq!(map.ground_at(10.0, 10.0, 100.0), GroundKind::Firm);
+        assert_eq!(map.ground_at(60.0, 10.0, 100.0), GroundKind::Soft);
+        assert_eq!(map.ground_at(10.0, 60.0, 100.0), GroundKind::Medium);
+        assert_eq!(map.ground_at(100.0, 100.0, 100.0), GroundKind::None);
 
     }
 

@@ -3,18 +3,18 @@ use std::collections::HashMap;
 
 use crate::util::io::WgReadExt;
 
-use super::{SpaceSection, BWST};
+use super::{SpaceSection, Bwst};
 
 
-/// `BWSG`: static geometry, its vertices in `BSGD`.
+/// `Bwsg`: static geometry, its vertices in `BSGD`.
 #[derive(Debug)]
-pub struct BWSG {
+pub struct Bwsg {
     pub strings: HashMap<u32, String>,
     pub models: Vec<ModelInfo>,
     pub positions: Vec<PositionInfo>,
 }
 
-/// A model of the [`BWSG`] and its resources.
+/// A model of the [`Bwsg`] and its resources.
 #[derive(Debug)]
 pub struct ModelInfo {
     pub vertices_fnv: u32,
@@ -24,7 +24,7 @@ pub struct ModelInfo {
     pub vertices_type_fnv: u32,
 }
 
-/// Where [`BWSG`] data is.
+/// Where [`Bwsg`] data is.
 #[derive(Debug)]
 pub struct PositionInfo {
     pub kind: u64,
@@ -36,14 +36,14 @@ pub struct PositionInfo {
     pub position: u32,
 }
 
-impl SpaceSection for BWSG {
+impl SpaceSection for Bwsg {
 
     const ID: [u8; 4] = *b"BWSG";
 
     fn decode<R: Read + Seek>(read: &mut R) -> io::Result<Self> {
 
         // It starts with its own string table.
-        let strings = BWST::decode(read)?.strings;
+        let strings = Bwst::decode(read)?.strings;
 
         let models = read.read_vector(|buf| {
             Ok(ModelInfo {

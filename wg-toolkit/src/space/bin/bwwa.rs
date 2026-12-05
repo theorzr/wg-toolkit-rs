@@ -17,7 +17,7 @@ use super::{skip_vector, SpaceSection};
 /// grids they cover, their vertices, their triangles' indices, and bytes of unknown
 /// use, which this doesn't read. A body gives where its own are in each, as ranges.
 #[derive(Debug)]
-pub struct BWWA {
+pub struct Bwwa {
     pub bodies: Vec<WaterBody>,
     /// The boxes of the tiles each body covers, by their least and greatest corners, see
     /// [`WaterBody::tiles`].
@@ -28,7 +28,7 @@ pub struct BWWA {
     pub indices: Vec<u32>,
 }
 
-/// A body of water, see [`BWWA`]: a flat surface at its height.
+/// A body of water, see [`Bwwa`]: a flat surface at its height.
 #[derive(Debug, Clone)]
 pub struct WaterBody {
     /// The least and greatest corners of its surface's box, both at its height.
@@ -37,15 +37,15 @@ pub struct WaterBody {
     pub position: Vec3,
     /// How wide and long its surface is as placed, `WaterState::size_`, in metres.
     pub size: Vec2,
-    /// Its tiles in [`BWWA::tiles`].
+    /// Its tiles in [`Bwwa::tiles`].
     pub tiles: Range<usize>,
-    /// Its vertices in [`BWWA::vertices`].
+    /// Its vertices in [`Bwwa::vertices`].
     pub vertices: Range<usize>,
-    /// Its triangles' indices in [`BWWA::indices`].
+    /// Its triangles' indices in [`Bwwa::indices`].
     pub indices: Range<usize>,
 }
 
-/// A vertex of a body of water's mesh, see [`BWWA`].
+/// A vertex of a body of water's mesh, see [`Bwwa`].
 #[derive(Debug, Clone, Copy)]
 pub struct WaterVertex {
     /// Where it is in the world, at its body's height.
@@ -57,7 +57,7 @@ pub struct WaterVertex {
     pub depth: f32,
 }
 
-impl SpaceSection for BWWA {
+impl SpaceSection for Bwwa {
 
     const ID: [u8; 4] = *b"BWWa";
 
@@ -65,7 +65,7 @@ impl SpaceSection for BWWA {
 
         // Its box, then its `WaterState` from `position_` on, then the ranges, each a
         // start and an end, after the hash of its depth texture, as its other textures'
-        // are, see `BWST`; the rest is how it is drawn.
+        // are, see `Bwst`; the rest is how it is drawn.
         let bodies = read.read_vector(|buf| {
 
             let bounds = [buf.read_vec3()?, buf.read_vec3()?];

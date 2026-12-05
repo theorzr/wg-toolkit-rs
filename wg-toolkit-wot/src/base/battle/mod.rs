@@ -63,7 +63,7 @@ use crate::base::debug::{self, DebugChannel, DebugChannels, DebugFrame};
 use crate::base::physics::{ground_at, Vehicle, VehicleId, World};
 use crate::game::collision::{VehicleIntersection, VehiclePart};
 use crate::base::ballistics::ricochet::{self, GroundMaterial};
-use crate::base::ballistics::impact::{self, ImpactOutcome};
+use crate::base::ballistics::impact::{self, ShellOutcome};
 use crate::base::ballistics::history::ShotTargetHistory;
 use crate::game::item_defs::{ShellKind, VehicleDef};
 use crate::game::arena_defs::ArenaTypeDef;
@@ -1494,7 +1494,7 @@ impl Battle {
                 debug_hit(shot.end, &impact.trace, debug_outcome(&impact), impact.damage, result.map(|result| result.dealt));
 
                 let mut results: Vec<_> = result.into_iter().collect();
-                if impact.outcome == ImpactOutcome::Ricochet {
+                if impact.outcome == ShellOutcome::Ricochet {
                     let velocity = ricochet::off_armor(shot.end_velocity, impact.hit.normal);
                     self.ricochet(app, at, shooter, shot, velocity)?;
                 } else {
@@ -1719,9 +1719,9 @@ fn view_delay(app: &base::App, client: ClientKey) -> f32 {
 }
 
 /// Draw a shell's hit on a vehicle to be debugged, above `at`, for as long as its
-/// flight: how it went, see [`impact::Impact::trace`], then its outcome, the damage the
-/// vehicle took, after its spread, unless it was destroyed already, and its alpha,
-/// `damage`, before it.
+/// flight: how it went, see [`impact::ShellImpact::trace`], then its outcome, the
+/// damage the vehicle took, after its spread, unless it was destroyed already, and its
+/// alpha, `damage`, before it.
 fn debug_hit(at: Vec3, trace: &[String], outcome: &str, damage: f32, dealt: Option<i64>) {
 
     if !debug::draws(DebugChannel::Shells) {
@@ -1741,13 +1741,13 @@ fn debug_hit(at: Vec3, trace: &[String], outcome: &str, damage: f32, dealt: Opti
 }
 
 /// What a shell did to a vehicle, to be debugged, see [`debug_hit`].
-fn debug_outcome(impact: &impact::Impact) -> &'static str {
+fn debug_outcome(impact: &impact::ShellImpact) -> &'static str {
     match (impact.outcome, impact.exploded) {
-        (ImpactOutcome::Pierced, _) => "Pierced",
-        (ImpactOutcome::NotPierced, true) => "Not pierced, exploded",
-        (ImpactOutcome::NotPierced, false) => "Not pierced",
-        (ImpactOutcome::Ricochet, _) => "Ricocheted",
-        (ImpactOutcome::Screens, _) => "Through screens only",
+        (ShellOutcome::Pierced, _) => "Pierced",
+        (ShellOutcome::NotPierced, true) => "Not pierced, exploded",
+        (ShellOutcome::NotPierced, false) => "Not pierced",
+        (ShellOutcome::Ricochet, _) => "Ricocheted",
+        (ShellOutcome::Screens, _) => "Through screens only",
     }
 }
 

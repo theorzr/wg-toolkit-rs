@@ -7,11 +7,11 @@ use crate::util::io::WgReadExt;
 use super::{invalid, skip_vector, SpaceSection};
 
 
-/// `BSMI`: every static model placed in the space, its transform and which of
-/// [`BSMO`](super::BSMO)' it is, and in which game modes. Only its first, third and fourth vectors
+/// `Bsmi`: every static model placed in the space, its transform and which of
+/// [`Bsmo`](super::Bsmo)' it is, and in which game modes. Only its first, third and fourth vectors
 /// are known.
 #[derive(Debug)]
-pub struct BSMI {
+pub struct Bsmi {
     pub instances: Vec<StaticModelInstance>,
 }
 
@@ -20,7 +20,7 @@ pub struct BSMI {
 pub struct StaticModelInstance {
     /// From the model's frame to the space's.
     pub transform: Affine3A,
-    /// Its model's index in [`BSMO`](super::BSMO).
+    /// Its model's index in [`Bsmo`](super::Bsmo).
     pub model: u32,
     /// In which game modes it is, see the client's `SpaceVisibilityFlags.py`: its low
     /// 20 bits are the server's, a bit for each gameplay type as the space's
@@ -28,7 +28,7 @@ pub struct StaticModelInstance {
     pub visibility_mask: u32,
 }
 
-impl SpaceSection for BSMI {
+impl SpaceSection for Bsmi {
 
     const ID: [u8; 4] = *b"BSMI";
 

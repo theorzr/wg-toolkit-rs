@@ -7,19 +7,19 @@ use crate::util::io::WgReadExt;
 use super::{invalid, skip_vector, SpaceSection};
 
 
-/// The vectors of `BSMO` between its models' bounds and their collision, of unknown
+/// The vectors of `Bsmo` between its models' bounds and their collision, of unknown
 /// use.
 const UNKNOWN_VECTORS: usize = 12;
 
-/// `BSMO`: the static models [`BSMI`](super::BSMI) places, their bounds, their
+/// `Bsmo`: the static models [`Bsmi`](super::Bsmi) places, their bounds, their
 /// render primitives and their collision. Only its third and sixteenth vectors are
 /// known, the others are skipped.
 #[derive(Debug)]
-pub struct BSMO {
+pub struct Bsmo {
     pub models: Vec<StaticModel>,
 }
 
-/// A static model, its strings as [`BWST`](super::BWST) hashes.
+/// A static model, its strings as [`Bwst`](super::Bwst) hashes.
 #[derive(Debug, Clone, Copy)]
 pub struct StaticModel {
     /// Its bounding box in its own frame, minimum then maximum.
@@ -32,7 +32,7 @@ pub struct StaticModel {
     pub material_fnv: u32,
 }
 
-impl SpaceSection for BSMO {
+impl SpaceSection for Bsmo {
 
     const ID: [u8; 4] = *b"BSMO";
 

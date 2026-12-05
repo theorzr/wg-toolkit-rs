@@ -59,8 +59,8 @@
 
 use std::cmp::Ordering;
 
-use rand::Rng;
 use glam::{Vec3, Vec4};
+use rand::Rng;
 
 use crate::base::debug::{self, DebugChannel, DebugPlace};
 use crate::base::physics::World;
@@ -584,7 +584,7 @@ mod tests {
 
     use glam::Affine3A;
 
-    use wgtk::space::foliage::{Foliage, FoliageHull, Plant};
+    use wgtk::space::foliage::{Foliage, FoliageHull, FoliagePlant};
     use wgtk::space::bin::SpeedTreeId;
 
     use crate::base::physics::fixtures::blocks;
@@ -703,9 +703,9 @@ mod tests {
 
     /// A bush 6 m wide and 4 m high standing at `at`, a box, hiding half of what is
     /// behind it.
-    fn bush(tree: u32, at: Vec3) -> Plant {
+    fn bush(tree: u32, at: Vec3) -> FoliagePlant {
         let hull = FoliageHull::cuboid(Vec3::new(-3.0, 0.0, -3.0), Vec3::new(3.0, 4.0, 3.0));
-        Plant {
+        FoliagePlant {
             tree: SpeedTreeId(tree),
             transform: Affine3A::from_translation(at),
             hull: Arc::new(hull),

@@ -1,7 +1,7 @@
 //! Compiled spaces, a space's `space.bin`: a table of sections, each identified by 4
 //! characters, most of them runs of vectors, a vector being its element size, its
 //! element count, then its elements. Strings are referenced by their hash in the
-//! [`BWST`]. Each section here is decoded as far as it is known.
+//! [`Bwst`]. Each section here is decoded as far as it is known.
 
 mod bwst;
 mod bwal;
@@ -20,16 +20,16 @@ use crate::res::fs::{ResFilesystem, ResReadFile};
 use crate::util::io::WgReadExt;
 use crate::util::fnv::fnv1a_64;
 
-pub use bwt2::{BWT2, TerrainSettings1, TerrainSettings2, TerrainChunk, OutlandCascade};
-pub use sptr::{SPTR, SpeedTreeId, SpeedTreeInstance};
-pub use wgde::{WGDE, Destructible, TREE_INSTANCE};
-pub use bwsg::{BWSG, ModelInfo, PositionInfo};
-pub use bwwa::{BWWA, WaterBody, WaterVertex};
-pub use bwal::{BWAL, AssetInfo, AssetType};
-pub use bsmi::{BSMI, StaticModelInstance};
-pub use bsmo::{BSMO, StaticModel};
-pub use bwst::BWST;
-pub use bwcs::BWCS;
+pub use bwt2::{Bwt2, TerrainSettings1, TerrainSettings2, TerrainChunk, OutlandCascade};
+pub use wgde::{Wgde, WgdeDestructible, TREE_INSTANCE};
+pub use sptr::{Sptr, SpeedTreeId, SpeedTreeInstance};
+pub use bwsg::{Bwsg, ModelInfo, PositionInfo};
+pub use bwwa::{Bwwa, WaterBody, WaterVertex};
+pub use bwal::{Bwal, AssetInfo, AssetType};
+pub use bsmi::{Bsmi, StaticModelInstance};
+pub use bsmo::{Bsmo, StaticModel};
+pub use bwst::Bwst;
+pub use bwcs::Bwcs;
 
 
 /// A compiled space, its sections decoded when asked for.
@@ -50,7 +50,7 @@ pub struct SpaceSectionHeader {
 /// A section of a compiled space.
 pub trait SpaceSection: Sized {
 
-    /// Its identifier, `BWST` say.
+    /// Its identifier, `Bwst` say.
     const ID: [u8; 4];
 
     /// Decode it, from a reader at its start, seeking only from there.

@@ -3,15 +3,15 @@
 
 use glam::{BVec3, Vec2, Vec3};
 
-use wgtk::space::bin::{WaterBody, WaterVertex, BWWA};
-use wgtk::space::statics::{BodyKind, Statics, StaticTriangle};
-use wgtk::space::terrain::Ground;
+use wgtk::space::statics::{StaticBodyKind, Statics, StaticTriangle};
+use wgtk::space::bin::{WaterBody, WaterVertex, Bwwa};
+use wgtk::space::terrain::GroundKind;
 use wgtk::space::water::Water;
 use wgtk::space::Space;
 
 use crate::game::item_defs::{AimingDef, GeneralWheel, GeneralWheels, MobilityDef, PitchCurve, WheelDef, Wheels};
 
-use super::contacts::Shape;
+use super::contacts::HullContactShape;
 use super::{Hull, Rubble};
 
 
@@ -188,7 +188,7 @@ pub fn ebr() -> Hull {
 
 /// A tick of `dt` seconds on this ground, in a space without any, see
 /// [`Hull::advance_on`].
-pub fn tick(hull: &mut Hull, dt: f32, ground: Ground) {
+pub fn tick(hull: &mut Hull, dt: f32, ground: GroundKind) {
     hull.advance_on(dt, &Space::default(), None, &mut Rubble::default(), Some(ground));
 }
 
@@ -200,8 +200,8 @@ pub fn wall(height: f32) -> Space {
     let high_left = Vec3::new(-20.0, height, 10.0);
     let high_right = Vec3::new(20.0, height, 10.0);
     let mut triangles = vec![
-        StaticTriangle::new([low_left, low_right, high_right], 0, 0, BodyKind::Solid),
-        StaticTriangle::new([low_left, high_right, high_left], 0, 0, BodyKind::Solid),
+        StaticTriangle::new([low_left, low_right, high_right], 0, 0, StaticBodyKind::Solid),
+        StaticTriangle::new([low_left, high_right, high_left], 0, 0, StaticBodyKind::Solid),
     ];
     quad(&mut triangles, -50.0, 100.0, 0.0, 0.0);
     Space {
@@ -224,8 +224,8 @@ pub fn ground_under(deck: Option<f32>, drop: f32) -> Space {
             let top_right = Vec3::new(5.0, height, 20.0);
             let low_left = Vec3::new(-5.0, 0.0, 20.0);
             let low_right = Vec3::new(5.0, 0.0, 20.0);
-            triangles.push(StaticTriangle::new([low_left, low_right, top_right], 0, 0, BodyKind::Solid));
-            triangles.push(StaticTriangle::new([low_left, top_right, top_left], 0, 0, BodyKind::Solid));
+            triangles.push(StaticTriangle::new([low_left, low_right, top_right], 0, 0, StaticBodyKind::Solid));
+            triangles.push(StaticTriangle::new([low_left, top_right, top_left], 0, 0, StaticBodyKind::Solid));
         }
         None => {
             quad(&mut triangles, -50.0, 0.0, 0.0, 0.0);
@@ -252,7 +252,7 @@ pub fn pond(depth: f32) -> Space {
         Vec3::new(50.0, depth, 100.0),
         Vec3::new(-50.0, depth, 100.0),
     ];
-    let section = BWWA {
+    let section = Bwwa {
         bodies: vec![WaterBody {
             bounds: [corners[0], corners[2]],
             position: Vec3::new(0.0, depth, 25.0),
@@ -285,8 +285,8 @@ pub fn slope(degrees: f32) -> Space {
     let far_left = Vec3::new(-150.0, -rise, 150.0);
     let far_right = Vec3::new(150.0, -rise, 150.0);
     let triangles = vec![
-        StaticTriangle::new([near_left, far_right, near_right], 0, 0, BodyKind::Solid),
-        StaticTriangle::new([near_left, far_left, far_right], 0, 0, BodyKind::Solid),
+        StaticTriangle::new([near_left, far_right, near_right], 0, 0, StaticBodyKind::Solid),
+        StaticTriangle::new([near_left, far_left, far_right], 0, 0, StaticBodyKind::Solid),
     ];
     Space {
         statics: Statics::from_triangles(triangles),
@@ -298,8 +298,8 @@ pub fn slope(degrees: f32) -> Space {
 /// corner to its greatest, as triangles: their tops and sides, each a model of its own.
 pub fn blocks(blocks: &[(Vec3, Vec3)]) -> Space {
     let mut triangles = vec![
-        StaticTriangle::new([Vec3::new(-150.0, 0.0, -150.0), Vec3::new(150.0, 0.0, 150.0), Vec3::new(150.0, 0.0, -150.0)], 0, 0, BodyKind::Solid),
-        StaticTriangle::new([Vec3::new(-150.0, 0.0, -150.0), Vec3::new(-150.0, 0.0, 150.0), Vec3::new(150.0, 0.0, 150.0)], 0, 0, BodyKind::Solid),
+        StaticTriangle::new([Vec3::new(-150.0, 0.0, -150.0), Vec3::new(150.0, 0.0, 150.0), Vec3::new(150.0, 0.0, -150.0)], 0, 0, StaticBodyKind::Solid),
+        StaticTriangle::new([Vec3::new(-150.0, 0.0, -150.0), Vec3::new(-150.0, 0.0, 150.0), Vec3::new(150.0, 0.0, 150.0)], 0, 0, StaticBodyKind::Solid),
     ];
     // Each face's corners, by whether they are at the greatest along each axis.
     let faces = [
@@ -312,8 +312,9 @@ pub fn blocks(blocks: &[(Vec3, Vec3)]) -> Space {
     for (instance, &(min, max)) in blocks.iter().enumerate() {
         for face in faces {
             let [a, b, c, d] = face.map(|(x, y, z)| Vec3::select(BVec3::new(x, y, z), max, min));
-            triangles.push(StaticTriangle::new([a, b, c], instance as u32 + 1, 0, BodyKind::Solid));
-            triangles.push(StaticTriangle::new([a, c, d], instance as u32 + 1, 0, BodyKind::Solid));
+            let instance = instance as u32 + 1;
+            triangles.push(StaticTriangle::new([a, b, c], instance, 0, StaticBodyKind::Solid));
+            triangles.push(StaticTriangle::new([a, c, d], instance, 0, StaticBodyKind::Solid));
         }
     }
     Space {
@@ -328,8 +329,9 @@ pub fn quad(triangles: &mut Vec<StaticTriangle>, near: f32, far: f32, near_y: f3
     let near_right = Vec3::new(5.0, near_y, near);
     let far_left = Vec3::new(-5.0, far_y, far);
     let far_right = Vec3::new(5.0, far_y, far);
-    triangles.push(StaticTriangle::new([near_left, far_right, near_right], 0, 0, BodyKind::Solid));
-    triangles.push(StaticTriangle::new([near_left, far_left, far_right], 0, 0, BodyKind::Solid));
+    let kind = StaticBodyKind::Solid;
+    triangles.push(StaticTriangle::new([near_left, far_right, near_right], 0, 0, kind));
+    triangles.push(StaticTriangle::new([near_left, far_left, far_right], 0, 0, kind));
 }
 
 /// How far forward along z a hull's boxes reach, as it is turned: its nose, wherever
@@ -337,7 +339,7 @@ pub fn quad(triangles: &mut Vec<StaticTriangle>, near: f32, far: f32, near_y: f3
 pub fn nose(hull: &Hull) -> f32 {
     hull.contacts.iter()
         .filter_map(|contact| match contact.shape {
-            Shape::Box { center, half } => Some((center, half)),
+            HullContactShape::Box { center, half } => Some((center, half)),
             _ => None,
         })
         .take(2)

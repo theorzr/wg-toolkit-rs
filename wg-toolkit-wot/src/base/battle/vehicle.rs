@@ -24,15 +24,15 @@ use crate::base::{
     SETTING_RESET_FULL_CLIP,
 };
 use crate::game::item_defs::{AimingDef, GeneralWheels, MobilityDef, SiegeDef, StunEffects, VehicleDef, VisionDef};
-use crate::base::physics::{Dispersion, Hull, Vehicle, VehicleId, World};
+use crate::base::physics::{GunDispersion, Hull, Vehicle, VehicleId, World};
+use crate::game::collision::{VehicleCollision, VehiclePart};
 use crate::base::ballistics::shot::{Shot, ShotTarget};
 use crate::base::ballistics::gun::GunLoader;
-use crate::game::collision::{VehicleCollision, VehiclePart};
 use crate::base::garage::player::Player;
 
-use super::bot::Bot;
 use super::spawn::TeamStart;
 use super::hit::ShellHit;
+use super::bot::Bot;
 
 
 /// The fastest a wheel rolls as `wheelsScroll` packs it, in m/s, either way.
@@ -733,7 +733,7 @@ impl BattleVehicle {
 
     /// Give its client, if a client drives it, what only it knows of it, `driven` in the
     /// world, its gun's marker as given, see [`ClientDriver::show`].
-    pub fn show_own(&mut self, app: &mut base::App, driven: &Vehicle, marker: (Vec3, Vec3, Dispersion)) -> io::Result<()> {
+    pub fn show_own(&mut self, app: &mut base::App, driven: &Vehicle, marker: (Vec3, Vec3, GunDispersion)) -> io::Result<()> {
         match &mut self.driver {
             Driver::Client(driver) => driver.show(app, driven, marker),
             Driver::Bot(_) | 
@@ -976,7 +976,7 @@ impl ClientDriver {
     /// Give its client what only it knows of its vehicle, `driven` in the world: its
     /// server reticle, from the gun's marker, its avatar where it is, what it aims from,
     /// which must turn with the hull, and the engine's RPM, then its gear when it shifts.
-    fn show(&mut self, app: &mut base::App, driven: &Vehicle, (position, velocity, dispersion): (Vec3, Vec3, Dispersion)) -> io::Result<()> {
+    fn show(&mut self, app: &mut base::App, driven: &Vehicle, (position, velocity, dispersion): (Vec3, Vec3, GunDispersion)) -> io::Result<()> {
         let (client, avatar) = (self.client, self.avatar);
         let Vehicle { hull, turret } = driven;
         if let Some(marker) = self.gun_marker {

@@ -11,7 +11,7 @@ use tracing::warn;
 use crate::res::fs::{ResFilesystem, ResReadFile};
 use crate::speedtree::SpeedTree;
 
-use super::bin::{SpaceBin, SpeedTreeInstance, BWST, SPTR};
+use super::bin::{SpaceBin, SpeedTreeInstance, Bwst, Sptr};
 
 
 /// See the module's documentation.
@@ -23,8 +23,8 @@ pub struct SpaceFiles<'a> {
     /// Its compiled space, its `space.bin`.
     pub bin: SpaceBin<ResReadFile>,
     /// The compiled space's strings, which its sections refer to by their hashes.
-    pub strings: BWST,
-    /// Its speed trees, trees and bushes, in [`SPTR`]'s order: none if the section fails
+    pub strings: Bwst,
+    /// Its speed trees, trees and bushes, in [`Sptr`]'s order: none if the section fails
     /// to read, which is logged.
     pub trees: Vec<SpeedTreeInstance>,
     /// The models of its speed trees' kinds read so far, by their `.srt` paths' hashes:
@@ -38,9 +38,9 @@ impl<'a> SpaceFiles<'a> {
     pub fn open(fs: &'a ResFilesystem, dir: &'a str) -> io::Result<Self> {
 
         let mut bin = SpaceBin::load(fs, dir)?;
-        let strings = bin.read_section::<BWST>()
+        let strings = bin.read_section::<Bwst>()
             .map_err(|e| io::Error::new(e.kind(), format!("{dir}/space.bin: {e}")))?;
-        let trees = bin.read_section::<SPTR>()
+        let trees = bin.read_section::<Sptr>()
             .inspect_err(|e| warn!(space = dir, "Failed to read the speed trees: {e}"))
             .map(|section| section.trees)
             .unwrap_or_default();

@@ -1,4 +1,4 @@
-//! Vehicles against each other, in 3D: each is a [`Solid`], its hull's boxes and its
+//! Vehicles against each other, in 3D: each is a [`HullSolid`], its hull's boxes and its
 //! tracks' ends' spheres where its step of its body starts, and where two touch, the
 //! world holds them apart as it holds each off the space, in the same passes, see
 //! [`World::step`](super::World::step).
@@ -69,8 +69,8 @@ use wgtk::app::slots::SlotKey;
 
 use crate::base::debug::{self, DebugChannel};
 
-use super::body::{Mass, Step, CONTACT_MARGIN, DEBUG_IDLE_SHADE, DEBUG_NORMAL_LENGTH, STOP_RECOVERY, STOP_SPEED};
-use super::contacts::Shape;
+use super::body::{HullMass, HullStep, CONTACT_MARGIN, DEBUG_IDLE_SHADE, DEBUG_NORMAL_LENGTH, STOP_RECOVERY, STOP_SPEED};
+use super::contacts::HullContactShape;
 use super::Hull;
 
 
@@ -81,23 +81,23 @@ const EDGE_AXIS_BIAS: f32 = 0.05;
 /// pressed together. From the game: `CONTACT_FRICTION_VEHICLES` in `physics_shared.py`.
 const VEHICLE_FRICTION: f32 = 0.3;
 /// The colour two vehicles touching are drawn in to be debugged, see
-/// [`Touching::debug_draw`], magenta, of 255.
+/// [`HullTouching::debug_draw`], magenta, of 255.
 const DEBUG_VEHICLES: Vec4 = Vec4::new(240.0, 80.0, 240.0, 255.0);
 
 /// A vehicle's body where its step starts, for the others to touch: its boxes and its
 /// tracks' ends' spheres, a sphere around them all, and the most any of its points
 /// moves, in m/s. Its springs' rays touch others, and aren't touched.
 #[derive(Debug, Clone)]
-pub struct Solid {
+pub struct HullSolid {
     pub key: SlotKey,
     center: Vec3,
     radius: f32,
     speed: f32,
-    boxes: SmallVec<[Obb; 3]>,
+    boxes: SmallVec<[HullObb; 3]>,
     spheres: SmallVec<[(Vec3, f32); 16]>,
 }
 
-impl Solid {
+impl HullSolid {
 
     /// A hull's body, the vehicle `key` of its world, where it is.
     pub fn of(key: SlotKey, hull: &Hull) -> Self {
@@ -107,9 +107,9 @@ impl Solid {
         let mut spheres = SmallVec::new();
         for contact in &hull.contacts {
             match contact.shape {
-                Shape::Spring { .. } => {}
-                Shape::Sphere { center, radius, .. } => spheres.push((hull.position + axes * center, radius)),
-                Shape::Box { center, half } => boxes.push(Obb {
+                HullContactShape::Spring { .. } => {}
+                HullContactShape::Sphere { center, radius, .. } => spheres.push((hull.position + axes * center, radius)),
+                HullContactShape::Box { center, half } => boxes.push(HullObb {
                     center: hull.position + axes * center,
                     axes,
                     half,
@@ -178,10 +178,11 @@ impl Solid {
 }
 
 /// Where two vehicles' bodies touch in a step `step` seconds long, see
-/// [`Solid::meet`], to hold apart: looked for as far apart as they could close in it.
-pub fn touching(first: &Solid, second: &Solid, step: f32, out: &mut Vec<Touching>) {
+/// [`HullSolid::meet`], to hold apart: looked for as far apart as they could close in
+/// it.
+pub fn touching(first: &HullSolid, second: &HullSolid, step: f32, out: &mut Vec<HullTouching>) {
     let margin = CONTACT_MARGIN + (first.speed + second.speed) * step;
-    first.meet(second, margin, |point, normal, depth| out.push(Touching {
+    first.meet(second, margin, |point, normal, depth| out.push(HullTouching {
         first: first.key,
         second: second.key,
         point,
@@ -196,7 +197,7 @@ pub fn touching(first: &Solid, second: &Solid, step: f32, out: &mut Vec<Touching
 /// the second toward the first, how deep they are, negative apart, and the impulses
 /// holding them apart and rubbing so far.
 #[derive(Debug, Clone, Copy)]
-pub struct Touching {
+pub struct HullTouching {
     pub first: SlotKey,
     pub second: SlotKey,
     point: Vec3,
@@ -206,7 +207,7 @@ pub struct Touching {
     friction: Vec3,
 }
 
-impl Touching {
+impl HullTouching {
 
     /// Draw it to be debugged, in the world, in [`DebugChannel::Contacts`]: a line across
     /// where they touch, along the way out, half `DEBUG_NORMAL_LENGTH` each way, darker
@@ -224,9 +225,9 @@ impl Touching {
 /// by their masses, their rubbing held back by [`VEHICLE_FRICTION`], and what they are
 /// in each other moved back out of, split.
 pub fn hold_apart(
-    touching: &mut Touching,
-    (first, first_step): (&mut Hull, &mut Step),
-    (second, second_step): (&mut Hull, &mut Step),
+    touching: &mut HullTouching,
+    (first, first_step): (&mut Hull, &mut HullStep),
+    (second, second_step): (&mut Hull, &mut HullStep),
     step: f32,
 ) {
 
@@ -276,8 +277,8 @@ pub fn hold_apart(
 /// at its own.
 fn share(
     impulse: Vec3,
-    (first, arm, body): (&mut Hull, Vec3, &Mass),
-    (second, other_arm, other_body): (&mut Hull, Vec3, &Mass),
+    (first, arm, body): (&mut Hull, Vec3, &HullMass),
+    (second, other_arm, other_body): (&mut Hull, Vec3, &HullMass),
 ) {
     first.take(impulse, arm, body);
     second.take(-impulse, other_arm, other_body);
@@ -290,9 +291,11 @@ impl Hull {
     pub fn reach(&self) -> (Vec3, f32) {
         let (low, high) = self.contacts.iter()
             .filter_map(|contact| match contact.shape {
-                Shape::Box { center, half } => Some((center - half, center + half)),
-                Shape::Sphere { center, radius, .. } => Some((center - radius, center + radius)),
-                Shape::Spring { .. } => None,
+                HullContactShape::Box { center, half } => Some((center - half, center + half)),
+                HullContactShape::Sphere { center, radius, .. } => {
+                    Some((center - radius, center + radius))
+                }
+                HullContactShape::Spring { .. } => None,
             })
             .fold((Vec3::INFINITY, Vec3::NEG_INFINITY), |(low, high), (min, max)| (low.min(min), high.max(max)));
         (self.position + self.orientation * ((low + high) / 2.0), (high - low).length() / 2.0)
@@ -302,12 +305,12 @@ impl Hull {
 
 /// A hull's place: its position and its orientation.
 #[derive(Debug, Clone, Copy)]
-pub struct Pose {
+pub struct HullPose {
     pub position: Vec3,
     pub orientation: Quat,
 }
 
-impl Pose {
+impl HullPose {
 
     pub fn of(hull: &Hull) -> Self {
         Self {
@@ -321,7 +324,7 @@ impl Pose {
 /// A box in space, turned: its middle, its axes (right, up, heading) and its half sizes
 /// along them.
 #[derive(Debug, Clone, Copy)]
-pub struct Obb {
+pub struct HullObb {
     pub center: Vec3,
     pub axes: Mat3,
     pub half: Vec3,
@@ -337,7 +340,7 @@ enum Axis {
     Edges(usize, usize),
 }
 
-impl Obb {
+impl HullObb {
 
     /// Where it touches another, both grown by `margin`, see the module's documentation:
     /// each point, the way out of the other toward it, and how deep it is there.
@@ -493,7 +496,7 @@ impl Obb {
 /// Where a sphere touches a box, grown by `margin`: the box's point nearest its centre,
 /// the way out of the box toward it, and how deep it is; its centre inside the box, out
 /// of its nearest face.
-fn obb_sphere(obb: &Obb, center: Vec3, radius: f32, margin: f32) -> Option<(Vec3, Vec3, f32)> {
+fn obb_sphere(obb: &HullObb, center: Vec3, radius: f32, margin: f32) -> Option<(Vec3, Vec3, f32)> {
 
     let local = obb.axes.transpose() * (center - obb.center);
     let nearest = local.clamp(-obb.half, obb.half);
@@ -569,7 +572,7 @@ mod tests {
     /// How deep two hulls are in each other at their deepest, none if they don't touch.
     fn depth(hull: &Hull, other: &Hull) -> Option<f32> {
         let key = Slots::default().insert(());
-        Solid::of(key, hull).depth_in(&Solid::of(key, other))
+        HullSolid::of(key, hull).depth_in(&HullSolid::of(key, other))
     }
 
     /// A Chieftain driven forward for `steps` ticks into another parked 10 m ahead, of
@@ -738,8 +741,8 @@ mod tests {
     }
 
     /// A box of these half sizes at a place and tilted so, to test with.
-    fn obb(center: Vec3, direction: Vec3, half: Vec3) -> Obb {
-        Obb {
+    fn obb(center: Vec3, direction: Vec3, half: Vec3) -> HullObb {
+        HullObb {
             center,
             axes: Mat3::from_quat(rotation_of(direction)),
             half,
@@ -747,7 +750,7 @@ mod tests {
     }
 
     /// Where two boxes touch: each point, its normal and its depth.
-    fn meet(obb: &Obb, other: &Obb) -> Vec<(Vec3, Vec3, f32)> {
+    fn meet(obb: &HullObb, other: &HullObb) -> Vec<(Vec3, Vec3, f32)> {
         let mut points = Vec::new();
         obb.meet(other, 0.0, &mut |point, normal, depth| points.push((point, normal, depth)));
         points

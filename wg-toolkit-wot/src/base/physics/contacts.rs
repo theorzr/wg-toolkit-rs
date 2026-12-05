@@ -21,11 +21,11 @@
 //! kerb, which lift its nose as its track's front climbs onto them. Those between a
 //! track's end and its nearest road wheel rise with that wheel, by their share of the
 //! way to it, as the track between them does: on flat ground, its springs giving, they
-//! stay as high over it as at rest, see [`Shape::Sphere`], rather than meeting it as a
-//! wheel without a spring. Its hull's boxes leave its tracks to them and its springs:
-//! its belly, between its road wheels, is as high as their centres, and its nose and its
-//! tail are over its tracks' ends' wheels' centres, so that they touch the ground only
-//! when the hull rolls, or on what is higher than its tracks.
+//! stay as high over it as at rest, see [`HullContactShape::Sphere`], rather than
+//! meeting it as a wheel without a spring. Its hull's boxes leave its tracks to them
+//! and its springs: its belly, between its road wheels, is as high as their centres,
+//! and its nose and its tail are over its tracks' ends' wheels' centres, so that they
+//! touch the ground only when the hull rolls, or on what is higher than its tracks.
 //!
 //! A wheeled hull, its chassis' general wheels known, has no tracks: a spring under each
 //! of its wheels, and a sphere around each, which rises with its spring, see
@@ -36,7 +36,7 @@ use glam::Vec3;
 
 use crate::game::item_defs::{GeneralWheels, MobilityDef, Wheels, MAX_GENERAL_WHEELS, MAX_ROAD_WHEELS, MAX_TRACK_ENDS};
 
-use super::drive::Side;
+use super::drive::TrackSide;
 
 
 /// How many springs its suspension has along each track when its chassis' wheels
@@ -64,7 +64,7 @@ const _: () = assert!(MAX_ROAD_WHEELS + END_SPHERES * MAX_TRACK_ENDS + 3 <= MAX_
 const _: () = assert!(2 * MAX_GENERAL_WHEELS + 3 <= MAX_CONTACTS);
 
 /// A hull's contacts, in their order, see [`contacts_of`].
-pub type Contacts = SmallVec<[Contact; MAX_CONTACTS]>;
+pub type HullContacts = SmallVec<[HullContact; MAX_CONTACTS]>;
 
 /// Where a hull touches the space, in its own frame, for its mobility: they never
 /// change, and its body keeps how deep each spring was from a step to the next, by its
@@ -72,7 +72,7 @@ pub type Contacts = SmallVec<[Contact; MAX_CONTACTS]>;
 /// [`general_wheel_contacts`], else its road wheels', see [`wheel_contacts`], else, its
 /// wheels unknown, [`SPRINGS_PER_TRACK`] along each track, see [`even_wheel_contacts`].
 /// Then its boxes.
-pub fn contacts_of(mobility: &MobilityDef) -> Contacts {
+pub fn contacts_of(mobility: &MobilityDef) -> HullContacts {
 
     let mut contacts = SmallVec::new();
     let [min, max] = mobility.bounds;
@@ -97,8 +97,8 @@ pub fn contacts_of(mobility: &MobilityDef) -> Contacts {
     ];
     
     for (low, high) in boxes {
-        contacts.push(Contact {
-            shape: Shape::Box {
+        contacts.push(HullContact {
+            shape: HullContactShape::Box {
                 center: (low + high) / 2.0,
                 half: (high - low) / 2.0,
             },
@@ -132,27 +132,27 @@ struct HullShape {
 ///     ( o )     ( o )     ( o )     spheres around each wheel's centre o
 ///    ___s_________s_________s___    springs s: a ray down from each centre
 /// ```
-fn general_wheel_contacts(wheels: &GeneralWheels, contacts: &mut Contacts) -> HullShape {
+fn general_wheel_contacts(wheels: &GeneralWheels, contacts: &mut HullContacts) -> HullShape {
 
     for wheel in wheels.all() {
-        contacts.push(Contact {
-            shape: Shape::Spring {
+        contacts.push(HullContact {
+            shape: HullContactShape::Spring {
                 point: Vec3::new(wheel.center.x, 0.0, wheel.center.z),
                 height: wheel.center.y,
             },
-            side: Some(Side::of(wheel.center.x)),
+            side: Some(TrackSide::of(wheel.center.x)),
         });
     }
 
     // Each wheel's spring is its place among the contacts: they come first, in order.
     for (spring, wheel) in wheels.all().iter().enumerate() {
-        contacts.push(Contact {
-            shape: Shape::Sphere {
+        contacts.push(HullContact {
+            shape: HullContactShape::Sphere {
                 center: wheel.center,
                 radius: (wheel.radius - WHEEL_SPHERE_GAP).max(0.0),
                 follows: Some((spring, 1.0)),
             },
-            side: Some(Side::of(wheel.center.x)),
+            side: Some(TrackSide::of(wheel.center.x)),
         });
     }
 
@@ -189,15 +189,15 @@ fn general_wheel_contacts(wheels: &GeneralWheels, contacts: &mut Contacts) -> Hu
 ///     o     o               road wheels, each a spring
 ///   __s_____s_______        ground
 /// ```
-fn wheel_contacts(wheels: &Wheels, contacts: &mut Contacts) -> HullShape {
+fn wheel_contacts(wheels: &Wheels, contacts: &mut HullContacts) -> HullShape {
 
     for wheel in wheels.road() {
-        contacts.push(Contact {
-            shape: Shape::Spring {
+        contacts.push(HullContact {
+            shape: HullContactShape::Spring {
                 point: Vec3::new(wheel.center.x, 0.0, wheel.center.z),
                 height: wheel.center.y,
             },
-            side: Some(Side::of(wheel.center.x)),
+            side: Some(TrackSide::of(wheel.center.x)),
         });
     }
 
@@ -229,13 +229,13 @@ fn wheel_contacts(wheels: &Wheels, contacts: &mut Contacts) -> HullShape {
             let share = index as f32 / END_SPHERES as f32;
             let center = end.center.lerp(toward.0, share);
             let radius = end.radius + (toward.1 - end.radius) * share + wheels.track_thickness;
-            contacts.push(Contact {
-                shape: Shape::Sphere {
+            contacts.push(HullContact {
+                shape: HullContactShape::Sphere {
                     center,
                     radius,
                     follows: nearest.map(|(spring, _)| (spring, share)).filter(|&(_, share)| share > 0.0),
                 },
-                side: Some(Side::of(end.center.x)),
+                side: Some(TrackSide::of(end.center.x)),
             });
         }
 
@@ -250,18 +250,18 @@ fn wheel_contacts(wheels: &Wheels, contacts: &mut Contacts) -> HullShape {
 /// `MobilityDef::carrying_point`; and what of its hull they leave to its boxes: its
 /// belly over that length, [`CLEARANCE`] high, and over its tracks' ends from
 /// [`ENDS_HEIGHT`].
-fn even_wheel_contacts(mobility: &MobilityDef, contacts: &mut Contacts) -> HullShape {
+fn even_wheel_contacts(mobility: &MobilityDef, contacts: &mut HullContacts) -> HullShape {
     
     let carrying = mobility.carrying_point;
     for index in 0..2 * SPRINGS_PER_TRACK {
         let side = if index < SPRINGS_PER_TRACK { 1.0 } else { -1.0 };
         let share = (index % SPRINGS_PER_TRACK) as f32 / (SPRINGS_PER_TRACK - 1) as f32;
-        contacts.push(Contact {
-            shape: Shape::Spring {
+        contacts.push(HullContact {
+            shape: HullContactShape::Spring {
                 point: Vec3::new(side * carrying.x, 0.0, (share * 2.0 - 1.0) * carrying.y),
                 height: WHEEL_HEIGHT,
             },
-            side: Some(Side::of(side)),
+            side: Some(TrackSide::of(side)),
         });
     }
 
@@ -276,14 +276,14 @@ fn even_wheel_contacts(mobility: &MobilityDef, contacts: &mut Contacts) -> HullS
 /// A part of a hull that touches the space, see [`contacts_of`], in its own frame, and
 /// which of its tracks it is of, if any: those grip the ground.
 #[derive(Debug, Clone, Copy)]
-pub struct Contact {
-    pub shape: Shape,
-    pub side: Option<Side>,
+pub struct HullContact {
+    pub shape: HullContactShape,
+    pub side: Option<TrackSide>,
 }
 
-/// The shape of a [`Contact`], in its hull's frame.
+/// The shape of a [`HullContact`], in its hull's frame.
 #[derive(Debug, Clone, Copy)]
-pub enum Shape {
+pub enum HullContactShape {
     /// A spring under a road wheel: where its track rests on the ground, at the hull's
     /// origin's height, and how high its wheel's centre is over it, where its ray down
     /// to the ground starts.
@@ -325,9 +325,9 @@ mod tests {
         let contacts = contacts_of(&chieftain_mobility());
         let mut followed = 0;
         for contact in &contacts {
-            let Shape::Sphere { center, follows, .. } = contact.shape else { continue };
+            let HullContactShape::Sphere { center, follows, .. } = contact.shape else { continue };
             let Some((spring, share)) = follows else { continue };
-            let Shape::Spring { point, .. } = contacts[spring].shape else { panic!("{spring} isn't a spring") };
+            let HullContactShape::Spring { point, .. } = contacts[spring].shape else { panic!("{spring} isn't a spring") };
             assert_eq!(point.x.signum(), center.x.signum(), "another track's wheel");
             assert_eq!(point.z.signum(), center.z.signum(), "the other end's wheel");
             assert!((point.z.abs() - 2.4).abs() < 1e-3, "not the nearest road wheel: {point}");
