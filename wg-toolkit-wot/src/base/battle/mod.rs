@@ -1436,10 +1436,11 @@ impl Battle {
     /// A shell gets to its end, at game time `at` (what it flew through broke as it got
     /// there, see [`Shot::through`]): what it does to the vehicle it hits, by its armour,
     /// see [`impact::hit`], or it explodes on the ground or a static model, a destructible
-    /// one taking its damage, see [`World::shoot`], and an HE shell damaging the vehicles
-    /// and destructibles in its explosion's reach, see [`impact::explosion`] and
-    /// [`Self::splash_rubble`]. A shell ricocheting off a vehicle or the ground goes on,
-    /// see [`Self::ricochet`]; a static model stops it whole.
+    /// one taking its damage, see [`World::shoot`]. An HE shell exploding there, or on a
+    /// vehicle's armour it doesn't pierce, damages the other vehicles and the
+    /// destructibles in its explosion's reach too, see [`Self::splash`] and
+    /// [`Self::splash_rubble`]. A shell ricocheting off a vehicle or
+    /// the ground goes on, see [`Self::ricochet`]; a static model stops it whole.
     fn land(
         &mut self,
         app: &mut base::App,
@@ -1498,11 +1499,18 @@ impl Battle {
                 let result = self.hit(app, shooter, entity_id, shot, &ShellHit::of_impact(&impact))?;
                 debug_hit(shot.end, &impact.trace, debug_outcome(&impact), impact.damage, result.map(|result| result.dealt));
 
+                // An HE shell it stops explodes on it as on the ground: the others around
+                // it and the destructibles take it too, which the clients break as they
+                // are told. Pierced, it explodes inside, for it alone.
                 let mut results: Vec<_> = result.into_iter().collect();
                 if impact.outcome == ShellOutcome::Ricochet {
                     let velocity = ricochet::off_armor(shot.end_velocity, impact.hit.normal);
                     self.ricochet(app, at, shooter, shot, velocity)?;
                 } else {
+                    if impact.exploded {
+                        self.splash_rubble(shot);
+                        results.extend(self.splash(app, seen, shooter, shot, Some(entity_id))?);
+                    }
                     self.stun(app, seen, shot, &mut results)?;
                 }
 
@@ -1552,7 +1560,7 @@ impl Battle {
                 if let Some(velocity) = skims {
                     self.ricochet(app, at, shooter, shot, velocity)?;
                 } else if explodes {
-                    let mut results = self.splash(app, seen, shooter, shot)?;
+                    let mut results = self.splash(app, seen, shooter, shot, None)?;
                     self.stun(app, seen, shot, &mut results)?;
                     self.show_shot_results(app, shooter, &results)?;
                 }
@@ -1694,12 +1702,20 @@ impl Battle {
 
     }
 
-    /// An HE shell explodes on the ground: the vehicles in its reach as they were at game
-    /// time `seen`, see [`Self::explosion_targets`], take its damage, the shooter's own
-    /// too. What each alive took, see [`Self::hit`].
-    fn splash(&mut self, app: &mut base::App, seen: f64, shooter: EntityId, shot: &Shot) -> io::Result<Vec<ShellHitResult>> {
+    /// An HE shell explodes on the ground or on the vehicle it `hit`: the other vehicles
+    /// in its reach as they were at game time `seen`, see [`Self::explosion_targets`],
+    /// take its damage, the shooter's own too. What each alive took, see [`Self::hit`].
+    fn splash(
+        &mut self,
+        app: &mut base::App,
+        seen: f64,
+        shooter: EntityId,
+        shot: &Shot,
+        hit: Option<EntityId>,
+    ) -> io::Result<Vec<ShellHitResult>> {
 
         let explosions: Vec<_> = self.explosion_targets(seen).into_iter()
+            .filter(|target| Some(target.entity_id) != hit)
             .filter_map(|target| {
                 let explosion = impact::explosion(&shot.def, shot.end, &target.collision, &target.transforms)?;
                 let reached = target.transforms[explosion.hit.part as usize].transform_point3(explosion.hit.local_point);
@@ -1719,8 +1735,8 @@ impl Battle {
 
     }
 
-    /// An HE shell explodes on the ground or a static model: the destructibles still
-    /// standing within its splash radius take its damage, weaker the farther, see
+    /// An HE shell explodes on the ground, a static model or a vehicle: the destructibles
+    /// still standing within its splash radius take its damage, weaker the farther, see
     /// [`impact::splash_damage`], and those it breaks fall away from it, a tree knocked
     /// down, the one it hit the way it flew. What it broke, as its explosion lists it,
     /// see [`explosion_obstacle`].

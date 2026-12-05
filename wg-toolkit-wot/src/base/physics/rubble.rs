@@ -32,7 +32,8 @@
 //!
 //! What a piece leaves once broken (`StaticBodyKind::Remains`), a car's ramp, what is
 //! left of it crushed, is nothing until then, and ground driven over after, see
-//! [`Rubble::blocks`].
+//! [`Rubble::blocks`]. Its wreck (`StaticBodyKind::Wreck`), a carriage's, is never
+//! driven into: only shells stop on it, once it broke, see [`Rubble::left`].
 //!
 //! # Ramming
 //!
@@ -299,7 +300,8 @@ impl Rubble {
     /// Whether a static triangle stops what drives into it, as what broke left the map:
     /// what isn't destructible always; a structure's module or a tree's trunk until it
     /// breaks, while a fence or a post is driven into as it breaks, see [`Hull::ram`];
-    /// the remains of a piece, what is left of a car crushed, once it broke.
+    /// the remains of a piece, what is left of a car crushed, once it broke; a wreck
+    /// never, which only shells meet.
     pub fn blocks(&self, statics: &Statics, triangle: &StaticTriangle) -> bool {
         match triangle.kind {
             StaticBodyKind::Solid |
@@ -308,6 +310,7 @@ impl Rubble {
                 piece.module.is_some() || destructible.kind == DestructibleKind::Tree
             }),
             StaticBodyKind::Remains => self.left(statics, triangle),
+            StaticBodyKind::Wreck => false,
         }
     }
 
@@ -316,10 +319,10 @@ impl Rubble {
         DestructiblePiece::of(statics, triangle).filter(|(piece, _)| !self.broken.contains(piece))
     }
 
-    /// Whether a static triangle is of the remains of a piece that broke, see
-    /// [`StaticBodyKind::Remains`]: nothing until then.
+    /// Whether a static triangle is of the remains or the wreck of a piece that broke,
+    /// see [`StaticBodyKind::Remains`] and [`StaticBodyKind::Wreck`]: nothing until then.
     pub fn left(&self, statics: &Statics, triangle: &StaticTriangle) -> bool {
-        triangle.kind == StaticBodyKind::Remains
+        matches!(triangle.kind, StaticBodyKind::Remains | StaticBodyKind::Wreck)
             && DestructiblePiece::of(statics, triangle).is_some_and(|(piece, _)| self.broken.contains(&piece))
     }
 
@@ -700,6 +703,59 @@ mod tests {
         }
         assert_eq!(rubble.take_breakages().count(), 1);
         assert!(highest > 0.25 && hull.position.z > 20.0 && hull.position.y.abs() < 0.05, "{highest} {}", hull.position);
+
+    }
+
+    /// A carriage across the way from z = 10 to 14, 4 m high, destructible whole, the 4th
+    /// of its chunk, of 10 health, and its wreck, as high.
+    fn carriage() -> Space {
+        let mut space = blocks(&[
+            (Vec3::new(-3.0, 0.0, 10.0), Vec3::new(3.0, 4.0, 14.0)),
+            (Vec3::new(-3.0, 0.0, 10.0), Vec3::new(3.0, 4.0, 14.0)),
+        ]);
+        // Its body is the first block, its wreck the second, both its own instance, 1.
+        let triangles = space.statics.triangles_in(StaticBodyKind::Solid, Vec3::splat(-200.0), Vec3::splat(200.0))
+            .map(|triangle| match triangle.instance {
+                0 => triangle.clone(),
+                1 => StaticTriangle::new(triangle.vertices, 1, 0, StaticBodyKind::Destructible),
+                _ => StaticTriangle::new(triangle.vertices, 1, 0, StaticBodyKind::Wreck),
+            })
+            .collect();
+        space.statics = Statics::from_triangles(triangles);
+        space.statics.add_destructible(1, DestructibleModel {
+            chunk_id: 0x7f7f,
+            index: 3,
+            kind: DestructibleKind::Fragile,
+            health: 10.0,
+            modules: Vec::new(),
+        });
+        space
+    }
+
+    #[test]
+    fn drives_through_what_a_carriage_leaves_for_shells() {
+
+        // Its wreck is nothing until it breaks, then it is left, for shells only.
+        let space = carriage();
+        let statics = &space.statics;
+        let wreck = statics.triangles_in(StaticBodyKind::Wreck, Vec3::splat(-200.0), Vec3::splat(200.0)).next().unwrap();
+        let mut rubble = Rubble::default();
+        assert!(!rubble.left(statics, wreck));
+        let (piece, destructible) = DestructiblePiece::of(statics, wreck).unwrap();
+        rubble.break_piece(destructible, piece, 0.0, 0.0, false);
+        assert!(rubble.left(statics, wreck) && !rubble.blocks(statics, wreck));
+
+        // Rammed at 20 km/h, the carriage breaks, and it drives on through its wreck.
+        let space = carriage();
+        let mut rubble = Rubble::default();
+        let mut hull = chieftain();
+        hull.speed = 20.0 / 3.6;
+        hull.flags = movement_flag::FORWARD;
+        for _ in 0..50 {
+            hull.advance(0.1, &space, None, &mut rubble);
+        }
+        assert_eq!(rubble.take_breakages().count(), 1);
+        assert!(hull.position.z > 20.0 && hull.position.y.abs() < 0.05, "{}", hull.position);
 
     }
 

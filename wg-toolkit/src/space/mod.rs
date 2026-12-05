@@ -132,8 +132,8 @@ pub const GAMEPLAY_NAMES: &[&str] = &[
 /// `SpaceVisibilityFlags._SERVER_FLAGS_NUMBER`.
 const SERVER_VISIBILITY_BITS: u32 = 20;
 /// The static models' bodies that a shape can touch, see [`StaticBodyKind`]: all of
-/// them, as its query's `keep` keeps them, a destructible only while it stands and its
-/// remains only once it broke.
+/// them but wrecks, which only shells meet, as its query's `keep` keeps them, a
+/// destructible only while it stands and its remains only once it broke.
 const TOUCHED: [StaticBodyKind; 4] = [
     StaticBodyKind::Solid,
     StaticBodyKind::Ramp,

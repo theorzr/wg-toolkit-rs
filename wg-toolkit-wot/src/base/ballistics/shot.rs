@@ -542,11 +542,14 @@ fn meet_statics(
         StaticBodyKind::Ramp,
         StaticBodyKind::Destructible,
         StaticBodyKind::Remains,
+        StaticBodyKind::Wreck,
     ];
     for kind in kinds {
         for triangle in statics.triangles_in(kind, min, max) {
 
-            if triangle.shells_pass || kind == StaticBodyKind::Remains && !rubble.left(statics, triangle) {
+            // What a piece leaves, its wreck say, only once it broke.
+            let leaves = matches!(kind, StaticBodyKind::Remains | StaticBodyKind::Wreck);
+            if triangle.shells_pass || leaves && !rubble.left(statics, triangle) {
                 continue;
             }
             let Some((t, normal)) = segment_triangle(from, to - from, &triangle.vertices) else { continue };

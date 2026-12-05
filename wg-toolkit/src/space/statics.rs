@@ -55,8 +55,12 @@
 //! | `n_…` of a model not listed                        | `Destructible` | nothing: no number to break it by |
 //! | a tree's trunk, see [`StaticTriangle::trunk`]       | `Destructible` | a wall until it breaks   |
 //! | `s_ramp…` of a car or another model destructible whole, what is left of it crushed | `Remains` | nothing until it breaks, then ground it drives up |
-//! | `c_…`, a house module's rubble, `c_c_wood0_1` of `n_wood0_1` say | `Remains` | nothing: its material kind, 0, is no module's, so nothing breaks it |
+//! | `c_…` of a model destructible whole, the wreck a carriage leaves, `c_c_metal0` | `Wreck` | nothing; a shell stops on it once its piece broke |
+//! | `c_…` of a house, a module's rubble, `c_c_wood0_1` of `n_wood0_1` say | `Wreck` | nothing: its material kind, 0, is no module's, so nothing breaks it |
 //! | anything else                                      | `Solid`        | a wall, or ground if flat |
+//!
+//! A vehicle drives on through what it breaks, so a wreck, as tall as the carriage it
+//! was, never stops one: only shells.
 //!
 //! A house's module and its walls share a material kind: the game gives each module
 //! one, see [`super::destructibles::FIRST_MODULE_MATERIAL_KIND`], and its collision's
@@ -118,7 +122,7 @@ pub struct Statics {
     triangles: Vec<StaticTriangle>,
     /// For each [`StaticBodyKind`], the triangles whose bounds overlap each cell, by
     /// index, [`GRID_CELL`] wide.
-    grids: [SpaceGrid; 4],
+    grids: [SpaceGrid; 5],
     /// The placed models that are destructible, by their index in [`Bsmi`].
     destructibles: HashMap<u32, DestructibleModel>,
     /// The speed trees that are destructible, in [`Sptr`](super::bin::Sptr)'s order.
@@ -215,9 +219,12 @@ pub enum StaticBodyKind {
     /// `n_` name says.
     Destructible = 2,
     /// What a destructible leaves once destroyed, nothing until then: a car crushed, its
-    /// `s_ramp_0`, ground driven over; a house module's rubble, `c_c_stone0_1` of
-    /// `n_stone0_1` say, of no module, nothing at all.
+    /// `s_ramp_0`, ground driven over.
     Remains = 3,
+    /// What a destructible leaves for shells once destroyed, nothing until then, and
+    /// nothing to vehicles: a carriage's wreck, its `c_c_metal0`; a house module's
+    /// rubble, `c_c_stone0_1` of `n_stone0_1` say, of no module, nothing at all.
+    Wreck = 4,
 }
 
 impl StaticBodyKind {
@@ -232,14 +239,14 @@ impl StaticBodyKind {
     ) -> Self {
         let destructible = destructibles.is_destructible(model, body, material_kind);
         let ramp = body.starts_with("s_ramp");
-        if ramp && destructible {
+        if body.starts_with("c_") {
+            Self::Wreck
+        } else if ramp && destructible {
             Self::Remains
         } else if ramp {
             Self::Ramp
         } else if destructible || body.starts_with("n_") {
             Self::Destructible
-        } else if body.starts_with("c_") {
-            Self::Remains
         } else {
             Self::Solid
         }
@@ -481,7 +488,7 @@ impl Statics {
 
     /// The statics of these triangles, already in the world.
     pub fn from_triangles(triangles: Vec<StaticTriangle>) -> Self {
-        let mut grids = [(); 4].map(|_| SpaceGrid::new(GRID_CELL));
+        let mut grids = [(); 5].map(|_| SpaceGrid::new(GRID_CELL));
         for (index, triangle) in triangles.iter().enumerate() {
             let [min, max] = triangle.bounds.map(Vec3Swizzles::xz);
             grids[triangle.kind as usize].insert(index as u32, min, max);
