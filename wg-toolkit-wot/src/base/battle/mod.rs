@@ -1282,16 +1282,17 @@ impl Battle {
 
     }
 
-    /// Step it by a tick: every vehicle moves as its driver drives it, a bot as it is
-    /// ordered, see [`Bot::drive`], its fire order dropped once its target is destroyed,
-    /// a wreck or one nobody drives stopping where it was shoved, and those that ran into
-    /// each other are pushed apart, see [`World::step`], and are kept as they end it, see
-    /// [`ShotTargetHistory::record`]. Then the bots' route gets where
-    /// its recorder is, see [`BotRoute::record`], each team spots the other's vehicles,
-    /// see [`Spotting`], each client is shown those its team spots, and each vehicle
-    /// fires the rest of its burst, a bot as it is ordered too, while the battle fights,
-    /// see [`Bot::fires`], and the clients see each where it is, see
-    /// [`BattleVehicle::show`].
+    /// Step it by a tick: every vehicle's gun aims with the shell it has loaded, see
+    /// [`Turret::load`](crate::base::physics::Turret::load), and every vehicle moves as
+    /// its driver drives it, a bot as it is ordered, see [`Bot::drive`], its fire order
+    /// dropped once its target is destroyed, a wreck or one nobody drives stopping
+    /// where it was shoved, and those that ran into each other are pushed apart, see
+    /// [`World::step`], and are kept as they end it, see [`ShotTargetHistory::record`].
+    /// Then the bots' route gets where its recorder is, see [`BotRoute::record`], each
+    /// team spots the other's vehicles, see [`Spotting`], each client is shown those
+    /// its team spots, and each vehicle fires the rest of its burst, a bot as it is
+    /// ordered too, while the battle fights, see [`Bot::fires`], and the clients see
+    /// each where it is, see [`BattleVehicle::show`].
     fn step(&mut self, app: &mut base::App) -> io::Result<()> {
 
         let id = self.id;
@@ -1302,7 +1303,11 @@ impl Battle {
         let vehicles_infos: Vec<_> = participants.iter().map(|participant| participant.vehicles_info).collect();
 
         for vehicle in vehicles.iter_mut() {
-            vehicle.finish_switching(app, world.vehicle_mut(vehicle.id), now)?;
+            let driven = world.vehicle_mut(vehicle.id);
+            vehicle.finish_switching(app, driven, now)?;
+            if let (Some(loaded), _) = vehicle.gun.shells() {
+                driven.turret.load(loaded);
+            }
         }
         for index in 0..vehicles.len() {
 

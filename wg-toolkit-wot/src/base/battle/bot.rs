@@ -380,7 +380,7 @@ impl BotFire {
 
         let vehicle = world.vehicle(id);
         let (eye, _, _) = vehicle.turret.gun_marker(&vehicle.hull);
-        let speed = vehicle.turret.aiming.shot_speed.max(f32::EPSILON);
+        let speed = vehicle.turret.shot_speed().max(f32::EPSILON);
         self.aim = spot;
         for _ in 0..LEAD_PASSES {
             let flight = TICK.as_secs_f32() + self.aim.distance(eye) / speed;

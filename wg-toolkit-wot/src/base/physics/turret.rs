@@ -19,7 +19,7 @@ use glam::{Quat, Vec3};
 
 use wgtk::space::Space;
 
-use crate::game::item_defs::AimingDef;
+use crate::game::item_defs::{AimingDef, ShotDef};
 
 use super::{wrap_angle, Hull};
 
@@ -46,11 +46,19 @@ pub struct GunDispersion {
 /// the gun within its pitch limits at the turret's yaw.
 #[derive(Debug, Clone)]
 pub struct Turret {
-    /// Relative to the hull, in radians.
+    /// The turret's yaw, relative to the hull, in radians.
     pub yaw: f32,
-    /// Positive downward, in radians.
+    /// The gun's pitch on the turret, positive downward, in radians.
     pub pitch: f32,
+    /// How its vehicle's turret and gun turn, aim and disperse, and where they are on
+    /// the hull.
     pub aiming: AimingDef,
+    /// The loaded shell's speed, in m/s, which it aims with, as the client aims with its
+    /// current shell: the first one until it loads another, see [`Self::load`].
+    shot_speed: f32,
+    /// The loaded shell's gravity, in m/s², which it aims with as well.
+    shot_gravity: f32,
+    /// What it turns toward: a point in the world, or angles on the hull.
     target: Aim,
     /// The last point in the world it tracked, kept once it holds angles instead: where a
     /// client's gun marker last was, see [`Self::marked`].
@@ -60,10 +68,13 @@ pub struct Turret {
     /// The dispersion as a factor of the gun's base one, shrinking back to its ideal
     /// over the aiming time.
     dispersion_factor: f32,
-    /// Whether it was under water in its last step, its ring and its gun, and locked, see
-    /// [`Self::under_water`], [`Self::fires`] and [`Self::locked`].
+    /// Whether its ring was under water in its last step, see [`Self::under_water`].
     under_water: bool,
+    /// Whether its gun was under water in its last step, which then fires not, see
+    /// [`Self::fires`].
     gun_under_water: bool,
+    /// Whether it was locked in its last step, on its roof or under water, see
+    /// [`Self::locked`].
     locked: bool,
 }
 
@@ -84,6 +95,8 @@ impl Turret {
         Self {
             yaw: 0.0,
             pitch: 0.0,
+            shot_speed: aiming.shot_speed,
+            shot_gravity: aiming.shot_gravity,
             aiming,
             target: Aim::Angles(0.0, 0.0),
             marked: None,
@@ -104,6 +117,18 @@ impl Turret {
     /// Turn to angles relative to the hull, and stay there.
     pub fn hold(&mut self, yaw: f32, pitch: f32) {
         self.target = Aim::Angles(yaw, pitch);
+    }
+
+    /// Aim with this shell, the gun's loaded one, as the client does once told it is the
+    /// current one: its gun rises for its arc.
+    pub fn load(&mut self, shot: &ShotDef) {
+        self.shot_speed = shot.speed;
+        self.shot_gravity = shot.gravity;
+    }
+
+    /// The loaded shell's speed, in m/s, see [`Self::load`].
+    pub fn shot_speed(&self) -> f32 {
+        self.shot_speed
     }
 
     /// The last point in the world it tracked, see [`Self::track`], even once it holds
@@ -234,8 +259,8 @@ impl Turret {
     /// `tan θ = (v² − √(v⁴ − g·(g·d² + 2·h·v²))) / (g·d)`. When the root is imaginary the
     /// target is out of reach and the gun takes the 45° that goes the farthest.
     fn ballistic_direction(&self, to: Vec3) -> Vec3 {
-        let speed = self.aiming.shot_speed;
-        let gravity = self.aiming.shot_gravity;
+        let speed = self.shot_speed;
+        let gravity = self.shot_gravity;
         let distance = (to.x * to.x + to.z * to.z).sqrt();
         if distance < 1e-3 || gravity <= 0.0 {
             return to.normalize_or(Vec3::Z);
@@ -266,7 +291,7 @@ impl Turret {
             focus: 1.0 - (hull.speed.hypot(hull.slide) / UNIFORM_SPEED).min(1.0),
         };
 
-        (gun_position(hull, self), direction * self.aiming.shot_speed, dispersion)
+        (gun_position(hull, self), direction * self.shot_speed, dispersion)
 
     }
 
@@ -296,6 +321,9 @@ fn gun_position(hull: &Hull, turret: &Turret) -> Vec3 {
 
 #[cfg(test)]
 mod tests {
+
+    use crate::base::ballistics::fixtures::shot;
+    use crate::game::item_defs::ShellKind;
 
     use super::super::fixtures::{chieftain, chieftain_aiming, pond, GUN_HEIGHT};
     use super::*;
@@ -341,13 +369,39 @@ mod tests {
         let to = point - position;
         let horizontal = Vec3::new(velocity.x, 0.0, velocity.z);
         let time = Vec3::new(to.x, 0.0, to.z).length() / horizontal.length();
-        let at = position + velocity * time - Vec3::Y * 0.5 * turret.aiming.shot_gravity * time * time;
+        let at = position + velocity * time - Vec3::Y * 0.5 * turret.shot_gravity * time * time;
         assert!((at - point).length() < 0.05, "lands at {at}, not {point}");
         // Locking sends back the same hull-relative angles, which change nothing.
         let (yaw, pitch) = (turret.yaw, turret.pitch);
         turret.hold(yaw, pitch);
         turret.step(1.0, &hull, &Space::default());
         assert_eq!(turret.gun_marker(&hull).1, velocity);
+    }
+
+    #[test]
+    fn aims_with_the_shell_it_loaded() {
+        let hull = chieftain();
+        let mut turret = Turret::new(chieftain_aiming());
+        // A slow artillery shell, as the Conqueror GC's second HE flies.
+        let shell = ShotDef {
+            speed: 308.0,
+            gravity: 82.56,
+            ..shot(ShellKind::HighExplosive, 234.0, 74.0)
+        };
+        turret.load(&shell);
+        let point = Vec3::new(0.0, GUN_HEIGHT, 300.0);
+        turret.track(point);
+        for _ in 0..20 {
+            turret.step(1.0, &hull, &Space::default());
+        }
+        // It flies the loaded shell's arc onto the point.
+        let (position, velocity, _) = turret.gun_marker(&hull);
+        let velocity = velocity.normalize() * shell.speed;
+        let to = point - position;
+        let horizontal = Vec3::new(velocity.x, 0.0, velocity.z);
+        let time = Vec3::new(to.x, 0.0, to.z).length() / horizontal.length();
+        let at = position + velocity * time - Vec3::Y * 0.5 * shell.gravity * time * time;
+        assert!((at - point).length() < 0.05, "lands at {at}, not {point}");
     }
 
     #[test]
