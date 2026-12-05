@@ -706,8 +706,11 @@ impl<S: Deref<Target = Space>> World<S> {
         self.rubble.standing_within(&self.space.statics, center, radius)
     }
 
-    /// The destructibles broken since last taken, for the battle to tell its clients.
+    /// The destructibles broken since last taken, for the battle to tell its clients,
+    /// the trees among them falling, see [`Self::fell_trees`]: those shells broke after
+    /// the step as well.
     pub fn take_breakages(&mut self) -> Drain<'_, DestructibleBreakage> {
+        self.fell_trees();
         self.rubble.take_breakages()
     }
 
