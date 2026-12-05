@@ -321,6 +321,11 @@ component_schema! {
 component_schema! {
     /// What the client knows of its own vehicle, on that vehicle.
     pub OwnVehicle {
+        client {
+            /// The enemies spot the vehicle, as a `DIRECT_DETECTION_TYPE`: its sixth
+            /// sense's lamp.
+            fn onObservedByEnemy(detection_type: i16);
+        }
         cell {
             syncVehicleAttrs: VehicleSyncAttrs,
             /// How its turret and gun aim.

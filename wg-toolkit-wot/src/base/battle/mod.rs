@@ -1356,6 +1356,9 @@ impl Battle {
             participant.keep_lock(app, vehicles)?;
             participant.follow(app, vehicles, world)?;
         }
+        for (index, vehicle) in vehicles.iter_mut().enumerate() {
+            vehicle.sense(app, spotting.observed(index, now), now)?;
+        }
         
         spotting.debug_draw(vehicles, world);
 

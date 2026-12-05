@@ -316,6 +316,12 @@ impl Spotting {
         self.sightings[index].is_some_and(|sighting| sighting.by == team && now - sighting.at <= LINGER)
     }
 
+    /// Whether its enemies spot the battle's `index`th vehicle at game time `now`, as
+    /// [`Self::spotted`] says: its own team never does.
+    pub fn observed(&self, index: usize, now: f64) -> bool {
+        self.sightings[index].is_some_and(|sighting| now - sighting.at <= LINGER)
+    }
+
     /// Its enemies' best look at the battle's `index`th vehicle this tick, alive: one
     /// spotting it if any, else the nearest to.
     pub fn look(&self, index: usize) -> Option<&Look> {

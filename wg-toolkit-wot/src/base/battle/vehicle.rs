@@ -60,6 +60,13 @@ const DAMAGE_SPREAD: f32 = 0.25;
 /// How long a vehicle burns after its last hit, in seconds.
 const FIRE_DURATION: f64 = 5.0;
 
+/// How long after the enemies start spotting a vehicle its commander's sixth sense
+/// lights, in seconds: `commander_sixthSense`'s `delay` in `tankmen/tankmen.xml`, a skill
+/// every commander has.
+const SIXTH_SENSE_DELAY: f64 = 3.0;
+/// `DIRECT_DETECTION_TYPE.RAYTRACE`: spotted in sight, which the sixth sense lights for.
+const DETECTION_RAYTRACE: i16 = 0;
+
 /// How long a vehicle lasts under water, its turret's ring under the surface, before it
 /// drowns, in seconds. Our choice, as the game is said to: no capture has one drowning.
 const DROWN_TIME: f64 = 10.0;
@@ -210,6 +217,9 @@ pub struct ClientDriver {
     gun_marker: Option<ComponentKey<GunMarkerComponent>>,
     /// The avatar's `ownVehicleGear` last sent, sent again only once it changes.
     engine_gear: Option<u8>,
+    /// Since when, in game time, the enemies spot the vehicle, while they do, and whether
+    /// its sixth sense lit since, see [`ClientDriver::sense`].
+    observed: Option<(f64, bool)>,
 }
 
 impl BattleVehicle {
@@ -273,6 +283,7 @@ impl BattleVehicle {
                 own_vehicle: None,
                 gun_marker: None,
                 engine_gear: None,
+                observed: None,
             }),
             id: world.add(driven),
             gun: GunLoader::new(ammo, loadout.aiming.reload_time)
@@ -712,6 +723,17 @@ impl BattleVehicle {
         }
     }
 
+    /// Its commander's sixth sense, the enemies spotting it or not at game time `now`, see
+    /// [`ClientDriver::sense`]: a client's, while it is alive.
+    pub fn sense(&mut self, app: &mut base::App, observed: bool, now: f64) -> io::Result<()> {
+        let alive = self.alive();
+        match &mut self.driver {
+            Driver::Client(driver) => driver.sense(app, alive && observed, now),
+            Driver::Bot(_) |
+            Driver::Nobody => Ok(()),
+        }
+    }
+
     /// Its gun fired the rest of a burst: its client is told its shells and their
     /// settings, its reload having started with the burst, see `GunLoader::fire`.
     pub fn show_burst(&self, app: &mut base::App) -> io::Result<()> {
@@ -998,6 +1020,28 @@ impl ClientDriver {
             avatar_view.set_ownVehicleGear(gear)?;
         }
         Ok(())
+    }
+
+    /// Its commander's sixth sense, the enemies spotting its vehicle or not at game time
+    /// `now`: it lights [`SIXTH_SENSE_DELAY`] after they start, once until they lose it,
+    /// as `onObservedByEnemy` shows it, the client keeping its lamp on for a while.
+    fn sense(&mut self, app: &mut base::App, observed: bool, now: f64) -> io::Result<()> {
+
+        if !observed {
+            self.observed = None;
+            return Ok(());
+        }
+
+        let (since, lit) = self.observed.get_or_insert((now, false));
+        if *lit || now - *since < SIXTH_SENSE_DELAY {
+            return Ok(());
+        }
+        *lit = true;
+
+        let Some(own_vehicle) = self.own_vehicle else { return Ok(()) };
+        info!(client = %self.client, "Lit the sixth sense");
+        app.component(own_vehicle)?.onObservedByEnemy(DETECTION_RAYTRACE)
+
     }
 
 }
