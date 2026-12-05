@@ -23,8 +23,8 @@
 //! - A **house's module** blocks like a wall ([`Rubble::blocks`], see the `walls`
 //!   module) until it breaks.
 //! - A **tree** does too, by its trunk, which the statics give it, see
-//!   [`StaticTriangle::trunk`](wgtk::space::statics::StaticTriangle::trunk). A bush is one, of 3 health: it barely
-//!   slows the hull.
+//!   [`StaticTriangle::trunk`](wgtk::space::statics::StaticTriangle::trunk). A bush is
+//!   one, of 3 health: it barely slows the hull.
 //! - A **fence, post or barrel** never blocks. The hull drives into it, damaging it on
 //!   each tick it overlaps it, until it breaks.
 //! - A destructible body of a model the client doesn't number is ignored altogether.
@@ -366,11 +366,12 @@ mod tests {
 
     use std::f32::consts::FRAC_PI_2;
 
-    use glam::Vec3;
+    use glam::{Affine3A, Vec3};
 
     use wgtk::space::destructibles::Module;
     use wgtk::space::statics::BodyKind;
     use wgtk::space::bin::SpeedTreeId;
+    use wgtk::speedtree::SpeedTree;
     use wgtk::space::Space;
 
     use super::super::fixtures::{chieftain, ebr, nose, quad, wall};
@@ -536,7 +537,8 @@ mod tests {
         let instance = SpeedTreeId(12).instance();
         let mut triangles = Vec::new();
         quad(&mut triangles, -50.0, 100.0, 0.0, 0.0);
-        triangles.extend(StaticTriangle::trunk(Vec3::new(x, 0.0, 10.0), 1.0, instance));
+        let transform = Affine3A::from_translation(Vec3::new(x, 0.0, 10.0));
+        triangles.extend(StaticTriangle::trunk(&SpeedTree::default(), transform, instance));
         let mut space = Space {
             statics: Statics::from_triangles(triangles),
             ..Space::default()

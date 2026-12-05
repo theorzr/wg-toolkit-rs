@@ -23,11 +23,11 @@
 //!   [`SPTR`](super::bin::SPTR) the client numbers as a destructible, but bushes,
 //!   which nothing breaks (see
 //!   [`Destructible::bush`](super::destructibles::Destructible::bush)): its placement,
-//!   its number, its health at its scale and how it falls. Speed trees have no
-//!   collision of their own: each is given a trunk of our own, an upright prism of
-//!   triangles, [`StaticTriangle::trunk`], destructible, that shells pass. Its
-//!   triangles' `instance` is its [`SpeedTreeId::instance`], its destructible keyed the
-//!   same.
+//!   its number, its health at its scale and how it falls. Speed trees have no havok
+//!   collision: each is given its model's trunk, the `.srt`'s tetrahedra stacked up its
+//!   curve, or an upright prism of our own for a model without one, see
+//!   [`StaticTriangle::trunk`], destructible, that shells pass. Its triangles'
+//!   `instance` is its [`SpeedTreeId::instance`], its destructible keyed the same.
 //!
 //! ```text
 //!   StaticTriangle { vertices, bounds, normal, instance, material_kind, kind, shells_pass,
@@ -52,7 +52,7 @@
 //! | any body of a fence, post or barrel (destructible whole) | `Destructible` | breaks as it drives in |
 //! | a house's module, `n_wood0_1` say, and its solid bodies of the module's material kind, `s_wall_1` say | `Destructible` | a wall until it breaks |
 //! | `n_…` of a model not listed                        | `Destructible` | nothing: no number to break it by |
-//! | a tree's trunk, of our own, see [`StaticTriangle::trunk`] | `Destructible` | a wall until it breaks   |
+//! | a tree's trunk, see [`StaticTriangle::trunk`]       | `Destructible` | a wall until it breaks   |
 //! | `c_…`, what a destroyed module leaves               | `Remains`      | nothing, not used yet    |
 //! | anything else                                      | `Solid`        | a wall, or ground if flat |
 //!
@@ -85,6 +85,7 @@ use glam::{Affine3A, Vec2, Vec3, Vec3Swizzles};
 use tracing::warn;
 
 use crate::havok::collision::Collision;
+use crate::speedtree::SpeedTree;
 
 use super::destructibles::{scaled_health, Destructibles, DestructibleKind, FallParams, Module};
 use super::bin::{SpeedTreeId, BSMI, BSMO, WGDE};
@@ -96,10 +97,10 @@ use super::grid::SpaceGrid;
 /// length.
 const GRID_CELL: f32 = 8.0;
 
-/// A tree's trunk, see [`StaticTriangle::trunk`]: its radius at a scale of 1, how high
-/// it rises over the point it stands on, and how deep under it it starts, in metres,
-/// and its sides. Our choice: a speed tree has no collision, and its `.srt`'s trunk
-/// isn't read. As high as a turret's top, as deep as a slope under it falls away.
+/// The trunk of a tree whose model has none, see [`StaticTriangle::trunk`]: its radius,
+/// how high it rises over the point it stands on, and how deep under it it starts, in
+/// metres in the tree's own frame, and its sides. Our choice: as high as a turret's
+/// top, as deep as a slope under it falls away.
 const TRUNK_RADIUS: f32 = 0.3;
 const TRUNK_HEIGHT: f32 = 4.0;
 const TRUNK_DEPTH: f32 = 1.0;
@@ -247,22 +248,18 @@ impl StaticTriangle {
         }
     }
 
-    /// The triangles of the trunk of a tree standing at `position`, placed at `scale`,
-    /// as the statics give it, see [`TRUNK_RADIUS`]: an upright prism, its sides only,
-    /// so that what looks down at the ground, a bot's way say, doesn't see it. Its
-    /// triangles are of `instance`, destructible, and shells pass them.
-    pub fn trunk(position: Vec3, scale: f32, instance: u32) -> impl Iterator<Item = Self> {
-        let radius = TRUNK_RADIUS * scale;
-        (0..TRUNK_SIDES).flat_map(move |side| {
-            let a = trunk_corner(position, radius, side, -TRUNK_DEPTH);
-            let b = trunk_corner(position, radius, side + 1, -TRUNK_DEPTH);
-            let c = trunk_corner(position, radius, side + 1, TRUNK_HEIGHT);
-            let d = trunk_corner(position, radius, side, TRUNK_HEIGHT);
-            [[a, b, c], [a, c, d]].map(|vertices| StaticTriangle {
+    /// The triangles of the trunk of a tree of this model, placed by `transform`: its
+    /// model's own, see [`SpeedTree::trunk`], or for a model without one an upright
+    /// prism of our own, see [`TRUNK_RADIUS`]. They are of `instance`, destructible, and
+    /// shells pass them.
+    pub fn trunk(model: &SpeedTree, transform: Affine3A, instance: u32) -> Vec<Self> {
+        let own = if model.trunk.is_empty() { trunk_prism() } else { model.trunk.clone() };
+        own.into_iter()
+            .map(|vertices| StaticTriangle {
                 shells_pass: true,
-                ..StaticTriangle::new(vertices, instance, 0, BodyKind::Destructible)
+                ..StaticTriangle::new(vertices.map(|vertex| transform.transform_point3(vertex)), instance, 0, BodyKind::Destructible)
             })
-        })
+            .collect()
     }
 
     /// Its height above a point of the ground plane, if it covers it: where a vertical
@@ -308,7 +305,6 @@ impl Statics {
             .inspect_err(|e| warn!(space = space_dir, "Failed to read the destructibles' numbering: {e}"))
             .map(|section| section.destructibles)
             .unwrap_or_default();
-        let strings = &files.strings;
 
         // Each model's collision, loaded once for all its placements, with its bodies'
         // kinds.
@@ -320,7 +316,7 @@ impl Statics {
             }
             let Some(havok) = models.models.get(instance.model as usize).and_then(|model| model.havok_fnv) else { continue };
             let collision = collisions.entry(havok).or_insert_with(|| {
-                let Some(path) = strings.get_string(havok) else {
+                let Some(path) = files.strings.get_string(havok) else {
                     warn!(space = space_dir, hash = havok, "Failed to find a static model's collision path");
                     return None;
                 };
@@ -358,7 +354,9 @@ impl Statics {
                     continue;
                 }
 
-                let Some(destructible) = strings.get_string(tree.srt_fnv)
+                let srt_fnv = tree.srt_fnv;
+                let transform = tree.transform;
+                let Some(destructible) = files.strings.get_string(srt_fnv)
                     .and_then(|path| definitions.get(path)) else { continue };
 
                 // A bush, vehicles drive through, and nothing breaks it.
@@ -366,13 +364,13 @@ impl Statics {
                     continue;
                 }
 
-                let scale = tree.transform.matrix3.y_axis.length();
-                let position = tree.transform.translation.into();
+                let scale = transform.matrix3.y_axis.length();
                 let health = scaled_health(scale, destructible.health);
 
                 // Its trunk, of its own instance.
                 let instance = id.instance();
-                triangles.extend(StaticTriangle::trunk(position, scale, instance));
+                let model = files.speed_tree(srt_fnv).unwrap_or_default();
+                triangles.extend(StaticTriangle::trunk(&model, transform, instance));
                 destructibles.insert(instance, PlacedDestructible {
                     chunk_id: numbered.chunk_id,
                     index: numbered.index,
@@ -385,7 +383,7 @@ impl Statics {
                     chunk_id: numbered.chunk_id,
                     index: numbered.index,
                     tree: id,
-                    transform: tree.transform,
+                    transform,
                     scale,
                     health,
                     fall: destructible.fall,
@@ -404,7 +402,7 @@ impl Statics {
                 let Some(havok) = models.models.get(instance.model as usize)
                     .and_then(|model| model.havok_fnv) else { continue };
                 
-                let Some(destructible) = strings.get_string(havok)
+                let Some(destructible) = files.strings.get_string(havok)
                     .and_then(|path| definitions.get(path)) else { continue };
                 
                 let scale = instance.transform.matrix3.x_axis.length();
@@ -506,14 +504,31 @@ impl Statics {
 }
 
 
-/// The `side`th corner of a trunk of `radius` at `position`, `height` above it.
-fn trunk_corner(position: Vec3, radius: f32, side: usize, height: f32) -> Vec3 {
+/// The triangles of our trunk, in a tree's own frame, see [`TRUNK_RADIUS`]: an upright
+/// prism, its sides only.
+fn trunk_prism() -> Vec<[Vec3; 3]> {
+    (0..TRUNK_SIDES)
+        .flat_map(|side| {
+            let a = trunk_corner(side, -TRUNK_DEPTH);
+            let b = trunk_corner(side + 1, -TRUNK_DEPTH);
+            let c = trunk_corner(side + 1, TRUNK_HEIGHT);
+            let d = trunk_corner(side, TRUNK_HEIGHT);
+            [[a, b, c], [a, c, d]]
+        })
+        .collect()
+}
+
+/// The `side`th corner of our trunk, `height` above the point it stands on, in a
+/// tree's own frame.
+fn trunk_corner(side: usize, height: f32) -> Vec3 {
     let angle = side as f32 * std::f32::consts::TAU / TRUNK_SIDES as f32;
-    position + Vec3::new(radius * angle.sin(), height, radius * angle.cos())
+    Vec3::new(TRUNK_RADIUS * angle.sin(), height, TRUNK_RADIUS * angle.cos())
 }
 
 #[cfg(test)]
 mod tests {
+
+    use glam::Quat;
 
     use crate::res::fs::ResFilesystem;
 
@@ -538,8 +553,32 @@ mod tests {
         assert_eq!(statics.triangles_at(BodyKind::Solid, Vec2::new(-5.0, 5.0)).count(), 0);
     }
 
+    /// A model's trunk placed by a tree's transform, scaled, turned and moved, its
+    /// triangles destructible, shells passing them; our prism for a model without one.
+    #[test]
+    fn places_a_models_trunk() {
+        let model = SpeedTree {
+            trunk: vec![[Vec3::ZERO, Vec3::X, Vec3::new(0.0, 8.0, 0.0)]],
+            ..SpeedTree::default()
+        };
+        let transform = Affine3A::from_scale_rotation_translation(
+            Vec3::splat(2.0),
+            Quat::from_rotation_y(90.0f32.to_radians()),
+            Vec3::new(100.0, 5.0, 50.0),
+        );
+        let trunk = StaticTriangle::trunk(&model, transform, 7);
+        assert_eq!(trunk.len(), 1);
+        let [foot, side, top] = trunk[0].vertices;
+        assert!(foot.abs_diff_eq(Vec3::new(100.0, 5.0, 50.0), 1e-4));
+        assert!(side.abs_diff_eq(Vec3::new(100.0, 5.0, 48.0), 1e-4));
+        assert!(top.abs_diff_eq(Vec3::new(100.0, 21.0, 50.0), 1e-4));
+        assert_eq!((trunk[0].instance, trunk[0].kind, trunk[0].shells_pass), (7, BodyKind::Destructible, true));
+        // A model without one gets our prism, its sides only.
+        assert_eq!(StaticTriangle::trunk(&SpeedTree::default(), transform, 7).len(), 2 * TRUNK_SIDES);
+    }
+
     /// With the game's `res` directory in `WGT_RES_PATH`: Malinovka's placed collision,
-    /// as many triangles as the client's models give, and a hangar of Graf Zeppelin's
+    /// as many triangles as the client's models and its trees' trunks give, and a hangar of Graf Zeppelin's
     /// story map where a captured drive hits it, 2.8 m ahead of the hull's centre, its
     /// lamp post destructible.
     #[test]
@@ -548,7 +587,7 @@ mod tests {
         let fs = ResFilesystem::new(res).unwrap();
         let destructibles = Destructibles::load(&fs).unwrap();
         let mut files = SpaceFiles::open(&fs, "spaces/02_malinovka").unwrap();
-        assert_eq!(Statics::load(&mut files, &destructibles, u32::MAX).unwrap().len(), 1_246_841);
+        assert_eq!(Statics::load(&mut files, &destructibles, u32::MAX).unwrap().len(), 1_295_620);
 
         let mut files = SpaceFiles::open(&fs, "spaces/120_graf_zeppelin_scc").unwrap();
         let statics = Statics::load(&mut files, &destructibles, u32::MAX).unwrap();

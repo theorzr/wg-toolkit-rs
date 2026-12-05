@@ -5,10 +5,10 @@
 //! A plant is a speed tree of [`SPTR`](super::bin::SPTR), numbered by the client as a
 //! destructible or not: a young pine or a hawthorn the client doesn't number hides as
 //! much as a maple. Its hull is its kind's, as its `.srt` file gives it, see
-//! [`SpeedTree::hull`], placed by its transform: a closed mesh around its crown, 24
-//! triangles for a Bush_Wild_5m, 52 for a Maple_25m, about half of its box. Where the
-//! file's hull is only a box, as most bushes' are, it is the hull of the crown the
-//! model draws instead, see [`crown`]. A plant whose kind `destructibles.xml` doesn't
+//! [`SpeedTree::hull`](crate::speedtree::SpeedTree::hull), placed by its transform: a
+//! closed mesh around its crown, 24 triangles for a Bush_Wild_5m, 52 for a Maple_25m,
+//! about half of its box. Where the file's hull is only a box, as most bushes' are, it
+//! is the hull of the crown the model draws instead, see [`crown`]. A plant whose kind `destructibles.xml` doesn't
 //! list is left out, its density unknown, and so is one whose kind has no hull, a dead
 //! tree or ivy: it hides nothing.
 //!
@@ -39,9 +39,6 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use glam::{Affine3A, BVec3, Vec2, Vec3, Vec3Swizzles};
-use tracing::warn;
-
-use crate::speedtree::SpeedTree;
 
 use super::destructibles::Destructibles;
 use super::files::SpaceFiles;
@@ -105,31 +102,31 @@ impl Foliage {
     /// [`super::visibility_mask`], their kinds' densities from these destructibles. A
     /// space without speed trees has none; a kind whose `.srt` fails to read is left
     /// out, and logged.
-    pub fn load(files: &SpaceFiles, destructibles: &Destructibles, visibility_mask: u32) -> Self {
+    pub fn load(files: &mut SpaceFiles, destructibles: &Destructibles, visibility_mask: u32) -> Self {
 
-        // Each kind's hull and density, read once for all its plants.
+        // Each kind's hull and density, made once for all its plants.
         let mut kinds: HashMap<u32, Option<(Arc<FoliageHull>, f32)>> = HashMap::new();
         let mut plants = Vec::new();
-        for (index, tree) in files.trees.iter().enumerate() {
+        for index in 0..files.trees.len() {
 
+            let tree = &files.trees[index];
             if tree.visibility_mask & visibility_mask == 0 {
                 continue;
             }
 
-            let kind = kinds.entry(tree.srt_fnv).or_insert_with(|| {
-                let path = files.strings.get_string(tree.srt_fnv)?;
+            let srt_fnv = tree.srt_fnv;
+            let transform = tree.transform;
+            let kind = kinds.entry(srt_fnv).or_insert_with(|| {
+                let path = files.strings.get_string(srt_fnv)?;
                 let density = destructibles.get(path)?.density;
-                let model = SpeedTree::load(files.fs, path)
-                    .inspect_err(|e| warn!(space = files.dir, path, "Failed to read a speed tree: {e}"))
-                    .ok()?;
-                let hull = FoliageHull::of(model)?;
+                let hull = FoliageHull::of(&*files.speed_tree(srt_fnv)?)?;
                 Some((Arc::new(hull), density))
             });
 
             let Some((hull, density)) = kind else { continue };
             plants.push(Plant {
                 tree: SpeedTreeId(index as u32),
-                transform: tree.transform,
+                transform,
                 hull: hull.clone(),
                 density: *density,
             });

@@ -40,9 +40,9 @@ impl FoliageHull {
     /// The hull of a kind of plant, of its model: the model's own, unless that is only
     /// a box, then that of the crown the model draws, see [`FoliageCrown`]. None for a
     /// model without a hull, a dead tree say.
-    pub fn of(model: SpeedTree) -> Option<Self> {
+    pub fn of(model: &SpeedTree) -> Option<Self> {
 
-        let own = Self::new(model.hull)?;
+        let own = Self::new(model.hull.clone())?;
         if !own.is_box() {
             return Some(own);
         }

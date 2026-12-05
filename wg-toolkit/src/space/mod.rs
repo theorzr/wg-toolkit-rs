@@ -84,8 +84,8 @@
 //!                   foliage::Plant { tree, transform, hull, density }
 //! ```
 //!
-//! A tree the client numbers is also a [`statics::DestructibleTree`], with a trunk of
-//! our own, see [`statics::StaticTriangle::trunk`]; a bush only a plant.
+//! A tree the client numbers is also a [`statics::DestructibleTree`], with its model's
+//! trunk, see [`statics::StaticTriangle::trunk`]; a bush only a plant.
 //!
 //! # Contacts
 //!
@@ -167,7 +167,7 @@ impl Space {
         Ok(Self {
             water: Water::load(&mut files, |x, z| terrain.height_at(x, z))?,
             statics: Statics::load(&mut files, &destructibles, mask)?,
-            foliage: Foliage::load(&files, &destructibles, mask),
+            foliage: Foliage::load(&mut files, &destructibles, mask),
             terrain,
             destructibles,
         })

@@ -1,5 +1,5 @@
 //! A SpeedTree 6 model, a `.srt` file, as far as the server needs it: its bounds, the
-//! hull of its foliage and the triangles it draws, see [`SpeedTree`].
+//! hull of its foliage, its trunk and the triangles it draws, see [`SpeedTree`].
 //!
 //! The file is the SpeedTree runtime's image of the model, little-endian, its parts one
 //! after the other, each aligned to 4 bytes:
@@ -37,8 +37,9 @@
 //! The trees' authors tag geometry that isn't drawn by its render state's user string:
 //! `COLLISION` for the hull of the foliage, a closed mesh of a few dozen triangles
 //! around the crown (a few spelt `COLLISIO`, some with a trailing space), `SOLID` for
-//! the trunk, `NOCOLLIDE` for the bark. A dead tree or ivy has no hull, and most bushes
-//! only a box.
+//! the trunk, tetrahedra stacked up its curve to the crown, each a triangle at its foot
+//! and a point at its top, and `NOCOLLIDE` for the bark. A dead tree or ivy has no
+//! hull, most bushes only a box, and most bushes and young trees no trunk.
 
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
 
@@ -97,6 +98,9 @@ pub struct SpeedTree {
     /// The triangles it draws, its leaves', branches' and bark's, in its own frame, of
     /// its most detailed LOD.
     pub drawn: Vec<[Vec3; 3]>,
+    /// The triangles of its trunk, in its own frame, of its most detailed LOD: tetrahedra
+    /// stacked up its curve to the crown, none for most bushes and young trees.
+    pub trunk: Vec<[Vec3; 3]>,
 }
 
 /// A render state, as far as [`SpeedTree`] needs it.
@@ -173,6 +177,7 @@ impl SpeedTree {
         // The most detailed LOD's draw calls' vertices come first.
         let mut hull = Vec::new();
         let mut drawn = Vec::new();
+        let mut trunk = Vec::new();
         for draw_call in draw_calls {
             let state = states.get(draw_call.state)
                 .ok_or_else(|| invalid("a draw call of no render state"))?;
@@ -183,7 +188,7 @@ impl SpeedTree {
             match state.part {
                 SrtPart::Hull => state.triangles(vertices, indices, draw_call.wide, &mut hull)?,
                 SrtPart::Drawn => state.triangles(vertices, indices, draw_call.wide, &mut drawn)?,
-                SrtPart::Trunk => (),
+                SrtPart::Trunk => state.triangles(vertices, indices, draw_call.wide, &mut trunk)?,
             }
         }
 
@@ -191,6 +196,7 @@ impl SpeedTree {
             bounds,
             hull,
             drawn,
+            trunk,
         })
 
     }
