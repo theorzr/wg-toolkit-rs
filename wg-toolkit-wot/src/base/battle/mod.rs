@@ -1681,24 +1681,32 @@ impl Battle {
 
     }
 
-    /// The client that fired a shell, if any, learns what each vehicle took of it, in
-    /// one `showShotResults`.
+    /// The client that fired a shell, if any, learns what each vehicle it sees took of
+    /// it, see [`Participant::sees`], in one `showShotResults`, its crew calling each
+    /// out: nothing of a blind shot, but a kill, whose wreck it sees.
     fn show_shot_results(&self, app: &mut base::App, shooter: EntityId, results: &[ShellHitResult]) -> io::Result<()> {
 
-        let shooter_avatar = self.vehicles.iter()
-            .find(|vehicle| vehicle.entity.id() == shooter)
-            .and_then(|vehicle| vehicle.client_driver())
-            .map(|driver| driver.avatar());
-        let Some(shooter_avatar) = shooter_avatar.filter(|_| !results.is_empty()) else { return Ok(()) };
+        let participant = self.participants.iter()
+            .find(|participant| self.vehicles[participant.vehicle].entity.id() == shooter);
+        let Some(participant) = participant else { return Ok(()) };
 
-        let results = results.iter()
+        let results: Vec<_> = results.iter()
+            .filter(|result| {
+                result.flags & HIT_FLAG_VEHICLE_KILLED != 0 || self.vehicles.iter()
+                    .position(|vehicle| vehicle.entity.id() == result.entity_id)
+                    .is_some_and(|index| participant.sees(index))
+            })
             .map(|result| ShotResult {
                 gunInstallationIndex: 0,
                 hitFlags: result.flags,
                 vehicleID: result.entity_id,
             })
             .collect();
-        app.entity(shooter_avatar)?.showShotResults(results)
+        if results.is_empty() {
+            return Ok(());
+        }
+
+        app.entity(participant.avatar)?.showShotResults(results)
 
     }
 

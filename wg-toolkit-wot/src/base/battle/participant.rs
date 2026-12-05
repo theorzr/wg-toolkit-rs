@@ -117,6 +117,12 @@ impl Participant {
         
     }
 
+    /// Whether its client sees the battle's `index`th vehicle, as last shown, see
+    /// [`Self::spot`]: its own always.
+    pub fn sees(&self, index: usize) -> bool {
+        index == self.vehicle || self.spotted[index]
+    }
+
     /// Its client locks its auto-aim on the vehicle of this entity id, or unlocks it
     /// with 0. It locks only on an enemy alive that it sees, its client told otherwise
     /// that it lost it, as invalid.
