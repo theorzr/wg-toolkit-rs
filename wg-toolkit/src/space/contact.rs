@@ -13,8 +13,8 @@
 //! triangles are two-sided, their winding telling nothing: a shape is pushed out the
 //! side it is nearer. The terrain is one-sided: a
 //! shape under it is pushed up, whatever its depth. What a query is given to `keep`
-//! decides which static triangles count, those of a destructible broken say; the
-//! remains of destructibles never do, nothing being there until one breaks.
+//! decides which static triangles count: not those of a destructible broken, say, nor
+//! its remains until it breaks, see [`BodyKind::Remains`](super::statics::BodyKind::Remains).
 //!
 //! # Shapes
 //!

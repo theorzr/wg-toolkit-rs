@@ -47,16 +47,18 @@
 //! each, sharing its weight, sinking `SAG` at rest so that its origin is on the ground.
 //! Each spring finds what is under it by a ray down its hull from its wheel's centre,
 //! the space's terrain and static models alike. Its tracks' ends, around its idlers and
-//! sprockets, give too: spheres down to the nearest road wheel, which meet a rock or a
-//! step before its first road wheel does. Each pushes as a spring from where it is
-//! deepest in what it touches, along its normal, and gives as the road wheels do, up
-//! its hull: as much of their travel as what it touches faces up its hull. A bump the
-//! track's front meets lifts it softly, as the game's sprung road wheels do, rather than
-//! throwing it up; a wall, facing across its hull, gets no give and stops it at once.
-//! The rest of it is rigid: its hull's boxes and its turret's, which stop it on what is
-//! higher than its tracks, and on the ground when it rolls over. See the `contacts`
-//! module for their shapes. The pushes' torques roll and pitch it, and its spin carries
-//! on from a step to the next: it bounces, rocks, and tips.
+//! sprockets, touch it too: spheres down to the nearest road wheel, which meet a rock or
+//! a step before its first road wheel does. Each pushes as a spring from where it is
+//! deepest in what it touches, along its normal, and gives up its hull as the track
+//! there does: the wheel at its end is on the hull, and gives nothing; toward the road
+//! wheel, as much of its travel as it is of the way to it, and as what it touches faces
+//! up its hull. A step the track's front meets lifts its nose as the track rides onto
+//! it, rather than the hull sinking into it until its belly meets it; a wall, facing
+//! across its hull, gets no give and stops it at once. The rest of it is rigid: its
+//! hull's boxes and its turret's, which stop it on what is higher than its tracks, and
+//! on the ground when it rolls over. See the `contacts` module for their shapes. The
+//! pushes' torques roll and pitch it, and its spin carries on from a step to the next:
+//! it bounces, rocks, and tips.
 //!
 //! ```text
 //!   back                                           front
@@ -76,11 +78,11 @@
 //!                 push  = k * depth + d * (how fast depth grows), up, at the hit
 //!                 SAG   = g / w^2,  w = 2 pi * SUSPENSION_FREQUENCY
 //!
-//!   for a track's end, deepest d in what it touches, of normal n, the hull's up u:
-//!                 travel = SUSPENSION_TRAVEL * max(n . u, 0)
+//!   for a track's end, s of the way from its end's wheel to its nearest road wheel,
+//!   deepest d in what it touches, of normal n, the hull's up u:
+//!                 travel = SUSPENSION_TRAVEL * s * max(n . u, 0)
 //!                 push   = k * min(d, travel) + d * (how fast it sinks along n), along n
-//!   and, s of the way from its end to its nearest road wheel, that wheel's spring as
-//!   deep as depth, it is risen up its hull by
+//!   and, that road wheel's spring as deep as depth, it is risen up its hull by
 //!                 rise   = s * clamp(depth - SAG, 0, SUSPENSION_TRAVEL)
 //! ```
 //!
@@ -214,7 +216,7 @@
 use glam::{Mat3, Quat, Vec3, Vec4};
 use smallvec::SmallVec;
 
-use wgtk::space::statics::{BodyKind, StaticTriangle};
+use wgtk::space::statics::StaticTriangle;
 use wgtk::space::contact::Cuboid;
 use wgtk::space::Space;
 
@@ -235,7 +237,8 @@ pub const SUBSTEPS: usize = 10;
 const SUSPENSION_FREQUENCY: f32 = 1.5;
 const SUSPENSION_DAMPING: f32 = 0.7;
 /// How much further than at rest a contact's spring gives, in metres, before it stops
-/// hard, and a track's end from where it touches, on what faces up its hull: past it,
+/// hard, and a track's end from where it touches, by its share of the way to its
+/// nearest road wheel, on what faces up its hull: past it,
 /// the contact sinks no deeper, the hull's body stopped there as if rigid. Our choice:
 /// the game's client springs give about as much before they harden, half their length
 /// (`hardRatio`), and less, 15 cm, felt stiff, small bumps throwing a light tank up.
@@ -696,12 +699,16 @@ impl Hull {
                     _ => (touch.normal, touch.depth),
                 };
 
-                // It gives as its road wheels do, up its hull: as much of its travel as
-                // what it touches faces up its hull, none against a wall or with the hull
-                // on its side. Its deepest touch pushes as a spring, as far as it gives;
-                // each is stopped past it. Its boxes don't give.
+                // It gives up its hull as much of its road wheel's travel as it is of the
+                // way to it, none at its end's wheel, and as what it touches faces up its
+                // hull, none against a wall or with the hull on its side. Its deepest
+                // touch pushes as a spring, as far as it gives; each is stopped past it.
+                // Its boxes don't give.
                 let travel = match contact.shape {
-                    Shape::Sphere { .. } => SUSPENSION_TRAVEL * normal.dot(-down).max(0.0),
+                    Shape::Sphere { follows, .. } => {
+                        let share = follows.map_or(0.0, |(_, share)| share);
+                        SUSPENSION_TRAVEL * share * normal.dot(-down).max(0.0)
+                    }
                     _ => 0.0,
                 };
                 let mut load = 0.0;
@@ -1128,11 +1135,11 @@ impl Hull {
 
 }
 
-/// What of a space stops a vehicle: all but what vehicles drive through, and the
-/// destructibles down, see `Rubble::blocks`.
+/// What of a space stops a vehicle: all but what vehicles drive through, as what broke
+/// left it, see `Rubble::blocks`.
 pub fn blocking<'a>(space: &'a Space, rubble: &'a Rubble) -> impl Fn(&StaticTriangle) -> bool + 'a {
     |triangle: &StaticTriangle| {
-        !triangle.vehicles_pass && (triangle.kind != BodyKind::Destructible || rubble.blocks(&space.statics, triangle))
+        !triangle.vehicles_pass && rubble.blocks(&space.statics, triangle)
     }
 }
 
@@ -1452,7 +1459,7 @@ mod tests {
     use wgtk::space::statics::Statics;
     use wgtk::space::Space;
 
-    use super::super::fixtures::{chieftain, ebr, ground_under, pond, quad};
+    use super::super::fixtures::{blocks, chieftain, ebr, ground_under, maus_mobility, pond, quad};
     use super::super::{movement_flag, Rubble};
     use super::*;
 
@@ -1507,6 +1514,28 @@ mod tests {
         assert!(pitch < -1f32.to_radians(), "{}°", pitch.to_degrees());
         // And climbs onto it.
         assert!(hull.position.z > 10.0 && (hull.position.y - 0.5).abs() < 0.05, "{}", hull.position);
+    }
+
+    #[test]
+    fn climbs_steps_up_to_its_idlers() {
+        // A heavy tank on low idlers climbs a step 0.45 or 0.6 m high, from a standstill
+        // or driving, square on or at an angle, its tracks' fronts lifting it; one higher
+        // than its idlers' centres, 1 m, stops it.
+        for (height, climbs) in [(0.45, true), (0.6, true), (1.0, false)] {
+            let space = blocks(&[(Vec3::new(-30.0, 0.0, 8.0), Vec3::new(30.0, height, 60.0))]);
+            for (yaw, speed) in [(0.0, 0.0), (50f32.to_radians(), 0.0), (50f32.to_radians(), 3.0)] {
+                let mut hull = Hull::new(Vec3::new(0.0, 0.0, 2.0), Vec3::new(0.0, 0.0, yaw), maus_mobility());
+                hull.speed = speed;
+                hull.match_tracks();
+                hull.flags = movement_flag::FORWARD;
+                let mut on_top = false;
+                for _ in 0..100 {
+                    hull.advance(0.1, &space, None, &mut Rubble::default());
+                    on_top |= hull.position.z > 12.0 && (hull.position.y - height).abs() < 0.05;
+                }
+                assert_eq!(on_top, climbs, "{height} m at {}° from {speed} m/s: {}", yaw.to_degrees(), hull.position);
+            }
+        }
     }
 
     #[test]

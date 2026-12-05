@@ -49,11 +49,12 @@
 //! | Body                                              | Kind           | For a vehicle            |
 //! |---------------------------------------------------|----------------|--------------------------|
 //! | `s_ramp…`, of a model part that isn't destructible | `Ramp`         | ground it drives up      |
-//! | any body of a fence, post or barrel (destructible whole) | `Destructible` | breaks as it drives in |
+//! | any other body of a car, fence, post or barrel (destructible whole) | `Destructible` | breaks as it drives in |
 //! | a house's module, `n_wood0_1` say, and its solid bodies of the module's material kind, `s_wall_1` say | `Destructible` | a wall until it breaks |
 //! | `n_…` of a model not listed                        | `Destructible` | nothing: no number to break it by |
 //! | a tree's trunk, see [`StaticTriangle::trunk`]       | `Destructible` | a wall until it breaks   |
-//! | `c_…`, what a destroyed module leaves               | `Remains`      | nothing, not used yet    |
+//! | `s_ramp…` of a car or another model destructible whole, what is left of it crushed | `Remains` | nothing until it breaks, then ground it drives up |
+//! | `c_…`, a house module's rubble, `c_c_wood0_1` of `n_wood0_1` say | `Remains` | nothing: its material kind, 0, is no module's, so nothing breaks it |
 //! | anything else                                      | `Solid`        | a wall, or ground if flat |
 //!
 //! A house's module and its walls share a material kind: the game gives each module
@@ -204,13 +205,14 @@ pub struct StaticTriangle {
 pub enum BodyKind {
     /// It stops what drives into it.
     Solid = 0,
-    /// It is driven up, a truck's `s_ramp_0` say.
+    /// It is driven up, a house's floor, `s_ramp_0`, say.
     Ramp = 1,
     /// It breaks or falls when driven into, as [`Destructibles`] lists it, or as its
     /// `n_` name says.
     Destructible = 2,
-    /// What a destructible module leaves once destroyed, `c_c_stone0_1` of
-    /// `n_stone0_1` say: nothing until then.
+    /// What a destructible leaves once destroyed, nothing until then: a car crushed, its
+    /// `s_ramp_0`, ground driven over; a house module's rubble, `c_c_stone0_1` of
+    /// `n_stone0_1` say, of no module, nothing at all.
     Remains = 3,
 }
 
@@ -219,9 +221,13 @@ impl BodyKind {
     /// The kind of a body of a model, by the model's path and the body's name and
     /// material kind, see [`crate::havok::collision::CollisionBody`].
     pub fn of(destructibles: &Destructibles, model: &str, body: &str, material_kind: u32) -> Self {
-        if body.starts_with("s_ramp") && !destructibles.is_destructible(model, body, material_kind) {
+        let destructible = destructibles.is_destructible(model, body, material_kind);
+        let ramp = body.starts_with("s_ramp");
+        if ramp && destructible {
+            Self::Remains
+        } else if ramp {
             Self::Ramp
-        } else if destructibles.is_destructible(model, body, material_kind) || body.starts_with("n_") {
+        } else if destructible || body.starts_with("n_") {
             Self::Destructible
         } else if body.starts_with("c_") {
             Self::Remains

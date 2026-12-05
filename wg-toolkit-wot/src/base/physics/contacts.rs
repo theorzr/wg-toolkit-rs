@@ -18,14 +18,14 @@
 //! ```
 //!
 //! Its tracks' spheres meet what its road wheels would run into: a rock, a step, a
-//! kerb, which lift its nose as its track's front climbs onto them, giving as its road
-//! wheels do. Those between a track's end and its nearest road wheel rise with that
-//! wheel, by their share of the way to it, as the track between them does: on flat
-//! ground, its springs giving, they stay as high over it as at rest, see
-//! [`Shape::Sphere`], rather than meeting it as a wheel without a spring. Its hull's boxes leave its tracks' ends to them: its belly, between its
-//! road wheels, is as high as its tracks' ends reach down, and its nose and its tail are
-//! over them, so that they touch the ground only when the hull rolls, or on what is
-//! higher than its tracks.
+//! kerb, which lift its nose as its track's front climbs onto them. Those between a
+//! track's end and its nearest road wheel rise with that wheel, by their share of the
+//! way to it, as the track between them does: on flat ground, its springs giving, they
+//! stay as high over it as at rest, see [`Shape::Sphere`], rather than meeting it as a
+//! wheel without a spring. Its hull's boxes leave its tracks to them and its springs:
+//! its belly, between its road wheels, is as high as their centres, and its nose and its
+//! tail are over its tracks' ends' wheels' centres, so that they touch the ground only
+//! when the hull rolls, or on what is higher than its tracks.
 //!
 //! A wheeled hull, its chassis' general wheels known, has no tracks: a spring under each
 //! of its wheels, and a sphere around each, which rises with its spring, see
@@ -170,13 +170,15 @@ fn general_wheel_contacts(wheels: &GeneralWheels, contacts: &mut Contacts) -> Hu
 }
 
 /// Its tracks' contacts on its wheels, and what of its hull they leave to its boxes:
-/// its belly as high as its tracks' ends' wheels reach down, between its road wheels,
-/// and over them from as high as their centres. Under each of its road wheels, a
-/// spring, its ray down from the wheel's centre to where its track rests on the ground.
-/// Around each wheel at its tracks' ends, its idlers and sprockets, which have no spring
-/// of their own, a sphere as wide as the wheel and its track around it, and
-/// [`END_SPHERES`] less one between it and the road wheel nearest it, along the track's
-/// slope from one to the other: they give as the road wheels' springs do.
+/// its belly from as high as its road wheels' centres, between them, below which its
+/// tracks are their springs', and over its tracks' ends from as high as their wheels'
+/// centres. Under each of its road wheels, a spring, its ray down from the wheel's
+/// centre to where its track rests on the ground. Around each wheel at its tracks'
+/// ends, its idlers and sprockets, which have no spring of their own, a sphere as wide
+/// as the wheel and its track around it, and [`END_SPHERES`] less one between it and the
+/// road wheel nearest it, along the track's slope from one to the other: the wheel's
+/// own, on the hull, doesn't give, and those between give as much as they are of the
+/// way to the road wheel, as the track between them does.
 ///
 /// ```text
 ///   around the idler, front to the right:
@@ -200,18 +202,18 @@ fn wheel_contacts(wheels: &Wheels, contacts: &mut Contacts) -> HullShape {
     }
 
     let mut hull = HullShape {
-        clearance: f32::INFINITY,
+        clearance: 0.0,
         ends: 0.0,
         belly: [f32::INFINITY, f32::NEG_INFINITY],
     };
 
     for wheel in wheels.road() {
+        hull.clearance = hull.clearance.max(wheel.center.y);
         hull.belly = [hull.belly[0].min(wheel.center.z), hull.belly[1].max(wheel.center.z)];
     }
 
     for end in wheels.ends() {
 
-        hull.clearance = hull.clearance.min(end.center.y - end.radius - wheels.track_thickness);
         hull.ends = hull.ends.max(end.center.y);
 
         // Its nearest road wheel, by its spring's place among the contacts: the road
@@ -289,10 +291,12 @@ pub enum Shape {
         point: Vec3,
         height: f32,
     },
-    /// Around a wheel at its track's end, or between it and a road wheel: it gives up its
-    /// hull as the road wheels' springs do, see the `body` module. Between, it rises with
-    /// that road wheel as its spring gives, by its share of the way to it: the spring's
-    /// place among the contacts, and that share.
+    /// Around a wheel at its track's end, or between it and a road wheel, or around a
+    /// general wheel. Between, it rises with that road wheel as its spring gives, and
+    /// gives up its hull, by its share of the way to it: the spring's place among the
+    /// contacts, and that share, see the `body` module. A general wheel's follows its own
+    /// spring all the way; the wheel at a track's end, on the hull, follows none, and
+    /// doesn't give.
     Sphere {
         center: Vec3,
         radius: f32,

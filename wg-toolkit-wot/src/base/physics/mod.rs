@@ -163,10 +163,9 @@
 //! doesn't float or sink in water. Its tracks don't scrub sideways as it turns: its
 //! steering turns it as the game's turning speeds say, and holds back a hull spun by a
 //! push off its middle only as fast as it would stop turning. Vehicles take no damage
-//! from ramming, each other or destructibles. A tree's trunk is a prism of our own, the
-//! game's speed trees having no collision we read. What a destroyed module leaves
-//! (`BodyKind::Remains`) is never collided with. Shells are flown in `gun.rs`, against
-//! the same statics and rubble.
+//! from ramming, each other or destructibles. A tree's trunk is its speed tree's, a
+//! prism of our own for one without. Shells are flown in the `ballistics` module,
+//! against the same statics and rubble.
 
 mod drive;
 mod body;
@@ -192,9 +191,9 @@ use std::ops::Deref;
 use glam::{Affine3A, EulerRot, Quat, Vec2, Vec3, Vec3Swizzles, Vec4};
 use tracing::{info, warn};
 
-use wgtk::space::statics::{BodyKind, StaticTriangle};
 use wgtk::space::foliage::{FoliageCrossing, Plant};
 use wgtk::space::destructibles::DestructibleKind;
+use wgtk::space::statics::StaticTriangle;
 use wgtk::app::slots::{SlotKey, Slots};
 use wgtk::space::terrain::Ground;
 use wgtk::space::Space;
@@ -373,8 +372,8 @@ impl<S: Deref<Target = Space>> World<S> {
     /// Whether nothing of its map stands between two points: the terrain and static
     /// models stop the line, but what shells or vehicles pass (light fences, camera-only
     /// walls), and of the destructibles only what of a structure still stands (a house's
-    /// walls), as a vehicle is stopped by, see `Rubble::blocks`; not fences nor posts,
-    /// nor vehicles. Our choice. The line is cast as rays [`SIGHT_PIECE`] long, end to
+    /// walls), and what broken ones left (a crushed car), as a vehicle is stopped by, see
+    /// `Rubble::blocks`; not fences nor posts, nor vehicles. Our choice. The line is cast as rays [`SIGHT_PIECE`] long, end to
     /// end.
     pub fn sees(&self, from: Vec3, to: Vec3) -> bool {
 
@@ -391,7 +390,7 @@ impl<S: Deref<Target = Space>> World<S> {
             let hit = self.space.ray(from + direction * along, direction, piece, &|triangle: &StaticTriangle| {
                 !triangle.shells_pass
                     && !triangle.vehicles_pass
-                    && (triangle.kind != BodyKind::Destructible || self.rubble.blocks(&self.space.statics, triangle))
+                    && self.rubble.blocks(&self.space.statics, triangle)
             });
             if hit.is_some() {
                 return false;
@@ -1096,7 +1095,7 @@ pub fn wrap_angle(angle: f32) -> f32 {
 #[cfg(test)]
 mod tests {
 
-    use wgtk::space::statics::Statics;
+    use wgtk::space::statics::{BodyKind, Statics};
 
     use super::fixtures::blocks;
     use super::*;

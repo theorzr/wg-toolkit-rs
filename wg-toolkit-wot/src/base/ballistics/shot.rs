@@ -511,8 +511,9 @@ fn meet_vehicles(
 /// The static triangles a step of a shell from `from` to `to`, starting `time` after its
 /// start, meets: the first that stops it, as a share of the step, and in `crossed`, the
 /// destructibles it flies through, each with the share of the step it meets them at. A
-/// destructible already broken, or that the client doesn't number, isn't met, nor is a
-/// triangle shells pass, see [`StaticTriangle::shells_pass`].
+/// destructible already broken, or that the client doesn't number, isn't met, nor what
+/// one leaves until it breaks, a crushed car, nor is a triangle shells pass, see
+/// [`StaticTriangle::shells_pass`].
 ///
 /// [`StaticTriangle::shells_pass`]: wgtk::space::statics::StaticTriangle::shells_pass
 fn meet_statics(
@@ -536,10 +537,10 @@ fn meet_statics(
         ShellKind::HighExplosive | ShellKind::ArmorPiercingHe | ShellKind::HollowCharge,
     );
 
-    for kind in [BodyKind::Solid, BodyKind::Ramp, BodyKind::Destructible] {
+    for kind in [BodyKind::Solid, BodyKind::Ramp, BodyKind::Destructible, BodyKind::Remains] {
         for triangle in statics.triangles_in(kind, min, max) {
 
-            if triangle.shells_pass {
+            if triangle.shells_pass || kind == BodyKind::Remains && !rubble.left(statics, triangle) {
                 continue;
             }
             let Some((t, normal)) = segment_triangle(from, to - from, &triangle.vertices) else { continue };

@@ -36,6 +36,52 @@ pub fn chieftain_mobility() -> MobilityDef {
     }
 }
 
+/// About a Maus's: 1200 hp for 188 t, its chassis' rolling friction, its terrain
+/// resistance 1, 1.3 and 2.5, and its models' bounds: a heavy tank on low idlers, its
+/// tracks' fronts barely higher than its road wheels'.
+pub fn maus_mobility() -> MobilityDef {
+    MobilityDef {
+        speed_forward: 20.0 / 3.6,
+        speed_backward: 12.0 / 3.6,
+        rotation_speed: [14f32.to_radians(), 14f32.to_radians() / 1.3, 14f32.to_radians() / 2.5],
+        engine_power: 1200.0 * 735.5,
+        weight: 188_000.0,
+        rolling_friction: [0.0805, 0.10465, 0.20125],
+        carrying_point: Vec2::new(1.18, 2.93),
+        bounds: [Vec3::new(-1.86, 0.0, -4.44), Vec3::new(1.86, 2.35, 4.6)],
+        turret_bounds: [Vec3::new(-1.5, 2.0, -1.8), Vec3::new(1.5, 3.6, 2.0)],
+        wheels: Some(maus_wheels()),
+        general_wheels: None,
+    }
+}
+
+/// Wheels laid out as the Maus's model lays them: 12 road wheels a side, 0.28 m, on
+/// tracks 10 cm thick, an idler in front, 0.85 m up, and a sprocket behind, 0.77 m up.
+fn maus_wheels() -> Wheels {
+    let mut road = Vec::new();
+    for side in [1.18, -1.18] {
+        for index in 0..12 {
+            road.push(WheelDef {
+                center: Vec3::new(side, 0.384, 2.925 - 0.532 * index as f32),
+                radius: 0.28,
+            });
+        }
+    }
+    let ends = [1.18, -1.18].into_iter()
+        .flat_map(|side| [
+            WheelDef {
+                center: Vec3::new(side, 0.853, 3.855),
+                radius: 0.44,
+            },
+            WheelDef {
+                center: Vec3::new(side, 0.774, -3.73),
+                radius: 0.47,
+            },
+        ])
+        .collect::<Vec<_>>();
+    Wheels::new(&road, &ends, 0.1)
+}
+
 /// About an EBR's: 440 hp for 13.5 t, on six wheels, its physics section's rolling
 /// friction, its terrain resistance 1, 1.35 and 1.95, and its models' bounds.
 pub fn ebr_mobility() -> MobilityDef {

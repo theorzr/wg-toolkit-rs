@@ -131,9 +131,10 @@ pub const GAMEPLAY_NAMES: &[&str] = &[
 /// How many of a visibility mask's low bits are the server's, the gameplay types', see
 /// `SpaceVisibilityFlags._SERVER_FLAGS_NUMBER`.
 const SERVER_VISIBILITY_BITS: u32 = 20;
-/// The static models' bodies that a shape can touch, see [`BodyKind`]: not the
-/// remains of a destructible, which are nothing until it breaks.
-const TOUCHED: [BodyKind; 3] = [BodyKind::Solid, BodyKind::Ramp, BodyKind::Destructible];
+/// The static models' bodies that a shape can touch, see [`BodyKind`]: all of them, as
+/// its query's `keep` keeps them, a destructible only while it stands and its remains
+/// only once it broke.
+const TOUCHED: [BodyKind; 4] = [BodyKind::Solid, BodyKind::Ramp, BodyKind::Destructible, BodyKind::Remains];
 
 
 /// A space as what moves in it needs it: its terrain, its static models' collision, its

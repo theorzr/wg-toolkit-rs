@@ -25,10 +25,14 @@
 //! - A **tree** does too, by its trunk, which the statics give it, see
 //!   [`StaticTriangle::trunk`](wgtk::space::statics::StaticTriangle::trunk). A bush is
 //!   one, of 3 health: it barely slows the hull.
-//! - A **fence, post or barrel** never blocks. The hull drives into it, damaging it on
-//!   each tick it overlaps it, until it breaks.
+//! - A **car, fence, post or barrel** never blocks. The hull drives into it, damaging
+//!   it on each tick it overlaps it, until it breaks.
 //! - A destructible body of a model the client doesn't number is ignored altogether.
 //!   Nobody could tell the client it broke.
+//!
+//! What a piece leaves once broken (`BodyKind::Remains`), a car's ramp, what is left of
+//! it crushed, is nothing until then, and ground driven over after, see
+//! [`Rubble::blocks`].
 //!
 //! # Ramming
 //!
@@ -88,9 +92,9 @@ use std::vec::Drain;
 use glam::{Vec2, Vec3Swizzles};
 use smallvec::SmallVec;
 
-use wgtk::space::statics::{PlacedDestructible, Statics, StaticTriangle};
-use wgtk::space::Space;
+use wgtk::space::statics::{BodyKind, PlacedDestructible, Statics, StaticTriangle};
 use wgtk::space::destructibles::DestructibleKind;
+use wgtk::space::Space;
 
 use crate::game::item_defs::MobilityDef;
 
@@ -240,6 +244,26 @@ pub struct DestructiblePiece {
     pub module: Option<u8>,
 }
 
+impl DestructiblePiece {
+
+    /// The piece a static triangle is of, standing or not, and its destructible, if the
+    /// client numbers it: a structure's by the module of the triangle's material kind.
+    pub fn of<'a>(statics: &'a Statics, triangle: &StaticTriangle) -> Option<(Self, &'a PlacedDestructible)> {
+        let destructible = statics.destructible(triangle.instance)?;
+        let module = match destructible.kind {
+            DestructibleKind::Structure => Some(destructible.module(triangle.material_kind as u8)?.material_kind),
+            _ => None,
+        };
+        let piece = Self {
+            chunk_id: destructible.chunk_id,
+            index: destructible.index,
+            module,
+        };
+        Some((piece, destructible))
+    }
+
+}
+
 /// A destructible a vehicle or a shell broke, as its clients are told of it.
 #[derive(Debug, Clone, Copy)]
 pub struct Breakage {
@@ -265,28 +289,31 @@ pub struct Rubble {
 
 impl Rubble {
 
-    /// Whether a static triangle is of a structure's module or a tree's trunk still
-    /// standing: those stop what drives into them until it breaks them, while a fence or
-    /// a post is driven into as it breaks, see [`Hull::ram`].
+    /// Whether a static triangle stops what drives into it, as what broke left the map:
+    /// what isn't destructible always; a structure's module or a tree's trunk until it
+    /// breaks, while a fence or a post is driven into as it breaks, see [`Hull::ram`];
+    /// the remains of a piece, what is left of a car crushed, once it broke.
     pub fn blocks(&self, statics: &Statics, triangle: &StaticTriangle) -> bool {
-        self.standing(statics, triangle).is_some_and(|(piece, destructible)| {
-            piece.module.is_some() || destructible.kind == DestructibleKind::Tree
-        })
+        match triangle.kind {
+            BodyKind::Solid |
+            BodyKind::Ramp => true,
+            BodyKind::Destructible => self.standing(statics, triangle).is_some_and(|(piece, destructible)| {
+                piece.module.is_some() || destructible.kind == DestructibleKind::Tree
+            }),
+            BodyKind::Remains => self.left(statics, triangle),
+        }
     }
 
     /// The piece a static triangle is of, if it is destructible and still stands.
     pub fn standing<'a>(&self, statics: &'a Statics, triangle: &StaticTriangle) -> Option<(DestructiblePiece, &'a PlacedDestructible)> {
-        let destructible = statics.destructible(triangle.instance)?;
-        let module = match destructible.kind {
-            DestructibleKind::Structure => Some(destructible.module(triangle.material_kind as u8)?.material_kind),
-            _ => None,
-        };
-        let piece = DestructiblePiece {
-            chunk_id: destructible.chunk_id,
-            index: destructible.index,
-            module,
-        };
-        (!self.broken.contains(&piece)).then_some((piece, destructible))
+        DestructiblePiece::of(statics, triangle).filter(|(piece, _)| !self.broken.contains(piece))
+    }
+
+    /// Whether a static triangle is of the remains of a piece that broke, see
+    /// [`BodyKind::Remains`]: nothing until then.
+    pub fn left(&self, statics: &Statics, triangle: &StaticTriangle) -> bool {
+        triangle.kind == BodyKind::Remains
+            && DestructiblePiece::of(statics, triangle).is_some_and(|(piece, _)| self.broken.contains(&piece))
     }
 
     /// Break a piece a shell flew through, with the modules it brings down, the shell
@@ -374,7 +401,7 @@ mod tests {
     use wgtk::speedtree::SpeedTree;
     use wgtk::space::Space;
 
-    use super::super::fixtures::{chieftain, ebr, nose, quad, wall};
+    use super::super::fixtures::{blocks, chieftain, ebr, nose, quad, wall};
     use super::super::movement_flag;
     use super::*;
 
@@ -582,6 +609,61 @@ mod tests {
         assert_eq!(broken.len(), 1);
         assert_eq!((broken[0].piece.chunk_id, broken[0].piece.index, broken[0].kind), (0x7f7f, 3, DestructibleKind::Tree));
         assert!(broken[0].yaw.abs() < 0.05, "fell at {}", broken[0].yaw);
+
+    }
+
+    /// A car across the way from z = 10 to 14, 1.5 m high, destructible whole, the 4th of
+    /// its chunk, of 10 health, and what is left of it crushed, 0.35 m high, its remains.
+    fn car() -> Space {
+        let mut space = blocks(&[
+            (Vec3::new(-3.0, 0.0, 10.0), Vec3::new(3.0, 1.5, 14.0)),
+            (Vec3::new(-3.0, 0.0, 10.0), Vec3::new(3.0, 0.35, 14.0)),
+        ]);
+        // Its body is the first block, its remains the second, both its own instance, 1.
+        let triangles = space.statics.triangles_in(BodyKind::Solid, Vec3::splat(-200.0), Vec3::splat(200.0))
+            .map(|triangle| match triangle.instance {
+                0 => triangle.clone(),
+                1 => StaticTriangle::new(triangle.vertices, 1, 0, BodyKind::Destructible),
+                _ => StaticTriangle::new(triangle.vertices, 1, 0, BodyKind::Remains),
+            })
+            .collect();
+        space.statics = Statics::from_triangles(triangles);
+        space.statics.add_destructible(1, PlacedDestructible {
+            chunk_id: 0x7f7f,
+            index: 3,
+            kind: DestructibleKind::Fragile,
+            health: 10.0,
+            modules: Vec::new(),
+        });
+        space
+    }
+
+    #[test]
+    fn drives_over_what_a_crushed_car_leaves() {
+
+        // Its remains are nothing until it breaks, then they stand.
+        let space = car();
+        let statics = &space.statics;
+        let remains = statics.triangles_in(BodyKind::Remains, Vec3::splat(-200.0), Vec3::splat(200.0)).next().unwrap();
+        let mut rubble = Rubble::default();
+        assert!(!rubble.blocks(statics, remains));
+        let (piece, destructible) = DestructiblePiece::of(statics, remains).unwrap();
+        rubble.break_piece(destructible, piece, 0.0, 0.0, false);
+        assert!(rubble.blocks(statics, remains) && rubble.standing(statics, remains).is_none());
+
+        // Rammed at 20 km/h, the car breaks, and it rides over what is left of it.
+        let space = car();
+        let mut rubble = Rubble::default();
+        let mut hull = chieftain();
+        hull.speed = 20.0 / 3.6;
+        hull.flags = movement_flag::FORWARD;
+        let mut highest = 0.0f32;
+        for _ in 0..50 {
+            hull.advance(0.1, &space, None, &mut rubble);
+            highest = highest.max(hull.position.y);
+        }
+        assert_eq!(rubble.take_breakages().count(), 1);
+        assert!(highest > 0.25 && hull.position.z > 20.0 && hull.position.y.abs() < 0.05, "{highest} {}", hull.position);
 
     }
 
