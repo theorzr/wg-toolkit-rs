@@ -78,19 +78,25 @@
 //! breaks at the first shell. The breakage is marked `shot`, and the client plays its
 //! hit effect rather than its ram effect.
 //!
+//! An HE shell exploding on the ground or a static model damages every piece still
+//! standing within its splash radius too ([`Rubble::standing_within`]), as far as the
+//! client's explosion pushes what it broke, wider than the reach it damages vehicles
+//! in, and with no armour to absorb it: one shell can break a house's roof, or knock
+//! down the trees around it. Each falls away from the explosion.
+//!
 //! # Telling the clients
 //!
 //! The battle takes the fresh breakages ([`Rubble::take_breakages`]) at the end of the
 //! tick, after the shells landed, and lists them in the `AreaDestructibles` entity of
 //! their chunk, one list per kind, each sent once a tick (see `show_rubble` in
-//! `battle.rs`). The explosion of a shell that broke a piece lists it as well,
+//! `battle.rs`). The explosion of a shell that broke pieces lists them as well,
 //! `explodeProjectile`'s `damagedDestructibles`. The client waits up to 0.11 s for one
 //! to come with the other, then breaks the piece as the shell explodes.
 
 use std::collections::{HashMap, HashSet};
 use std::vec::Drain;
 
-use glam::{Vec2, Vec3Swizzles};
+use glam::{Vec2, Vec3, Vec3Swizzles};
 use smallvec::SmallVec;
 
 use wgtk::space::statics::{StaticBodyKind, DestructibleModel, Statics, StaticTriangle};
@@ -369,6 +375,35 @@ impl Rubble {
         let done = self.damage.entry(piece).or_default();
         *done += damage;
         Some((health, *done))
+    }
+
+    /// The pieces still standing within `radius` of `center`, an explosion's, each once:
+    /// its placed model, by its index in `Bsmi`, and its point nearest the centre.
+    pub fn standing_within(&self, statics: &Statics, center: Vec3, radius: f32) -> SmallVec<[(u32, DestructiblePiece, Vec3); 8]> {
+
+        let reach = Vec3::splat(radius);
+        let mut within: SmallVec<[(u32, DestructiblePiece, Vec3); 8]> = SmallVec::new();
+        for triangle in statics.triangles_in(StaticBodyKind::Destructible, center - reach, center + reach) {
+
+            let Some((piece, _)) = self.standing(statics, triangle) else { continue };
+            let nearest = triangle.nearest(center);
+            if nearest.distance(center) > radius {
+                continue;
+            }
+
+            match within.iter_mut().find(|(_, other, _)| *other == piece) {
+                Some((_, _, known)) if known.distance(center) <= nearest.distance(center) => {}
+                Some((instance, _, known)) => {
+                    *instance = triangle.instance;
+                    *known = nearest;
+                }
+                None => within.push((triangle.instance, piece, nearest)),
+            }
+
+        }
+
+        within
+
     }
 
     /// How many pieces are broken: once more are, what was learnt of the map is stale.
@@ -665,6 +700,27 @@ mod tests {
         }
         assert_eq!(rubble.take_breakages().count(), 1);
         assert!(highest > 0.25 && hull.position.z > 20.0 && hull.position.y.abs() < 0.05, "{highest} {}", hull.position);
+
+    }
+
+    #[test]
+    fn an_explosion_reaches_what_stands_within_its_radius() {
+
+        // 2 m before the car: out of reach of a 1.5 m explosion, within a 2.5 m one, once
+        // for all its triangles, at its nearest point.
+        let space = car();
+        let statics = &space.statics;
+        let mut rubble = Rubble::default();
+        let center = Vec3::new(0.0, 0.5, 8.0);
+        assert!(rubble.standing_within(statics, center, 1.5).is_empty());
+        let within = rubble.standing_within(statics, center, 2.5);
+        assert_eq!(within.len(), 1);
+        let (instance, piece, nearest) = within[0];
+        assert!(instance == 1 && nearest.distance(Vec3::new(0.0, 0.5, 10.0)) < 1e-4, "{instance} {nearest}");
+
+        // Broken, nothing is left to reach: its remains aren't of what stands.
+        rubble.shoot(statics, instance, piece, 10.0, 0.0);
+        assert!(rubble.standing_within(statics, center, 2.5).is_empty());
 
     }
 

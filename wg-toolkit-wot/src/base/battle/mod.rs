@@ -43,8 +43,8 @@ use std::time::{Duration, Instant};
 use std::sync::Arc;
 use std::io;
 
+use glam::{Vec2, Vec3, Vec3Swizzles, Vec4};
 use tracing::{debug, info, warn};
-use glam::{Vec2, Vec3, Vec4};
 use clap::ValueEnum;
 
 use wgtk::app::base::{self, CellPlayerInit, ClientKey, EntityInit, Interest, SpaceKey, Visibility};
@@ -1432,9 +1432,9 @@ impl Battle {
     /// there, see [`Shot::through`]): what it does to the vehicle it hits, by its armour,
     /// see [`impact::hit`], or it explodes on the ground or a static model, a destructible
     /// one taking its damage, see [`World::shoot`], and an HE shell damaging the vehicles
-    /// in its explosion's reach, see [`impact::explosion`]. A shell ricocheting off a
-    /// vehicle or the ground goes on, see [`Self::ricochet`]; a static model stops it
-    /// whole.
+    /// and destructibles in its explosion's reach, see [`impact::explosion`] and
+    /// [`Self::splash_rubble`]. A shell ricocheting off a vehicle or the ground goes on,
+    /// see [`Self::ricochet`]; a static model stops it whole.
     fn land(
         &mut self,
         app: &mut base::App,
@@ -1511,6 +1511,21 @@ impl Battle {
                     debug!(battle = id, shot = shot.id, "Hit a static model at {:?}, facing {normal:?}", shot.end);
                 }
                 
+                // Off the ground only: a static model stops a shell whole.
+                let skims = match landing {
+                    ShotLanding::Terrain => {
+                        let terrain = &self.world.space().terrain;
+                        let normal = terrain.normal_at(shot.end.x, shot.end.z).unwrap_or(Vec3::Y);
+                        let ground = GroundMaterial::of(ground_at(terrain, shot.end));
+                        ricochet::off_ground(def, shot.end_velocity, normal, &ground, &mut rand::thread_rng())
+                    }
+                    _ => None,
+                };
+                let explodes = skims.is_none() && def.kind() == ShellKind::HighExplosive;
+                if explodes {
+                    damaged.extend(self.splash_rubble(shot));
+                }
+                
                 // EXPERIMENT: the explosion comes for a shot the client does not know, so
                 // that it shows it from these arguments alone.
                 for &avatar in &avatars {
@@ -1529,20 +1544,9 @@ impl Battle {
                     )?;
                 }
                 
-                // Off the ground only: a static model stops a shell whole.
-                let skims = match landing {
-                    ShotLanding::Terrain => {
-                        let terrain = &self.world.space().terrain;
-                        let normal = terrain.normal_at(shot.end.x, shot.end.z).unwrap_or(Vec3::Y);
-                        let ground = GroundMaterial::of(ground_at(terrain, shot.end));
-                        ricochet::off_ground(def, shot.end_velocity, normal, &ground, &mut rand::thread_rng())
-                    }
-                    _ => None,
-                };
-                
                 if let Some(velocity) = skims {
                     self.ricochet(app, at, shooter, shot, velocity)?;
-                } else if def.kind() == ShellKind::HighExplosive {
+                } else if explodes {
                     let mut results = self.splash(app, seen, shooter, shot)?;
                     self.stun(app, seen, shot, &mut results)?;
                     self.show_shot_results(app, shooter, &results)?;
@@ -1707,6 +1711,37 @@ impl Battle {
         }
 
         Ok(results)
+
+    }
+
+    /// An HE shell explodes on the ground or a static model: the destructibles still
+    /// standing within its splash radius take its damage, weaker the farther, see
+    /// [`impact::splash_damage`], and those it breaks fall away from it, a tree knocked
+    /// down, the one it hit the way it flew. What it broke, as its explosion lists it,
+    /// see [`explosion_obstacle`].
+    fn splash_rubble(&mut self, shot: &Shot) -> Vec<u32> {
+
+        let mut damaged = Vec::new();
+        for (instance, piece, nearest) in self.world.standing_within(shot.end, shot.def.splash_radius) {
+
+            let distance = nearest.distance(shot.end);
+            let damage = impact::splash_damage(&shot.def, distance);
+            let away = (nearest - shot.end).xz().try_normalize().unwrap_or(shot.end_velocity.xz());
+            let broken = self.world.shoot(instance, piece, damage, away.x.atan2(away.y));
+            info!(
+                battle = self.id,
+                shot = shot.id,
+                chunk_id = piece.chunk_id,
+                index = piece.index,
+                module = ?piece.module,
+                "Exploded beside a destructible: {distance:.1} m away, {damage:.0} damage{}",
+                if broken.is_empty() { "" } else { ", broke it" },
+            );
+            damaged.extend(broken.iter().filter_map(|breakage| explosion_obstacle(breakage.piece)));
+
+        }
+
+        damaged
 
     }
 

@@ -77,9 +77,8 @@
 //! ```
 //!
 //! Nothing in a tick allocates, once the world's lists of bodies and of where they touch
-//! have grown: boxes, outlines and polygons live on the stack
-//! ([`SmallVec`](smallvec::SmallVec)), and vehicles are in a slab
-//! ([`Slots`]).
+//! have grown: boxes, outlines and polygons live on the stack ([`SmallVec`]), and
+//! vehicles are in a slab ([`Slots`]).
 //!
 //! # Conventions
 //!
@@ -190,6 +189,7 @@ use std::sync::Arc;
 
 use glam::{Affine3A, EulerRot, Quat, Vec2, Vec3, Vec3Swizzles, Vec4};
 use tracing::{info, warn};
+use smallvec::SmallVec;
 
 use wgtk::space::foliage::{FoliageCrossing, FoliagePlant};
 use wgtk::space::destructibles::DestructibleKind;
@@ -698,6 +698,12 @@ impl<S: Deref<Target = Space>> World<S> {
     /// Damage a piece a shell hit and stopped on, see [`Rubble::shoot`]. What broke.
     pub fn shoot(&mut self, instance: u32, piece: DestructiblePiece, damage: f32, yaw: f32) -> &[DestructibleBreakage] {
         self.rubble.shoot(&self.space.statics, instance, piece, damage, yaw)
+    }
+
+    /// The pieces still standing within an explosion's reach, see
+    /// [`Rubble::standing_within`].
+    pub fn standing_within(&self, center: Vec3, radius: f32) -> SmallVec<[(u32, DestructiblePiece, Vec3); 8]> {
+        self.rubble.standing_within(&self.space.statics, center, radius)
     }
 
     /// The destructibles broken since last taken, for the battle to tell its clients.

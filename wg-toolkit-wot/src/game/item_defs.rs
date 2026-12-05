@@ -377,6 +377,10 @@ pub struct ShotDef {
     /// `explosionRadius`, else its own, else `caliber² / 5555`, as the legacy HE
     /// mechanics have it.
     pub explosion_radius: f32,
+    /// How far its explosion reaches the destructibles around it, in metres: as far as
+    /// the client's explosion pushes what it broke, its effects'
+    /// `physicsParams/splashRadius`, and no less than [`Self::explosion_radius`].
+    pub splash_radius: f32,
     /// How it stuns the crews of the vehicles near where it explodes, if it does.
     pub stun: Option<StunDef>,
 }
@@ -864,6 +868,12 @@ impl VehicleDef {
                 .or_else(|| shell.get_child_float("explosionRadius"))
                 .filter(|&radius| radius > 0.0)
                 .unwrap_or(caliber * caliber / 5555.0);
+            let splash_radius = shell.get_child_string("effects")
+                .and_then(|effects| shot_effects.get_child_element(effects))
+                .and_then(|effects| effects.get_child_value_at(&["physicsParams", "splashRadius"]))
+                .and_then(pxml::Value::as_float)
+                .unwrap_or(0.0)
+                .max(explosion_radius);
             shots.push(ShotDef {
                 compact_descr: cd,
                 kind_index: kind,
@@ -885,6 +895,7 @@ impl VehicleDef {
                 ricochet_angle_cos,
                 jet_pen_loss: 10.0 * shell.get_child_float("piercingPowerLossFactorByDistance").unwrap_or(0.0),
                 explosion_radius,
+                splash_radius,
                 stun: StunDef::read(shell, shot, &stun_defaults, high_explosive, explosion_radius),
             });
         }

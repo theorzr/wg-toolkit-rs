@@ -191,7 +191,7 @@ pub(crate) fn sphere_triangle(center: Vec3, radius: f32, triangle: [Vec3; 3], no
 
 /// The point of a triangle nearest a point, by which of its regions the point is in:
 /// a corner's, an edge's, or its face. Ericson's `ClosestPtPointTriangle`.
-fn nearest_on_triangle(point: Vec3, [a, b, c]: [Vec3; 3]) -> Vec3 {
+pub(crate) fn nearest_on_triangle(point: Vec3, [a, b, c]: [Vec3; 3]) -> Vec3 {
 
     let ab = b - a;
     let ac = c - a;

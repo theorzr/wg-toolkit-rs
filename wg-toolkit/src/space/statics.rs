@@ -93,6 +93,7 @@ use super::destructibles::{
     scaled_health, DestructibleDefs, DestructibleFallDef, DestructibleKind, DestructibleModuleDef,
 };
 use super::bin::{SpeedTreeId, Bsmi, Bsmo, Wgde};
+use super::contact::nearest_on_triangle;
 use super::files::SpaceFiles;
 use super::grid::SpaceGrid;
 
@@ -297,6 +298,11 @@ impl StaticTriangle {
         }
         let [a, b, c] = self.vertices.map(|vertex| vertex.y);
         Some(a + (b - a) * u + (c - a) * v)
+    }
+
+    /// Its point nearest a point.
+    pub fn nearest(&self, point: Vec3) -> Vec3 {
+        nearest_on_triangle(point, self.vertices)
     }
 
 }

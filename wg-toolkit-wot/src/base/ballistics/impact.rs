@@ -215,16 +215,15 @@ pub fn explosion(
         }
     }
 
-    // Weaker the farther away, down to its edge's share at its radius.
-    let falloff = 1.0 - (1.0 - EXPLOSION_EDGE_DAMAGE_FACTOR) * distance / radius;
-    let damage = (EXPLOSION_DAMAGE_FACTOR * shot.damage_near * falloff - absorbed).max(0.0);
+    // Weaker the farther away, see `explosion_damage`.
+    let damage = (explosion_damage(shot, distance) - absorbed).max(0.0);
 
     let mut trace = Vec::new();
     if debug::draws(DebugChannel::Shells) {
         trace.push(format!(
             "Exploded {distance:.2} m from the armour, {radius:.2} m radius: \
             {:.0}% of half its damage, {absorbed:.0} absorbed",
-            falloff * 100.0,
+            explosion_falloff(distance, radius) * 100.0,
         ));
     }
 
@@ -235,6 +234,27 @@ pub fn explosion(
         trace,
     })
 
+}
+
+/// The damage an HE shell's explosion deals a vehicle `distance` metres away, before
+/// its armour: half its damage at its centre, down to [`EXPLOSION_EDGE_DAMAGE_FACTOR`]
+/// of that at its radius, [`ShotDef::explosion_radius`]. What its main armour takes
+/// less what absorbs it on the way, see [`explosion`].
+pub fn explosion_damage(shot: &ShotDef, distance: f32) -> f32 {
+    EXPLOSION_DAMAGE_FACTOR * shot.damage_near * explosion_falloff(distance, shot.explosion_radius)
+}
+
+/// The damage an HE shell's explosion deals a destructible `distance` metres away: as
+/// a vehicle, but down to its edge's share at [`ShotDef::splash_radius`], as far as the
+/// client's explosion pushes what it broke, and with no armour to absorb it.
+pub fn splash_damage(shot: &ShotDef, distance: f32) -> f32 {
+    EXPLOSION_DAMAGE_FACTOR * shot.damage_near * explosion_falloff(distance, shot.splash_radius)
+}
+
+/// The share of its damage an explosion of this radius deals `distance` metres away:
+/// all of it at its centre, [`EXPLOSION_EDGE_DAMAGE_FACTOR`] at its radius.
+fn explosion_falloff(distance: f32, radius: f32) -> f32 {
+    1.0 - (1.0 - EXPLOSION_EDGE_DAMAGE_FACTOR) * distance / radius
 }
 
 /// Follow a shell of this penetration through the armour it meets along `direction`,
