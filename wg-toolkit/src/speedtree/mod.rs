@@ -1,5 +1,5 @@
 //! A SpeedTree 6 model, a `.srt` file, as far as the server needs it: its bounds, the
-//! hull of its foliage and the triangles it draws, see [`SpeedTreeModel`].
+//! hull of its foliage and the triangles it draws, see [`SpeedTree`].
 //!
 //! The file is the SpeedTree runtime's image of the model, little-endian, its parts one
 //! after the other, each aligned to 4 bytes:
@@ -88,7 +88,7 @@ const TRUNK_TAG: &str = "SOLID";
 
 /// See the module's documentation.
 #[derive(Debug, Clone, Default)]
-pub struct SpeedTreeModel {
+pub struct SpeedTree {
     /// Its box, minimum then maximum, in its own frame, Y up.
     pub bounds: [Vec3; 2],
     /// The triangles of its foliage's hull, in its own frame, of its most detailed LOD:
@@ -99,7 +99,7 @@ pub struct SpeedTreeModel {
     pub drawn: Vec<[Vec3; 3]>,
 }
 
-/// A render state, as far as [`SpeedTreeModel`] needs it.
+/// A render state, as far as [`SpeedTree`] needs it.
 #[derive(Debug)]
 struct SrtRenderState {
     /// Whether its vertices' positions are half floats, else floats.
@@ -123,7 +123,7 @@ enum SrtPart {
     Drawn,
 }
 
-/// A draw call, as far as [`SpeedTreeModel`] needs it.
+/// A draw call, as far as [`SpeedTree`] needs it.
 #[derive(Debug)]
 struct SrtDrawCall {
     /// Its render state's index.
@@ -134,7 +134,7 @@ struct SrtDrawCall {
     wide: bool,
 }
 
-impl SpeedTreeModel {
+impl SpeedTree {
 
     /// Load the model of this `.srt` path, see [`Self::read`].
     pub fn load(fs: &ResFilesystem, path: &str) -> io::Result<Self> {

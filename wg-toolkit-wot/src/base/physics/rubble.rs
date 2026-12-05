@@ -23,7 +23,7 @@
 //! - A **house's module** blocks like a wall ([`Rubble::blocks`], see the `walls`
 //!   module) until it breaks.
 //! - A **tree** does too, by its trunk, which the statics give it, see
-//!   [`trunk`](wgtk::space::statics::trunk). A bush is one, of 3 health: it barely
+//!   [`StaticTriangle::trunk`](wgtk::space::statics::StaticTriangle::trunk). A bush is one, of 3 health: it barely
 //!   slows the hull.
 //! - A **fence, post or barrel** never blocks. The hull drives into it, damaging it on
 //!   each tick it overlaps it, until it breaks.
@@ -368,9 +368,9 @@ mod tests {
 
     use glam::Vec3;
 
-    use wgtk::space::statics::{trunk, BodyKind};
-    use wgtk::space::bin::TREE_INSTANCE;
     use wgtk::space::destructibles::Module;
+    use wgtk::space::statics::BodyKind;
+    use wgtk::space::bin::SpeedTreeId;
     use wgtk::space::Space;
 
     use super::super::fixtures::{chieftain, ebr, nose, quad, wall};
@@ -533,10 +533,10 @@ mod tests {
     /// A tree of this health standing at z = 10, `x` aside of the way, the 4th of its
     /// chunk, on flat ground.
     fn tree(health: f32, x: f32) -> Space {
-        let instance = TREE_INSTANCE | 12;
+        let instance = SpeedTreeId(12).instance();
         let mut triangles = Vec::new();
         quad(&mut triangles, -50.0, 100.0, 0.0, 0.0);
-        triangles.extend(trunk(Vec3::new(x, 0.0, 10.0), 1.0, instance));
+        triangles.extend(StaticTriangle::trunk(Vec3::new(x, 0.0, 10.0), 1.0, instance));
         let mut space = Space {
             statics: Statics::from_triangles(triangles),
             ..Space::default()

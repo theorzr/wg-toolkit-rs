@@ -21,12 +21,12 @@ use crate::util::io::WgReadExt;
 use crate::util::fnv::fnv1a_64;
 
 pub use bwt2::{BWT2, TerrainSettings1, TerrainSettings2, TerrainChunk, OutlandCascade};
-pub use bwsg::{BWSG, ModelInfo, PositionInfo};
-pub use bsmi::{BSMI, StaticModelInstance};
-pub use bwal::{BWAL, AssetInfo, AssetType};
+pub use sptr::{SPTR, SpeedTreeId, SpeedTreeInstance};
 pub use wgde::{WGDE, Destructible, TREE_INSTANCE};
+pub use bwsg::{BWSG, ModelInfo, PositionInfo};
 pub use bwwa::{BWWA, WaterBody, WaterVertex};
-pub use sptr::{SPTR, SpeedTree};
+pub use bwal::{BWAL, AssetInfo, AssetType};
+pub use bsmi::{BSMI, StaticModelInstance};
 pub use bsmo::{BSMO, StaticModel};
 pub use bwst::BWST;
 pub use bwcs::BWCS;

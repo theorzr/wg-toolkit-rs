@@ -1,5 +1,5 @@
 //! A plant's crown, for the hull of a plant whose `.srt` gives only a box, see
-//! [`super::foliage::FoliageHull::of`]: the box around what it draws, carved to what it
+//! [`super::FoliageHull::of`]: the box around what it draws, carved to what it
 //! shows from around, and its hull, the surface of what is left, simplified.
 //!
 //! Its silhouettes are what it draws seen from [`CROWN_VIEWS`], each a picture of
@@ -830,7 +830,7 @@ mod tests {
 
     use glam::Vec3Swizzles;
 
-    use super::super::line_triangle;
+    use crate::space::contact::line_triangle;
     use super::*;
 
     /// How high a hull is over a point of the ground plane, none if it isn't over it.

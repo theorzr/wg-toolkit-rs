@@ -585,6 +585,7 @@ mod tests {
     use glam::Affine3A;
 
     use wgtk::space::foliage::{Foliage, FoliageHull, Plant};
+    use wgtk::space::bin::SpeedTreeId;
 
     use crate::base::physics::fixtures::blocks;
     use super::*;
@@ -705,7 +706,7 @@ mod tests {
     fn bush(tree: u32, at: Vec3) -> Plant {
         let hull = FoliageHull::cuboid(Vec3::new(-3.0, 0.0, -3.0), Vec3::new(3.0, 4.0, 3.0));
         Plant {
-            tree,
+            tree: SpeedTreeId(tree),
             transform: Affine3A::from_translation(at),
             hull: Arc::new(hull),
             density: 0.5,

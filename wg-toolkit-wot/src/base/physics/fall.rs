@@ -33,9 +33,9 @@ use std::f32::consts::PI;
 
 use glam::{Affine3A, Mat3A, Quat, Vec3, Vec3A};
 
-use wgtk::space::statics::{PlacedTree, StaticTriangle};
+use wgtk::space::statics::{DestructibleTree, StaticTriangle};
+use wgtk::space::bin::{SpeedTreeId, TREE_INSTANCE};
 use wgtk::space::destructibles::FallParams;
-use wgtk::space::bin::TREE_INSTANCE;
 use wgtk::space::Space;
 
 use super::body::blocking;
@@ -73,9 +73,8 @@ const TRUNK_CLEARANCE: f32 = 1.0;
 /// A tree falling, or lying, see the module's documentation.
 #[derive(Debug, Clone)]
 pub struct TreeFall {
-    /// The tree's index in its space's speed trees, its plant's, see
-    /// `wgtk::space::foliage::Plant::tree`.
-    pub tree: u32,
+    /// The tree's speed tree, its plant's, see `wgtk::space::foliage::Plant::tree`.
+    pub tree: SpeedTreeId,
     /// The way it falls, the yaw of its fall, in radians: the vehicle's.
     pub yaw: f32,
     /// How fast it starts, of 0 to 3, see [`FALL_SPEED_STEP`].
@@ -106,7 +105,7 @@ impl TreeFall {
     /// A tree knocked down by a vehicle going `speed` in m/s toward `yaw`, falling in
     /// `space` against what of it stands, see [`fall_limit`], as it falls:
     /// `showFallTree`. None for a tree whose kind doesn't say how it falls.
-    pub fn new(tree: &PlacedTree, space: &Space, rubble: &Rubble, yaw: f32, speed: f32) -> Option<Self> {
+    pub fn new(tree: &DestructibleTree, space: &Space, rubble: &Rubble, yaw: f32, speed: f32) -> Option<Self> {
         let fall: FallParams = tree.fall?;
         let scale = tree.scale;
         let height = fall.height * scale;
@@ -259,11 +258,11 @@ mod tests {
     use super::*;
 
     /// A tree of the most common kind's way of falling, standing at `foot`.
-    fn maple(foot: Vec3) -> PlacedTree {
-        PlacedTree {
+    fn maple(foot: Vec3) -> DestructibleTree {
+        DestructibleTree {
             chunk_id: 0x7f7f,
             index: 3,
-            tree: 12,
+            tree: SpeedTreeId(12),
             transform: Affine3A::from_translation(foot),
             scale: 1.0,
             health: 120.0,

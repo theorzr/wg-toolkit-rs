@@ -2,7 +2,7 @@
 //! [`BWWA`]. The triangles reach over the land around it, where the client draws them
 //! hidden under the terrain: there is water only where the ground is under the surface.
 //! Where a body's surface lies over the ground plane, [`Water::level_at`], is looked for
-//! in a grid of [`CELL`] wide squares, each listing the triangles over it.
+//! in a grid of [`GRID_CELL`] wide cells, each listing the triangles over it.
 //!
 //! ```text
 //!   BWWa  body: box, ranges ──▶ its vertices, on a grid of its own, at its height
@@ -13,56 +13,66 @@
 //! ```
 //!
 //! Its shoreline, [`Water::shoreline`], is where its surface meets the ground, traced by
-//! marching squares [`SHORE_STEP`] wide over the squares of its grid, those under its
+//! marching squares [`SHORE_STEP`] wide over the cells of its grid, those under its
 //! triangles at all four corners: at each corner, how high the surface is over the
 //! ground, its sign changing across the shore, which crosses a square's side where that
 //! height, from one corner to the next, is 0.
 
-use std::collections::HashMap;
 use std::io;
 
-use glam::{IVec2, Vec2, Vec3, Vec3Swizzles};
+use glam::{Vec2, Vec3, Vec3Swizzles};
 
-use crate::res::fs::ResFilesystem;
+use super::bin::{SpaceSection, BWWA};
+use super::files::SpaceFiles;
+use super::grid::SpaceGrid;
 
-use super::bin::{SpaceBin, SpaceSection, BWWA};
 
-
-/// How wide a square of the triangles' grid is, in metres, see the module's
+/// How wide a cell of the triangles' grid is, in metres, see the module's
 /// documentation. Our choice: the game's water meshes are on a grid of about 20 m.
-const CELL: f32 = 20.0;
+const GRID_CELL: f32 = 20.0;
 /// How wide a square of the shoreline's marching squares is, in metres, see the module's
-/// documentation: a fifth of [`CELL`]. Our choice.
+/// documentation: a fifth of [`GRID_CELL`]. Our choice.
 const SHORE_STEP: f32 = 4.0;
 
 
 /// See the module's documentation. The default one has no water.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Water {
     /// How many bodies of water it has.
     bodies: usize,
     /// Its triangles, of all bodies, each a flat one at its body's height.
     triangles: Vec<[Vec3; 3]>,
-    /// For each square of the grid, by its corner of least coordinates in [`CELL`]s,
-    /// the indexes in [`Self::triangles`] of those over it.
-    cells: HashMap<IVec2, Vec<u32>>,
+    /// The indexes in [`Self::triangles`] of those over each cell, [`GRID_CELL`] wide.
+    grid: SpaceGrid,
     /// Where its surface meets the ground, see the module's documentation.
     shoreline: Vec<[Vec3; 2]>,
 }
 
+impl Default for Water {
+
+    fn default() -> Self {
+        Self {
+            bodies: 0,
+            triangles: Vec::new(),
+            grid: SpaceGrid::new(GRID_CELL),
+            shoreline: Vec::new(),
+        }
+    }
+
+}
+
 impl Water {
 
-    /// Load the water of a space, `spaces/08_ruinberg` say, none if its compiled space
-    /// has none, its shoreline traced on the ground, its height at a point of the ground
-    /// plane, its terrain's say.
-    pub fn load(fs: &ResFilesystem, space_dir: &str, ground: impl Fn(f32, f32) -> Option<f32>) -> io::Result<Self> {
+    /// Load the water of a space, none if its compiled space has none, its shoreline
+    /// traced on the ground, its height at a point of the ground plane, its terrain's
+    /// say.
+    pub fn load(files: &mut SpaceFiles, ground: impl Fn(f32, f32) -> Option<f32>) -> io::Result<Self> {
 
-        let mut bin = SpaceBin::load(fs, space_dir)?;
-        if bin.section(BWWA::ID).is_none() {
+        if files.bin.section(BWWA::ID).is_none() {
             return Ok(Self::default());
         }
 
-        Ok(Self::new(&bin.read_section::<BWWA>()?, ground))
+        Ok(Self::new(&files.bin.read_section::<BWWA>()?, ground))
 
     }
 
@@ -88,23 +98,17 @@ impl Water {
             
         }
 
-        let mut cells = HashMap::<IVec2, Vec<u32>>::new();
+        let mut grid = SpaceGrid::new(GRID_CELL);
         for (index, triangle) in triangles.iter().enumerate() {
             let min = triangle.iter().fold(Vec2::INFINITY, |min, corner| min.min(corner.xz()));
             let max = triangle.iter().fold(Vec2::NEG_INFINITY, |max, corner| max.max(corner.xz()));
-            let min = (min / CELL).floor().as_ivec2();
-            let max = (max / CELL).floor().as_ivec2();
-            for x in min.x..=max.x {
-                for y in min.y..=max.y {
-                    cells.entry(IVec2::new(x, y)).or_default().push(index as u32);
-                }
-            }
+            grid.insert(index as u32, min, max);
         }
 
         let mut water = Self {
             bodies: section.bodies.len(),
             triangles,
-            cells,
+            grid,
             shoreline: Vec::new(),
         };
         water.shoreline = water.trace_shoreline(&ground);
@@ -116,13 +120,13 @@ impl Water {
     /// see the module's documentation.
     fn trace_shoreline(&self, ground: &impl Fn(f32, f32) -> Option<f32>) -> Vec<[Vec3; 2]> {
 
-        let per_cell = (CELL / SHORE_STEP).round() as i32;
+        let per_cell = (GRID_CELL / SHORE_STEP).round() as i32;
         let mut shoreline = Vec::new();
-        for cell in self.cells.keys() {
+        for cell in self.grid.cells() {
             for i in 0..per_cell {
                 for j in 0..per_cell {
 
-                    let min = cell.as_vec2() * CELL + Vec2::new(i as f32, j as f32) * SHORE_STEP;
+                    let min = cell.as_vec2() * GRID_CELL + Vec2::new(i as f32, j as f32) * SHORE_STEP;
                     let corners = [
                         min,
                         min + Vec2::new(SHORE_STEP, 0.0),
@@ -180,9 +184,9 @@ impl Water {
     pub fn level_at(&self, x: f32, z: f32) -> Option<f32> {
 
         let point = Vec2::new(x, z);
-        let cell = (point / CELL).floor().as_ivec2();
+        let cell = self.grid.cell_of(point);
 
-        self.cells.get(&cell)?.iter()
+        self.grid.items(cell).iter()
             .map(|&index| &self.triangles[index as usize])
             .filter(|triangle| covers(triangle, point))
             .map(|triangle| triangle[0].y)
@@ -211,10 +215,11 @@ fn covers(triangle: &[Vec3; 3], point: Vec2) -> bool {
 #[cfg(test)]
 mod tests {
 
-    use super::*;
-
     use crate::space::bin::{WaterBody, WaterVertex};
     use crate::space::terrain::Terrain;
+    use crate::res::fs::ResFilesystem;
+
+    use super::*;
 
     /// A vertex of water at 4 m high.
     fn vertex(x: f32, z: f32) -> WaterVertex {
@@ -271,7 +276,8 @@ mod tests {
         let Ok(res) = std::env::var("WGT_RES_PATH") else { return };
         let fs = ResFilesystem::new(res).unwrap();
         let terrain = Terrain::load(&fs, "spaces/02_malinovka").unwrap();
-        let water = Water::load(&fs, "spaces/02_malinovka", |x, z| terrain.height_at(x, z)).unwrap();
+        let mut files = SpaceFiles::open(&fs, "spaces/02_malinovka").unwrap();
+        let water = Water::load(&mut files, |x, z| terrain.height_at(x, z)).unwrap();
 
         assert_eq!(water.bodies(), 1);
         assert_eq!(water.level_at(-662.766, 455.56), Some(4.059));

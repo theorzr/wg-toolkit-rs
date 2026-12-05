@@ -2,7 +2,7 @@ use std::io::{self, Read, Seek};
 
 use crate::util::io::WgReadExt;
 
-use super::{invalid, SpaceSection};
+use super::{invalid, SpaceSection, SpeedTreeId};
 
 
 /// The bit of an instance index that makes it a speed tree's, in `SPTR`.
@@ -54,8 +54,8 @@ pub struct Destructible {
     pub index: u16,
     /// Its static model instances, their indexes in `BSMI`.
     pub instances: Vec<u32>,
-    /// Its speed trees, their indexes in `SPTR`: one at most, and no instance then.
-    pub trees: Vec<u32>,
+    /// Its speed trees: one at most, and no instance then.
+    pub trees: Vec<SpeedTreeId>,
 }
 
 impl SpaceSection for WGDE {
@@ -83,7 +83,7 @@ impl SpaceSection for WGDE {
                             return Err(invalid("destructible instance out of range"));
                         };
                         if instance & TREE_INSTANCE != 0 {
-                            trees.push(instance & !TREE_INSTANCE);
+                            trees.push(SpeedTreeId(instance & !TREE_INSTANCE));
                         } else {
                             own.push(instance);
                         }

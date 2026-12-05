@@ -13,19 +13,21 @@
 //!   model (`instance`, its index in [`BSMI`]), its body's material kind and its
 //!   [`BodyKind`]. Malinovka has about 1.2 million.
 //! - **Grids**: one per [`BodyKind`], so a test asks only for the kind it cares about.
-//!   Each maps a square cell of the ground plane, `CELL` (8 m) wide, to the triangles
+//!   Each maps a square cell of the ground plane, `GRID_CELL` (8 m) wide, to the triangles
 //!   whose bounds overlap it. A triangle across several cells is in each of them.
 //! - **Destructibles**: a [`PlacedDestructible`] for each placed model that is
 //!   destructible, keyed by its `BSMI` index, the same as a triangle's `instance`.
 //!   From a triangle a vehicle touches, it gives the client's number for what the
 //!   triangle is a part of, its kind and its health at the scale it is placed at.
-//! - **Trees**: a [`PlacedTree`] for each speed tree of [`SPTR`] the client numbers as
-//!   a destructible, but bushes, which nothing breaks (see
-//!   [`Destructible::bush`](super::destructibles::Destructible::bush)): its placement, its number, its health at its scale and how it
-//!   falls. Speed trees have no collision of their own: each is given a trunk of our
-//!   own, an upright prism of triangles, [`trunk`], destructible, that shells pass.
-//!   Its triangles' `instance` is [`TREE_INSTANCE`] plus the tree's index in `SPTR`,
-//!   its destructible keyed the same.
+//! - **Trees**: a [`DestructibleTree`] for each speed tree of
+//!   [`SPTR`](super::bin::SPTR) the client numbers as a destructible, but bushes,
+//!   which nothing breaks (see
+//!   [`Destructible::bush`](super::destructibles::Destructible::bush)): its placement,
+//!   its number, its health at its scale and how it falls. Speed trees have no
+//!   collision of their own: each is given a trunk of our own, an upright prism of
+//!   triangles, [`StaticTriangle::trunk`], destructible, that shells pass. Its
+//!   triangles' `instance` is its [`SpeedTreeId::instance`], its destructible keyed the
+//!   same.
 //!
 //! ```text
 //!   StaticTriangle { vertices, bounds, normal, instance, material_kind, kind, shells_pass,
@@ -50,7 +52,7 @@
 //! | any body of a fence, post or barrel (destructible whole) | `Destructible` | breaks as it drives in |
 //! | a house's module, `n_wood0_1` say, and its solid bodies of the module's material kind, `s_wall_1` say | `Destructible` | a wall until it breaks |
 //! | `n_…` of a model not listed                        | `Destructible` | nothing: no number to break it by |
-//! | a tree's trunk, of our own, see [`trunk`]          | `Destructible` | a wall until it breaks   |
+//! | a tree's trunk, of our own, see [`StaticTriangle::trunk`] | `Destructible` | a wall until it breaks   |
 //! | `c_…`, what a destroyed module leaves               | `Remains`      | nothing, not used yet    |
 //! | anything else                                      | `Solid`        | a wall, or ground if flat |
 //!
@@ -75,28 +77,29 @@
 //! for a vertical line, with the triangle's height there: it's how the ground under a
 //! vehicle is found on bridges and decks.
 
-use std::io::{self, Read, Seek};
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::io;
 
-use glam::{Affine3A, IVec2, Vec2, Vec3, Vec3Swizzles};
+use glam::{Affine3A, Vec2, Vec3, Vec3Swizzles};
 use tracing::warn;
 
 use crate::havok::collision::Collision;
-use crate::res::fs::ResFilesystem;
 
 use super::destructibles::{scaled_health, Destructibles, DestructibleKind, FallParams, Module};
-use super::bin::{SpaceBin, BSMI, BSMO, BWST, SPTR, TREE_INSTANCE, WGDE};
+use super::bin::{SpeedTreeId, BSMI, BSMO, WGDE};
+use super::files::SpaceFiles;
+use super::grid::SpaceGrid;
 
 
-/// The side of the grid's square cells the triangles are indexed in, in metres: about
-/// a hull's length.
-const CELL: f32 = 8.0;
+/// How wide a cell of the triangles' grids is, in metres. Our choice: about a hull's
+/// length.
+const GRID_CELL: f32 = 8.0;
 
-/// A tree's trunk, see [`trunk`]: its radius at a scale of 1, how high it rises over
-/// the point it stands on, and how deep under it it starts, in metres, and its sides.
-/// Our choice: a speed tree has no collision, and its `.srt` isn't decoded. As high as
-/// a turret's top, as deep as a slope under it falls away.
+/// A tree's trunk, see [`StaticTriangle::trunk`]: its radius at a scale of 1, how high
+/// it rises over the point it stands on, and how deep under it it starts, in metres,
+/// and its sides. Our choice: a speed tree has no collision, and its `.srt`'s trunk
+/// isn't read. As high as a turret's top, as deep as a slope under it falls away.
 const TRUNK_RADIUS: f32 = 0.3;
 const TRUNK_HEIGHT: f32 = 4.0;
 const TRUNK_DEPTH: f32 = 1.0;
@@ -104,15 +107,16 @@ const TRUNK_SIDES: usize = 3;
 
 
 /// The triangles of a space's static models, in the world.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Statics {
     triangles: Vec<StaticTriangle>,
-    /// For each [`BodyKind`], the triangles whose bounds overlap each cell, by index.
-    grids: [HashMap<IVec2, Vec<u32>>; 4],
+    /// For each [`BodyKind`], the triangles whose bounds overlap each cell, by index,
+    /// [`GRID_CELL`] wide.
+    grids: [SpaceGrid; 4],
     /// The placed models that are destructible, by their index in [`BSMI`].
     destructibles: HashMap<u32, PlacedDestructible>,
-    /// The speed trees that are destructible, in [`SPTR`]'s order.
-    trees: Vec<PlacedTree>,
+    /// The speed trees that are destructible, in [`SPTR`](super::bin::SPTR)'s order.
+    trees: Vec<DestructibleTree>,
 }
 
 /// A destructible placed model, as the client numbers it and as it is destroyed, see
@@ -148,16 +152,16 @@ impl PlacedDestructible {
 
 }
 
-/// A destructible speed tree of [`SPTR`], as the client numbers it, see [`WGDE`], and
-/// as it falls, see [`Destructibles`].
+/// A destructible speed tree of [`SPTR`](super::bin::SPTR), as the client numbers it,
+/// see [`WGDE`], and as it falls, see [`Destructibles`].
 #[derive(Debug, Clone)]
-pub struct PlacedTree {
+pub struct DestructibleTree {
     /// The id of the 100 m chunk it is in, see [`WGDE`].
     pub chunk_id: u16,
     /// Its index in its chunk.
     pub index: u16,
-    /// Its index in [`SPTR`], its plant's, see [`super::foliage::Plant::tree`].
-    pub tree: u32,
+    /// Its speed tree, its plant's, see [`super::foliage::Plant::tree`].
+    pub tree: SpeedTreeId,
     /// Its placement in the world: its scaled axes, then the point it stands on, the
     /// bottom of its trunk.
     pub transform: Affine3A,
@@ -178,8 +182,8 @@ pub struct StaticTriangle {
     pub bounds: [Vec3; 2],
     /// Its unit normal, its vertices' winding deciding its side; zero if degenerate.
     pub normal: Vec3,
-    /// Which placed model it is of, its index in [`BSMI`], or which tree's trunk,
-    /// [`TREE_INSTANCE`] plus its index in [`SPTR`].
+    /// Which placed model it is of, its index in [`BSMI`], or which tree's trunk, its
+    /// [`SpeedTreeId::instance`].
     pub instance: u32,
     /// Its body's material kind, see [`crate::havok::collision::CollisionBody`].
     pub material_kind: u32,
@@ -243,6 +247,24 @@ impl StaticTriangle {
         }
     }
 
+    /// The triangles of the trunk of a tree standing at `position`, placed at `scale`,
+    /// as the statics give it, see [`TRUNK_RADIUS`]: an upright prism, its sides only,
+    /// so that what looks down at the ground, a bot's way say, doesn't see it. Its
+    /// triangles are of `instance`, destructible, and shells pass them.
+    pub fn trunk(position: Vec3, scale: f32, instance: u32) -> impl Iterator<Item = Self> {
+        let radius = TRUNK_RADIUS * scale;
+        (0..TRUNK_SIDES).flat_map(move |side| {
+            let a = trunk_corner(position, radius, side, -TRUNK_DEPTH);
+            let b = trunk_corner(position, radius, side + 1, -TRUNK_DEPTH);
+            let c = trunk_corner(position, radius, side + 1, TRUNK_HEIGHT);
+            let d = trunk_corner(position, radius, side, TRUNK_HEIGHT);
+            [[a, b, c], [a, c, d]].map(|vertices| StaticTriangle {
+                shells_pass: true,
+                ..StaticTriangle::new(vertices, instance, 0, BodyKind::Destructible)
+            })
+        })
+    }
+
     /// Its height above a point of the ground plane, if it covers it: where a vertical
     /// line there crosses it. None for a vertical triangle.
     pub fn height_at(&self, point: Vec2) -> Option<f32> {
@@ -263,24 +285,30 @@ impl StaticTriangle {
 
 }
 
+impl Default for Statics {
+
+    fn default() -> Self {
+        Self::from_triangles(Vec::new())
+    }
+
+}
+
 impl Statics {
 
-    /// Load the static models of a space, `spaces/02_malinovka` say, those visible in
-    /// a visibility mask, see [`super::visibility_mask`], their bodies' kinds from these
+    /// Load the static models of a space, those visible in a visibility mask, see [`super::visibility_mask`], their bodies' kinds from these
     /// destructibles. A model whose collision fails to load is left out, and logged.
-    pub fn load(fs: &ResFilesystem, space_dir: &str, definitions: &Destructibles, visibility_mask: u32) -> io::Result<Self> {
+    pub fn load(files: &mut SpaceFiles, definitions: &Destructibles, visibility_mask: u32) -> io::Result<Self> {
 
-        let mut bin = SpaceBin::load(fs, space_dir)?;
-        let (strings, instances, models) = read_sections(&mut bin)
+        let space_dir = files.dir;
+        let instances = files.bin.read_section::<BSMI>()
             .map_err(|e| io::Error::new(e.kind(), format!("{space_dir}/space.bin: {e}")))?;
-        let numbered = bin.read_section::<WGDE>()
+        let models = files.bin.read_section::<BSMO>()
+            .map_err(|e| io::Error::new(e.kind(), format!("{space_dir}/space.bin: {e}")))?;
+        let numbered = files.bin.read_section::<WGDE>()
             .inspect_err(|e| warn!(space = space_dir, "Failed to read the destructibles' numbering: {e}"))
             .map(|section| section.destructibles)
             .unwrap_or_default();
-        let speed_trees = bin.read_section::<SPTR>()
-            .inspect_err(|e| warn!(space = space_dir, "Failed to read the speed trees: {e}"))
-            .map(|section| section.trees)
-            .unwrap_or_default();
+        let strings = &files.strings;
 
         // Each model's collision, loaded once for all its placements, with its bodies'
         // kinds.
@@ -296,7 +324,7 @@ impl Statics {
                     warn!(space = space_dir, hash = havok, "Failed to find a static model's collision path");
                     return None;
                 };
-                let collision = Collision::load(fs, path)
+                let collision = Collision::load(files.fs, path)
                     .inspect_err(|e| warn!(space = space_dir, path, "Failed to load a static model's collision: {e}"))
                     .ok()?;
                 let kinds = collision.bodies.iter().map(|body| BodyKind::of(definitions, path, &body.name, body.material_kind)).collect();
@@ -322,15 +350,15 @@ impl Statics {
 
         for numbered in numbered {
 
-            for &index in &numbered.trees {
-                
-                let Some(tree) = speed_trees.get(index as usize) else { continue };
+            for &id in &numbered.trees {
+
+                let Some(tree) = files.trees.get(id.0 as usize) else { continue };
 
                 if tree.visibility_mask & visibility_mask == 0 {
                     continue;
                 }
 
-                let Some(destructible) = strings.get_string(tree.resource)
+                let Some(destructible) = strings.get_string(tree.srt_fnv)
                     .and_then(|path| definitions.get(path)) else { continue };
 
                 // A bush, vehicles drive through, and nothing breaks it.
@@ -342,9 +370,9 @@ impl Statics {
                 let position = tree.transform.translation.into();
                 let health = scaled_health(scale, destructible.health);
 
-                // Its trunk, of its own instance, see `TREE_INSTANCE`.
-                let instance = TREE_INSTANCE | index;
-                triangles.extend(trunk(position, scale, instance));
+                // Its trunk, of its own instance.
+                let instance = id.instance();
+                triangles.extend(StaticTriangle::trunk(position, scale, instance));
                 destructibles.insert(instance, PlacedDestructible {
                     chunk_id: numbered.chunk_id,
                     index: numbered.index,
@@ -353,10 +381,10 @@ impl Statics {
                     modules: Vec::new(),
                 });
 
-                trees.push(PlacedTree {
+                trees.push(DestructibleTree {
                     chunk_id: numbered.chunk_id,
                     index: numbered.index,
-                    tree: index,
+                    tree: id,
                     transform: tree.transform,
                     scale,
                     health,
@@ -418,7 +446,7 @@ impl Statics {
     }
 
     /// Every destructible speed tree.
-    pub fn trees(&self) -> &[PlacedTree] {
+    pub fn trees(&self) -> &[DestructibleTree] {
         &self.trees
     }
 
@@ -429,14 +457,10 @@ impl Statics {
 
     /// The statics of these triangles, already in the world.
     pub fn from_triangles(triangles: Vec<StaticTriangle>) -> Self {
-        let mut grids: [HashMap<IVec2, Vec<u32>>; 4] = Default::default();
+        let mut grids = [(); 4].map(|_| SpaceGrid::new(GRID_CELL));
         for (index, triangle) in triangles.iter().enumerate() {
-            let [min, max] = triangle.bounds.map(|bound| cell_of(bound.xz()));
-            for x in min.x..=max.x {
-                for z in min.y..=max.y {
-                    grids[triangle.kind as usize].entry(IVec2::new(x, z)).or_default().push(index as u32);
-                }
-            }
+            let [min, max] = triangle.bounds.map(Vec3Swizzles::xz);
+            grids[triangle.kind as usize].insert(index as u32, min, max);
         }
         Self {
             triangles,
@@ -459,15 +483,13 @@ impl Statics {
     /// each once: each cell reports those whose overlap with the box starts in it.
     pub fn triangles_in(&self, kind: BodyKind, min: Vec3, max: Vec3) -> impl Iterator<Item = &StaticTriangle> {
         let grid = &self.grids[kind as usize];
-        let first = cell_of(min.xz());
-        let last = cell_of(max.xz());
-        (first.x..=last.x)
-            .flat_map(move |x| (first.y..=last.y).map(move |z| IVec2::new(x, z)))
-            .flat_map(move |cell| grid.get(&cell).into_iter().flatten().map(move |&index| (cell, index)))
+        let first = grid.cell_of(min.xz());
+        grid.cells_in(min.xz(), max.xz())
+            .flat_map(move |cell| grid.items(cell).iter().map(move |&index| (cell, index)))
             .map(|(cell, index)| (cell, &self.triangles[index as usize]))
             .filter(move |(cell, triangle)| {
                 let [low, high] = triangle.bounds;
-                low.cmple(max).all() && high.cmpge(min).all() && *cell == cell_of(low.xz()).max(first)
+                low.cmple(max).all() && high.cmpge(min).all() && *cell == grid.cell_of(low.xz()).max(first)
             })
             .map(|(_, triangle)| triangle)
     }
@@ -484,44 +506,16 @@ impl Statics {
 }
 
 
-/// The triangles of the trunk of a tree standing at `position`, placed at `scale`, as
-/// the statics give it, see [`TRUNK_RADIUS`]: an upright prism, its sides only, so that
-/// what looks down at the ground, a bot's way say, doesn't see it. Its triangles are of
-/// `instance`, destructible, and shells pass them.
-pub fn trunk(position: Vec3, scale: f32, instance: u32) -> impl Iterator<Item = StaticTriangle> {
-    let radius = TRUNK_RADIUS * scale;
-    (0..TRUNK_SIDES).flat_map(move |side| {
-        let a = trunk_corner(position, radius, side, -TRUNK_DEPTH);
-        let b = trunk_corner(position, radius, side + 1, -TRUNK_DEPTH);
-        let c = trunk_corner(position, radius, side + 1, TRUNK_HEIGHT);
-        let d = trunk_corner(position, radius, side, TRUNK_HEIGHT);
-        [[a, b, c], [a, c, d]].map(|vertices| StaticTriangle {
-            shells_pass: true,
-            ..StaticTriangle::new(vertices, instance, 0, BodyKind::Destructible)
-        })
-    })
-}
-
 /// The `side`th corner of a trunk of `radius` at `position`, `height` above it.
 fn trunk_corner(position: Vec3, radius: f32, side: usize, height: f32) -> Vec3 {
     let angle = side as f32 * std::f32::consts::TAU / TRUNK_SIDES as f32;
     position + Vec3::new(radius * angle.sin(), height, radius * angle.cos())
 }
 
-/// The sections of a compiled space its static models need: its strings, its placed
-/// models and its models.
-fn read_sections<R: Read + Seek>(bin: &mut SpaceBin<R>) -> io::Result<(BWST, BSMI, BSMO)> {
-    Ok((bin.read_section()?, bin.read_section()?, bin.read_section()?))
-}
-
-/// The grid's cell of a point of the ground plane.
-fn cell_of(point: Vec2) -> IVec2 {
-    (point / CELL).floor().as_ivec2()
-}
-
-
 #[cfg(test)]
 mod tests {
+
+    use crate::res::fs::ResFilesystem;
 
     use super::*;
 
@@ -553,9 +547,11 @@ mod tests {
         let Ok(res) = std::env::var("WGT_RES_PATH") else { return };
         let fs = ResFilesystem::new(res).unwrap();
         let destructibles = Destructibles::load(&fs).unwrap();
-        assert_eq!(Statics::load(&fs, "spaces/02_malinovka", &destructibles, u32::MAX).unwrap().len(), 1_246_841);
+        let mut files = SpaceFiles::open(&fs, "spaces/02_malinovka").unwrap();
+        assert_eq!(Statics::load(&mut files, &destructibles, u32::MAX).unwrap().len(), 1_246_841);
 
-        let statics = Statics::load(&fs, "spaces/120_graf_zeppelin_scc", &destructibles, u32::MAX).unwrap();
+        let mut files = SpaceFiles::open(&fs, "spaces/120_graf_zeppelin_scc").unwrap();
+        let statics = Statics::load(&mut files, &destructibles, u32::MAX).unwrap();
         // The hull's centre when it stops against the hangar, heading -z.
         let center = Vec3::new(148.4, 15.7, 480.2);
         let ahead = statics.triangles_in(BodyKind::Solid, center - Vec3::new(4.0, 0.3, 4.0), center + Vec3::new(4.0, 3.0, 4.0))
@@ -575,6 +571,5 @@ mod tests {
         let crate_box = statics.destructible(5396).unwrap();
         assert_eq!((crate_box.chunk_id, crate_box.index, crate_box.kind), (0x8083, 9, DestructibleKind::Fragile));
     }
-
 
 }

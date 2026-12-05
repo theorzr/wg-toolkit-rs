@@ -17,8 +17,8 @@
 use glam::{Quat, Vec2, Vec3, Vec3Swizzles};
 use smallvec::SmallVec;
 
-use wgtk::space::{Cuboid, Surface};
 use wgtk::space::statics::{BodyKind, StaticTriangle};
+use wgtk::space::contact::{Cuboid, Surface};
 use wgtk::space::Space;
 
 use super::contacts::Shape;

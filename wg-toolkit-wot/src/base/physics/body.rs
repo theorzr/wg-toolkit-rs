@@ -214,8 +214,8 @@
 use glam::{Mat3, Quat, Vec3, Vec4};
 use smallvec::SmallVec;
 
-use wgtk::space::Cuboid;
 use wgtk::space::statics::{BodyKind, StaticTriangle};
+use wgtk::space::contact::Cuboid;
 use wgtk::space::Space;
 
 use crate::base::debug::{self, DebugChannel};
