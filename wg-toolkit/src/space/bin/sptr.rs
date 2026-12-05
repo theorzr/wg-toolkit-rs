@@ -34,6 +34,8 @@ pub struct SpeedTree {
     /// `StaticSceneSpeedTreeTypes::Flags`: whether it casts a shadow (1), and shows in
     /// reflections (2).
     pub flags: u32,
+    /// In which game modes it is, as [`super::StaticModelInstance::visibility_mask`].
+    pub visibility_mask: u32,
 }
 
 impl SpaceSection for SPTR {
@@ -43,8 +45,7 @@ impl SpaceSection for SPTR {
     fn decode<R: Read + Seek>(read: &mut R) -> io::Result<Self> {
 
         // A row-major matrix of its scaled axes then its translation, as glam reads
-        // columns, as `BSMI`'s, then its fields, and one of unknown use, always -1 on
-        // Malinovka.
+        // columns, as `BSMI`'s, then its fields.
         let trees = read.read_vector(|buf| {
             let mut values = [0.0; 16];
             for value in &mut values {
@@ -55,6 +56,7 @@ impl SpaceSection for SPTR {
                 resource: buf.read_u32()?,
                 seed: buf.read_u32()?,
                 flags: buf.read_u32()?,
+                visibility_mask: buf.read_u32()?,
             })
         })?;
 

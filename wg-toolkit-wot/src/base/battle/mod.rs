@@ -1340,10 +1340,10 @@ impl Battle {
             route.debug_draw();
         }
         world.debug_draw_water();
-        let views = participants.iter()
-            .map(|participant| debug_view(world.vehicle(vehicles[participant.vehicle].id)))
+        let around = participants.iter()
+            .map(|participant| world.vehicle(vehicles[participant.vehicle].id).hull.position)
             .collect::<Vec<_>>();
-        world.debug_draw_foliage(&views);
+        world.debug_draw_foliage(&around);
 
         spotting.update(now, vehicles, world);
         for participant in participants.iter_mut() {
@@ -1716,18 +1716,6 @@ impl Battle {
 /// [`CLIENT_VIEW_DELAY`].
 fn view_delay(app: &base::App, client: ClientKey) -> f32 {
     app.round_trip(client).unwrap_or_default().as_secs_f32() + CLIENT_VIEW_DELAY
-}
-
-/// Where a player's vehicle looks, to draw the foliage in its view, see
-/// `World::debug_draw_foliage`: from its hull toward the point under its gun marker,
-/// else where its gun points.
-fn debug_view(driven: &Vehicle) -> (Vec3, Vec3) {
-    let eye = driven.hull.position;
-    let look = match driven.turret.marked() {
-        Some(marked) => marked - eye,
-        None => driven.turret.gun_marker(&driven.hull).1,
-    };
-    (eye, look)
 }
 
 /// Draw a shell's hit on a vehicle to be debugged, above `at`, for as long as its

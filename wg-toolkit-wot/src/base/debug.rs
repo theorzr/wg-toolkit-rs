@@ -63,6 +63,9 @@ const SNAP: f32 = 0.01;
 const TEXT_SIZE: f32 = 2.0;
 /// How big a cross is along each axis, in metres, see [`cross`].
 const CROSS_SIZE: f32 = 0.3;
+/// How alike the normals of two triangles are, their dot product, for the edge between
+/// them not to be drawn, see [`mesh`]: within about 2°, one plane.
+const FLAT_EDGE: f32 = 0.9994;
 /// How many lines and texts last at most, see the module's documentation. The client
 /// overflowed with about ten vehicles firing bursts for 10 s, their shells' paths and
 /// hit texts lasting.
@@ -95,8 +98,8 @@ pub enum DebugChannel {
     /// The water's shoreline near the vehicles, and how deep the water is under those in
     /// it, see `World::debug_draw_water`.
     Water,
-    /// The boxes of the plants near the players' vehicles, trees and bushes, which hide
-    /// what is behind them, see `World::debug_draw_foliage`.
+    /// The foliage's hulls of the plants near the players' vehicles, trees and bushes,
+    /// which hide what is behind them, see `World::debug_draw_foliage`.
     Foliage,
 }
 
@@ -518,27 +521,27 @@ pub fn cross(channel: DebugChannel, at: Vec3, color: Vec4) {
     }
 }
 
-/// A box's 12 edges, in this colour, see [`line`]: its corners, minimum then maximum,
-/// in a frame that `transform` places in the world.
-pub fn cuboid(channel: DebugChannel, transform: &Affine3A, bounds: [Vec3; 2], color: Vec4) {
+/// A mesh's edges, in this colour, see [`line`]: each edge of these triangles once, in
+/// a frame that `transform` places in the world, but those between two triangles of
+/// one plane, a diagonal of a flat side, see [`FLAT_EDGE`].
+pub fn mesh(channel: DebugChannel, transform: &Affine3A, triangles: &[[Vec3; 3]], color: Vec4) {
 
-    // Each corner by its index's bits, x, y then z: the bounds' maximum where set.
-    let [low, high] = bounds;
-    let corners: [Vec3; 8] = std::array::from_fn(|index| {
-        let corner = Vec3::new(
-            if index & 1 == 0 { low.x } else { high.x },
-            if index & 2 == 0 { low.y } else { high.y },
-            if index & 4 == 0 { low.z } else { high.z },
-        );
-        transform.transform_point3(corner)
-    });
-
-    // Each edge joins two corners one bit apart.
-    for index in 0..8 {
-        for bit in [1, 2, 4] {
-            if index & bit == 0 {
-                line(channel, corners[index], corners[index | bit], color);
+    // Each edge, the normal of the first triangle it is of, and whether it is between
+    // two triangles of one plane.
+    let mut edges: Vec<([Vec3; 2], Vec3, bool)> = Vec::new();
+    for &[a, b, c] in triangles {
+        let normal = (b - a).cross(c - a).normalize_or_zero();
+        for [from, to] in [[a, b], [b, c], [c, a]] {
+            match edges.iter_mut().find(|(edge, ..)| *edge == [from, to] || *edge == [to, from]) {
+                Some((_, first, flat)) => *flat = first.dot(normal).abs() >= FLAT_EDGE,
+                None => edges.push(([from, to], normal, false)),
             }
+        }
+    }
+
+    for ([from, to], _, flat) in edges {
+        if !flat {
+            line(channel, transform.transform_point3(from), transform.transform_point3(to), color);
         }
     }
 

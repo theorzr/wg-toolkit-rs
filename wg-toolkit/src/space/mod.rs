@@ -105,7 +105,9 @@ pub mod bin;
 pub mod terrain;
 pub mod statics;
 pub mod destructibles;
+pub mod speedtree;
 pub mod foliage;
+pub mod crown;
 pub mod water;
 
 use std::io;
@@ -151,7 +153,7 @@ impl Space {
         Ok(Self {
             water: Water::load(fs, space_dir, |x, z| terrain.height_at(x, z))?,
             statics: Statics::load(fs, space_dir, &destructibles, mask)?,
-            foliage: Foliage::load(fs, space_dir, &destructibles)?,
+            foliage: Foliage::load(fs, space_dir, &destructibles, mask)?,
             terrain,
             destructibles,
         })
@@ -428,9 +430,16 @@ impl Space {
 
 }
 
-/// How far along a ray, `direction` a unit vector, it crosses a triangle, either side:
-/// Möller and Trumbore's test. None if it misses it, or crosses it behind its origin.
-fn ray_triangle(origin: Vec3, direction: Vec3, [a, b, c]: [Vec3; 3]) -> Option<f32> {
+/// How far along a ray, `direction` a unit vector, it crosses a triangle, either side,
+/// see [`line_triangle`]. None if it misses it, or crosses it behind its origin.
+fn ray_triangle(origin: Vec3, direction: Vec3, triangle: [Vec3; 3]) -> Option<f32> {
+    line_triangle(origin, direction, triangle).filter(|&distance| distance >= 0.0)
+}
+
+/// How far along a line through `origin` it crosses a triangle, either side, in
+/// lengths of `direction`, behind `origin` negative: Möller and Trumbore's test. None if
+/// it misses it.
+fn line_triangle(origin: Vec3, direction: Vec3, [a, b, c]: [Vec3; 3]) -> Option<f32> {
     let edge_b = b - a;
     let edge_c = c - a;
     let across = direction.cross(edge_c);
@@ -449,8 +458,7 @@ fn ray_triangle(origin: Vec3, direction: Vec3, [a, b, c]: [Vec3; 3]) -> Option<f
     if v < 0.0 || u + v > 1.0 {
         return None;
     }
-    let distance = edge_c.dot(up) * inverse;
-    (distance >= 0.0).then_some(distance)
+    Some(edge_c.dot(up) * inverse)
 }
 
 /// Where a sphere touches a triangle, its `normal` its winding's: the point on it nearest

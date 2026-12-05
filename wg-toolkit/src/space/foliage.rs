@@ -1,32 +1,38 @@
-//! A space's foliage: its speed trees, trees and bushes alike, each a box that hides
-//! what is behind it as much as its kind's `density` says, see
+//! A space's foliage: its speed trees, trees and bushes alike, each the hull of its
+//! foliage, which hides what is behind it as much as its kind's `density` says, see
 //! [`super::destructibles::Destructible::density`].
 //!
 //! A plant is a speed tree of [`SPTR`], numbered by the client as a destructible or
 //! not: a young pine or a hawthorn the client doesn't number hides as much as a maple.
-//! Its box is its kind's bounds, as its `.srt` file's header gives them, placed by its
-//! transform: a Maple_25m's is 23 m wide and 27.5 m high, a Bush_Wild_5m's 7 m wide and
-//! 4.7 m high. A plant whose kind `destructibles.xml` doesn't list, ivy on a wall say,
-//! is left out, its density unknown.
+//! Its hull is its kind's, as its `.srt` file gives it, see [`SpeedTreeModel::hull`],
+//! placed by its transform: a closed mesh around its crown, 24 triangles for a
+//! Bush_Wild_5m, 52 for a Maple_25m, about half of its box. Where the file's hull is
+//! only a box, as most bushes' are, it is the hull of the crown the model draws
+//! instead, see [`FoliageCrown`]. A plant whose kind `destructibles.xml` doesn't
+//! list is left out, its density unknown, and so is one whose kind has no hull, a dead
+//! tree or ivy: it hides nothing.
 //!
 //! ```text
 //!   SpTr  tree: transform, .srt hash ──▶ BWST: vegetation/…/Maple_25m.srt
 //!                                          │                 │
 //!                                          ▼                 ▼
-//!                          <srt> header: its bounds    destructibles.xml: its density
+//!                          <srt>: its foliage's hull   destructibles.xml: its density
 //!                                          │                 │
 //!                                          └──────┬──────────┘
 //!                                                 ▼
-//!                                   Plant { tree, transform, bounds, density }
+//!                                   Plant { tree, transform, hull, density }
 //! ```
 //!
 //! What a line of sight crosses, [`Foliage::crossings`], is looked for in a grid of
-//! [`CELL`] wide squares on the ground plane, each listing the plants whose box reaches
+//! [`CELL`] wide squares on the ground plane, each listing the plants whose hull reaches
 //! over it: the line walks the squares under it, and each plant they list is tested
-//! once, its box against the line in the plant's own frame.
+//! once, in the plant's own frame: its hull's box first, then its triangles. The line is
+//! in the hull from where it first crosses it to where it last does: through a crown
+//! hollow on a side, it is in it all along.
 
 use std::collections::HashMap;
-use std::io::{self, Read};
+use std::sync::Arc;
+use std::io;
 
 use glam::{Affine3A, BVec3, IVec2, Vec2, Vec3, Vec3Swizzles};
 use tracing::warn;
@@ -34,15 +40,30 @@ use tracing::warn;
 use crate::res::fs::ResFilesystem;
 
 use super::destructibles::Destructibles;
+use super::speedtree::SpeedTreeModel;
+use super::crown::FoliageCrown;
 use super::bin::{SpaceBin, BWST, SPTR};
-
-
-/// How a SpeedTree 6 `.srt` file starts, a version on 16 bytes, see [`srt_bounds`].
-const SRT_MAGIC: &[u8] = b"SRT 06.";
+use super::line_triangle;
 
 /// How wide a square of the plants' grid is, in metres, see the module's documentation.
 /// Our choice: about a big tree's crown.
 const CELL: f32 = 25.0;
+/// The sides of a box, see [`FoliageHull::cuboid`]: each its 4 corners in turn, each
+/// corner by its index's bits, x, y then z, set at the box's maximum.
+const CUBOID_SIDES: [[usize; 4]; 6] = [
+    [0, 2, 6, 4],
+    [1, 3, 7, 5],
+    [0, 1, 5, 4],
+    [2, 3, 7, 6],
+    [0, 1, 3, 2],
+    [4, 5, 7, 6],
+];
+/// How many corners a hull has at most to be a box, turned or not, see
+/// [`FoliageHull::of`].
+const BOX_CORNERS: usize = 8;
+/// How close two corners of a hull are to be one, in metres, see [`FoliageHull::of`].
+/// Our choice.
+const CORNER_TOLERANCE: f32 = 0.02;
 
 
 /// See the module's documentation.
@@ -63,10 +84,19 @@ pub struct Plant {
     pub tree: u32,
     /// Its placement in the world: its scaled axes, then the point it stands on.
     pub transform: Affine3A,
-    /// Its kind's box, minimum then maximum, in its own frame, Y up.
-    pub bounds: [Vec3; 2],
+    /// Its kind's foliage's hull, in its own frame, shared by the plants of its kind.
+    pub hull: Arc<FoliageHull>,
     /// How much of what is behind it it hides, of 1, see the module's documentation.
     pub density: f32,
+}
+
+/// The hull of a kind of plant's foliage, see the module's documentation.
+#[derive(Debug, Clone)]
+pub struct FoliageHull {
+    /// Its triangles, in the plant's own frame, Y up.
+    pub triangles: Vec<[Vec3; 3]>,
+    /// The box around them, minimum then maximum.
+    pub bounds: [Vec3; 2],
 }
 
 /// Where a line crosses a plant, see [`Plant::crossing`].
@@ -84,10 +114,11 @@ pub struct FoliageCrossing {
 
 impl Foliage {
 
-    /// Load the foliage of a space, `spaces/02_malinovka` say, its kinds' densities from
-    /// these destructibles. A space without speed trees has none; a kind whose `.srt`
-    /// fails to read is left out, and logged.
-    pub fn load(fs: &ResFilesystem, space_dir: &str, destructibles: &Destructibles) -> io::Result<Self> {
+    /// Load the foliage of a space, `spaces/02_malinovka` say, the plants visible in a
+    /// visibility mask, see [`super::visibility_mask`], their kinds' densities from these
+    /// destructibles. A space without speed trees has none; a kind whose `.srt` fails to
+    /// read is left out, and logged.
+    pub fn load(fs: &ResFilesystem, space_dir: &str, destructibles: &Destructibles, visibility_mask: u32) -> io::Result<Self> {
 
         let mut bin = SpaceBin::load(fs, space_dir)?;
         let strings = bin.read_section::<BWST>()?;
@@ -97,26 +128,31 @@ impl Foliage {
             return Ok(Self::default());
         };
 
-        // Each kind's bounds and density, read once for all its plants.
-        let mut kinds: HashMap<u32, Option<([Vec3; 2], f32)>> = HashMap::new();
+        // Each kind's hull and density, read once for all its plants.
+        let mut kinds: HashMap<u32, Option<(Arc<FoliageHull>, f32)>> = HashMap::new();
         let mut plants = Vec::new();
         for (index, tree) in trees.trees.iter().enumerate() {
+
+            if tree.visibility_mask & visibility_mask == 0 {
+                continue;
+            }
 
             let kind = kinds.entry(tree.resource).or_insert_with(|| {
                 let path = strings.get_string(tree.resource)?;
                 let density = destructibles.get(path)?.density;
-                let bounds = srt_bounds(fs, path)
-                    .inspect_err(|e| warn!(space = space_dir, path, "Failed to read a speed tree's bounds: {e}"))
+                let model = SpeedTreeModel::load(fs, path)
+                    .inspect_err(|e| warn!(space = space_dir, path, "Failed to read a speed tree: {e}"))
                     .ok()?;
-                Some((bounds, density))
+                let hull = FoliageHull::of(model)?;
+                Some((Arc::new(hull), density))
             });
 
-            let Some((bounds, density)) = *kind else { continue };
+            let Some((hull, density)) = kind else { continue };
             plants.push(Plant {
                 tree: index as u32,
                 transform: tree.transform,
-                bounds,
-                density,
+                hull: hull.clone(),
+                density: *density,
             });
 
         }
@@ -126,7 +162,7 @@ impl Foliage {
     }
 
     /// Foliage of these plants, sorted by their [`Plant::tree`], each listed in the grid
-    /// squares its box reaches over.
+    /// squares its hull reaches over.
     pub fn new(mut plants: Vec<Plant>) -> Self {
 
         plants.sort_by_key(|plant| plant.tree);
@@ -182,35 +218,24 @@ impl Foliage {
 
 impl Plant {
 
-    /// Where the line from `from` to `to` crosses its box, if it does.
+    /// Where the line from `from` to `to` crosses its hull, if it does.
     pub fn crossing(&self, from: Vec3, to: Vec3) -> Option<FoliageCrossing> {
         self.crossing_at(&self.transform, from, to)
     }
 
-    /// Where the line from `from` to `to` crosses its box placed by `transform`, not its
+    /// Where the line from `from` to `to` crosses its hull placed by `transform`, not its
     /// own: as it lies once felled, say.
     pub fn crossing_at(&self, transform: &Affine3A, from: Vec3, to: Vec3) -> Option<FoliageCrossing> {
 
-        // In its own frame, where its box is aligned: an affine map keeps how far along
-        // the line a point is, of its length.
+        // In its own frame, where its hull is: an affine map keeps how far along the
+        // line a point is, of its length.
         let local = transform.inverse();
         let start = local.transform_point3(from);
         let offset = local.transform_point3(to) - start;
 
-        let [min, max] = self.bounds;
-        let (mut enter, mut leave) = (0.0f32, 1.0f32);
-        for axis in 0..3 {
-            if offset[axis].abs() <= f32::EPSILON {
-                if start[axis] < min[axis] || start[axis] > max[axis] {
-                    return None;
-                }
-                continue;
-            }
-            let near = (min[axis] - start[axis]) / offset[axis];
-            let far = (max[axis] - start[axis]) / offset[axis];
-            enter = enter.max(near.min(far));
-            leave = leave.min(near.max(far));
-        }
+        let (enter, leave) = self.hull.span(start, offset)?;
+        let enter = enter.max(0.0);
+        let leave = leave.min(1.0);
         if enter > leave {
             return None;
         }
@@ -225,10 +250,10 @@ impl Plant {
 
     }
 
-    /// How far its box reaches on the ground plane, its least then greatest
+    /// How far its hull reaches on the ground plane, its least then greatest
     /// coordinates, X and Z.
     fn reach(&self) -> [Vec2; 2] {
-        let [min, max] = self.bounds;
+        let [min, max] = self.hull.bounds;
         let mut low = Vec2::splat(f32::INFINITY);
         let mut high = Vec2::splat(f32::NEG_INFINITY);
         for corner in 0..8 {
@@ -242,22 +267,110 @@ impl Plant {
 
 }
 
-/// The bounds of a speed tree's kind, minimum then maximum, as its `.srt` file's header
-/// gives them: after its version, on 16 bytes, and 4 of unknown use, 0, six floats.
-pub fn srt_bounds(fs: &ResFilesystem, path: &str) -> io::Result<[Vec3; 2]> {
+impl FoliageHull {
 
-    let mut header = [0; 44];
-    fs.read(path)?.read_exact(&mut header)?;
-    if !header.starts_with(SRT_MAGIC) {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "not a SpeedTree 6 file"));
+    /// The hull of a kind of plant, of its model: the model's own, unless that is only
+    /// a box, then that of the crown the model draws, see [`FoliageCrown`]. None for a
+    /// model without a hull, a dead tree say.
+    pub fn of(model: SpeedTreeModel) -> Option<Self> {
+
+        let own = Self::new(model.hull)?;
+        if !own.is_box() {
+            return Some(own);
+        }
+
+        let crown = FoliageCrown::new(&model.drawn)
+            .map(|crown| crown.hull())
+            .unwrap_or_default();
+        Some(Self::new(crown).unwrap_or(own))
+
     }
 
-    let mut floats = [0.0; 6];
-    for (float, bytes) in floats.iter_mut().zip(header[20..].chunks_exact(4)) {
-        *float = f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    /// The hull of these triangles, none without any.
+    pub fn new(triangles: Vec<[Vec3; 3]>) -> Option<Self> {
+
+        let mut corners = triangles.iter().flatten();
+        let first = *corners.next()?;
+        let bounds = corners.fold([first, first], |[min, max], &corner| [min.min(corner), max.max(corner)]);
+
+        Some(Self {
+            triangles,
+            bounds,
+        })
+
     }
-    let [min_x, min_y, min_z, max_x, max_y, max_z] = floats;
-    Ok([Vec3::new(min_x, min_y, min_z), Vec3::new(max_x, max_y, max_z)])
+
+    /// Whether it is a box at most, turned or not: of [`BOX_CORNERS`] corners or fewer,
+    /// those [`CORNER_TOLERANCE`] apart as one.
+    fn is_box(&self) -> bool {
+
+        let mut corners: Vec<Vec3> = Vec::new();
+        for &corner in self.triangles.iter().flatten() {
+            if corners.iter().all(|other| other.distance(corner) > CORNER_TOLERANCE) {
+                corners.push(corner);
+            }
+        }
+
+        corners.len() <= BOX_CORNERS
+
+    }
+
+    /// The hull of a box, minimum then maximum: the 12 triangles of its 6 sides.
+    pub fn cuboid(min: Vec3, max: Vec3) -> Self {
+
+        let corners: [Vec3; 8] = std::array::from_fn(|index| {
+            Vec3::select(BVec3::new(index & 1 != 0, index & 2 != 0, index & 4 != 0), max, min)
+        });
+        let triangles = CUBOID_SIDES.iter()
+            .flat_map(|&[a, b, c, d]| [
+                [corners[a], corners[b], corners[c]],
+                [corners[a], corners[c], corners[d]],
+            ])
+            .collect();
+
+        Self {
+            triangles,
+            bounds: [min, max],
+        }
+
+    }
+
+    /// Where the line from `start` by `offset`, in the plant's own frame, is in it: from
+    /// where it first crosses it to where it last does, in lengths of `offset`, either
+    /// before `start` or past its end, see the module's documentation. None if it misses
+    /// it.
+    fn span(&self, start: Vec3, offset: Vec3) -> Option<(f32, f32)> {
+
+        // Its box first, which most lines miss.
+        let [min, max] = self.bounds;
+        for axis in 0..3 {
+            if offset[axis].abs() <= f32::EPSILON && (start[axis] < min[axis] || start[axis] > max[axis]) {
+                return None;
+            }
+        }
+        let mut enter = f32::NEG_INFINITY;
+        let mut leave = f32::INFINITY;
+        for axis in (0..3).filter(|&axis| offset[axis].abs() > f32::EPSILON) {
+            let near = (min[axis] - start[axis]) / offset[axis];
+            let far = (max[axis] - start[axis]) / offset[axis];
+            enter = enter.max(near.min(far));
+            leave = leave.min(near.max(far));
+        }
+        if enter > leave || leave < 0.0 || enter > 1.0 {
+            return None;
+        }
+
+        let mut first = f32::INFINITY;
+        let mut last = f32::NEG_INFINITY;
+        for &triangle in &self.triangles {
+            if let Some(along) = line_triangle(start, offset, triangle) {
+                first = first.min(along);
+                last = last.max(along);
+            }
+        }
+        (first < last).then_some((first, last))
+
+    }
 
 }
 
@@ -319,12 +432,13 @@ mod tests {
 
     use super::*;
 
-    /// A bush 6 m wide and 4 m high standing at `at`, of SpTr index `tree`.
+    /// A bush 6 m wide and 4 m high standing at `at`, a box, of SpTr index `tree`.
     fn bush(tree: u32, at: Vec3) -> Plant {
+        let hull = FoliageHull::cuboid(Vec3::new(-3.0, 0.0, -3.0), Vec3::new(3.0, 4.0, 3.0));
         Plant {
             tree,
             transform: Affine3A::from_translation(at),
-            bounds: [Vec3::new(-3.0, 0.0, -3.0), Vec3::new(3.0, 4.0, 3.0)],
+            hull: Arc::new(hull),
             density: 0.5,
         }
     }
@@ -365,3 +479,6 @@ mod tests {
     }
 
 }
+
+
+

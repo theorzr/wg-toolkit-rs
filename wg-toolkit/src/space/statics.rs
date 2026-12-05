@@ -326,6 +326,10 @@ impl Statics {
                 
                 let Some(tree) = speed_trees.get(index as usize) else { continue };
 
+                if tree.visibility_mask & visibility_mask == 0 {
+                    continue;
+                }
+
                 let Some(destructible) = strings.get_string(tree.resource)
                     .and_then(|path| definitions.get(path)) else { continue };
 

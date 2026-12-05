@@ -584,7 +584,7 @@ mod tests {
 
     use glam::Affine3A;
 
-    use wgtk::space::foliage::{Foliage, Plant};
+    use wgtk::space::foliage::{Foliage, FoliageHull, Plant};
 
     use crate::base::physics::fixtures::blocks;
     use super::*;
@@ -700,12 +700,14 @@ mod tests {
         }
     }
 
-    /// A bush 6 m wide and 4 m high standing at `at`, hiding half of what is behind it.
+    /// A bush 6 m wide and 4 m high standing at `at`, a box, hiding half of what is
+    /// behind it.
     fn bush(tree: u32, at: Vec3) -> Plant {
+        let hull = FoliageHull::cuboid(Vec3::new(-3.0, 0.0, -3.0), Vec3::new(3.0, 4.0, 3.0));
         Plant {
             tree,
             transform: Affine3A::from_translation(at),
-            bounds: [Vec3::new(-3.0, 0.0, -3.0), Vec3::new(3.0, 4.0, 3.0)],
+            hull: Arc::new(hull),
             density: 0.5,
         }
     }
