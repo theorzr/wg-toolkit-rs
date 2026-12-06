@@ -231,6 +231,10 @@ const GRAVITY: f32 = 9.81;
 const REST_TICKS: u8 = 5;
 const REST_SPEED: f32 = 0.02;
 const REST_SPIN: f32 = 0.01;
+/// How high above its origin a hull is put back on its tracks, in metres, see
+/// [`Hull::set_upright`]: clear of what it lay on, it drops onto them. The user's
+/// choice.
+const UPRIGHT_LIFT: f32 = 2.0;
 /// How long each ray a sight line is cast in is, in metres, see [`World::sees`]: one
 /// long ray would take in every terrain cell and model of its box. Our choice, the
 /// length found fast on Malinovka, about 12 µs a sight line.
@@ -491,9 +495,19 @@ impl<S: Deref<Target = Space>> World<S> {
             placed.tick = None;
         }
 
+        // 5. A vehicle its step threw off, its body's state no longer finite numbers,
+        //    back where it started the step, still.
+        for (_, placed) in self.vehicles.iter_mut() {
+            let hull = &mut placed.vehicle.hull;
+            if !hull.is_finite() {
+                warn!(from = ?placed.pose.position, to = ?hull.position, "Reset a vehicle its step threw off");
+                hull.reset_to(placed.pose);
+            }
+        }
+
         self.report_jumps(dt);
 
-        // 5. The trees knocked down falling, as the clients show them.
+        // 6. The trees knocked down falling, as the clients show them.
         self.fell_trees();
         for (piece, fall) in self.falls.iter_mut() {
             if fall.step(dt) {
@@ -1020,6 +1034,50 @@ impl Hull {
         self.orientation
     }
 
+    /// Whether its place, its orientation and its speeds are all finite numbers, as a
+    /// step should leave them.
+    pub fn is_finite(&self) -> bool {
+        self.position.is_finite()
+            && self.orientation.is_finite()
+            && self.linear_velocity.is_finite()
+            && self.angular_velocity.is_finite()
+            && self.speed.is_finite()
+            && self.slide.is_finite()
+            && self.yaw_rate.is_finite()
+    }
+
+    /// Put it back at this pose, still, and awake.
+    pub fn reset_to(&mut self, pose: HullPose) {
+        self.position = pose.position;
+        self.orientation = pose.orientation;
+        self.stop();
+    }
+
+    /// Put it back on its tracks, on its roof or its side say: level at the heading its
+    /// nose has, [`UPRIGHT_LIFT`] above its origin, still, and awake for its body to drop
+    /// onto them. Its origin is under its tracks, which lay above or beside the rest of
+    /// it, so the rest of it starts above that, clear of what it lay on.
+    pub fn set_upright(&mut self) {
+
+        let nose = self.orientation * Vec3::Z;
+        let yaw = nose.x.atan2(nose.z);
+
+        self.orientation = Quat::from_rotation_y(yaw);
+        self.position.y += UPRIGHT_LIFT;
+        self.stop();
+
+    }
+
+    /// Stop it still, and wake it for its body to settle.
+    fn stop(&mut self) {
+        self.linear_velocity = Vec3::ZERO;
+        self.angular_velocity = Vec3::ZERO;
+        self.speed = 0.0;
+        self.slide = 0.0;
+        self.yaw_rate = 0.0;
+        self.wake();
+    }
+
     // -- Its motion on the ground plane --
 
     /// Set its speeds along and across its heading from a velocity on the ground plane.
@@ -1120,7 +1178,7 @@ mod tests {
 
     use wgtk::space::statics::{StaticBodyKind, Statics};
 
-    use super::fixtures::blocks;
+    use super::fixtures::{blocks, chieftain};
     use super::*;
 
     /// A wall 40 m wide and 3 m high across +Z at 40 m, shells passing it if
@@ -1165,4 +1223,21 @@ mod tests {
 
     }
 
+
+    #[test]
+    fn sets_upright_at_its_heading() {
+
+        // On its roof, its nose 30° right of +Z.
+        let mut hull = chieftain();
+        hull.set_direction(Vec3::new(std::f32::consts::PI, 0.0, 30f32.to_radians()));
+        hull.linear_velocity = Vec3::new(0.0, -2.0, 1.0);
+        let height = hull.position.y;
+
+        hull.set_upright();
+        assert!((hull.rotation() * Vec3::Y).y > 0.9999);
+        assert!((hull.yaw() - 30f32.to_radians()).abs() < 1e-4);
+        assert_eq!(hull.linear_velocity, Vec3::ZERO);
+        assert!((hull.position.y - height - UPRIGHT_LIFT).abs() < 1e-5);
+
+    }
 }

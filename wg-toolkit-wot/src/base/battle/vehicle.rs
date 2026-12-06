@@ -161,12 +161,9 @@ pub struct BattleVehicle {
     /// it never loses its last health point, nor drowns, see [`Self::take_damage`] and
     /// [`Self::drowns`]. A dev's `/invincible`.
     pub invincible: Option<i64>,
-    /// What its engine's power is multiplied by, 1 as it comes. A dev's `/power`, see
-    /// [`Self::set_engine_power_factor`].
-    engine_power_factor: f32,
-    /// What its top speeds are multiplied by, 1 as they come. A dev's `/speed`, see
-    /// [`Self::set_top_speed_factor`].
-    top_speed_factor: f32,
+    /// What its engine's power, its top speeds and its turret's traverse are multiplied
+    /// by, 1 as they come. A dev's `/boost`, see [`Self::set_mobility_factors`].
+    mobility_factors: MobilityFactors,
     /// Its crew's stun, see [`Self::stun`].
     stun: Option<CrewStun>,
     /// Its siege mode, if it has one, and where it is in switching it.
@@ -180,6 +177,23 @@ pub struct BattleVehicle {
     /// What it did and took, which its client's counters show, see
     /// [`Self::show_efficiency`].
     pub efficiency: VehicleEfficiency,
+}
+
+/// What a vehicle's engine power, top speeds and turret traverse are multiplied by, a
+/// dev's `/boost`, see [`BattleVehicle::set_mobility_factors`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MobilityFactors {
+    pub engine_power: f32,
+    /// Its top speeds', forward and backward.
+    pub top_speed: f32,
+    /// Its turret's rotation speed's.
+    pub traverse: f32,
+}
+
+impl Default for MobilityFactors {
+    fn default() -> Self {
+        Self { engine_power: 1.0, top_speed: 1.0, traverse: 1.0 }
+    }
 }
 
 /// A vehicle's crew's stun, see [`BattleVehicle::stun`].
@@ -334,8 +348,7 @@ impl BattleVehicle {
             damage_stickers: Vec::new(),
             fire: None,
             invincible: None,
-            engine_power_factor: 1.0,
-            top_speed_factor: 1.0,
+            mobility_factors: MobilityFactors::default(),
             stun: None,
             siege: loadout.siege.clone().map(|siege| Siege::new(siege, loadout.mobility.clone())),
             under_water: None,
@@ -406,8 +419,7 @@ impl BattleVehicle {
             damage_stickers: Vec::new(),
             fire: None,
             invincible: None,
-            engine_power_factor: 1.0,
-            top_speed_factor: 1.0,
+            mobility_factors: MobilityFactors::default(),
             stun: None,
             siege: def.siege.clone().map(|siege| Siege::new(siege, def.mobility.clone())),
             under_water: None,
@@ -633,10 +645,10 @@ impl BattleVehicle {
     }
 
     /// Have `driven` in the world move and aim as its crew's stun has it, or as it does
-    /// unstunned, see [`StunEffects`], its engine's power and top speeds multiplied as
-    /// set, see [`Self::set_engine_power_factor`] and [`Self::set_top_speed_factor`],
-    /// its gun reload as long, and tell its client, if a client drives it, how it aims
-    /// and how far it sees now.
+    /// unstunned, see [`StunEffects`], its engine's power, top speeds and turret's
+    /// traverse multiplied as set, see [`Self::set_mobility_factors`], its gun reload as
+    /// long, and tell its client, if a client drives it, how it aims and how far it sees
+    /// now.
     fn apply_stun(&mut self, app: &mut base::App, driven: &mut Vehicle) -> io::Result<()> {
 
         let effects = self.stun.as_ref().map(|stun| stun.effects.scaled(stun.effect));
@@ -644,15 +656,17 @@ impl BattleVehicle {
             Some(effects) => effects.mobility(&self.mobility),
             None => self.mobility.clone(),
         };
+        let factors = self.mobility_factors;
         let mobility = &mut driven.hull.mobility;
-        mobility.engine_power *= self.engine_power_factor;
-        mobility.speed_forward *= self.top_speed_factor;
-        mobility.speed_backward *= self.top_speed_factor;
+        mobility.engine_power *= factors.engine_power;
+        mobility.speed_forward *= factors.top_speed;
+        mobility.speed_backward *= factors.top_speed;
 
         driven.turret.aiming = match &effects {
             Some(effects) => effects.aiming(&self.aiming),
             None => self.aiming.clone(),
         };
+        driven.turret.aiming.turret_rotation_speed *= factors.traverse;
         self.gun.set_reload_factor(effects.as_ref().map_or(1.0, |effects| effects.reload_time));
 
         let Some(own_vehicle) = self.client_driver().and_then(|driver| driver.own_vehicle) else { return Ok(()) };
@@ -668,29 +682,17 @@ impl BattleVehicle {
 
     }
 
-    /// What its engine's power is multiplied by, see
-    /// [`Self::set_engine_power_factor`].
-    pub fn engine_power_factor(&self) -> f32 {
-        self.engine_power_factor
+    /// What its engine's power, top speeds and turret's traverse are multiplied by, see
+    /// [`Self::set_mobility_factors`].
+    pub fn mobility_factors(&self) -> MobilityFactors {
+        self.mobility_factors
     }
 
-    /// Have its engine this many times as powerful from now on, `driven` in the world,
-    /// through its stuns and siege mode switches too: it speeds up and climbs faster,
-    /// up to its top speeds.
-    pub fn set_engine_power_factor(&mut self, app: &mut base::App, driven: &mut Vehicle, factor: f32) -> io::Result<()> {
-        self.engine_power_factor = factor;
-        self.apply_stun(app, driven)
-    }
-
-    /// What its top speeds are multiplied by, see [`Self::set_top_speed_factor`].
-    pub fn top_speed_factor(&self) -> f32 {
-        self.top_speed_factor
-    }
-
-    /// Have its top speeds, forward and backward, this many times as high from now on,
-    /// `driven` in the world, through its stuns and siege mode switches too.
-    pub fn set_top_speed_factor(&mut self, app: &mut base::App, driven: &mut Vehicle, factor: f32) -> io::Result<()> {
-        self.top_speed_factor = factor;
+    /// Have its engine's power, its top speeds and its turret's traverse multiplied by
+    /// these factors from now on, `driven` in the world, through its stuns and siege
+    /// mode switches too. Its client is told how fast its turret turns.
+    pub fn set_mobility_factors(&mut self, app: &mut base::App, driven: &mut Vehicle, factors: MobilityFactors) -> io::Result<()> {
+        self.mobility_factors = factors;
         self.apply_stun(app, driven)
     }
 

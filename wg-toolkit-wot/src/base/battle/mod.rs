@@ -75,7 +75,7 @@ use crate::base::garage::player::Player;
 use hit::{ShellHit, ShellHitResult, HIT_FLAG_STUN_STARTED, HIT_FLAG_VEHICLE_KILLED};
 use bot::{Bot, BotAlly, BotFire, BotFireMode, BotRoute, BotSpot, BotTravel};
 use areas::{explosion_obstacle, DestructibleAreas};
-use vehicle::{hold_gun, BattleVehicle, Driver};
+use vehicle::{hold_gun, BattleVehicle, Driver, MobilityFactors};
 use shells::{show_shot, show_tracer, Shells};
 use period::{ArenaPeriod, NO_WINNER};
 use participant::Participant;
@@ -127,7 +127,7 @@ const DEBUG_HIT_TEXT: Vec4 = Vec4::new(255.0, 255.0, 255.0, 255.0);
 const FORCED_RELOAD: f32 = 0.1;
 
 /// The most `/power` and `/speed` multiply a vehicle's engine power and top speeds by,
-/// see [`Battle::power_command`] and [`Battle::speed_command`]. Our choice.
+/// see [`Battle::boost_command`]. The user's choice.
 const MAX_MOBILITY_FACTOR: f32 = 100.0;
 
 
@@ -821,10 +821,10 @@ impl Battle {
     ///   /invincible [<n>|on|off]
     ///                          its vehicle taking no damage, or n a hit, see
     ///                          `invincible_command`
-    ///   /power [<factor>]      its engine this many times as powerful, see
-    ///                          `power_command`
-    ///   /speed [<factor>]      its top speeds this many times as high, see
-    ///                          `speed_command`
+    ///   /boost [<power> <speed> <traverse>]
+    ///                          its engine, top speeds and turret traverse multiplied,
+    ///                          see `boost_command`
+    ///   /flip                  its vehicle back on its tracks, see `flip_command`
     /// ```
     fn command(&mut self, app: &mut base::App, from: usize, line: &str) -> io::Result<()> {
 
@@ -835,8 +835,8 @@ impl Battle {
             Some("route") => self.route_command(from, words),
             Some("reload") => self.reload_command(from, words),
             Some("invincible") => self.invincible_command(from, words),
-            Some("power") => self.power_command(app, from, words),
-            Some("speed") => self.speed_command(app, from, words),
+            Some("boost") => self.boost_command(app, from, words),
+            Some("flip") => self.flip_command(from),
             Some(name) => Err(format!("Unknown command: /{name}")),
             None => Err("No command after /".to_string()),
         };
@@ -1294,59 +1294,59 @@ impl Battle {
 
     }
 
-    /// The `/power` command of a participant, with the words after it, see
-    /// [`Self::command`], for devs only: what its vehicle's engine power is multiplied by
-    /// after it, see `BattleVehicle::set_engine_power_factor`, else what is wrong.
+    /// The `/boost` command of a participant, with the words after it, see
+    /// [`Self::command`], for devs only: what its vehicle's engine power, top speeds and
+    /// turret traverse are multiplied by after it, see
+    /// `BattleVehicle::set_mobility_factors`, else what is wrong.
     ///
     /// ```text
-    ///   /power                 the factor it has
-    ///   /power <factor>        this many times its engine's power, its own at 1
+    ///   /boost                              the factors it has
+    ///   /boost <power> <speed> <traverse>   these factors, its own at 1 1 1
     /// ```
-    fn power_command<'a>(&mut self, app: &mut base::App, from: usize, mut words: impl Iterator<Item = &'a str>) -> Result<String, String> {
+    fn boost_command<'a>(&mut self, app: &mut base::App, from: usize, words: impl Iterator<Item = &'a str>) -> Result<String, String> {
 
         if !self.participants[from].dev {
-            return Err("Only devs may use /power".to_string());
+            return Err("Only devs may use /boost".to_string());
         }
 
         let Self { participants, vehicles, world, .. } = self;
         let vehicle = &mut vehicles[participants[from].vehicle];
-        let Some(word) = words.next() else {
-            return Ok(format!("Engine power: x{}", vehicle.engine_power_factor()));
+        let words = words.collect::<Vec<_>>();
+        let factors = match words.as_slice() {
+            [] => return Ok(boost_text(vehicle.mobility_factors())),
+            [power, speed, traverse] => MobilityFactors {
+                engine_power: mobility_factor(power)?,
+                top_speed: mobility_factor(speed)?,
+                traverse: mobility_factor(traverse)?,
+            },
+            _ => return Err("Usage: /boost <power> <speed> <traverse>, 1 1 1 as it comes".to_string()),
         };
-        let factor = mobility_factor(word)?;
 
-        vehicle.set_engine_power_factor(app, world.vehicle_mut(vehicle.id), factor)
-            .map_err(|e| format!("Failed to change the engine power: {e}"))?;
-        info!(battle = self.id, entity_id = %vehicle.entity.id(), factor, "Changed a vehicle's engine power");
-        Ok(format!("Engine power: x{factor}"))
+        vehicle.set_mobility_factors(app, world.vehicle_mut(vehicle.id), factors)
+            .map_err(|e| format!("Failed to boost the vehicle: {e}"))?;
+        info!(battle = self.id, entity_id = %vehicle.entity.id(), ?factors, "Boosted a vehicle");
+        Ok(boost_text(factors))
 
     }
 
-    /// The `/speed` command of a participant, with the words after it, see
-    /// [`Self::command`], for devs only: what its vehicle's top speeds are multiplied by
-    /// after it, see `BattleVehicle::set_top_speed_factor`, else what is wrong.
-    ///
-    /// ```text
-    ///   /speed                 the factor it has
-    ///   /speed <factor>        this many times its top speeds, its own at 1
-    /// ```
-    fn speed_command<'a>(&mut self, app: &mut base::App, from: usize, mut words: impl Iterator<Item = &'a str>) -> Result<String, String> {
+    /// The `/flip` command of a participant, see [`Self::command`], for devs only: its
+    /// vehicle back on its tracks where it lies, on its roof or its side say, see
+    /// `Hull::set_upright`, else what is wrong.
+    fn flip_command(&mut self, from: usize) -> Result<String, String> {
 
         if !self.participants[from].dev {
-            return Err("Only devs may use /speed".to_string());
+            return Err("Only devs may use /flip".to_string());
         }
 
-        let Self { participants, vehicles, world, .. } = self;
-        let vehicle = &mut vehicles[participants[from].vehicle];
-        let Some(word) = words.next() else {
-            return Ok(format!("Top speed: x{}", vehicle.top_speed_factor()));
-        };
-        let factor = mobility_factor(word)?;
+        let vehicle = &self.vehicles[self.participants[from].vehicle];
+        if !vehicle.alive() {
+            return Err("Cannot flip a destroyed vehicle".to_string());
+        }
 
-        vehicle.set_top_speed_factor(app, world.vehicle_mut(vehicle.id), factor)
-            .map_err(|e| format!("Failed to change the top speed: {e}"))?;
-        info!(battle = self.id, entity_id = %vehicle.entity.id(), factor, "Changed a vehicle's top speed");
-        Ok(format!("Top speed: x{factor}"))
+        let hull = &mut self.world.vehicle_mut(vehicle.id).hull;
+        hull.set_upright();
+        info!(battle = self.id, entity_id = %vehicle.entity.id(), "Flipped a vehicle back on its tracks, at {:?}", hull.position);
+        Ok("Flipped back on its tracks".to_string())
 
     }
 
@@ -1971,7 +1971,17 @@ impl Battle {
 
 }
 
-/// The factor of a `/power` or `/speed` word: a number above 0 up to
+/// What a vehicle's `/boost` is, as told to its player.
+fn boost_text(factors: MobilityFactors) -> String {
+    format!(
+        "Boost: engine power x{}, top speed x{}, traverse x{}",
+        factors.engine_power,
+        factors.top_speed,
+        factors.traverse,
+    )
+}
+
+/// The factor of a `/boost` word: a number above 0 up to
 /// [`MAX_MOBILITY_FACTOR`], or what is wrong.
 fn mobility_factor(word: &str) -> Result<f32, String> {
     word.parse::<f32>()

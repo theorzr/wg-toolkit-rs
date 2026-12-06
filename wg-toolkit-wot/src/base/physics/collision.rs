@@ -182,6 +182,10 @@ impl HullSolid {
 /// it.
 pub fn touching(first: &HullSolid, second: &HullSolid, step: f32, out: &mut Vec<HullTouching>) {
     let margin = CONTACT_MARGIN + (first.speed + second.speed) * step;
+    // A body gone wrong, its speed not a number, touches nothing.
+    if !margin.is_finite() {
+        return;
+    }
     first.meet(second, margin, |point, normal, depth| out.push(HullTouching {
         first: first.key,
         second: second.key,

@@ -231,6 +231,12 @@ use super::collision::HullSolid;
 /// How many steps a tick's motion of a hull's body is integrated in: 10 ms each, short
 /// enough for its suspension's springs.
 pub const SUBSTEPS: usize = 10;
+/// The fastest a hull's body moves, in m/s, and spins, in rad/s, see [`Hull::end_step`].
+/// Our choice, well above any vehicle's own: a body thrown faster by its solver, or
+/// driven faster by a dev's `/speed`, stops there, and so does how far the others look
+/// for it.
+const MAX_BODY_SPEED: f32 = 300.0;
+const MAX_BODY_SPIN: f32 = 30.0;
 /// How fast a hull bounces on its suspension, in Hz, and how much of the damping that
 /// would stop the bounce at once (critical) it has. Our choice, by feel: at 1.5 Hz the
 /// hull sinks 11 cm into its springs at rest.
@@ -817,6 +823,8 @@ impl Hull {
         if !step.unheld {
             self.spin_tracks(&step.touches, &step.traction, &step.pushed, tick.step);
         }
+        self.linear_velocity = self.linear_velocity.clamp_length_max(MAX_BODY_SPEED);
+        self.angular_velocity = self.angular_velocity.clamp_length_max(MAX_BODY_SPIN);
         let mass_center = step.mass_center + (self.linear_velocity + step.push_velocity) * tick.step;
         self.orientation = (Quat::from_scaled_axis((self.angular_velocity + step.push_spin) * tick.step) * step.rotation).normalize();
         self.position = mass_center - self.orientation * tick.center;
