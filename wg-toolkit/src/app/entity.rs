@@ -29,8 +29,8 @@ use std::io;
 
 use glam::{Vec2, Vec3, Vec4};
 
-use crate::util::io::WgWriteExt;
 use crate::script::{PropertyFlags, PythonValue, StringValue, Ty, TyKind, Value};
+use crate::util::io::{WgReadExt, WgWriteExt};
 use crate::net::codec::Codec;
 use crate::pickle;
 
@@ -703,11 +703,23 @@ pub struct ComponentKey<C> {
     _schema: PhantomData<fn() -> C>,
 }
 
+/// The schema of a [`ComponentKey`] to a component of any type.
+pub enum AnyComponent {}
+
 impl<C> ComponentKey<C> {
+
+    pub(crate) fn new(entity: EntityKey<AnyEntity>, slot: SlotKey) -> Self {
+        Self { entity, slot, _schema: PhantomData }
+    }
 
     /// Its entity.
     pub fn entity(&self) -> EntityKey<AnyEntity> {
         self.entity
+    }
+
+    /// The same key, to a component of the given type, which the caller checked it is.
+    pub(crate) fn cast<U>(self) -> ComponentKey<U> {
+        ComponentKey::new(self.entity, self.slot)
     }
 
 }
@@ -949,11 +961,7 @@ impl<'a, C: ComponentSchema> Component<'a, C> {
     /// The component's key.
     pub fn key(&self) -> ComponentKey<C> {
         let raw = self.view.raw();
-        ComponentKey {
-            entity: raw.entity,
-            slot: raw.slot,
-            _schema: PhantomData,
-        }
+        ComponentKey::new(raw.entity, raw.slot)
     }
 
 }
@@ -1165,6 +1173,31 @@ impl ComponentState {
     /// What its clients need to remove it once removed from the given slot.
     pub fn removed(&self, slot: SlotKey) -> RemovedComponent {
         RemovedComponent { slot, node: self.node }
+    }
+
+    /// The node its own client calls its cell methods through: its trailing child, see
+    /// [`Self::create`].
+    pub fn call_node(&self, script: &ScriptDispatch) -> io::Result<u16> {
+        let dispatch = self.dispatch(script)?;
+        Ok(self.node + (self.values.len() + dispatch.client_methods.len() + 1) as u16)
+    }
+
+    /// Decode a call of one of its cell methods, an update of its call node, see
+    /// [`Self::call_node`]: `[exposed id: u8][arguments]`.
+    pub fn read_call(&self, script: &ScriptDispatch, mut data: &[u8]) -> io::Result<MethodCall> {
+
+        let dispatch = self.dispatch(script)?;
+        let exposed_id = u16::from(data.read_u8()?);
+        let Some(def) = dispatch.cell_methods.get(usize::from(exposed_id)) else {
+            return Ok(MethodCall::Unknown { exposed_id, data: data.to_vec() });
+        };
+
+        Ok(MethodCall::Known {
+            exposed_id,
+            name: Arc::clone(&def.name),
+            args: def.read_args(&mut data)?,
+        })
+
     }
 
     /// The NRL message creating it under its entity's node, with every property given a
@@ -1637,7 +1670,8 @@ macro_rules! entity_schema {
 /// Declare the members of a dynamic component type that a server uses, each with Rust
 /// types: generates the schema and the view its [`Component`] derefs to, with a method
 /// per client method and a getter and a setter per property, as [`entity_schema!`] does
-/// for entities: its properties are on the cell side.
+/// for entities: its properties are on the cell side. Its cell methods received decode
+/// to an enum named after the schema and `Cell`, as an entity's do.
 ///
 /// ```ignore
 /// component_schema! {
@@ -1646,6 +1680,7 @@ macro_rules! entity_schema {
 ///             fn onObservedByEnemy(vehicle_id: i16);
 ///         }
 ///         cell {
+///             fn activateShooting();
 ///             vehicleGunReloadTime: GunReloadTime,
 ///         }
 ///     }
@@ -1655,20 +1690,44 @@ macro_rules! entity_schema {
 /// own.set_vehicleGunReloadTime(reload)?;
 /// ```
 ///
-/// Both sections are optional but come in this order. The cell section declares the
-/// properties set, separated by `,`.
+/// Both sections are optional but come in this order. The cell section declares, in any
+/// order, the methods received (`fn` lines, ending with `;`) and the properties set
+/// (`name: Type` lines, separated by `,`).
 #[macro_export]
 macro_rules! component_schema {
+
     (
         $(#[$meta:meta])*
         $vis:vis $name:ident {
-            $( client {
-                $( $(#[$client_meta:meta])* fn $client:ident ( $( $client_arg:ident : $client_ty:ty ),* $(,)? ); )*
-            } )?
-            $( cell {
-                $( $(#[$prop_meta:meta])* $prop:ident : $prop_ty:ty ),* $(,)?
-            } )?
+            $( client { $( $client:tt )* } )?
+            $( cell { $( $cell:tt )* } )?
         }
+    ) => {
+        $crate::component_schema!(@cell
+            [ [ $(#[$meta])* $vis $name ] [ $( $( $client )* )? ] ]
+            [] [] $( $( $cell )* )?);
+    };
+
+    // Sort the cell side's members into its methods and its properties.
+    (@cell $state:tt [ $( $fns:tt )* ] $props:tt
+        $(#[$fn_meta:meta])* fn $fn_name:ident ( $( $args:tt )* ); $( $rest:tt )*
+    ) => {
+        $crate::component_schema!(@cell $state [ $( $fns )* { $(#[$fn_meta])* $fn_name ( $( $args )* ) } ] $props $( $rest )*);
+    };
+    (@cell $state:tt $fns:tt [ $( $props:tt )* ]
+        $(#[$prop_meta:meta])* $prop:ident : $ty:ty $( , $( $rest:tt )* )?
+    ) => {
+        $crate::component_schema!(@cell $state $fns [ $( $props )* { $(#[$prop_meta])* $prop : $ty } ] $( $( $rest )* )?);
+    };
+    (@cell [ $header:tt $client:tt ] $fns:tt $props:tt) => {
+        $crate::component_schema!(@emit $header $client $fns $props);
+    };
+
+    (@emit
+        [ $(#[$meta:meta])* $vis:vis $name:ident ]
+        [ $( $(#[$client_meta:meta])* fn $client:ident ( $( $client_arg:ident : $client_ty:ty ),* $(,)? ); )* ]
+        [ $( { $(#[$cell_meta:meta])* $cell:ident ( $( $cell_arg:ident : $cell_ty:ty ),* $(,)? ) } )* ]
+        [ $( { $(#[$prop_meta:meta])* $prop:ident : $prop_ty:ty } )* ]
     ) => { $crate::app::entity::__paste! {
 
         $(#[$meta])*
@@ -1676,28 +1735,34 @@ macro_rules! component_schema {
 
         #[doc(hidden)]
         #[allow(non_snake_case, non_camel_case_types, dead_code)]
-        mod [<__ $name:snake _component>] {
-            pub enum Client { $( $( $client, )* )? }
-            pub enum Props { $( $( $prop, )* )? }
+        mod [<__ $name:snake _schema>] {
+            pub enum Client { $( $client, )* }
+            pub enum Cell { $( $cell, )* }
+            pub enum Props { $( $prop, )* }
         }
 
         impl $crate::app::entity::Schema for $name {
             const NAME: &'static str = stringify!($name);
-            const CLIENT_METHODS: &'static [$crate::app::entity::MethodDecl] = &[ $( $(
+            const CLIENT_METHODS: &'static [$crate::app::entity::MethodDecl] = &[ $(
                 $crate::app::entity::MethodDecl {
                     name: stringify!($client),
                     args: <( $( $client_ty, )* ) as $crate::app::entity::ScriptArgs>::TYPES,
                 },
-            )* )? ];
-            const PROPERTIES: &'static [$crate::app::entity::PropertyDecl] = &[ $( $(
+            )* ];
+            const PROPERTIES: &'static [$crate::app::entity::PropertyDecl] = &[ $(
                 $crate::app::entity::PropertyDecl {
                     name: stringify!($prop),
                     side: $crate::app::entity::Side::Cell,
                     ty: $crate::app::entity::TypeDecl::of::<$prop_ty>(),
                 },
-            )* )? ];
+            )* ];
             const BASE_METHODS: &'static [$crate::app::entity::MethodDecl] = &[];
-            const CELL_METHODS: &'static [$crate::app::entity::MethodDecl] = &[];
+            const CELL_METHODS: &'static [$crate::app::entity::MethodDecl] = &[ $(
+                $crate::app::entity::MethodDecl {
+                    name: stringify!($cell),
+                    args: <( $( $cell_ty, )* ) as $crate::app::entity::ScriptArgs>::TYPES,
+                },
+            )* ];
         }
 
         impl $crate::app::entity::ComponentSchema for $name {
@@ -1715,20 +1780,20 @@ macro_rules! component_schema {
 
         #[allow(non_snake_case, dead_code)]
         impl [<$name View>]<'_> {
-            $( $(
+            $(
                 $(#[$client_meta])*
                 pub fn $client(&mut self $(, $client_arg: $client_ty )*) -> ::std::io::Result<()> {
-                    self.0.call_client([<__ $name:snake _component>]::Client::$client as usize, ( $( $client_arg, )* ))
+                    self.0.call_client([<__ $name:snake _schema>]::Client::$client as usize, ( $( $client_arg, )* ))
                 }
-            )* )?
-            $( $(
+            )*
+            $(
                 $(#[$prop_meta])*
                 pub fn $prop(&self) -> ::std::option::Option<$prop_ty> {
-                    self.0.get_property([<__ $name:snake _component>]::Props::$prop as usize)
+                    self.0.get_property([<__ $name:snake _schema>]::Props::$prop as usize)
                 }
                 $(#[$prop_meta])*
                 pub fn [<set_ $prop>](&mut self, value: $prop_ty) -> ::std::io::Result<()> {
-                    self.0.set_property([<__ $name:snake _component>]::Props::$prop as usize, value)
+                    self.0.set_property([<__ $name:snake _schema>]::Props::$prop as usize, value)
                 }
                 $(#[$prop_meta])*
                 pub fn [<set_ $prop _at>]<V: $crate::app::entity::ScriptType>(
@@ -1736,12 +1801,15 @@ macro_rules! component_schema {
                     path: ::std::vec::Vec<$crate::app::entity::PathStep>,
                     value: V,
                 ) -> ::std::io::Result<()> {
-                    self.0.set_property_at([<__ $name:snake _component>]::Props::$prop as usize, path, value)
+                    self.0.set_property_at([<__ $name:snake _schema>]::Props::$prop as usize, path, value)
                 }
-            )* )?
+            )*
         }
 
+        $crate::entity_schema!(@methods $vis $name Cell [ $( { $(#[$cell_meta])* $cell ( $( $cell_arg : $cell_ty ),* ) } )* ]);
+
     } };
+
 }
 
 

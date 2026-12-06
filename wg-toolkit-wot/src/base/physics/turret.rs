@@ -69,6 +69,9 @@ pub struct Turret {
     /// The dispersion as a factor of the gun's base one, shrinking back to its ideal
     /// over the aiming time.
     dispersion_factor: f32,
+    /// What an automatic gun's shells add to its ideal dispersion all along, see
+    /// [`Self::set_shot_factor`]: none for other guns, which add theirs as they fire.
+    shot_factor: f32,
     /// Whether its ring was under water in its last step, see [`Self::under_water`].
     under_water: bool,
     /// Whether its gun was under water in its last step, which then fires not, see
@@ -103,6 +106,7 @@ impl Turret {
             marked: None,
             yaw_rate: 0.0,
             dispersion_factor: 1.0,
+            shot_factor: 0.0,
             under_water: false,
             gun_under_water: false,
             locked: false,
@@ -188,7 +192,8 @@ impl Turret {
 
     /// The dispersion's part of a step, as the client's `getOwnVehicleShotDispersionAngle`
     /// computes it: the ideal factor grows with the hull's speed, its turning and the
-    /// turret's turning, see [`Self::ideal_dispersion`], and the actual one jumps up to it
+    /// turret's turning, and an automatic gun's shot factor, see
+    /// [`Self::ideal_dispersion`], and the actual one jumps up to it
     /// but only shrinks back over the aiming time. No crew, equipment or shot bonuses.
     ///
     /// ```text
@@ -196,7 +201,7 @@ impl Turret {
     ///          = ideal + (factor − ideal)·e^(−dt / aiming_time)    otherwise   (settles)
     /// ```
     fn step_dispersion(&mut self, dt: f32, hull: &Hull) {
-        let ideal = self.ideal_dispersion(hull, 0.0);
+        let ideal = self.ideal_dispersion(hull, self.shot_factor);
         self.dispersion_factor = if ideal >= self.dispersion_factor {
             ideal
         } else {
@@ -243,6 +248,15 @@ impl Turret {
     pub fn fired(&mut self, hull: &Hull) {
         let ideal = self.ideal_dispersion(hull, self.aiming.dispersion_after_shot);
         self.dispersion_factor = self.dispersion_factor.max(ideal);
+    }
+
+    /// Have an automatic gun's shells add this factor to its ideal dispersion from now
+    /// on, instead of its after-shot factor as they fire, as the client's
+    /// `getOwnVehicleShotDispersionAngle` takes its `AutoShootDispersionState`: its
+    /// dispersion jumps up to it at once.
+    pub fn set_shot_factor(&mut self, factor: f32, hull: &Hull) {
+        self.shot_factor = factor;
+        self.dispersion_factor = self.dispersion_factor.max(self.ideal_dispersion(hull, factor));
     }
 
     /// How far its gun points off where it aims, in radians, see [`Self::aimed_angles`]:

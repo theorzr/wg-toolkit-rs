@@ -33,7 +33,7 @@ use blowfish::Blowfish;
 use glam::Vec2;
 use rand::Rng;
 
-use wgtk::app::entity::{AnyEntity, EntityId, EntityKey, Pickle};
+use wgtk::app::entity::{AnyComponent, AnyEntity, ComponentKey, EntityId, EntityKey, Pickle};
 use wgtk::pickle::{self, Value as PickleValue};
 use wgtk::app::dispatch::MethodCall;
 use wgtk::res::fs::ResFilesystem;
@@ -46,7 +46,7 @@ use wgtk::pxml;
 use crate::game::schema::{
     self, Account, AccountBase, AmmoViews, Avatar, AvatarBase, AvatarCell, AvatarCellData, AvatarData, BattleChatRestriction,
     ChatArgs, GunReloadTime, PlayLimits, RemoteCamera, ServerStats, TargetingInfo, VehicleAmmo, VehicleCell,
-    VehicleHealthInfo, VehicleSetting,
+    VehicleHealthInfo, VehicleSetting, AutoShootGunControllerCell,
 };
 use crate::game::account_commands::{
     token_type, CMD_ADD_INT_USER_SETTINGS, CMD_DEQUEUE_FROM_BATTLE_QUEUE, CMD_ENQUEUE_IN_BATTLE_QUEUE, CMD_LOG_CLIENT_XMPP_EVENTS,
@@ -447,6 +447,10 @@ impl BaseThread {
                 }
                 base::Event::CellMethod(event) => self.cell_method(event.client, event.entity, &event.call),
                 base::Event::Entered(event) => self.entity_entered(event.client, event.entity),
+                base::Event::ComponentMethod(event) => self.component_method(event.client, event.component, &event.call),
+                base::Event::NrlToCell(event) => {
+                    info!(client = %event.client, "Ignored an NRL message to the cell: {:?}", event.stream);
+                }
                 base::Event::AvatarUpdate(event) => {
                     debug!(client = %event.client, vehicle_id = ?event.vehicle_id, "Received an avatar update: {:?}, direction {:?}", event.position, event.direction);
                 }
@@ -964,6 +968,20 @@ impl BaseThread {
             battle.vehicle_call(app, client, call);
         } else {
             debug!(%client, %entity, "Ignored a cell method call: {call:?}");
+        }
+    }
+
+    /// The client called a cell method of one of its vehicle's components.
+    fn component_method(&mut self, client: ClientKey, component: ComponentKey<AnyComponent>, call: &MethodCall) {
+        let Self { app, battle_clients, battles, .. } = self;
+        let Some(battle) = battle_clients.get(&client).and_then(|c| battles.get_mut(&c.battle)) else {
+            debug!(%client, ?component, "Ignored a component's cell method call out of a battle: {call:?}");
+            return;
+        };
+        if let Some((_, call)) = app.decode_component::<AutoShootGunControllerCell>(component, call) {
+            battle.auto_shoot_call(client, call);
+        } else {
+            debug!(%client, ?component, "Ignored a component's cell method call: {call:?}");
         }
     }
 

@@ -16,7 +16,8 @@ use wgtk::pickle::Value as PickleValue;
 use crate::game::schema::{
     self, Avatar, AvatarVehiclesInfo, BattleDogTag, DeathInfo, DogTag, DogTagComponent, Fire, GunMarker,
     DrownLevel, GunMarkerComponent, HitPoint, OwnVehicle, PerkEffects, PublicVehicleInfo, SiegeStateStatus,
-    VehicleInfo, VehicleSyncAttrs, CooldownInfo, DualGunState, DualGunStatus, DualGunStatusTimes,
+    VehicleInfo, VehicleSyncAttrs, AutoShootGunController, CooldownInfo, DualGunState, DualGunStatus,
+    DualGunStatusTimes, AutoShootGunStateStatus, AutoShootGunDispersionStatus,
 };
 use crate::base::{
     ammo_list, gun_reload_time, targeting_info, vehicle_health_info, vehicle_settings, VehicleLoadout,
@@ -228,6 +229,9 @@ pub struct ClientDriver {
     own_vehicle: Option<ComponentKey<OwnVehicle>>,
     /// The vehicle's component of where the server has its gun aim, its server reticle.
     gun_marker: Option<ComponentKey<GunMarkerComponent>>,
+    /// The vehicle's component of its automatic gun, which the client fires it through,
+    /// and every client shows it shoot from.
+    auto_shoot: Option<ComponentKey<AutoShootGunController>>,
     /// The avatar's `ownVehicleGear` last sent, sent again only once it changes.
     engine_gear: Option<u8>,
     /// Since when, in game time, the enemies spot the vehicle, while they do, and whether
@@ -295,6 +299,7 @@ impl BattleVehicle {
                 avatar,
                 own_vehicle: None,
                 gun_marker: None,
+                auto_shoot: None,
                 engine_gear: None,
                 observed: None,
             }),
@@ -464,7 +469,8 @@ impl BattleVehicle {
 
     /// Its client has it, of the given configuration: from there on it drives it. Then its
     /// `OwnVehicle` component: the client only turns its turret once it knows how fast it
-    /// can. Its `GunMarkerComponent` too, for the client's server reticle.
+    /// can. Its `GunMarkerComponent` too, for the client's server reticle, and the
+    /// `AutoShootGunController` of an automatic gun, which the client fires it through.
     pub fn enter(&mut self, app: &mut base::App, loadout: &VehicleLoadout) -> io::Result<()> {
 
         let Driver::Client(driver) = &mut self.driver else { return Ok(()) };
@@ -492,6 +498,15 @@ impl BattleVehicle {
         marker.set_gunMarker(None)?;
         driver.own_vehicle = Some(own_vehicle);
         driver.gun_marker = Some(marker.key());
+
+        if loadout.magazine.auto_shoot.is_some() {
+            let mut auto_shoot = entity.add_component::<AutoShootGunController>(Audience::AllClients)?;
+            auto_shoot.set_defaultShotRate(loadout.magazine.interval)?;
+            auto_shoot.set_stateStatus(None)?;
+            auto_shoot.set_dispersionStatus(None)?;
+            driver.auto_shoot = Some(auto_shoot.key());
+        }
+
         Ok(())
 
     }
@@ -795,6 +810,57 @@ impl BattleVehicle {
 
     }
 
+    /// Step its automatic gun, if it has one, at game time `now`, `driven` in the world:
+    /// its trigger lapses or it shoots on continuously, see
+    /// [`AutoShootGun::settle`](crate::base::ballistics::auto_shoot::AutoShootGun::settle),
+    /// its turret's dispersion takes what its shells add, and every client is shown it
+    /// shoot, see [`Self::show_auto_shoot`].
+    pub fn step_auto_shoot(&mut self, app: &mut base::App, driven: &mut Vehicle, now: f64) -> io::Result<()> {
+
+        let Some(auto_shoot) = self.gun.auto_shoot_mut() else { return Ok(()) };
+        auto_shoot.settle(now);
+        driven.turret.set_shot_factor(auto_shoot.dispersion().at(now), &driven.hull);
+
+        let discrete_shot = auto_shoot.take_discrete_shot();
+        self.show_auto_shoot(app, discrete_shot)
+
+    }
+
+    /// Every client is shown its automatic gun, if a client drives it: whether it
+    /// shoots, and what its shells add to its dispersion, once they changed, and a
+    /// discrete shot if it fired one.
+    fn show_auto_shoot(&mut self, app: &mut base::App, discrete_shot: bool) -> io::Result<()> {
+
+        let component = self.client_driver().and_then(|driver| driver.auto_shoot);
+        let entity_id = self.entity.id();
+        let (Some(component), Some(auto_shoot)) = (component, self.gun.auto_shoot_mut()) else {
+            return Ok(());
+        };
+        let changed = auto_shoot.take_changed();
+        let mut component = app.component(component)?;
+
+        if changed {
+            let state = auto_shoot.state();
+            let dispersion = auto_shoot.dispersion();
+            info!(%entity_id, ?state, "Gave the automatic gun's state: {dispersion:?}");
+            component.set_stateStatus(Some(AutoShootGunStateStatus {
+                state: state as u8,
+                rateMultFactor: 1.0,
+            }))?;
+            component.set_dispersionStatus(Some(AutoShootGunDispersionStatus {
+                dispersionFactor: dispersion.factor,
+                updateTime: dispersion.since as f32,
+                shotDispersionPerSec: dispersion.rate,
+                maxShotDispersion: dispersion.max,
+            }))?;
+        }
+        if discrete_shot {
+            component.onDiscreteShot()?;
+        }
+        Ok(())
+
+    }
+
     /// Its client, if a client drives it, is told where its dual gun's volley is at game
     /// time `now`: charging, with how long is left of it, fired, cancelled or not
     /// possible.
@@ -1056,9 +1122,13 @@ impl BattleVehicle {
             vehicles_info.set_vehiclesInfo_at(info_path(index, "__generation"), info.__generation)?;
         }
 
-        // A wreck's crew is no longer stunned.
+        // A wreck's crew is no longer stunned, nor does its gun shoot on.
         if self.stun.take().is_some() {
             app.entity(self.entity)?.set_stunInfo(0.0)?;
+        }
+        if let Some(auto_shoot) = self.gun.auto_shoot_mut() {
+            auto_shoot.stop();
+            self.show_auto_shoot(app, false)?;
         }
         Ok(())
 

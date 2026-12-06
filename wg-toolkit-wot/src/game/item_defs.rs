@@ -674,8 +674,25 @@ pub struct MagazineDef {
     pub burst_size: u32,
     /// Seconds between two shells of a burst, from its `rate` per minute.
     pub burst_interval: f32,
+    /// How it fires its magazine while its trigger is held, for a gun tagged
+    /// `autoShoot`.
+    pub auto_shoot: Option<AutoShootDef>,
     /// Its two barrels, for a gun tagged `dualGun`.
     pub dual_gun: Option<DualGunDef>,
+}
+
+/// How an automatic gun fires its magazine while its trigger is held, its `autoShoot`
+/// section, as `_readGunAutoShoot` reads it: one group of shells every magazine
+/// interval, its dispersion growing with each.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AutoShootDef {
+    /// How much each shell adds to its dispersion factor, as the client's
+    /// `AutoShootDispersionState` adds it up.
+    pub dispersion_per_shot: f32,
+    /// The most its shells add to its dispersion factor.
+    pub max_dispersion: f32,
+    /// The shells it fires at once, every magazine interval.
+    pub group_size: u32,
 }
 
 /// The two barrels of a dual gun, its `dualGun` section, as `_readGunDualGunParams`
@@ -704,9 +721,25 @@ impl Default for MagazineDef {
             interval: 0.0,
             burst_size: 1,
             burst_interval: 0.0,
+            auto_shoot: None,
             dual_gun: None,
         }
     }
+}
+
+impl AutoShootDef {
+
+    /// Read a gun's `autoShoot` section, of the gun of the given name.
+    fn read(section: &Element, gun_name: &str) -> io::Result<Self> {
+        Ok(Self {
+            dispersion_per_shot: section.get_child_float("shotDispersionPerShot")
+                .ok_or_else(|| invalid(format!("gun {gun_name} has no autoShoot/shotDispersionPerShot")))?,
+            max_dispersion: section.get_child_float("maxShotDispersion")
+                .ok_or_else(|| invalid(format!("gun {gun_name} has no autoShoot/maxShotDispersion")))?,
+            group_size: section.get_child_integer("groupSize").unwrap_or(1).max(1) as u32,
+        })
+    }
+
 }
 
 impl DualGunDef {
@@ -1116,6 +1149,10 @@ impl VehicleDef {
             .transpose();
         let (size, interval) = section("clip")?.unwrap_or((1, 0.0));
         let (burst_size, burst_interval) = section("burst")?.unwrap_or((1, 0.0));
+        let auto_shoot = [guns.get_child_element(&gun_name), Some(gun_def)].into_iter().flatten()
+            .find_map(|gun| gun.get_child_element("autoShoot"))
+            .map(|section| AutoShootDef::read(section, &gun_name))
+            .transpose()?;
         let dual_gun = [guns.get_child_element(&gun_name), Some(gun_def)].into_iter().flatten()
             .find_map(|gun| gun.get_child_element("dualGun"))
             .map(|section| DualGunDef::read(section, &gun_name))
@@ -1125,6 +1162,7 @@ impl VehicleDef {
             interval,
             burst_size,
             burst_interval,
+            auto_shoot,
             dual_gun,
         };
 

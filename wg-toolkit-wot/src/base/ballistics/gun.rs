@@ -19,6 +19,7 @@ use crate::game::item_defs::{MagazineDef, ShotDef};
 use crate::base::physics::GunDispersion;
 
 use super::dual_gun::{DualGun, DualGunChargerAction, DualGunChargerStatus};
+use super::auto_shoot::AutoShootGun;
 use super::shot::Shot;
 
 
@@ -69,6 +70,8 @@ pub struct GunLoader {
     reload: Option<GunReload>,
     /// Its two barrels, for a dual gun, which reload on their own instead.
     dual_gun: Option<DualGun>,
+    /// Its trigger, for an automatic gun, which fires its magazine while held.
+    auto_shoot: Option<AutoShootGun>,
     /// The id the next shell fired takes.
     next_shot_id: i32,
 }
@@ -107,6 +110,7 @@ impl GunLoader {
             quick_change_factor: 1.0,
             reload: None,
             dual_gun: None,
+            auto_shoot: None,
             next_shot_id: 1,
         };
 
@@ -129,10 +133,11 @@ impl GunLoader {
         self
     }
 
-    /// The same gun with this magazine and these bursts, its magazine full, and its two
-    /// barrels for a dual gun.
+    /// The same gun with this magazine and these bursts, its magazine full, its two
+    /// barrels for a dual gun, and its trigger for an automatic gun.
     pub fn with_magazine(mut self, magazine: MagazineDef) -> Self {
         self.dual_gun = magazine.dual_gun.clone().map(DualGun::new);
+        self.auto_shoot = magazine.auto_shoot.clone().map(|def| AutoShootGun::new(def, magazine.interval));
         self.magazine = magazine;
         self.magazine_shells = self.full_magazine();
         self
@@ -254,6 +259,40 @@ impl GunLoader {
         }
         shots
 
+    }
+
+    /// Fire an automatic gun's next shell at game time `now` while its trigger is held,
+    /// see [`AutoShootGun`], as [`Self::fire`] fires it: every magazine interval, as
+    /// soon as loaded. Its shells are no bursts: its component shows them, not
+    /// `showShooting`. Its magazine empty, it stops until its trigger is pressed again.
+    pub fn fire_held(&mut self, now: f64, start: Vec3, direction: Vec3, dispersion: GunDispersion) -> Option<Shot> {
+
+        let auto_shoot = self.auto_shoot.as_mut()?;
+        auto_shoot.settle(now);
+        if !auto_shoot.held() {
+            return None;
+        }
+
+        let mut shot = self.fire(now, start, direction, dispersion)?;
+        shot.burst = None;
+
+        let auto_shoot = self.auto_shoot.as_mut()?;
+        auto_shoot.fired(now);
+        if self.magazine_shells == 0 {
+            auto_shoot.stop();
+        }
+        Some(shot)
+
+    }
+
+    /// Its trigger, for an automatic gun.
+    pub fn auto_shoot(&self) -> Option<&AutoShootGun> {
+        self.auto_shoot.as_ref()
+    }
+
+    /// Its trigger, for an automatic gun, to be pressed, held or let go.
+    pub fn auto_shoot_mut(&mut self) -> Option<&mut AutoShootGun> {
+        self.auto_shoot.as_mut()
     }
 
     /// A client asks this of its dual gun's volley at game time `now`, see
@@ -608,6 +647,7 @@ mod tests {
             interval: 2.0,
             burst_size,
             burst_interval: 0.5,
+            auto_shoot: None,
             dual_gun: None,
         }
     }

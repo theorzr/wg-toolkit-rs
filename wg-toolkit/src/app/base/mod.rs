@@ -33,11 +33,11 @@ use crate::net::proto::Protocol;
 use crate::net::codec::Codec;
 
 use super::entity::{
-    self, AnyEntity, BindError, Component, ComponentKey, ComponentSchema, ComponentState, Entity, EntityComponents,
+    self, AnyComponent, AnyEntity, BindError, Component, ComponentKey, ComponentSchema, ComponentState, Entity, EntityComponents,
     EntityEvent, EntityId, EntityKey, EntitySchema, EntitySink, Methods, NrlNodeIds, RawComponent, RawEntity, Registry, RemovedComponent, ScriptType,
 };
 use super::dispatch::{EntityDispatch, ScriptDispatch, MethodCall, MethodDef};
-use super::client::element::ChangedProperties;
+use super::client::element::{ChangedProperties, NrlBody, NrlStream};
 use super::outbox::{ClientOutbox, Outbox};
 use super::math::{PackedCreationYawPitchRoll, PackedXyz, PackedYawPitchRoll, calculate_reference_position};
 use super::slots::{SlotKey, Slots};
@@ -301,7 +301,13 @@ impl App {
                 }
                 Ok(())
             }
-            element::id::NRL_MSG_TO_CELL => self.skip::<element::NrlMsgToCell>(reader),
+            element::id::NRL_MSG_TO_CELL => {
+                let element::NrlMsgToCell(stream) = reader.read_simple::<element::NrlMsgToCell>()?.element;
+                match client {
+                    Some(client) => self.handle_nrl_to_cell(client, stream),
+                    None => Ok(()),
+                }
+            }
             element::id::AVATAR_UPDATE_WARD_IMPLICIT => self.skip::<element::AvatarUpdateWardImplicit>(reader),
             element::id::AVATAR_UPDATE_WARD_EXPLICIT => self.skip::<element::AvatarUpdateWardExplicit>(reader),
             element::id::ACK_WARD_PHYSICS_CORRECTION => self.skip::<element::AckWardPhysicsCorrection>(reader),
@@ -347,6 +353,58 @@ impl App {
         }
 
         Ok(())
+
+    }
+
+    /// A client's NRL stream, besides the clock it acknowledges each tick: a call of a
+    /// cell method of one of its own components, see [`Self::component_call`], or else
+    /// what the app doesn't decode, see [`NrlToCellEvent`].
+    fn handle_nrl_to_cell(&mut self, client: ClientKey, stream: NrlStream) -> io::Result<()> {
+
+        if is_server_tick(&stream) {
+            return Ok(());
+        }
+
+        match self.component_call(client, &stream)? {
+            Some((component, call)) => self.events.push_back(Event::ComponentMethod(ComponentMethodEvent { client, component, call })),
+            None => self.events.push_back(Event::NrlToCell(NrlToCellEvent { client, stream })),
+        }
+
+        Ok(())
+
+    }
+
+    /// The call of a cell method the given stream makes, and the component of the
+    /// client's own it calls, if it is one: a single update of the component's call
+    /// node, see [`ComponentState::call_node`]. Its own components are those of its
+    /// player entity and of the entities it controls.
+    fn component_call(&self, client: ClientKey, stream: &NrlStream) -> io::Result<Option<(ComponentKey<AnyComponent>, MethodCall)>> {
+
+        let [message] = &stream.messages[..] else { return Ok(None) };
+        if !matches!(message.body, NrlBody::UpdateNode) {
+            return Ok(None);
+        }
+        let Some(player) = self.clients.get(client.slot).and_then(|state| Some(state.witness.as_ref()?.entity)) else {
+            return Ok(None);
+        };
+
+        for &entity in self.entity_keys.values() {
+
+            let Some(cell) = self.entities.get(entity.slot).and_then(|state| state.cell.as_ref()) else { continue };
+            if entity != player && !cell.is_controlled_by(player) {
+                continue;
+            }
+
+            for (slot, component) in cell.components.iter() {
+                if component.call_node(&self.dispatch)? == message.node_id {
+                    let call = component.read_call(&self.dispatch, &stream.rest)?;
+                    return Ok(Some((ComponentKey::new(entity, slot), call)));
+                }
+            }
+
+        }
+
+        Ok(None)
 
     }
 
@@ -454,6 +512,12 @@ impl element::CellMethodTables for CellTables<'_> {
         let state = self.entities.get(key.slot)?;
         Some(&self.dispatch.entity_from_id(state.type_id)?.cell_methods)
     }
+}
+
+/// Whether a client's NRL stream only acknowledges the server's clock, as it does every
+/// tick: a single update of node 1, see [`element::NrlMsgToCell`].
+fn is_server_tick(stream: &NrlStream) -> bool {
+    matches!(&stream.messages[..], [message] if message.node_id == 1 && matches!(message.body, NrlBody::UpdateNode))
 }
 
 /// A `BASE_ENTITY_METHOD` or `CELL_ENTITY_METHOD`-range element skipped without knowing
@@ -859,6 +923,18 @@ impl App {
         let state = self.entities.get(entity.slot)?;
         let call = self.entity_schemas.bound(state.type_id)?.decode(call)?;
         Some((entity.cast(), call))
+    }
+
+    /// Decode a call a client made to one of a component's cell methods, if the
+    /// component is of the given calls' schema and the method one they declare.
+    pub fn decode_component<M: Methods>(
+        &self,
+        component: ComponentKey<AnyComponent>,
+        call: &MethodCall,
+    ) -> Option<(ComponentKey<M::Schema>, M)> {
+        let state = self.entities.get(component.entity.slot)?.cell.as_ref()?.components.get(component.slot)?;
+        let call = self.component_schemas.bound(state.type_id())?.decode(call)?;
+        Some((component.cast(), call))
     }
 
     /// Create a new base-player entity of the given schema for a client. This becomes
@@ -2044,6 +2120,11 @@ pub enum Event {
     /// A client reports where its player entity is.
     AvatarUpdate(AvatarUpdateEvent),
     Entered(EnteredEvent),
+    /// A client called a cell method of one of its own components.
+    ComponentMethod(ComponentMethodEvent),
+    /// A client sent its NRL tree something besides its clock that the app doesn't
+    /// decode, see [`NrlToCellEvent`].
+    NrlToCell(NrlToCellEvent),
     Disconnected(DisconnectedEvent),
 }
 
@@ -2130,6 +2211,26 @@ pub struct AvatarUpdateEvent {
 pub struct EnteredEvent {
     pub client: ClientKey,
     pub entity: EntityKey<AnyEntity>,
+}
+
+/// A client called a cell method of one of its own components, those of its player
+/// entity and of the entities it controls, over NRL.
+#[derive(Debug)]
+pub struct ComponentMethodEvent {
+    pub client: ClientKey,
+    pub component: ComponentKey<AnyComponent>,
+    /// The decoded call, resolved dynamically against the component's own cell-method
+    /// table, see [`App::decode_component`] to decode it further.
+    pub call: MethodCall,
+}
+
+/// A client sent its NRL tree messages besides its clock that the app doesn't decode,
+/// neither the call of a component's cell method. They are framed only, see
+/// [`element::NrlMsgToCell`].
+#[derive(Debug)]
+pub struct NrlToCellEvent {
+    pub client: ClientKey,
+    pub stream: NrlStream,
 }
 
 

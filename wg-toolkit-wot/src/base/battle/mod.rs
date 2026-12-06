@@ -54,6 +54,7 @@ use wgtk::space::Space;
 
 use crate::game::schema::{
     Avatar, AvatarCell, AvatarComponentsData, AvatarInfo, AvatarVehiclesInfo, ChatArgs, ShotResult, VehicleCell,
+    AutoShootGunControllerCell,
 };
 use crate::base::{
     avatar_cell_data, VehicleLoadout, EXPLOSION_STEP, GROUND_EFFECT_MATERIAL, NO_PREFAB_EFFECTS, SETTING_SIEGE_MODE,
@@ -629,6 +630,36 @@ impl Battle {
         let Some(status) = own.gun.charge_volley(now, action) else { return Ok(()) };
         info!(%client, ?action, "Answered a volley's charge: {status:?}");
         own.show_volley(app, status, now)
+
+    }
+
+    /// A cell method of its vehicle's automatic gun a client called: its trigger held,
+    /// while the battle is on and the vehicle alive, or let go, see
+    /// [`AutoShootGun`](crate::base::ballistics::auto_shoot::AutoShootGun). It fires,
+    /// and its clients are shown it, as the battle steps, see [`Self::step`].
+    pub fn auto_shoot_call(&mut self, client: ClientKey, call: AutoShootGunControllerCell) {
+
+        let now = self.game_time();
+        let fighting = self.period.fighting();
+        let Some(own) = self.own(client) else { return };
+        let own = &mut self.vehicles[own];
+        let alive = own.alive();
+        let Some(auto_shoot) = own.gun.auto_shoot_mut() else {
+            warn!(%client, "Ignored an automatic gun's call without one: {call:?}");
+            return;
+        };
+
+        debug!(%client, "Received an automatic gun's call: {call:?}");
+        match call {
+            AutoShootGunControllerCell::ActivateShooting {} => {
+                if fighting && alive {
+                    auto_shoot.activate(now);
+                } else {
+                    debug!(%client, "Refused an automatic gun's trigger: the battle is not on, or the vehicle is destroyed");
+                }
+            }
+            AutoShootGunControllerCell::DeactivateShooting {} => auto_shoot.release(),
+        }
 
     }
 
@@ -1457,8 +1488,10 @@ impl Battle {
             }
             if fires {
                 shots.extend(vehicle.gun.fire_volley(now, position, velocity, dispersion));
+                shots.extend(vehicle.gun.fire_held(now, position, velocity, dispersion));
             }
 
+            let automatic = vehicle.gun.auto_shoot().is_some();
             if shots.first().is_some_and(|shot| shot.volley) {
                 vehicle.show_volley(app, DualGunChargerStatus::Applied, now)?;
             }
@@ -1474,13 +1507,20 @@ impl Battle {
                     shot.start_velocity,
                 );
                 vehicle.fired(now);
-                let driven = world.vehicle_mut(vehicle.id);
-                driven.turret.fired(&driven.hull);
-                vehicle.show_burst(app)?;
+                // An automatic gun's dispersion grows with its own factor instead, and
+                // each of its shells starts a reload, the magazine's interval.
+                if automatic {
+                    vehicle.show_gun(app, now)?;
+                } else {
+                    let driven = world.vehicle_mut(vehicle.id);
+                    driven.turret.fired(&driven.hull);
+                    vehicle.show_burst(app)?;
+                }
                 show_shot(app, &avatars, vehicle.entity, &shot)?;
                 shells.fly(now, vehicle.entity.id(), shot);
             }
             vehicle.step_dual_gun(app, now)?;
+            vehicle.step_auto_shoot(app, world.vehicle_mut(vehicle.id), now)?;
 
             // As it is after its shot, its dispersion widened.
             let driven = world.vehicle(vehicle.id);

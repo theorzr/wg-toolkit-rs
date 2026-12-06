@@ -21,6 +21,7 @@ pub fn register(app: &mut base::App) -> Result<(), BindError> {
     app.register_component::<OwnVehicle>()?;
     app.register_component::<GunMarkerComponent>()?;
     app.register_component::<Fire>()?;
+    app.register_component::<AutoShootGunController>()?;
     Ok(())
 }
 
@@ -402,6 +403,51 @@ component_schema! {
             /// A `FIRE_INFO` dict, or none as captured.
             fireInfo: Option<FireInfo>,
         }
+    }
+}
+
+component_schema! {
+    /// The automatic gun of a vehicle tagged `autoShoot`: the client fires it through
+    /// it, and shows its shooting and its growing dispersion from it.
+    pub AutoShootGunController {
+        client {
+            fn onDiscreteShot();
+        }
+        cell {
+            /// Seconds between two groups of shells, `groupSize / defaultShotRate`
+            /// groups a second to the client.
+            defaultShotRate: f32,
+            stateStatus: Option<AutoShootGunStateStatus>,
+            dispersionStatus: Option<AutoShootGunDispersionStatus>,
+            /// The trigger is held, sent again every `BURST_CONFIRMATION_DELTA` 0.5 s
+            /// while it is.
+            fn activateShooting();
+            /// The trigger is let go.
+            fn deactivateShooting();
+        }
+    }
+}
+
+script_dict! {
+    /// `AUTO_SHOOT_GUN_STATE_STATUS`: whether an automatic gun shoots, an
+    /// `AutoShootGunState`, and its rate's factor, which divides its rate.
+    #[derive(Debug, Clone)]
+    pub struct AutoShootGunStateStatus {
+        pub state: u8,
+        pub rateMultFactor: f32,
+    }
+}
+
+script_dict! {
+    /// `AUTO_SHOOT_GUN_DISPERSION_STATUS`: what an automatic gun's shells add to its
+    /// dispersion factor, as of `updateTime` in server time, growing by
+    /// `shotDispersionPerSec` up to `maxShotDispersion`.
+    #[derive(Debug, Clone)]
+    pub struct AutoShootGunDispersionStatus {
+        pub dispersionFactor: f32,
+        pub updateTime: f32,
+        pub shotDispersionPerSec: f32,
+        pub maxShotDispersion: f32,
     }
 }
 
