@@ -453,6 +453,20 @@ impl ShotDef {
         }
     }
 
+    /// Its kind as the damage log shows it, a `BATTLE_LOG_SHELL_TYPES`: an HE shell's
+    /// legacy mechanics, with a stun or without.
+    pub fn log_kind(&self) -> u8 {
+        match self.kind() {
+            ShellKind::HollowCharge => 0,
+            ShellKind::ArmorPiercing => 1,
+            ShellKind::ArmorPiercingHe => 2,
+            ShellKind::ArmorPiercingCr => 3,
+            ShellKind::Smoke => 4,
+            ShellKind::HighExplosive if self.stun.is_some() => 6,
+            ShellKind::HighExplosive => 7,
+        }
+    }
+
     /// Its penetration after flying this many metres: linear from 50 m to 500 m, as
     /// `computePiercingPowerAtDist` interpolates it.
     pub fn pen_at(&self, distance: f32) -> f32 {

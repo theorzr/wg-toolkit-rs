@@ -30,6 +30,7 @@ use crate::base::ballistics::shot::{Shot, ShotTarget};
 use crate::base::ballistics::gun::GunLoader;
 use crate::base::garage::player::Player;
 
+use super::efficiency::VehicleEfficiency;
 use super::spawn::TeamStart;
 use super::hit::ShellHit;
 use super::bot::Bot;
@@ -75,7 +76,7 @@ const DROWN_SAFE: u8 = 0;
 const DROWN_DANGER: u8 = 2;
 
 /// `ATTACK_REASON.SHOT`'s and `ATTACK_REASON.DROWNING`'s indexes in `ATTACK_REASONS`.
-const ATTACK_REASON_SHOT: i8 = 0;
+pub const ATTACK_REASON_SHOT: i8 = 0;
 const ATTACK_REASON_DROWNING: i8 = 5;
 
 /// The first shot id of the first bot, of the next one twice that, and so on, apart from
@@ -154,6 +155,9 @@ pub struct BattleVehicle {
     /// Whether its turret was locked as last told to its client, see
     /// [`Self::show_gun_lock`].
     gun_locked: bool,
+    /// What it did and took, which its client's counters show, see
+    /// [`Self::show_efficiency`].
+    pub efficiency: VehicleEfficiency,
 }
 
 /// A vehicle's crew's stun, see [`BattleVehicle::stun`].
@@ -307,6 +311,7 @@ impl BattleVehicle {
             siege: loadout.siege.clone().map(|siege| Siege::new(siege, loadout.mobility.clone())),
             under_water: None,
             gun_locked: false,
+            efficiency: VehicleEfficiency::default(),
         })
 
     }
@@ -375,6 +380,7 @@ impl BattleVehicle {
             siege: def.siege.clone().map(|siege| Siege::new(siege, def.mobility.clone())),
             under_water: None,
             gun_locked: false,
+            efficiency: VehicleEfficiency::default(),
         })
 
     }
@@ -734,6 +740,13 @@ impl BattleVehicle {
         }
     }
 
+    /// Its client, if a client drives it, is shown what it did and took since last time,
+    /// see [`VehicleEfficiency::show`].
+    pub fn show_efficiency(&mut self, app: &mut base::App) -> io::Result<()> {
+        let own_vehicle = self.client_driver().and_then(|driver| driver.own_vehicle);
+        self.efficiency.show(app, own_vehicle)
+    }
+
     /// Its gun fired the rest of a burst: its client is told its shells and their
     /// settings, its reload having started with the burst, see `GunLoader::fire`.
     pub fn show_burst(&self, app: &mut base::App) -> io::Result<()> {
@@ -877,8 +890,9 @@ impl BattleVehicle {
     /// It takes a shell's damage at game time `now`, in this battle, varied by up to
     /// [`DAMAGE_SPREAD`] either way: its health drops, in its `OwnVehicle` too when a
     /// client drives it, and the clients see the hit, as the captured server shows one.
-    /// A damaging hit sets it on fire, which a kill puts out. A wreck takes none, its
-    /// clients only see the hit; an invincible vehicle its own, down to 1 health point
+    /// A damaging hit sets it on fire, which a kill puts out, and counts as taken, a
+    /// shell it stopped, alive, as blocked, see [`VehicleEfficiency`]. A wreck takes
+    /// none, its clients only see the hit; an invincible vehicle its own, down to 1 health point
     /// at least, see [`Self::invincible`]. The damage it took.
     pub fn take_damage(
         &mut self,
@@ -892,8 +906,9 @@ impl BattleVehicle {
 
         let entity_id = self.entity.id();
         let old_health = self.health;
+        let alive = self.alive();
         let amount = match self.invincible {
-            _ if !self.alive() => 0,
+            _ if !alive => 0,
             Some(damage) => damage.min(old_health - 1).max(0),
             None => spread_damage(shell_hit.damage),
         };
@@ -906,6 +921,11 @@ impl BattleVehicle {
             if let Some(own_vehicle) = self.client_driver().and_then(|driver| driver.own_vehicle) {
                 app.component(own_vehicle)?.set_vehicleHealthInfo(vehicle_health_info(entity_id, new_health))?;
             }
+            self.efficiency.took(shooter, amount, &shot.def);
+        } else if alive && !shell_hit.beside && !shell_hit.pierced() {
+            // Its armour stopped the shell, all its damage.
+            let blocked = shot.def.damage_at(shot.distance()).round() as i64;
+            self.efficiency.blocked(shooter, blocked, &shot.def);
         }
 
         let stickers = shell_hit.sticker(shot, bounds).map(|sticker| {
@@ -945,7 +965,8 @@ impl BattleVehicle {
 
     /// Every client lists it destroyed, by whom and why, an `ATTACK_REASONS` index, in its
     /// `vehiclesInfo` entry, on each of these: the entry's changes apply once its
-    /// generation changes too.
+    /// generation changes too. Its own client's postmortem tells it too, see
+    /// [`VehicleEfficiency::destroyed`].
     fn mark_destroyed(
         &mut self,
         app: &mut base::App,
@@ -954,6 +975,7 @@ impl BattleVehicle {
         reason: i8,
     ) -> io::Result<()> {
 
+        self.efficiency.destroyed(killer, reason);
         let info = &mut self.info;
         let death = DeathInfo {
             victimID: info.vehicleID,
@@ -976,6 +998,31 @@ impl BattleVehicle {
         // A wreck's crew is no longer stunned.
         if self.stun.take().is_some() {
             app.entity(self.entity)?.set_stunInfo(0.0)?;
+        }
+        Ok(())
+
+    }
+
+    /// It destroyed an enemy, `target`: its client is told, see
+    /// [`VehicleEfficiency::killed`], and every client counts it one more kill, which
+    /// their scoreboard shows, in its `vehiclesInfo` entry, on each of these.
+    pub fn count_kill(
+        &mut self,
+        app: &mut base::App,
+        vehicles_infos: &[ComponentKey<AvatarVehiclesInfo>],
+        target: EntityId,
+    ) -> io::Result<()> {
+
+        self.efficiency.killed(target);
+
+        let info = &mut self.info;
+        info.frags += 1;
+        info.__generation += 1;
+        let index = self.info_index;
+        for &vehicles_info in vehicles_infos {
+            let mut vehicles_info = app.component(vehicles_info)?;
+            vehicles_info.set_vehiclesInfo_at(info_path(index, "frags"), info.frags)?;
+            vehicles_info.set_vehiclesInfo_at(info_path(index, "__generation"), info.__generation)?;
         }
         Ok(())
 

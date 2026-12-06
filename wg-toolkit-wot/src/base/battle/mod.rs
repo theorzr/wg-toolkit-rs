@@ -35,6 +35,7 @@ mod vehicle;
 mod bot;
 mod shells;
 mod hit;
+mod efficiency;
 mod areas;
 mod spawn;
 mod chat;
@@ -1215,8 +1216,9 @@ impl Battle {
     /// End a tick: go to its next period when due, over once a team is exterminated, see
     /// [`Self::exterminated`], step it, once a client has its vehicle, fly its shells on
     /// against its vehicles as their shooters saw them, see [`Shells::step`], breaking
-    /// what they get through and landing those that hit something, then tell what broke.
-    /// All drawing to be debugged, see the `debug` module.
+    /// what they get through and landing those that hit something, then show each client
+    /// what its vehicle did and took, see [`BattleVehicle::show_efficiency`], and tell
+    /// what broke. All drawing to be debugged, see the `debug` module.
     pub fn tick(&mut self, app: &mut base::App) {
 
         let id = self.id;
@@ -1267,6 +1269,12 @@ impl Battle {
             }
 
         }
+        for vehicle in &mut self.vehicles {
+            if let Err(e) = vehicle.show_efficiency(app) {
+                warn!(battle = id, entity_id = %vehicle.entity.id(), "Failed to show a vehicle's efficiency: {e}");
+            }
+        }
+
         let breakages = self.world.take_breakages().collect::<Vec<_>>();
         if let Err(e) = self.areas.show(app, id, breakages, &self.world) {
             warn!(battle = id, "Failed to tell the destructibles broken: {e}");
@@ -1577,8 +1585,9 @@ impl Battle {
     }
 
     /// A vehicle of it takes a shell's damage, see [`BattleVehicle::take_damage`], every
-    /// client listing it destroyed once killed. A wreck takes none, its clients only see
-    /// the hit. What it took, if it was alive, for its shooter's client, see
+    /// client listing it destroyed once killed, and an enemy shooter counting it, see
+    /// [`BattleVehicle::count_kill`]. A wreck takes none, its clients only see the hit.
+    /// What it took, if it was alive, for its shooter's client, see
     /// [`Self::show_shot_results`].
     fn hit(
         &mut self,
@@ -1592,10 +1601,11 @@ impl Battle {
         let id = self.id;
         let now = self.game_time();
         let vehicles_infos: Vec<_> = self.participants.iter().map(|participant| participant.vehicles_info).collect();
-        let Some(vehicle) = self.vehicles.iter_mut().find(|vehicle| vehicle.entity.id() == entity_id) else {
+        let Some(index) = self.vehicles.iter().position(|vehicle| vehicle.entity.id() == entity_id) else {
             return Ok(None);
         };
 
+        let vehicle = &mut self.vehicles[index];
         let alive = vehicle.alive();
         let dealt = vehicle.take_damage(app, id, shooter, shot, shell_hit, now)?;
         if !alive {
@@ -1603,13 +1613,36 @@ impl Battle {
         }
 
         let mut flags = shell_hit.flags;
-        if !vehicle.alive() {
+        let killed = !vehicle.alive();
+        if killed {
             vehicle.mark_killed(app, &vehicles_infos, shooter)?;
             flags |= HIT_FLAG_VEHICLE_KILLED;
         }
 
+        // An enemy shooter counts what it dealt and destroyed, its client shown the
+        // damage only to the vehicles it sees, as it is shown the hits.
+        let team = vehicle.team;
+        let enemy = self.vehicles.iter()
+            .position(|vehicle| vehicle.entity.id() == shooter && vehicle.team != team);
+        if let Some(enemy) = enemy {
+            let shown = self.sees(enemy, index);
+            let enemy = &mut self.vehicles[enemy];
+            enemy.efficiency.dealt(entity_id, dealt, &shot.def, shown);
+            if killed {
+                enemy.count_kill(app, &vehicles_infos, entity_id)?;
+            }
+        }
+
         Ok(Some(ShellHitResult { entity_id, dealt, flags }))
 
+    }
+
+    /// Whether the client driving the `viewer`th vehicle, if any, sees the `index`th, see
+    /// [`Participant::sees`].
+    fn sees(&self, viewer: usize, index: usize) -> bool {
+        self.participants.iter()
+            .find(|participant| participant.vehicle == viewer)
+            .is_some_and(|participant| participant.sees(index))
     }
 
     /// A shell ricochets off what it landed on, at game time `at`, at `velocity`,

@@ -325,6 +325,8 @@ component_schema! {
             /// The enemies spot the vehicle, as a `DIRECT_DETECTION_TYPE`: its sixth
             /// sense's lamp.
             fn onObservedByEnemy(detection_type: i16);
+            /// What the vehicle did and took since, for its ribbons and damage log.
+            fn onBattleEvents(events: Vec<BattleEvent>);
         }
         cell {
             syncVehicleAttrs: VehicleSyncAttrs,
@@ -338,7 +340,42 @@ component_schema! {
             siegeStateStatus: Option<SiegeStateStatus>,
             /// Its countdown to drowning, if any.
             drownLevel: Option<DrownLevel>,
+            /// Its totals, which its counters show, and who destroyed it.
+            battleEventsSummary: BattleEventsSummary,
         }
+    }
+}
+
+script_dict! {
+    /// `BATTLE_EVENT`: what its own vehicle did to another vehicle, or took from it, for
+    /// its client's ribbons and damage log: a `BATTLE_EVENT_TYPE`, the other vehicle,
+    /// what the type packs in its details, a damage as `BATTLE_EVENT_TYPE.packDamage`
+    /// does, and how many.
+    #[derive(Debug, Clone)]
+    pub struct BattleEvent {
+        pub eventType: u8,
+        pub targetID: EntityId,
+        pub details: u64,
+        pub count: u16,
+    }
+}
+
+script_dict! {
+    /// `BATTLE_EVENTS_SUMMARY`: the totals of its own vehicle, in health points, which its
+    /// client's counters show, and who destroyed it and why, an `ATTACK_REASONS` index,
+    /// which its postmortem panel tells.
+    #[derive(Debug, Clone)]
+    pub struct BattleEventsSummary {
+        pub damage: u32,
+        pub trackAssist: u32,
+        pub radioAssist: u32,
+        pub stunAssist: u32,
+        pub smokeAssist: u32,
+        pub inspireAssist: u32,
+        pub tankings: u32,
+        pub lastKillerID: EntityId,
+        pub lastDeathReasonID: u8,
+        pub attackReasonExtID: i8,
     }
 }
 
