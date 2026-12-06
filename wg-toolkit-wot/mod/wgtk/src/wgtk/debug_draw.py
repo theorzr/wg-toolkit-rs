@@ -47,6 +47,8 @@ import math_utils
 from debug_utils import LOG_CURRENT_EXCEPTION
 from DebugDrawEntity import DebugDrawEntity
 
+from gui.mods.wgtk.hooks import ClientHooks
+
 try:
     import DebugDrawer
 except ImportError:
@@ -71,11 +73,15 @@ OPAQUE = 0xFF000000
 # How wide `DebugDrawer` draws a line, in metres.
 LINE_THICKNESS = 0.1
 
-_update = DebugDrawEntity._DebugDrawEntity__update
-_create = DebugDrawEntity._DebugDrawEntity__create3DText
-_create_line = DebugDrawEntity._DebugDrawEntity__createDirectedLine
-_enter_world = DebugDrawEntity.onEnterWorld
-_leave_world = DebugDrawEntity.onLeaveWorld
+
+HOOKS = ClientHooks('debug drawing')
+
+
+def install():
+    """Hook into the client's `DebugDrawEntity`, its models ours once done."""
+    if HOOKS.install():
+        DebugDrawEntity.SPHERE_MODEL = SPHERE_MODEL
+        DebugDrawEntity.BOX_MODEL = BOX_MODEL
 
 
 class _Anchor(object):
@@ -162,11 +168,12 @@ def _new_text(spaceID):
     return model, _Anchor(servo, projection), label
 
 
-def _create_directed_line(self, pointA, pointB, width):
+@HOOKS.override(DebugDrawEntity, '_DebugDrawEntity__createDirectedLine')
+def _create_directed_line(original, self, pointA, pointB, width, *args, **kwargs):
     """The client's `__createDirectedLine`: an empty model, the line drawn each frame,
     see `_draw_lines`; without `DebugDrawer`, its box, `LINE_WIDTH` wide."""
     if DebugDrawer is None:
-        return _create_line(self, pointA, pointB, LINE_WIDTH)
+        return original(self, pointA, pointB, LINE_WIDTH, *args, **kwargs)
     model, motor = self._DebugDrawEntity__getModel('')
     return '', model, motor
 
@@ -212,14 +219,15 @@ def _frame(name):
     return Math.Matrix(entity.matrix)
 
 
-def _create_3d_text(self, position, text, color, textSize):
+@HOOKS.override(DebugDrawEntity, '_DebugDrawEntity__create3DText')
+def _create_3d_text(original, self, position, text, color, *args, **kwargs):
     """The client's `__create3DText`, a text reused or made anew, over its shadow, see
     the module's documentation: the client's own, plain, if that fails."""
     try:
         return _create_projected(self, position, text, color)
     except Exception:
         LOG_CURRENT_EXCEPTION()
-        return _create(self, position, text, color, textSize)
+        return original(self, position, text, color, *args, **kwargs)
 
 
 def _create_projected(self, position, text, color):
@@ -295,10 +303,11 @@ def _placed(self):
     return placed
 
 
-def _update_following(self):
+@HOOKS.override(DebugDrawEntity, '_DebugDrawEntity__update')
+def _update_following(original, self, *args, **kwargs):
     """The entity drawing what the server sent, then its texts deleted off the screen,
     and the groups following entities placed on them, see `_follow_entities`."""
-    _update(self)
+    original(self, *args, **kwargs)
     try:
         _drop_unused(self)
         _follow_entities(self)
@@ -306,20 +315,22 @@ def _update_following(self):
         LOG_CURRENT_EXCEPTION()
 
 
-def _on_enter_world(self, prereqs):
+@HOOKS.override(DebugDrawEntity, 'onEnterWorld')
+def _on_enter_world(original, self, *args, **kwargs):
     """The entity drawing what the server sent, and its lines each frame, see
     `_draw_lines`."""
-    _enter_world(self, prereqs)
+    original(self, *args, **kwargs)
     if DebugDrawer is not None:
         self._wgtkDrawing = True
         _draw_lines(self.id)
 
 
-def _on_leave_world(self):
+@HOOKS.override(DebugDrawEntity, 'onLeaveWorld')
+def _on_leave_world(original, self, *args, **kwargs):
     """The entity leaving, its lines no longer drawn, and all its texts off the
     screen."""
     self._wgtkDrawing = False
-    _leave_world(self)
+    original(self, *args, **kwargs)
     try:
         for root in _roots(self).values():
             GUI.delRoot(root)
@@ -327,11 +338,3 @@ def _on_leave_world(self):
     except Exception:
         LOG_CURRENT_EXCEPTION()
 
-
-DebugDrawEntity.SPHERE_MODEL = SPHERE_MODEL
-DebugDrawEntity.BOX_MODEL = BOX_MODEL
-DebugDrawEntity._DebugDrawEntity__update = _update_following
-DebugDrawEntity._DebugDrawEntity__create3DText = _create_3d_text
-DebugDrawEntity._DebugDrawEntity__createDirectedLine = _create_directed_line
-DebugDrawEntity.onEnterWorld = _on_enter_world
-DebugDrawEntity.onLeaveWorld = _on_leave_world

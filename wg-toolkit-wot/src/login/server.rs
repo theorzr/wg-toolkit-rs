@@ -22,6 +22,10 @@ use super::link::LoginLinkListener;
 /// What the tokens this server gives start with, its player's name following, see
 /// [`login_reply`].
 const TOKEN_PREFIX: &str = "wgtk:";
+/// What a login that is a player's name, not an e-mail, ends with, the name before it:
+/// the client's login form takes e-mails only, and its `wgtk` mod sends a name
+/// as `<name>@wgtk.test`.
+const NAME_LOGIN_SUFFIX: &str = "@wgtk.test";
 
 #[derive(Debug)]
 pub struct LoginThread {
@@ -136,9 +140,9 @@ impl LoginThread {
 
 /// The name a client logging in with this username plays as. The client's username is
 /// its login's parameters as JSON: a token this server gave says whose it is, see
-/// [`login_reply`], else its login up to any `@`, as the game's are e-mails, else the
-/// given one, as a login by the Game Center's token, which gives none. A username not
-/// of JSON is taken as a login.
+/// [`login_reply`], else its login, a name if it ends with [`NAME_LOGIN_SUFFIX`], else an
+/// e-mail, up to its `@`, else the given one, as a login by the Game Center's token,
+/// which gives none. A username not of JSON is taken as a login.
 fn player_name(username: &str, default: &str) -> String {
 
     let login = match serde_json::from_str::<JsonValue>(username) {
@@ -155,7 +159,11 @@ fn player_name(username: &str, default: &str) -> String {
         Err(_) => username.to_string(),
     };
 
-    let name = login.split('@').next().unwrap_or_default().trim();
+    let name = match login.strip_suffix(NAME_LOGIN_SUFFIX) {
+        Some(name) => name.trim(),
+        None => login.split('@').next().unwrap_or_default().trim(),
+    };
+    
     if name.is_empty() {
         default.to_string()
     } else {
@@ -184,6 +192,8 @@ mod tests {
     fn plays_as_its_login_or_its_token() {
         // A login by e-mail and password.
         assert_eq!(player_name(r#"{"login": "theo@example.com", "auth_method": "basic"}"#, "Player"), "theo");
+        // A login by name, as the mod sends it.
+        assert_eq!(player_name(r#"{"login": "Theo Rz@wgtk.test"}"#, "Player"), "Theo Rz");
         // The Game Center's token, which says no login.
         assert_eq!(player_name(r#"{"login": "", "token2": "518858105:299:267", "auth_method": "token2"}"#, "Player"), "Player");
         // Our own token, given at the last login, see `login_reply`.

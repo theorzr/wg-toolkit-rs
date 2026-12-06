@@ -1,27 +1,35 @@
 # -*- coding: utf-8 -*-
 """Our servers, each with its address and public key, kept in
-`res_mods/wgtk_servers/servers.json` in the game's folder, out of the game version's own
+`res_mods/wgtk/servers.json` in the game's folder, out of the game version's own
 `res_mods` folder so that it outlives the game's updates:
 
     {"servers": [
-        {"short_name": "Home", "address": "192.168.1.10:20016"},
+        {"short_name": "Home", "address": "192.168.1.10:20016", "login": "Player"},
         {"short_name": "EU1", "name": "Friend EU1", "address": "203.0.113.7:20016", "public_key": "-----BEGIN PUBLIC KEY-----\n..."}
     ]}
 
 As the client's own, in `scripts_config.xml`: a server has a short name, and a name, the
-login screen's, its short name if none.
+login screen's, its short name if none. It has the name last logged into it as, its
+`login`, which the login form is filled with, see [`ServerList.remember_login`].
 
-A server's key is written in `res_mods/wgtk_servers/keys`, which the client reads the key of
-the server it logs into from, by a resource path out of its resources, `../`, and purged
+A server's key is written in `res_mods/wgtk/keys`, which the client reads the key of the
+server it logs into from, by a resource path out of its resources, `../`, and purged
 from the client's cache of its resources. A key is kept in PEM however it was pasted, see
 [`pem_key`]. A server without one has none: the client logs into it without encrypting
 its login.
 
 The client reads its server list once, `_PreDefinedHostList.readScriptConfig`, from
 `scripts_config.xml` and the player's preferences: ours are added after, see
-[`ServerList`], and follow the servers file as it changes. Each has a periphery of its
+[`ServerList`], and follow the servers file as it changes. They are listed only with
+every hook of this part in, see [`install`], the one taking the token above all. Each has a periphery of its
 own, so that the lobby's server switch lists it too, see `PERIPHERY_BASE`: switching
-logs in again with the last login's token, which a server must have sent.
+logs in again with the last login's name and token, which a server must have sent.
+
+A login to one of our servers is by name, never by token, see
+[`ServerList.login_params`]: where the login gives none, the name it last logged in as,
+switching server from the lobby, else the Game Center's player's. A login is an e-mail,
+as the game's servers take: a name, without `@`, is sent as `<name>@wgtk.test`, see
+`NAME_DOMAIN`, which tells a server that knows it that the player logs in by name.
 """
 
 import json
@@ -30,16 +38,24 @@ import re
 
 import BigWorld
 import ResMgr
-from debug_utils import LOG_CURRENT_EXCEPTION, LOG_NOTE, LOG_WARNING
+import WGC
+from connection_mgr import ConnectionManager
+from debug_utils import LOG_CURRENT_EXCEPTION
 from helpers import dependency
-from predefined_hosts import HOST_AVAILABILITY, g_preDefinedHosts
+from predefined_hosts import HOST_AVAILABILITY, _PreDefinedHostList, g_preDefinedHosts
+from skeletons.gui.lobby_context import ILobbyContext
 from skeletons.gui.login_manager import ILoginManager
+
+from gui.mods.wgtk import log, warn
+from gui.mods.wgtk.hooks import ClientHooks
 
 
 # The mod's folder, from the game's folder, and as a resource path, the resources
 # being the game version's `res_mods` folder; the servers file and the keys in it.
-DATA_DIR = 'res_mods/wgtk_servers'
-DATA_RES = '../res_mods/wgtk_servers'
+DATA_DIR = 'res_mods/wgtk'
+DATA_RES = '../res_mods/wgtk'
+# The mod's folder as the `wgtk_servers` mod, which `wgtk` replaced, moved to `DATA_DIR`.
+OLD_DATA_DIR = 'res_mods/wgtk_servers'
 CONFIG_NAME = 'servers.json'
 KEYS_DIR = 'keys'
 # How often the servers file is looked at for changes, in seconds.
@@ -52,18 +68,24 @@ PEM_LINE = 64
 # switch lists only servers of a periphery, and finds the one to log into by its id. Our
 # choice, far past the game's own.
 PERIPHERY_BASE = 9000
-
-
-def log(message, *args):
-    LOG_NOTE('[wgtk_servers] ' + message, *args)
+# The domain of a login that is a name, not an e-mail. Our choice: `.test` is reserved,
+# never a real address's, and fits the client's e-mails, of a domain of 2 to 4 letters.
+NAME_DOMAIN = 'wgtk.test'
 
 
 # -- The servers file --
 
 def data_dir():
-    """The mod's folder, made if missing: the client runs from the game's folder."""
+    """The mod's folder, made if missing, or moved from `OLD_DATA_DIR`: the client runs
+    from the game's folder."""
     path = os.path.abspath(DATA_DIR)
-    if not os.path.isdir(path):
+    if os.path.isdir(path):
+        return path
+    old = os.path.abspath(OLD_DATA_DIR)
+    if os.path.isdir(old):
+        os.rename(old, path)
+        log('Moved the mod\'s folder', old, path)
+    else:
         os.makedirs(path)
     return path
 
@@ -93,27 +115,32 @@ def read_servers():
     except Exception:
         LOG_CURRENT_EXCEPTION()
         return []
-    log('Read the servers file', path, len(servers))
     return servers
 
 
 def write_servers(servers):
     """Write the servers file, then show its servers on the login screen."""
+    if dump_servers(servers):
+        g_serverList.reload(g_preDefinedHosts)
+
+
+def dump_servers(servers):
+    """Write the servers file, true if written."""
     path = config_path()
     try:
         with open(path, 'w') as config:
             json.dump({'servers': servers}, config, indent=4)
         log('Wrote the servers file', path, len(servers))
+        return True
     except Exception:
         LOG_CURRENT_EXCEPTION()
-        return
-    g_serverList.reload(g_preDefinedHosts)
+        return False
 
 
 def save_server(index, short_name, name, address, key):
     """Change the server at this index of the servers file, or add one where there is
     none, of an index below 0; its short name its address if empty, its name and key
-    left out if empty."""
+    left out if empty, its login kept."""
     servers = read_servers()
     server = {
         'short_name': short_name.strip() or address.strip(),
@@ -125,6 +152,8 @@ def save_server(index, short_name, name, address, key):
     if key:
         server['public_key'] = key
     if 0 <= index < len(servers):
+        if servers[index].get('login'):
+            server['login'] = servers[index]['login']
         servers[index] = server
     else:
         servers.append(server)
@@ -219,10 +248,10 @@ class ServerList(object):
                 name = server.get('name') or short_name
                 periphery_id = PERIPHERY_BASE + position
                 if address in hosts._urlMap:
-                    LOG_WARNING('[wgtk_servers] Left out a server of an address already listed', name, address)
+                    warn('Left out a server of an address already listed', name, address)
                     continue
                 if periphery_id in hosts._peripheryMap:
-                    LOG_WARNING('[wgtk_servers] Left out a server of a periphery already listed', name, periphery_id)
+                    warn('Left out a server of a periphery already listed', name, periphery_id)
                     continue
                 item = hosts._makeHostItem(name, short_name, address, keyPath=key_path(server), peripheryID=periphery_id)
                 index = len(hosts._hosts)
@@ -234,6 +263,45 @@ class ServerList(object):
                 log('Added a server', short_name, name, address, periphery_id)
             except Exception:
                 LOG_CURRENT_EXCEPTION()
+
+    def login_params(self, url, params):
+        """A login's parameters, `ConnectionManager.initiateConnection`'s, as sent to the
+        server of this address: to ours, by name as an e-mail, see [`login_email`], and
+        without its token, which only the game's servers are to see. A login by the Game
+        Center's token gives no name: it is the one last logged in as, switching server
+        from the lobby, else the Game Center's player's."""
+        if url not in self.urls:
+            return params
+        params = dict(params)
+        params.pop('token2', None)
+        try:
+            params['login'] = login_email(params.get('login') or _last_name() or _wgc_user_name())
+        except Exception:
+            LOG_CURRENT_EXCEPTION()
+        log('Logged into a server by name', url, params.get('login'))
+        return params
+
+    def login_name(self, url):
+        """The name last logged into the server of this address as, empty if none."""
+        for server in read_servers():
+            if server.get('address', '').strip() == url:
+                return server.get('login', '')
+        return ''
+
+    def remember_login(self, url, name):
+        """Keep the name the server of this address is logged into as, in its `login`,
+        the servers file written without reloading its servers."""
+        servers = read_servers()
+        for server in servers:
+            if server.get('address', '').strip() != url:
+                continue
+            if server.get('login') == name:
+                return
+            server['login'] = name
+            if dump_servers(servers):
+                self.modified = _modified(config_path())
+                log('Remembered a login name', url, name)
+            return
 
     def reload(self, hosts):
         """Take out the servers added, add those of the servers file again, and show them
@@ -273,4 +341,75 @@ class ServerList(object):
         BigWorld.callback(WATCH_PERIOD, self.watch)
 
 
+def login_email(login):
+    """A login as an e-mail: a name, without `@`, as `<name>@<NAME_DOMAIN>`, an e-mail
+    as it is, none as none."""
+    if not login or '@' in login:
+        return login
+    return '%s@%s' % (login, NAME_DOMAIN)
+
+
+def _last_name():
+    """The name the client last logged in as, given by its server, none before."""
+    credentials = dependency.instance(ILobbyContext).getCredentials()
+    return credentials[0] if credentials else None
+
+
+def _wgc_user_name():
+    """The name of the player the Game Center logged in, empty without it."""
+    if not dependency.instance(ILoginManager).wgcAvailable:
+        return ''
+    try:
+        return WGC.getUserName() or ''
+    except Exception:
+        LOG_CURRENT_EXCEPTION()
+        return ''
+
+
 g_serverList = ServerList()
+
+
+# -- Hooks --
+
+HOOKS = ClientHooks('servers')
+
+
+def install():
+    """List our servers, if every hook of this part is in: without the one taking the
+    token from logins, a login to ours would give the game's token away."""
+    if not HOOKS.install():
+        return
+    if g_preDefinedHosts._isDataLoaded:
+        g_serverList.add(g_preDefinedHosts)
+    BigWorld.callback(WATCH_PERIOD, g_serverList.watch)
+    log('Listed our servers, from the servers file', config_path())
+
+
+@HOOKS.override(_PreDefinedHostList, 'readScriptConfig')
+def _read_script_config(original, self, *args, **kwargs):
+    """The client reading its servers: ours are added after."""
+    loaded = self._isDataLoaded
+    original(self, *args, **kwargs)
+    if not loaded and self._isDataLoaded:
+        g_serverList.add(self)
+
+
+@HOOKS.override(_PreDefinedHostList, 'getSimpleHostsList')
+def _get_simple_hosts_list(original, self, *args, **kwargs):
+    """The client's servers as its lists show them, with their status: ours none, so
+    that their ping shows, see [`ServerList.ignore_status`]."""
+    entries = original(self, *args, **kwargs)
+    try:
+        return [g_serverList.ignore_status(entry) for entry in entries]
+    except Exception:
+        LOG_CURRENT_EXCEPTION()
+        return entries
+
+
+@HOOKS.override(ConnectionManager, 'initiateConnection')
+def _initiate_connection(original, self, params, password, url, *args, **kwargs):
+    """The client logging into a server: into ours by name, see
+    [`ServerList.login_params`], never with the game's token, a failure here failing
+    the login."""
+    params = g_serverList.login_params(url, params)
+    return original(self, params, password, url, *args, **kwargs)

@@ -19,10 +19,13 @@ from frameworks.wulf import Array, ViewModel, ViewSettings, WindowFlags
 from gui.impl.gen import R
 from gui.impl.pub import ViewImpl
 from gui.impl.pub.window_impl import WindowImpl
+from gui.Scaleform.daapi.view.login.LoginView import LoginView
 from helpers import dependency
 from skeletons.account_helpers.settings_core import ISettingsCore
 
-from gui.mods.wgtk_servers.servers import log, read_servers, remove_server, save_server
+from gui.mods.wgtk import log
+from gui.mods.wgtk.hooks import ClientHooks
+from gui.mods.wgtk.servers import read_servers, remove_server, save_server
 
 
 # How far from the screen's bottom right corner the button is, in pixels.
@@ -193,7 +196,6 @@ class ButtonView(ViewImpl):
         g_loginWindows.show_editor()
 
     def __onSized(self, *args):
-        log('The servers button page was sized')
         g_loginWindows.place_button()
 
 
@@ -309,8 +311,7 @@ class LoginWindows(object):
         width, height = window.size
         x = int(screen_width / scale - width - BUTTON_MARGIN)
         y = int(screen_height / scale - height - BUTTON_MARGIN)
-        moved = window.move(x, y)
-        log('Placed the servers button', moved, 'at', (x, y), 'size', (width, height), 'screen', (screen_width, screen_height), 'scale', scale)
+        window.move(x, y)
 
     @staticmethod
     def __placeEditor(window):
@@ -319,3 +320,30 @@ class LoginWindows(object):
 
 
 g_loginWindows = LoginWindows()
+
+
+# -- Hooks --
+
+HOOKS = ClientHooks('windows')
+
+
+def install():
+    HOOKS.install()
+
+
+@HOOKS.override(LoginView, '_populate')
+def _populate(original, self, *args, **kwargs):
+    """The login screen shown: with the mod's windows."""
+    result = original(self, *args, **kwargs)
+    g_loginWindows.show()
+    return result
+
+
+@HOOKS.override(LoginView, '_dispose')
+def _dispose(original, self, *args, **kwargs):
+    """The login screen gone: with the mod's windows."""
+    try:
+        g_loginWindows.close()
+    except Exception:
+        LOG_CURRENT_EXCEPTION()
+    return original(self, *args, **kwargs)
