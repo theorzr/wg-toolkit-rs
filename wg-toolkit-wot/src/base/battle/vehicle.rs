@@ -39,6 +39,13 @@ use super::bot::Bot;
 /// The fastest a wheel rolls as `wheelsScroll` packs it, in m/s, either way.
 const WHEEL_SCROLL_MAX: f32 = 25.0;
 
+/// How long a vehicle's general wheels' `steeringAngles` and `wheelsScroll` go unsent
+/// while unchanged, in seconds, before the clients are given them again. Our choice: a
+/// client a vehicle is created on, spotted again say, starts its wheels still, and drops
+/// both until its appearance is loaded, so a vehicle going at a steady speed would show
+/// still wheels on it.
+const WHEELS_REFRESH: f64 = 1.0;
+
 /// How fast a vehicle slides across its heading, in m/s, before the clients are told it
 /// is strafing: their filter, which models its tracks, otherwise holds it back from
 /// sliding, and draws it metres behind where it is shoved. Fitted on the collisions
@@ -134,9 +141,10 @@ pub struct BattleVehicle {
     /// The `isStrafing` last sent, see [`STRAFING_SLIDE`].
     strafing: bool,
     /// The `steeringAngles` and `wheelsScroll` last sent, its general wheels', see
-    /// [`wheels_motion`].
+    /// [`wheels_motion`], and the game time they were sent at, see [`WHEELS_REFRESH`].
     steering: Vec<u8>,
     scroll: Vec<u8>,
+    wheels_shown: f64,
     /// Its `damageStickers`: where shells pierced it.
     damage_stickers: Vec<HitPoint>,
     /// Its fire, with the game time it goes out at, see [`FIRE_DURATION`].
@@ -304,6 +312,7 @@ impl BattleVehicle {
             strafing: false,
             steering: Vec::new(),
             scroll: Vec::new(),
+            wheels_shown: 0.0,
             damage_stickers: Vec::new(),
             fire: None,
             invincible: None,
@@ -373,6 +382,7 @@ impl BattleVehicle {
             strafing: false,
             steering: Vec::new(),
             scroll: Vec::new(),
+            wheels_shown: 0.0,
             damage_stickers: Vec::new(),
             fire: None,
             invincible: None,
@@ -482,10 +492,10 @@ impl BattleVehicle {
 
     }
 
-    /// Give the clients it as it is, `driven` in the world: where it is, its gun's angles,
-    /// and its engine's mode, whether it slides sideways, and how its general wheels
-    /// steer and roll, once they change.
-    pub fn show(&mut self, app: &mut base::App, driven: &Vehicle) -> io::Result<()> {
+    /// Give the clients it as it is, `driven` in the world, at game time `now`: where it
+    /// is, its gun's angles, and its engine's mode, whether it slides sideways, and how
+    /// its general wheels steer and roll, once they change.
+    pub fn show(&mut self, app: &mut base::App, driven: &Vehicle, now: f64) -> io::Result<()> {
 
         let Vehicle { hull, turret } = driven;
         app.set_position(self.entity, hull.position, hull.direction())?;
@@ -504,41 +514,45 @@ impl BattleVehicle {
             view.set_isStrafing(strafing)?;
         }
 
-        self.show_wheels(app, hull)
+        self.show_wheels(app, hull, now)
 
     }
 
-    /// Give the clients how its general wheels steer and roll, `hull` in the world, once
-    /// they change, see [`wheels_motion`].
-    fn show_wheels(&mut self, app: &mut base::App, hull: &Hull) -> io::Result<()> {
+    /// Give the clients how its general wheels steer and roll, `hull` in the world, at
+    /// game time `now`, see [`wheels_motion`]: once they change, and again after
+    /// [`WHEELS_REFRESH`] unchanged.
+    fn show_wheels(&mut self, app: &mut base::App, hull: &Hull, now: f64) -> io::Result<()> {
 
         let Some(wheels) = &hull.mobility.general_wheels else { return Ok(()) };
         let (steering, scroll) = wheels_motion(hull, wheels);
         let mut view = app.entity(self.entity)?;
 
-        if self.steering != steering {
+        let refresh = now - self.wheels_shown >= WHEELS_REFRESH;
+        if refresh || self.steering != steering {
             view.set_steeringAngles(steering.clone())?;
             self.steering = steering;
+            self.wheels_shown = now;
         }
-        if self.scroll != scroll {
+        if refresh || self.scroll != scroll {
             view.set_wheelsScroll(scroll.clone())?;
             self.scroll = scroll;
+            self.wheels_shown = now;
         }
 
         Ok(())
 
     }
 
-    /// Show a wreck where it is, `driven` in the world, once it was shoved, and its general
-    /// wheels rolling as it moves, still once it stops.
-    pub fn show_wreck(&mut self, app: &mut base::App, driven: &Vehicle) -> io::Result<()> {
+    /// Show a wreck where it is, `driven` in the world, at game time `now`, once it was
+    /// shoved, and its general wheels rolling as it moves, still once it stops.
+    pub fn show_wreck(&mut self, app: &mut base::App, driven: &Vehicle, now: f64) -> io::Result<()> {
 
         let hull = &driven.hull;
         if app.position(self.entity) != Some((hull.position, hull.direction())) {
             app.set_position(self.entity, hull.position, hull.direction())?;
         }
 
-        self.show_wheels(app, hull)
+        self.show_wheels(app, hull, now)
 
     }
 

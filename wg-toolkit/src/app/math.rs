@@ -301,28 +301,33 @@ impl SimpleCodec for PackedYawPitchRoll {
 ///   byte   0          1           2          3
 ///          yyyyyyyy   yyyp pppp   pppppp rr  rrrrrrrr
 ///   yaw    11 bits over [-π, π)
-///   pitch  11 bits over [-π, π)
+///   pitch  11 bits over [-π, π) in creations, over [-π/2, π/2) in updates
 ///   roll   10 bits over [-π, π)
 /// ```
+///
+/// As BigWorld's `PackedYawPitchRoll`, a creation's pitch is over the full turn
+/// (`HALFPITCH` false), and an update's over half of it, twice as fine (`HALFPITCH`
+/// true, `YAWPITCHROLL_HALFPITCH`): `half_pitch` selects which.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PackedCreationYawPitchRoll(pub [u8; 4]);
 
 impl PackedCreationYawPitchRoll {
 
-    /// Decode into `(yaw, pitch, roll)` radians.
-    pub fn unpack(&self) -> (f32, f32, f32) {
+    /// Decode into `(yaw, pitch, roll)` radians, its pitch over half a turn if
+    /// `half_pitch`, see the type's documentation.
+    pub fn unpack(&self, half_pitch: bool) -> (f32, f32, f32) {
         let bits = u32::from_be_bytes(self.0);
         (
             f32::from(signed(bits >> 21, 11)) * PI / 1024.0,
-            f32::from(signed(bits >> 10, 11)) * PI / 1024.0,
+            f32::from(signed(bits >> 10, 11)) * pitch_unit(half_pitch),
             f32::from(signed(bits, 10)) * PI / 512.0,
         )
     }
 
     /// Inverse of [`Self::unpack`], each angle rounded, and held within its range.
-    pub fn pack(yaw: f32, pitch: f32, roll: f32) -> Self {
+    pub fn pack(yaw: f32, pitch: f32, roll: f32, half_pitch: bool) -> Self {
         let yaw = (yaw.sin().atan2(yaw.cos()) * 1024.0 / PI).round().clamp(-1024.0, 1023.0) as i32;
-        let pitch = (pitch.sin().atan2(pitch.cos()) * 1024.0 / PI).round().clamp(-1024.0, 1023.0) as i32;
+        let pitch = (pitch.sin().atan2(pitch.cos()) / pitch_unit(half_pitch)).round().clamp(-1024.0, 1023.0) as i32;
         let roll = (roll.sin().atan2(roll.cos()) * 512.0 / PI).round().clamp(-512.0, 511.0) as i32;
         let bits = (yaw as u32 & 0x7ff) << 21 | (pitch as u32 & 0x7ff) << 10 | (roll as u32 & 0x3ff);
         Self(bits.to_be_bytes())
@@ -339,6 +344,12 @@ impl SimpleCodec for PackedCreationYawPitchRoll {
         read.read_exact(&mut data)?;
         Ok(Self(data))
     }
+}
+
+/// The angle of one unit of an 11-bit pitch, over half a turn if `half_pitch`, as
+/// BigWorld's `intToHalfAngle`, else over a full turn, as its `intToAngle`.
+fn pitch_unit(half_pitch: bool) -> f32 {
+    if half_pitch { PI / 2.0 / 1023.0 } else { PI / 1024.0 }
 }
 
 /// A two's complement number of `len` bits, the low bits of `bits`.
@@ -420,27 +431,41 @@ mod tests {
         ];
         for (bytes, (yaw, pitch, roll)) in captured {
             let packed = PackedCreationYawPitchRoll(bytes);
-            let (read_yaw, read_pitch, read_roll) = packed.unpack();
+            let (read_yaw, read_pitch, read_roll) = packed.unpack(false);
             assert!((read_yaw - yaw).abs() < PI / 1024.0, "{bytes:?} yaw {read_yaw} for {yaw}");
             assert!((read_pitch - pitch).abs() < PI / 1024.0, "{bytes:?} pitch {read_pitch} for {pitch}");
             assert!((read_roll - roll).abs() < PI / 512.0, "{bytes:?} roll {read_roll} for {roll}");
-            assert_eq!(PackedCreationYawPitchRoll::pack(read_yaw, read_pitch, read_roll), packed);
+            assert_eq!(PackedCreationYawPitchRoll::pack(read_yaw, read_pitch, read_roll, false), packed);
         }
 
         // A captured update of a vehicle driving, rolled a little left: its roll's first
         // bits set, a few degrees below zero, not half a turn.
-        let (_, pitch, roll) = PackedCreationYawPitchRoll([36, 63, 159, 215]).unpack();
+        let (_, pitch, roll) = PackedCreationYawPitchRoll([36, 63, 159, 215]).unpack(true);
         assert!(pitch.abs() < 0.1 && roll < 0.0 && roll > -0.3, "pitch {pitch} roll {roll}");
 
         // A turn, negative pitches and rolls, a small pitch beside its roll, an odd yaw
         // beside a level pitch.
-        let packed = PackedCreationYawPitchRoll::pack(-2.0, -0.3, -0.1);
-        let (yaw, pitch, roll) = packed.unpack();
+        let packed = PackedCreationYawPitchRoll::pack(-2.0, -0.3, -0.1, false);
+        let (yaw, pitch, roll) = packed.unpack(false);
         assert!((yaw + 2.0).abs() < 0.002 && (pitch + 0.3).abs() < 0.002 && (roll + 0.1).abs() < 0.004, "{packed:?}");
-        let (_, pitch, roll) = PackedCreationYawPitchRoll::pack(-0.73, 0.02, 0.03).unpack();
+        let (_, pitch, roll) = PackedCreationYawPitchRoll::pack(-0.73, 0.02, 0.03, false).unpack(false);
         assert!((pitch - 0.02).abs() < 0.002 && (roll - 0.03).abs() < 0.004, "pitch {pitch} roll {roll}");
-        let (yaw, pitch, roll) = PackedCreationYawPitchRoll::pack(PI / 1024.0, 0.0, 0.0).unpack();
+        let (yaw, pitch, roll) = PackedCreationYawPitchRoll::pack(PI / 1024.0, 0.0, 0.0, false).unpack(false);
         assert!((yaw - PI / 1024.0).abs() < 1e-6 && pitch == 0.0 && roll == 0.0, "{yaw} {pitch} {roll}");
+
+    }
+
+    #[test]
+    fn update_pitches_are_over_half_a_turn() {
+
+        // In the captured drives, vehicles climbing at 0.3 rad (from their packed positions)
+        // carry pitches of about -195 units, 0.3 rad over half a turn; nosing up is a
+        // negative pitch.
+        let packed = PackedCreationYawPitchRoll::pack(1.0, -0.3, 0.05, true);
+        let bits = u32::from_be_bytes(packed.0);
+        assert_eq!(signed(bits >> 10, 11), -195);
+        let (yaw, pitch, roll) = packed.unpack(true);
+        assert!((yaw - 1.0).abs() < 0.002 && (pitch + 0.3).abs() < 0.001 && (roll - 0.05).abs() < 0.004, "{packed:?}");
 
     }
 

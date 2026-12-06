@@ -5,7 +5,6 @@ categories = ["games", "command-line-utilities"]
 edition.workspace = true
 version.workspace = true
 authors.workspace = true
-homepage.workspace = true
 repository.workspace = true
 license.workspace = true
 readme.workspace = true

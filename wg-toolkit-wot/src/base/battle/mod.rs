@@ -1387,7 +1387,7 @@ impl Battle {
 
             if !vehicles[index].alive() {
                 let wreck = &mut vehicles[index];
-                wreck.show_wreck(app, world.vehicle(wreck.id))?;
+                wreck.show_wreck(app, world.vehicle(wreck.id), now)?;
                 continue;
             }
 
@@ -1434,7 +1434,7 @@ impl Battle {
                 shells.fly(now, vehicle.entity.id(), shot);
             }
 
-            vehicle.show(app, driven)?;
+            vehicle.show(app, driven, now)?;
             vehicle.show_own(app, driven, marker)?;
 
         }

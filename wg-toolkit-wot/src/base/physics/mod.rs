@@ -153,17 +153,14 @@
 //!
 //! # What isn't modelled
 //!
-//! Its collision shapes are boxes, not its hull's mesh: a rock catches its box's corner
-//! where the real hull is narrower, and another vehicle meets its box's face, as high as
-//! its hull, where the real ones meet their sloped plates. Its tracks on another vehicle
-//! drive it, but don't push that one back. Its gun touches nothing. A house's floor, not
-//! one of its destructible modules, stays when it breaks, and the hull drives up onto it,
-//! where the real one went on below it on Live Oaks. It takes no damage from a fall, and
-//! doesn't float or sink in water. Its tracks don't scrub sideways as it turns: its
-//! steering turns it as the game's turning speeds say, and holds back a hull spun by a
-//! push off its middle only as fast as it would stop turning. Vehicles take no damage
-//! from ramming, each other or destructibles. A tree's trunk is its speed tree's, a
-//! prism of our own for one without. Shells are flown in the `ballistics` module,
+//! Its collision shapes are boxes, as the game's are, but without their chamfered edges.
+//! Its gun touches nothing, as in the game; only its turret holds it up on its roof. Its
+//! tracks on another vehicle drive it, but don't push that one back. It takes no damage
+//! from a fall, and doesn't float or sink in water. Its tracks don't scrub sideways as it
+//! turns: its steering turns it as the game's turning speeds say, and holds back a hull
+//! spun by a push off its middle only as fast as it would stop turning. Vehicles take no
+//! damage from ramming, each other or destructibles. A tree's trunk is its speed tree's,
+//! a prism of our own for one without. Shells are flown in the `ballistics` module,
 //! against the same statics and rubble.
 
 mod drive;

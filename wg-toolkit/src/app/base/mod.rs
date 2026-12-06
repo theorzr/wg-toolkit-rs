@@ -1835,7 +1835,7 @@ impl Witness {
                     unk_u16: 0,
                     resource_name: RESOURCE_NAME.to_string(),
                     position: cell.position,
-                    direction: PackedCreationYawPitchRoll::pack(yaw, pitch, roll),
+                    direction: PackedCreationYawPitchRoll::pack(yaw, pitch, roll, false),
                     client_data,
                 })?,
                 None => out.write_simple(client::element::CreateEntityDetailed {
@@ -1907,9 +1907,10 @@ impl Witness {
                 continue;
             }
 
-            // Its direction as its creation's, see `PackedCreationYawPitchRoll`: its 3
-            // direction bytes, and the one after them, the roll's last bits.
-            let packed = PackedCreationYawPitchRoll::pack(cell.direction.z, cell.direction.y, cell.direction.x);
+            // Its direction as its creation's, see `PackedCreationYawPitchRoll`, but its
+            // pitch over half a turn: its 3 direction bytes, and the one after them, the
+            // roll's last bits.
+            let packed = PackedCreationYawPitchRoll::pack(cell.direction.z, cell.direction.y, cell.direction.x, true);
             let [yaw_pitch @ .., roll] = packed.0;
             out.write_simple(client::element::AvatarUpdateAliasFullPosYawPitchRoll {
                 ref_num: 0,

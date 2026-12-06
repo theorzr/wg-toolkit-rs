@@ -261,11 +261,11 @@ pub struct BaseArgs {
     #[arg(long, allow_hyphen_values = true, value_parser = parse_spawn)]
     pub spawn: Option<(f32, f32, f32)>,
     /// Tell the clients of a network to reach the base app at this address, as
-    /// `<network>/<prefix>=<ip>[:<port>]` (`192.168.1.0/24=192.168.1.10:20017`), the port
-    /// the base app's if none. The most specific rule matching a client's address wins,
-    /// else it is told the base app's own address: the one its traffic comes in on, bound
-    /// to `0.0.0.0`. Can be repeated.
-    #[arg(long, value_name = "NETWORK/PREFIX=IP[:PORT]")]
+    /// `<network>/<prefix>=<host>[:<port>]` (`192.168.1.0/24=192.168.1.10:20017`), the port
+    /// the base app's if none, and a host name resolved as the server starts. The most
+    /// specific rule matching a client's address wins, else it is told the base app's own
+    /// address: the one its traffic comes in on, bound to `0.0.0.0`. Can be repeated.
+    #[arg(long, value_name = "NETWORK/PREFIX=HOST[:PORT]")]
     pub advertise: Vec<AdvertiseRule>,
     /// How long the first client in the battle queue waits, in seconds, before everyone
     /// then queued goes into one battle.
