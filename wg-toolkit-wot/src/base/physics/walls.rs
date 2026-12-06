@@ -60,7 +60,7 @@ impl Hull {
     /// touches with but its springs, its boxes, its belly's, its upper hull's and its
     /// turret's, and the spheres of its wheels, a wheeled hull's sticking out of its
     /// sides, see the `contacts` module.
-    fn hull_box(&self, position: Vec3, orientation: Quat) -> SpaceCuboid {
+    pub fn hull_box(&self, position: Vec3, orientation: Quat) -> SpaceCuboid {
         let (low, high) = self.contacts.iter()
             .filter_map(|contact| match contact.shape {
                 HullContactShape::Box { center, half } => Some((center - half, center + half)),

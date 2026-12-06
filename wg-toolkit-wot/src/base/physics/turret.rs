@@ -5,9 +5,10 @@
 //! yaw limits, and raises the gun within its pitch limits (which depend on the yaw). The
 //! aim is either a point in the world (the gun is raised so that the shell *drops onto*
 //! it, [`Turret::ballistic_direction`]) or fixed angles on the hull. It also keeps the
-//! gun's dispersion: it jumps up when the hull moves or turns or the turret turns, and
-//! shrinks back over the aiming time. Its shots gather toward the centre when the hull
-//! is stopped, and spread uniformly once it moves, see [`GunDispersion`].
+//! gun's dispersion: it jumps up when the hull moves or turns, the turret turns or the
+//! gun fires, and shrinks back over the aiming time. Its shots gather toward the centre
+//! when the hull is stopped and the gun aimed, and spread uniformly once it moves or
+//! while the dispersion is wide, see [`GunDispersion`].
 //!
 //! It is locked, as the game locks a gun, on its roof, the hull resting on its turret
 //! (see [`TURRET_UPRIGHT`]), and under water, its ring under the surface (see
@@ -37,8 +38,8 @@ const UNIFORM_SPEED: f32 = 20.0 / 3.6;
 pub struct GunDispersion {
     /// The angle they stay within, in radians.
     pub angle: f32,
-    /// How much they gather toward the centre, from 1 (stopped, most centred) to 0
-    /// (moving, uniform over the disc).
+    /// How much they gather toward the centre, from 1 (stopped and aimed, most centred)
+    /// to 0 (moving, or the dispersion wide, uniform over the disc).
     pub focus: f32,
 }
 
@@ -187,24 +188,34 @@ impl Turret {
 
     /// The dispersion's part of a step, as the client's `getOwnVehicleShotDispersionAngle`
     /// computes it: the ideal factor grows with the hull's speed, its turning and the
-    /// turret's turning, and the actual one jumps up to it but only shrinks back over the
-    /// aiming time. No crew, equipment or shot bonuses.
+    /// turret's turning, see [`Self::ideal_dispersion`], and the actual one jumps up to it
+    /// but only shrinks back over the aiming time. No crew, equipment or shot bonuses.
     ///
     /// ```text
-    ///   ideal  = √( 1 + (speed·kₘ)² + (yaw_rate·kᵣ)² + (turret_rate·kₜ)² )
     ///   factor = ideal                                    if ideal ≥ factor    (jumps up)
     ///          = ideal + (factor − ideal)·e^(−dt / aiming_time)    otherwise   (settles)
     /// ```
     fn step_dispersion(&mut self, dt: f32, hull: &Hull) {
-        let movement = hull.speed * self.aiming.dispersion_movement;
-        let rotation = hull.yaw_rate * self.aiming.dispersion_rotation;
-        let turret = self.yaw_rate * self.aiming.dispersion_turret_rotation;
-        let ideal = (1.0 + movement * movement + rotation * rotation + turret * turret).sqrt();
+        let ideal = self.ideal_dispersion(hull, 0.0);
         self.dispersion_factor = if ideal >= self.dispersion_factor {
             ideal
         } else {
             ideal + (self.dispersion_factor - ideal) * (-dt / self.aiming.aiming_time).exp()
         };
+    }
+
+    /// The dispersion factor the hull's and the turret's motion and the shot's factor
+    /// `shot` call for, 0 between shots, as the client's `getOwnVehicleShotDispersionAngle`
+    /// adds them up.
+    ///
+    /// ```text
+    ///   ideal = √( 1 + (speed·kₘ)² + (yaw_rate·kᵣ)² + (turret_rate·kₜ)² + shot² )
+    /// ```
+    fn ideal_dispersion(&self, hull: &Hull, shot: f32) -> f32 {
+        let movement = hull.speed * self.aiming.dispersion_movement;
+        let rotation = hull.yaw_rate * self.aiming.dispersion_rotation;
+        let turret = self.yaw_rate * self.aiming.dispersion_turret_rotation;
+        (1.0 + movement * movement + rotation * rotation + turret * turret + shot * shot).sqrt()
     }
 
     /// Whether it was under water in its last step, its ring under the surface: locked,
@@ -224,6 +235,14 @@ impl Turret {
     /// fires.
     pub fn fires(&self) -> bool {
         !self.locked && !self.gun_under_water
+    }
+
+    /// Its gun fired: its dispersion jumps up to what the gun's after-shot factor and the
+    /// hull's and the turret's motion call for, as the client's does when its gun fires,
+    /// then settles over the aiming time again, see [`Self::step_dispersion`].
+    pub fn fired(&mut self, hull: &Hull) {
+        let ideal = self.ideal_dispersion(hull, self.aiming.dispersion_after_shot);
+        self.dispersion_factor = self.dispersion_factor.max(ideal);
     }
 
     /// How far its gun points off where it aims, in radians, see [`Self::aimed_angles`]:
@@ -278,8 +297,11 @@ impl Turret {
 
     /// Where the gun fires from and the shell's initial velocity, as the client's
     /// `getCurShotPosition` gives them, and the current dispersion: its angle, what the
-    /// server's gun marker shows, and how centred its shots are by the hull's speed on
-    /// the ground plane, full when stopped and none from [`UNIFORM_SPEED`].
+    /// server's gun marker shows, and how centred its shots are. They gather by the
+    /// hull's speed on the ground plane, full when stopped and none from
+    /// [`UNIFORM_SPEED`], and by how far the dispersion is aimed down: at `factor` times
+    /// its base one, `1 / factor²` as much (our choice), so that a gun widened by its
+    /// shot, 4 times say, spreads them almost uniformly.
     pub fn gun_marker(&self, hull: &Hull) -> (Vec3, Vec3, GunDispersion) {
 
         // Turret yaw, then gun pitch (positive downward), on the hull.
@@ -288,7 +310,8 @@ impl Turret {
 
         let dispersion = GunDispersion {
             angle: self.aiming.dispersion_angle * self.dispersion_factor,
-            focus: 1.0 - (hull.speed.hypot(hull.slide) / UNIFORM_SPEED).min(1.0),
+            focus: (1.0 - (hull.speed.hypot(hull.slide) / UNIFORM_SPEED).min(1.0))
+                / (self.dispersion_factor * self.dispersion_factor),
         };
 
         (gun_position(hull, self), direction * self.shot_speed, dispersion)
@@ -423,6 +446,24 @@ mod tests {
         assert_eq!(position, Vec3::new(0.0, GUN_HEIGHT, 0.0));
         assert!((velocity - Vec3::new(0.0, 0.0, 716.0)).length() < 1e-3);
         assert!((dispersion.angle - 0.0035 * turret.dispersion_factor).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_shot_widens_the_dispersion_and_spreads_the_next_shots() {
+        let hull = chieftain();
+        let mut turret = Turret::new(chieftain_aiming());
+        turret.fired(&hull);
+        // Stopped, after-shot factor 4: √(1 + 4²).
+        assert!((turret.dispersion_factor - 17.0f32.sqrt()).abs() < 1e-5);
+        assert!((turret.gun_marker(&hull).2.focus - 1.0 / 17.0).abs() < 1e-5);
+        // Firing again right away widens it no further.
+        turret.fired(&hull);
+        assert!((turret.dispersion_factor - 17.0f32.sqrt()).abs() < 1e-5);
+        // Aimed again, the shots gather again.
+        for _ in 0..200 {
+            turret.step(0.1, &hull, &Space::default());
+        }
+        assert!(turret.gun_marker(&hull).2.focus > 0.99);
     }
 
     #[test]

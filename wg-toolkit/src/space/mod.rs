@@ -131,14 +131,15 @@ pub const GAMEPLAY_NAMES: &[&str] = &[
 /// How many of a visibility mask's low bits are the server's, the gameplay types', see
 /// `SpaceVisibilityFlags._SERVER_FLAGS_NUMBER`.
 const SERVER_VISIBILITY_BITS: u32 = 20;
-/// The static models' bodies that a shape can touch, see [`StaticBodyKind`]: all of
-/// them but wrecks, which only shells meet, as its query's `keep` keeps them, a
-/// destructible only while it stands and its remains only once it broke.
-const TOUCHED: [StaticBodyKind; 4] = [
+/// The static models' bodies that a shape can touch, see [`StaticBodyKind`], as its
+/// query's `keep` keeps them: a destructible only while it stands, its remains and its
+/// wreck only once it broke, say.
+const TOUCHED: [StaticBodyKind; 5] = [
     StaticBodyKind::Solid,
     StaticBodyKind::Ramp,
     StaticBodyKind::Destructible,
     StaticBodyKind::Remains,
+    StaticBodyKind::Wreck,
 ];
 
 

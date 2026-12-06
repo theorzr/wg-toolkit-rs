@@ -907,7 +907,8 @@ impl BattleVehicle {
     /// A damaging hit sets it on fire, which a kill puts out, and counts as taken, a
     /// shell it stopped, alive, as blocked, see [`VehicleEfficiency`]. A wreck takes
     /// none, its clients only see the hit; an invincible vehicle its own, down to 1 health point
-    /// at least, see [`Self::invincible`]. The damage it took.
+    /// at least, see [`Self::invincible`]. The damage it took, at most the health it had,
+    /// which its shooter counts as dealt.
     pub fn take_damage(
         &mut self,
         app: &mut base::App,
@@ -924,7 +925,7 @@ impl BattleVehicle {
         let amount = match self.invincible {
             _ if !alive => 0,
             Some(damage) => damage.min(old_health - 1).max(0),
-            None => spread_damage(shell_hit.damage),
+            None => spread_damage(shell_hit.damage).min(old_health),
         };
         self.health = (old_health - amount).max(0);
         let new_health = self.health;

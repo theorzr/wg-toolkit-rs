@@ -221,8 +221,8 @@ pub enum StaticBodyKind {
     /// What a destructible leaves once destroyed, nothing until then: a car crushed, its
     /// `s_ramp_0`, ground driven over.
     Remains = 3,
-    /// What a destructible leaves for shells once destroyed, nothing until then, and
-    /// nothing to vehicles: a carriage's wreck, its `c_c_metal0`; a house module's
+    /// What a destructible leaves standing once destroyed, nothing until then, which
+    /// stops shells and vehicles: a carriage's wreck, its `c_c_metal0`; a house module's
     /// rubble, `c_c_stone0_1` of `n_stone0_1` say, of no module, nothing at all.
     Wreck = 4,
 }

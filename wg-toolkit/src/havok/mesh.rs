@@ -12,7 +12,8 @@ use super::tagfile::Node;
 /// shared with other sections, packed in a `u64` as 21, 21 and 22 bits over the whole
 /// tree's domain. A primitive's 4 indices go to the section's packed vertices first,
 /// then to its shared ones; it is a triangle if its last two are the same, else a
-/// quad.
+/// quad. One whose first and third indices are the same has no area, and is skipped:
+/// the town hall of Himmelsdorf has one, `[222, 173, 222, 173]`, out of its vertices.
 pub fn compressed_mesh_triangles(shape: Node) -> Option<Vec<[Vec3; 3]>> {
 
     let tree = shape.get("data")?.deref()?.get("meshTree")?;
@@ -57,6 +58,9 @@ pub fn compressed_mesh_triangles(shape: Node) -> Option<Vec<[Vec3; 3]>> {
             let mut index = [0; 4];
             for (i, element) in index.iter_mut().zip(indices.into_iter()) {
                 *i = element.as_int()? as usize;
+            }
+            if index[0] == index[2] {
+                continue;
             }
             let [a, b, c, d] = index.map(vertex);
             let (a, b, c) = (a?, b?, c?);

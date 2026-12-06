@@ -31,6 +31,7 @@ use rsa::rand_core::{OsRng, RngCore};
 use blowfish::cipher::KeyInit;
 use blowfish::Blowfish;
 use glam::Vec2;
+use rand::Rng;
 
 use wgtk::app::entity::{AnyEntity, EntityId, EntityKey, Pickle};
 use wgtk::pickle::{self, Value as PickleValue};
@@ -161,9 +162,8 @@ pub struct BaseThread {
     required_version: String,
     /// The game, whose vehicle definitions complete what the account says.
     game_dir: PathBuf,
-    /// The battles' map, and its space.
-    map: ArenaTypeDef,
-    space: Arc<Space>,
+    /// The maps battles are on, one drawn at random for each, see [`Self::launch_battle`].
+    maps: Vec<BattleMap>,
     /// Who the battles have besides the player.
     battle_options: BattleOptions,
     /// Each logged in client's player.
@@ -189,6 +189,13 @@ pub struct BaseThread {
     gatherings: HashMap<u32, Gathering>,
     battles: HashMap<u32, Battle>,
     next_battle: u32,
+}
+
+/// A map battles are on, and its space.
+#[derive(Debug)]
+struct BattleMap {
+    def: ArenaTypeDef,
+    space: Arc<Space>,
 }
 
 /// A client connected for a battle.
@@ -226,28 +233,14 @@ impl BaseThread {
         schema::register(&mut app)
             .map_err(|e| format!("Failed to bind the entity schemas: {e}"))?;
 
-        // The battles' map, with its terrain for vehicles to rest on and its static
+        // The battles' maps, each with its terrain for vehicles to rest on and its static
         // models to collide with.
-        let start = Instant::now();
         let fs = ResFilesystem::new(game_dir.join("res"))
             .map_err(|e| format!("Failed to open resource filesystem: {e}"))?;
-        let map = ArenaTypeDef::load(&fs, &args.map)
-            .map_err(|e| format!("Failed to load the map {}: {e}", args.map))?;
-        let space = Space::load(&fs, &map.geometry, STANDARD_GAMEPLAY)
-            .map_err(|e| format!("Failed to load the space of {}: {e}", map.geometry))?;
+        let maps = args.map.iter()
+            .map(|name| BattleMap::load(&fs, name))
+            .collect::<CliResult<Vec<_>>>()?;
 
-        info!(
-            triangles = space.statics.len(),
-            trees = space.statics.trees().len(),
-            plants = space.foliage.plants().len(),
-            waters = space.water.bodies(),
-            shoreline = space.water.shoreline().len(),
-            "Loaded the map {} and its space in {:.1?}",
-            map.name,
-            start.elapsed(),
-        );
-
-        let space = Arc::new(space);
         let load_vehicle = |vehicle: &String| {
             let (nation, name) = vehicle.split_once(':')
                 .ok_or_else(|| format!("Expected <nation>:<name>, got {vehicle}"))?;
@@ -308,8 +301,7 @@ impl BaseThread {
             shop,
             required_version,
             game_dir: game_dir.to_path_buf(),
-            map,
-            space,
+            maps,
             battle_options,
             players: HashMap::new(),
             accounts: HashMap::new(),
@@ -517,6 +509,7 @@ impl BaseThread {
         self.queued_since = None;
         let id = self.next_battle;
         self.next_battle += 1;
+        let map = rand::thread_rng().gen_range(0..self.maps.len());
 
         let queued: Vec<_> = self.enqueued.drain().collect();
         let mut switched = 0;
@@ -528,8 +521,8 @@ impl BaseThread {
             }
         }
         if switched > 0 {
-            self.gatherings.insert(id, Gathering::new(switched));
-            info!(battle = id, clients = switched, "Launched a battle");
+            self.gatherings.insert(id, Gathering::new(switched, map));
+            info!(battle = id, clients = switched, "Launched a battle on {}", self.maps[map].def.name);
         }
 
     }
@@ -627,14 +620,17 @@ impl BaseThread {
                 warn!(battle = id, expected = gathering.expected, "Dropped a battle: none of its clients entered it");
                 continue;
             }
-            if let Err(e) = self.make_battle(id, gathering.arrivals) {
+            if let Err(e) = self.make_battle(id, gathering.map, gathering.arrivals) {
                 warn!(battle = id, "Failed to make a battle: {e}");
             }
         }
     }
 
-    /// Make a battle for these clients, in a space of its own with the map.
-    fn make_battle(&mut self, id: u32, arrivals: Vec<Arrival>) -> io::Result<()> {
+    /// Make a battle for these clients, in a space of its own with its map, of this index
+    /// in [`Self::maps`].
+    fn make_battle(&mut self, id: u32, map: usize, arrivals: Vec<Arrival>) -> io::Result<()> {
+
+        let map = &self.maps[map];
 
         // No `SetCellAppExtAddress`, which the captured server sends: given one, the
         // client opens a direct connection to the cell app and waits for a cell login we
@@ -648,7 +644,7 @@ impl BaseThread {
         let SocketAddr::V4(entry_id) = self.app.addr()? else {
             return Err(io::Error::new(io::ErrorKind::Unsupported, "base app not on IPv4"));
         };
-        self.app.add_space_geometry_mapping(space, entry_id, &self.map.geometry)?;
+        self.app.add_space_geometry_mapping(space, entry_id, &map.def.geometry)?;
 
         let own_def = match (self.battle_options.bot_vehicles.is_empty(), arrivals.first()) {
             (true, Some(first)) => {
@@ -658,15 +654,15 @@ impl BaseThread {
             _ => None,
         };
         let setup = BattleSetup {
-            map: &self.map,
-            space: self.space.clone(),
+            map: &map.def,
+            space: map.space.clone(),
             options: self.battle_options.clone(),
             own_def,
         };
         let clients = arrivals.len();
         let battle = Battle::new(&mut self.app, setup, space, id, arrivals)?;
         self.battles.insert(id, battle);
-        info!(battle = id, clients, %space, "Made a battle: {}", self.map.geometry);
+        info!(battle = id, clients, %space, "Made a battle: {}", map.def.geometry);
         Ok(())
 
     }
@@ -772,7 +768,12 @@ impl BaseThread {
 
         let Some(player) = self.players.get(&client).cloned() else { return Ok(()) };
 
-        let data = avatar_data(player.name.clone(), self.map.type_id);
+        // Its battle's map, that of the first if it was made already, which sends it
+        // back to its account, see [`Self::gather`].
+        let map = self.battle_clients.get(&client)
+            .and_then(|battle_client| self.gatherings.get(&battle_client.battle))
+            .map_or(0, |gathering| gathering.map);
+        let data = avatar_data(player.name.clone(), self.maps[map].def.type_id);
         let avatar = self.app.create_base_player::<Avatar>(client, data)?;
         if let Some(battle) = self.battle_clients.get_mut(&client) {
             battle.avatar = Some(avatar);
@@ -973,6 +974,34 @@ impl BaseThread {
         if let Err(e) = battle.entity_entered(app, client, entity) {
             warn!(%client, "Failed to drive the vehicle: {e}");
         }
+    }
+
+}
+
+impl BattleMap {
+
+    /// Load a map by its name, and its space.
+    fn load(fs: &ResFilesystem, name: &str) -> CliResult<Self> {
+
+        let start = Instant::now();
+        let def = ArenaTypeDef::load(fs, name)
+            .map_err(|e| format!("Failed to load the map {name}: {e}"))?;
+        let space = Space::load(fs, &def.geometry, STANDARD_GAMEPLAY)
+            .map_err(|e| format!("Failed to load the space of {}: {e}", def.geometry))?;
+
+        info!(
+            triangles = space.statics.len(),
+            trees = space.statics.trees().len(),
+            plants = space.foliage.plants().len(),
+            waters = space.water.bodies(),
+            shoreline = space.water.shoreline().len(),
+            "Loaded the map {} and its space in {:.1?}",
+            def.name,
+            start.elapsed(),
+        );
+
+        Ok(Self { def, space: Arc::new(space) })
+
     }
 
 }

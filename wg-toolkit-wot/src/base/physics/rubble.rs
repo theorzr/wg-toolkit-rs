@@ -32,8 +32,9 @@
 //!
 //! What a piece leaves once broken (`StaticBodyKind::Remains`), a car's ramp, what is
 //! left of it crushed, is nothing until then, and ground driven over after, see
-//! [`Rubble::blocks`]. Its wreck (`StaticBodyKind::Wreck`), a carriage's, is never
-//! driven into: only shells stop on it, once it broke, see [`Rubble::left`].
+//! [`Rubble::blocks`]. Its wreck (`StaticBodyKind::Wreck`), a carriage's, stops shells
+//! and vehicles once it broke, see [`Rubble::left`], but those it broke around, the one
+//! that rammed it say: they drive out of it, see [`Hull::find_wrecks`].
 //!
 //! # Ramming
 //!
@@ -102,6 +103,7 @@ use smallvec::SmallVec;
 
 use wgtk::space::statics::{StaticBodyKind, DestructibleModel, Statics, StaticTriangle};
 use wgtk::space::destructibles::DestructibleKind;
+use wgtk::space::contact::SpaceCuboid;
 use wgtk::space::Space;
 
 use crate::game::item_defs::MobilityDef;
@@ -139,6 +141,10 @@ const PRESS_SPEED: f32 = 2.0;
 /// against a piece, stopped by it, still damages it. Our choice, as far as a wall
 /// touches it from, `WALL_MARGIN`.
 const RAM_REACH: f32 = 0.05;
+/// How far from a hull's collision box a wreck it broke around still counts as holding
+/// it, in metres, see [`Hull::find_wrecks`]: the one that rammed it is at its edge
+/// as it breaks. Our choice.
+const WRECK_MARGIN: f32 = 0.3;
 /// The weight of a vehicle that destructibles' health is measured against, in kg:
 /// `unitVehicleMass` in the game's `scripts/destructibles.xml`.
 const UNIT_VEHICLE_MASS: f32 = 35_000.0;
@@ -210,6 +216,25 @@ impl Hull {
 
     }
 
+    /// Find the wrecks it drives out of, see [`Self::wrecks`]: those of the pieces broken
+    /// since the clients were last told that its collision box is in, rammed through
+    /// say, and those it was in still. The others stop it, see [`Rubble::blocks`].
+    pub fn find_wrecks(&mut self, space: &Space, rubble: &Rubble) {
+
+        if self.wrecks.is_empty() && rubble.fresh().is_empty() {
+            return;
+        }
+
+        let cuboid = self.hull_box(self.position, self.orientation);
+        for breakage in rubble.fresh() {
+            if !self.wrecks.contains(&breakage.piece) {
+                self.wrecks.push(breakage.piece);
+            }
+        }
+        self.wrecks.retain(|&piece| piece.wreck_holds(space, &cuboid));
+
+    }
+
 }
 
 /// Which way what a vehicle broke falls, its yaw: halfway between the way it goes, at
@@ -270,6 +295,23 @@ impl DestructiblePiece {
         Some((piece, destructible))
     }
 
+    /// The piece whose wreck a static triangle is, standing or not, see
+    /// [`StaticBodyKind::Wreck`].
+    pub fn wreck_of(statics: &Statics, triangle: &StaticTriangle) -> Option<Self> {
+        if triangle.kind != StaticBodyKind::Wreck {
+            return None;
+        }
+        Self::of(statics, triangle).map(|(piece, _)| piece)
+    }
+
+    /// Whether its wreck reaches into a box, within [`WRECK_MARGIN`].
+    fn wreck_holds(self, space: &Space, cuboid: &SpaceCuboid) -> bool {
+        let touched = space.cuboid(cuboid, WRECK_MARGIN, &|triangle: &StaticTriangle| {
+            Self::wreck_of(&space.statics, triangle) == Some(self)
+        });
+        !touched.is_empty()
+    }
+
 }
 
 /// A destructible a vehicle or a shell broke, as its clients are told of it.
@@ -300,8 +342,8 @@ impl Rubble {
     /// Whether a static triangle stops what drives into it, as what broke left the map:
     /// what isn't destructible always; a structure's module or a tree's trunk until it
     /// breaks, while a fence or a post is driven into as it breaks, see [`Hull::ram`];
-    /// the remains of a piece, what is left of a car crushed, once it broke; a wreck
-    /// never, which only shells meet.
+    /// the remains of a piece, what is left of a car crushed, and its wreck, a
+    /// carriage's, once it broke.
     pub fn blocks(&self, statics: &Statics, triangle: &StaticTriangle) -> bool {
         match triangle.kind {
             StaticBodyKind::Solid |
@@ -309,8 +351,8 @@ impl Rubble {
             StaticBodyKind::Destructible => self.standing(statics, triangle).is_some_and(|(piece, destructible)| {
                 piece.module.is_some() || destructible.kind == DestructibleKind::Tree
             }),
-            StaticBodyKind::Remains => self.left(statics, triangle),
-            StaticBodyKind::Wreck => false,
+            StaticBodyKind::Remains |
+            StaticBodyKind::Wreck => self.left(statics, triangle),
         }
     }
 
@@ -733,9 +775,9 @@ mod tests {
     }
 
     #[test]
-    fn drives_through_what_a_carriage_leaves_for_shells() {
+    fn drives_out_of_a_carriage_it_rams_but_not_into_its_wreck() {
 
-        // Its wreck is nothing until it breaks, then it is left, for shells only.
+        // Its wreck is nothing until it breaks, then it is left, and it stops vehicles.
         let space = carriage();
         let statics = &space.statics;
         let wreck = statics.triangles_in(StaticBodyKind::Wreck, Vec3::splat(-200.0), Vec3::splat(200.0)).next().unwrap();
@@ -743,9 +785,9 @@ mod tests {
         assert!(!rubble.left(statics, wreck));
         let (piece, destructible) = DestructiblePiece::of(statics, wreck).unwrap();
         rubble.break_piece(destructible, piece, 0.0, 0.0, false);
-        assert!(rubble.left(statics, wreck) && !rubble.blocks(statics, wreck));
+        assert!(rubble.left(statics, wreck) && rubble.blocks(statics, wreck));
 
-        // Rammed at 20 km/h, the carriage breaks, and it drives on through its wreck.
+        // Rammed at 20 km/h, the carriage breaks, and it drives on out of its wreck.
         let space = carriage();
         let mut rubble = Rubble::default();
         let mut hull = chieftain();
@@ -756,6 +798,16 @@ mod tests {
         }
         assert_eq!(rubble.take_breakages().count(), 1);
         assert!(hull.position.z > 20.0 && hull.position.y.abs() < 0.05, "{}", hull.position);
+        assert!(hull.wrecks.is_empty());
+
+        // Another driving into the wreck after is stopped by it.
+        let mut other = chieftain();
+        other.speed = 20.0 / 3.6;
+        other.flags = movement_flag::FORWARD;
+        for _ in 0..50 {
+            other.advance(0.1, &space, None, &mut rubble);
+        }
+        assert!(other.position.z < 10.0, "{}", other.position);
 
     }
 

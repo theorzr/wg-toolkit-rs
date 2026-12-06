@@ -589,14 +589,27 @@ impl<S: Deref<Target = Space>> World<S> {
             }
         }
 
-        // 3. Each begins its step, drawing in its own frame.
+        // 3. Each begins its step, drawing in its own frame, driving out of the wrecks it
+        //    broke around.
         for (index, solid) in self.solids.iter().enumerate() {
             let placed = self.vehicles.get_mut(solid.key).expect("a vehicle of the world");
             let Placed { vehicle, tick, step, stepping, .. } = placed;
             let tick = tick.as_ref().expect("a tick under way");
             let hull = &mut vehicle.hull;
+            hull.find_wrecks(space, &self.rubble);
+            let wrecks = hull.wrecks.clone();
             let place = DebugPlace::on(VehicleId(solid.key), hull.position, hull.orientation);
-            debug::at(place, || hull.begin_step(tick, space, &keep, &self.solids, Some(index), step));
+            debug::at(place, || hull.begin_step(
+                tick,
+                space,
+                &|triangle: &StaticTriangle| {
+                    keep(triangle)
+                        && !DestructiblePiece::wreck_of(&space.statics, triangle).is_some_and(|piece| wrecks.contains(&piece))
+                },
+                &self.solids,
+                Some(index),
+                step,
+            ));
             *stepping = true;
         }
 
@@ -863,6 +876,9 @@ pub struct Hull {
     /// Where its suspension and its body touch the ground, in its own frame, made once
     /// from its mobility, see [`contacts::contacts_of`].
     contacts: HullContacts,
+    /// The wrecks it drives out of, which stop the others: those of the pieces that
+    /// broke around it, see [`Self::find_wrecks`].
+    wrecks: Vec<DestructiblePiece>,
     /// The latest `vehicle_moveWith` flags.
     pub flags: u8,
     pub mobility: MobilityDef,
@@ -887,6 +903,7 @@ impl Hull {
             still: 0,
             depths: [f32::NAN; MAX_CONTACTS],
             contacts: contacts_of(&mobility),
+            wrecks: Vec::new(),
             flags: 0,
             mobility,
         }

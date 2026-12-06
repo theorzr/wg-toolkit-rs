@@ -216,17 +216,21 @@ pub struct Gathering {
     pub expected: usize,
     /// Those that entered so far, in the order they did.
     pub arrivals: Vec<Arrival>,
+    /// Its map's index among the base app's.
+    pub map: usize,
     /// When it started gathering, which [`GATHER_WAIT`] counts from.
     since: Instant,
 }
 
 impl Gathering {
 
-    /// A battle's gathering, for this many clients switched into it.
-    pub fn new(expected: usize) -> Self {
+    /// A battle's gathering, for this many clients switched into it, on the map of this
+    /// index among the base app's.
+    pub fn new(expected: usize, map: usize) -> Self {
         Self {
             expected,
             arrivals: Vec::new(),
+            map,
             since: Instant::now(),
         }
     }
@@ -586,6 +590,8 @@ impl Battle {
             shot.start_velocity,
         );
         own.fired(now);
+        let driven = world.vehicle_mut(own.id);
+        driven.turret.fired(&driven.hull);
         own.show_gun(app, now)?;
         show_shot(app, &avatars, own.entity, &shot)?;
         shells.fly(now, own_id, shot);
@@ -1405,8 +1411,7 @@ impl Battle {
             vehicle.put_out_fire(app, id, now)?;
             vehicle.show_loaded(app, now)?;
 
-            let marker = driven.turret.gun_marker(&driven.hull);
-            let (position, velocity, dispersion) = marker;
+            let (position, velocity, dispersion) = driven.turret.gun_marker(&driven.hull);
             let mut shot = vehicle.gun.fire_burst(now, position, velocity, dispersion);
             if let (None, Driver::Bot(bot), true) = (&shot, &mut vehicle.driver, fighting && driven.turret.fires()) {
                 if bot.fires(driven, &allies) {
@@ -1429,13 +1434,17 @@ impl Battle {
                     shot.start_velocity,
                 );
                 vehicle.fired(now);
+                let driven = world.vehicle_mut(vehicle.id);
+                driven.turret.fired(&driven.hull);
                 vehicle.show_burst(app)?;
                 show_shot(app, &avatars, vehicle.entity, &shot)?;
                 shells.fly(now, vehicle.entity.id(), shot);
             }
 
+            // As it is after its shot, its dispersion widened.
+            let driven = world.vehicle(vehicle.id);
             vehicle.show(app, driven, now)?;
-            vehicle.show_own(app, driven, marker)?;
+            vehicle.show_own(app, driven, driven.turret.gun_marker(&driven.hull))?;
 
         }
         Ok(())
