@@ -822,9 +822,11 @@ impl Battle {
     ///                          its vehicle taking no damage, or n a hit, see
     ///                          `invincible_command`
     ///   /boost [<power> <speed> <traverse>]
-    ///                          its engine, top speeds and turret traverse multiplied,
+    ///                          its engine, top speeds and traverse multiplied,
     ///                          see `boost_command`
     ///   /flip                  its vehicle back on its tracks, see `flip_command`
+    ///   /noclip                its vehicle flying through everything if it wasn't,
+    ///                          else falling again, see `noclip_command`
     /// ```
     fn command(&mut self, app: &mut base::App, from: usize, line: &str) -> io::Result<()> {
 
@@ -837,6 +839,7 @@ impl Battle {
             Some("invincible") => self.invincible_command(from, words),
             Some("boost") => self.boost_command(app, from, words),
             Some("flip") => self.flip_command(from),
+            Some("noclip") => self.noclip_command(from),
             Some(name) => Err(format!("Unknown command: /{name}")),
             None => Err("No command after /".to_string()),
         };
@@ -1296,7 +1299,7 @@ impl Battle {
 
     /// The `/boost` command of a participant, with the words after it, see
     /// [`Self::command`], for devs only: what its vehicle's engine power, top speeds and
-    /// turret traverse are multiplied by after it, see
+    /// traverse, how fast its hull turns, are multiplied by after it, see
     /// `BattleVehicle::set_mobility_factors`, else what is wrong.
     ///
     /// ```text
@@ -1347,6 +1350,33 @@ impl Battle {
         hull.set_upright();
         info!(battle = self.id, entity_id = %vehicle.entity.id(), "Flipped a vehicle back on its tracks, at {:?}", hull.position);
         Ok("Flipped back on its tracks".to_string())
+
+    }
+
+    /// The `/noclip` command of a participant, see [`Self::command`], for devs only: its
+    /// vehicle flying through everything if it wasn't, forward and back along where its
+    /// gun aims, see `Vehicle::fly`, else falling under its weight again from where it
+    /// is, see `Hull::set_noclip`; else what is wrong.
+    fn noclip_command(&mut self, from: usize) -> Result<String, String> {
+
+        if !self.participants[from].dev {
+            return Err("Only devs may use /noclip".to_string());
+        }
+
+        let vehicle = &self.vehicles[self.participants[from].vehicle];
+        if !vehicle.alive() {
+            return Err("Cannot fly a destroyed vehicle".to_string());
+        }
+
+        let hull = &mut self.world.vehicle_mut(vehicle.id).hull;
+        let noclip = !hull.noclip;
+        hull.set_noclip(noclip);
+        info!(battle = self.id, entity_id = %vehicle.entity.id(), noclip, "Changed a vehicle's noclip, at {:?}", hull.position);
+        if noclip {
+            Ok("Noclip: on, flying where the gun aims".to_string())
+        } else {
+            Ok("Noclip: off".to_string())
+        }
 
     }
 

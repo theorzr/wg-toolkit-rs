@@ -161,8 +161,8 @@ pub struct BattleVehicle {
     /// it never loses its last health point, nor drowns, see [`Self::take_damage`] and
     /// [`Self::drowns`]. A dev's `/invincible`.
     pub invincible: Option<i64>,
-    /// What its engine's power, its top speeds and its turret's traverse are multiplied
-    /// by, 1 as they come. A dev's `/boost`, see [`Self::set_mobility_factors`].
+    /// What its engine's power, its top speeds and its traverse are multiplied by, 1 as
+    /// they come. A dev's `/boost`, see [`Self::set_mobility_factors`].
     mobility_factors: MobilityFactors,
     /// Its crew's stun, see [`Self::stun`].
     stun: Option<CrewStun>,
@@ -179,14 +179,14 @@ pub struct BattleVehicle {
     pub efficiency: VehicleEfficiency,
 }
 
-/// What a vehicle's engine power, top speeds and turret traverse are multiplied by, a
-/// dev's `/boost`, see [`BattleVehicle::set_mobility_factors`].
+/// What a vehicle's engine power, top speeds and traverse are multiplied by, a dev's
+/// `/boost`, see [`BattleVehicle::set_mobility_factors`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MobilityFactors {
     pub engine_power: f32,
     /// Its top speeds', forward and backward.
     pub top_speed: f32,
-    /// Its turret's rotation speed's.
+    /// How fast its hull turns', on every ground.
     pub traverse: f32,
 }
 
@@ -645,10 +645,9 @@ impl BattleVehicle {
     }
 
     /// Have `driven` in the world move and aim as its crew's stun has it, or as it does
-    /// unstunned, see [`StunEffects`], its engine's power, top speeds and turret's
-    /// traverse multiplied as set, see [`Self::set_mobility_factors`], its gun reload as
-    /// long, and tell its client, if a client drives it, how it aims and how far it sees
-    /// now.
+    /// unstunned, see [`StunEffects`], its engine's power, top speeds and traverse
+    /// multiplied as set, see [`Self::set_mobility_factors`], its gun reload as long, and
+    /// tell its client, if a client drives it, how it aims and how far it sees now.
     fn apply_stun(&mut self, app: &mut base::App, driven: &mut Vehicle) -> io::Result<()> {
 
         let effects = self.stun.as_ref().map(|stun| stun.effects.scaled(stun.effect));
@@ -661,12 +660,14 @@ impl BattleVehicle {
         mobility.engine_power *= factors.engine_power;
         mobility.speed_forward *= factors.top_speed;
         mobility.speed_backward *= factors.top_speed;
+        for speed in &mut mobility.rotation_speed {
+            *speed *= factors.traverse;
+        }
 
         driven.turret.aiming = match &effects {
             Some(effects) => effects.aiming(&self.aiming),
             None => self.aiming.clone(),
         };
-        driven.turret.aiming.turret_rotation_speed *= factors.traverse;
         self.gun.set_reload_factor(effects.as_ref().map_or(1.0, |effects| effects.reload_time));
 
         let Some(own_vehicle) = self.client_driver().and_then(|driver| driver.own_vehicle) else { return Ok(()) };
@@ -682,15 +683,15 @@ impl BattleVehicle {
 
     }
 
-    /// What its engine's power, top speeds and turret's traverse are multiplied by, see
+    /// What its engine's power, top speeds and traverse are multiplied by, see
     /// [`Self::set_mobility_factors`].
     pub fn mobility_factors(&self) -> MobilityFactors {
         self.mobility_factors
     }
 
-    /// Have its engine's power, its top speeds and its turret's traverse multiplied by
-    /// these factors from now on, `driven` in the world, through its stuns and siege
-    /// mode switches too. Its client is told how fast its turret turns.
+    /// Have its engine's power, its top speeds and its traverse, how fast its hull turns,
+    /// multiplied by these factors from now on, `driven` in the world, through its stuns
+    /// and siege mode switches too.
     pub fn set_mobility_factors(&mut self, app: &mut base::App, driven: &mut Vehicle, factors: MobilityFactors) -> io::Result<()> {
         self.mobility_factors = factors;
         self.apply_stun(app, driven)
@@ -734,10 +735,11 @@ impl BattleVehicle {
     /// Whether it drowns at game time `now`, `driven` in the world: once its turret is
     /// under water, see `Turret::under_water`, it is counted down [`DROWN_TIME`], see
     /// [`Self::show_water`]; out of it before, the countdown stops. It drowns once the
-    /// countdown ends, see [`Self::drown`], unless it is invincible.
+    /// countdown ends, see [`Self::drown`], unless it is invincible. Flying through
+    /// everything, see `Hull::noclip`, it is never under water.
     pub fn drowns(&mut self, app: &mut base::App, battle: u32, driven: &Vehicle, now: f64) -> io::Result<bool> {
 
-        let under = driven.turret.under_water();
+        let under = driven.turret.under_water() && !driven.hull.noclip;
         if under == self.under_water.is_some() {
             return Ok(self.invincible.is_none() && self.under_water.is_some_and(|since| now >= since + DROWN_TIME));
         }

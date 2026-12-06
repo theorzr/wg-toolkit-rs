@@ -469,6 +469,10 @@ impl<S: Deref<Target = Space>> World<S> {
         //    sets off.
         for (_, placed) in self.vehicles.iter_mut() {
             let hull = &mut placed.vehicle.hull;
+            if hull.noclip {
+                placed.moving = false;
+                continue;
+            }
             let under = ground.unwrap_or_else(|| ground_at(&self.space.terrain, hull.position));
             placed.tick = Some(hull.start(dt, under));
             placed.moving = !hull.rests();
@@ -485,10 +489,12 @@ impl<S: Deref<Target = Space>> World<S> {
         }
         self.step_bodies(step);
 
-        // 4. Each: its speeds read back from its body, held within the map, its turret
-        //    turned on it.
+        // 4. Each: its speeds read back from its body, or flown through everything, held
+        //    within the map, its turret turned on it.
         for (_, placed) in self.vehicles.iter_mut() {
-            if placed.moving {
+            if placed.vehicle.hull.noclip {
+                placed.vehicle.fly(dt, self.bounds);
+            } else if placed.moving {
                 placed.vehicle.hull.finish(self.bounds);
             }
             placed.vehicle.turret.step(dt, &placed.vehicle.hull, &self.space);
@@ -554,7 +560,7 @@ impl<S: Deref<Target = Space>> World<S> {
     fn wake(&mut self, dt: f32) {
         let (space, rubble) = (&*self.space, &mut self.rubble);
         self.vehicles.for_each_pair_mut(|placed, other| {
-            if placed.moving == other.moving {
+            if placed.moving == other.moving || placed.vehicle.hull.noclip || other.vehicle.hull.noclip {
                 return;
             }
             let (moving, resting) = if placed.moving { (placed, other) } else { (other, placed) };
@@ -828,6 +834,53 @@ impl Vehicle {
         }
     }
 
+    /// Fly for `dt` seconds through everything, as its hull's `noclip` has it, on its
+    /// movement flags: forward or back along where its gun points, at its top speeds,
+    /// turning as fast as it does on firm ground, its hull level, within the map's
+    /// `bounds` if any.
+    pub fn fly(&mut self, dt: f32, bounds: Option<(Vec2, Vec2)>) {
+
+        let hull = &mut self.hull;
+        let flags = hull.flags;
+        let mobility = &hull.mobility;
+
+        // Its controls: which way it goes along its aim, which way it turns.
+        let speed = if flags & movement_flag::FORWARD != 0 {
+            mobility.speed_forward
+        } else if flags & movement_flag::BACKWARD != 0 {
+            -mobility.speed_backward
+        } else {
+            0.0
+        };
+        let turn = if flags & movement_flag::ROTATE_RIGHT != 0 {
+            1.0
+        } else if flags & movement_flag::ROTATE_LEFT != 0 {
+            -1.0
+        } else {
+            0.0
+        };
+        let yaw_rate = turn * mobility.rotation_speed[0];
+
+        // Level, turned, then along its gun's aim on it.
+        hull.orientation = Quat::from_rotation_y(hull.yaw() + yaw_rate * dt);
+        let aim = hull.orientation
+            * Quat::from_rotation_y(self.turret.yaw)
+            * Quat::from_rotation_x(self.turret.pitch)
+            * Vec3::Z;
+        let velocity = aim * speed;
+        hull.position += velocity * dt;
+        if let Some(bounds) = bounds {
+            hull.keep_within(bounds);
+        }
+
+        hull.linear_velocity = velocity;
+        hull.angular_velocity = Vec3::Y * yaw_rate;
+        hull.speed = speed;
+        hull.slide = 0.0;
+        hull.yaw_rate = yaw_rate;
+
+    }
+
     /// Where its chassis, hull, turret and gun are in the world, as transforms from
     /// each part's frame, the hull sitting at `hull_position` on the chassis.
     pub fn part_transforms(&self, hull_position: Vec3) -> [Affine3A; 4] {
@@ -896,6 +949,9 @@ pub struct Hull {
     /// The latest `vehicle_moveWith` flags.
     pub flags: u8,
     pub mobility: MobilityDef,
+    /// Whether it flies through everything, held by nothing and weighing nothing, a dev's
+    /// `/noclip`: its body left out of the world's steps, see [`Vehicle::fly`].
+    pub noclip: bool,
 }
 
 impl Hull {
@@ -920,6 +976,7 @@ impl Hull {
             wrecks: Vec::new(),
             flags: 0,
             mobility,
+            noclip: false,
         }
     }
 
@@ -1053,6 +1110,13 @@ impl Hull {
         self.stop();
     }
 
+    /// Have it fly through everything, see [`Vehicle::fly`], or fall under its weight
+    /// again from where it is: still, either way.
+    pub fn set_noclip(&mut self, noclip: bool) {
+        self.noclip = noclip;
+        self.stop();
+    }
+
     /// Put it back on its tracks, on its roof or its side say: level at the heading its
     /// nose has, [`UPRIGHT_LIFT`] above its origin, still, and awake for its body to drop
     /// onto them. Its origin is under its tracks, which lay above or beside the rest of
@@ -1178,7 +1242,7 @@ mod tests {
 
     use wgtk::space::statics::{StaticBodyKind, Statics};
 
-    use super::fixtures::{blocks, chieftain};
+    use super::fixtures::{blocks, chieftain, chieftain_aiming, chieftain_mobility};
     use super::*;
 
     /// A wall 40 m wide and 3 m high across +Z at 40 m, shells passing it if
@@ -1238,6 +1302,23 @@ mod tests {
         assert!((hull.yaw() - 30f32.to_radians()).abs() < 1e-4);
         assert_eq!(hull.linear_velocity, Vec3::ZERO);
         assert!((hull.position.y - height - UPRIGHT_LIFT).abs() < 1e-5);
+
+    }
+
+    #[test]
+    fn flies_where_its_gun_aims() {
+
+        // Its gun 30° up, facing +Z, full forward.
+        let mut vehicle = Vehicle::new(Vec3::ZERO, Vec3::ZERO, chieftain_mobility(), chieftain_aiming());
+        vehicle.hull.set_noclip(true);
+        vehicle.turret.pitch = -30f32.to_radians();
+        vehicle.hull.flags = movement_flag::FORWARD;
+
+        vehicle.fly(1.0, None);
+        let top = vehicle.hull.mobility.speed_forward;
+        let expected = Vec3::new(0.0, 0.5, 30f32.to_radians().cos()) * top;
+        assert!(vehicle.hull.position.distance(expected) < 1e-3, "{:?} for {expected:?}", vehicle.hull.position);
+        assert!((vehicle.hull.rotation() * Vec3::Y).y > 0.9999);
 
     }
 }
