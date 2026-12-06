@@ -13,6 +13,10 @@ use crate::game::schema::{self, Avatar};
 use crate::base::NO_PREFAB_EFFECTS;
 
 
+/// The gun index of `showShooting` for all of a vehicle's barrels at once, as
+/// `ShowShootingMultiGun._SHOT_ALL_GUNS`.
+const ALL_GUNS: i8 = -1;
+
 /// The shells in flight of a battle, see the module's documentation.
 #[derive(Debug, Default)]
 pub struct Shells {
@@ -71,9 +75,10 @@ impl Shells {
 /// shooter.
 pub fn show_shot(app: &mut base::App, avatars: &[EntityKey<Avatar>], shooter: EntityKey<schema::Vehicle>, shot: &Shot) -> io::Result<()> {
     show_tracer(app, avatars, shooter.id(), shot, false)?;
-    // Its whole burst from the only gun, on its first shell.
+    // Its whole burst from its barrel, on its first shell, or both barrels of a volley.
+    let guns = if shot.volley { ALL_GUNS } else { shot.barrel as i8 };
     match shot.burst {
-        Some(burst) => app.entity(shooter)?.showShooting(burst.min(u8::MAX.into()) as u8, 0, shot.def.kind_index),
+        Some(burst) => app.entity(shooter)?.showShooting(burst.min(u8::MAX.into()) as u8, guns, shot.def.kind_index),
         None => Ok(()),
     }
 }
@@ -96,7 +101,7 @@ pub fn show_tracer(app: &mut base::App, avatars: &[EntityKey<Avatar>], shooter: 
             shot.start_velocity,
             def.gravity,
             shot.range,
-            0,
+            shot.barrel,
             0,
         )?;
     }

@@ -143,6 +143,9 @@ entity_schema! {
             fn bindToVehicle(vehicle: EntityId);
             /// Move its avatar to where its free camera is.
             fn moveTo(position: Vec3);
+            /// Charge its vehicle's dual gun's volley, or stop charging it, as a
+            /// `DUALGUN_CHARGER_ACTION_TYPE`: answered with `dualGunStatus`.
+            fn setDualGunCharger(action: u8);
             // What the client aims from, so it must turn with the hull, and the engine's
             // RPM.
             ownVehicleAuxPhysicsData: u64,
@@ -338,6 +341,10 @@ component_schema! {
             vehicleGunReloadTime: GunReloadTime,
             vehicleHealthInfo: VehicleHealthInfo,
             siegeStateStatus: Option<SiegeStateStatus>,
+            /// Its dual gun's volley, while it charges.
+            dualGunStatus: Option<DualGunStatus>,
+            /// Its dual gun's barrels.
+            dualGunState: Option<DualGunState>,
             /// Its countdown to drowning, if any.
             drownLevel: Option<DrownLevel>,
             /// Its totals, which its counters show, and who destroyed it.
@@ -473,6 +480,52 @@ script_dict! {
         pub status: u8,
         pub endTime: f32,
         pub timeLeft: f32,
+    }
+}
+
+script_dict! {
+    /// `DUAL_GUN_STATUS`: where its own vehicle's dual gun is in charging its volley, a
+    /// `DUALGUN_CHARGER_STATUS`, and how long it takes.
+    #[derive(Debug, Clone)]
+    pub struct DualGunStatus {
+        pub status: u8,
+        pub times: DualGunStatusTimes,
+    }
+}
+
+script_dict! {
+    /// `DUAL_GUN_STATUS_TIMES`: how long a dual gun's volley charges, in seconds, how
+    /// long is left of it, and the time it ends at.
+    #[derive(Debug, Clone)]
+    pub struct DualGunStatusTimes {
+        pub baseTime: f32,
+        pub timeLeft: f32,
+        pub endTime: f32,
+    }
+}
+
+script_dict! {
+    /// `DUAL_GUN_STATE`: its own vehicle's dual gun's barrels, the one that fires next, a
+    /// `DUAL_GUN.ACTIVE_GUN`, each one's `DUAL_GUN.GUN_STATE`, and its cooldowns, by
+    /// `DUAL_GUN.COOLDOWNS` id: each barrel's reload, the switch between them, and the
+    /// wait after a volley.
+    #[derive(Debug, Clone)]
+    pub struct DualGunState {
+        pub activeGun: u8,
+        pub gunStates: Vec<u8>,
+        pub cooldowns: Vec<CooldownInfo>,
+    }
+}
+
+script_dict! {
+    /// `COOLDOWN_INFO`: one of a dual gun's cooldowns, by `DUAL_GUN.COOLDOWNS` id, the
+    /// time it ends at, how long it lasts and how long is left of it, in seconds.
+    #[derive(Debug, Clone)]
+    pub struct CooldownInfo {
+        pub id: u8,
+        pub endTime: f32,
+        pub baseTime: f32,
+        pub leftTime: f32,
     }
 }
 

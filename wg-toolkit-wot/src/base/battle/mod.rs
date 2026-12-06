@@ -60,6 +60,7 @@ use crate::base::{
     TICK,
 };
 use crate::base::ballistics::shot::{Shot, ShotLanding, ShotObstacles, ShotTarget, DEBUG_SHOT_SECONDS};
+use crate::base::ballistics::dual_gun::{DualGunChargerAction, DualGunChargerStatus};
 use crate::base::debug::{self, DebugChannel, DebugChannels, DebugFrame};
 use crate::base::physics::{ground_at, Vehicle, VehicleId, World};
 use crate::game::collision::{VehicleIntersection, VehiclePart};
@@ -521,6 +522,12 @@ impl Battle {
                 }
                 return;
             }
+            AvatarCell::SetDualGunCharger { action } => {
+                if let Err(e) = self.charge_volley(app, client, action) {
+                    warn!(%client, "Failed to charge the volley: {e}");
+                }
+                return;
+            }
             AvatarCell::SwitchViewPointOrBindToVehicle { .. } |
             AvatarCell::BindToVehicle { .. } |
             AvatarCell::MoveTo { .. } => {
@@ -541,6 +548,7 @@ impl Battle {
             AvatarCell::VehicleShoot {} |
             AvatarCell::VehicleChangeSetting { .. } |
             AvatarCell::AutoAim { .. } |
+            AvatarCell::SetDualGunCharger { .. } |
             AvatarCell::SwitchViewPointOrBindToVehicle { .. } |
             AvatarCell::BindToVehicle { .. } |
             AvatarCell::MoveTo { .. } => unreachable!(),
@@ -596,6 +604,31 @@ impl Battle {
         show_shot(app, &avatars, own.entity, &shot)?;
         shells.fly(now, own_id, shot);
         Ok(())
+
+    }
+
+    /// A client charges its dual gun's volley, or stops charging it, as this
+    /// `DUALGUN_CHARGER_ACTION_TYPE`, see
+    /// [`DualGun::charge`](crate::base::ballistics::dual_gun::DualGun::charge): told
+    /// where its volley is, if it changed. The volley fires once charged, see
+    /// [`Self::step`].
+    fn charge_volley(&mut self, app: &mut base::App, client: ClientKey, action: u8) -> io::Result<()> {
+
+        let now = self.game_time();
+        let Some(action) = DualGunChargerAction::from_wire(action) else {
+            warn!(%client, "Ignored a volley action: {action}");
+            return Ok(());
+        };
+        if !self.period.fighting() {
+            debug!(%client, "Refused a volley: the battle is not on");
+            return Ok(());
+        }
+
+        let Some(own) = self.own(client).filter(|&own| self.vehicles[own].alive()) else { return Ok(()) };
+        let own = &mut self.vehicles[own];
+        let Some(status) = own.gun.charge_volley(now, action) else { return Ok(()) };
+        info!(%client, ?action, "Answered a volley's charge: {status:?}");
+        own.show_volley(app, status, now)
 
     }
 
@@ -1412,17 +1445,24 @@ impl Battle {
             vehicle.show_loaded(app, now)?;
 
             let (position, velocity, dispersion) = driven.turret.gun_marker(&driven.hull);
-            let mut shot = vehicle.gun.fire_burst(now, position, velocity, dispersion);
-            if let (None, Driver::Bot(bot), true) = (&shot, &mut vehicle.driver, fighting && driven.turret.fires()) {
+            let fires = fighting && driven.turret.fires();
+            let mut shots: Vec<Shot> = vehicle.gun.fire_burst(now, position, velocity, dispersion).into_iter().collect();
+            if let (true, Driver::Bot(bot), true) = (shots.is_empty(), &mut vehicle.driver, fires) {
                 if bot.fires(driven, &allies) {
-                    shot = vehicle.gun.fire(now, position, velocity, dispersion);
-                    if shot.is_some() {
+                    shots.extend(vehicle.gun.fire(now, position, velocity, dispersion));
+                    if !shots.is_empty() {
                         bot.fired();
                     }
                 }
             }
+            if fires {
+                shots.extend(vehicle.gun.fire_volley(now, position, velocity, dispersion));
+            }
 
-            if let Some(mut shot) = shot {
+            if shots.first().is_some_and(|shot| shot.volley) {
+                vehicle.show_volley(app, DualGunChargerStatus::Applied, now)?;
+            }
+            for mut shot in shots {
                 shot.rewind = vehicle.client_driver().map_or(0.0, |driver| view_delay(app, driver.client()));
                 info!(
                     battle = id,
@@ -1440,6 +1480,7 @@ impl Battle {
                 show_shot(app, &avatars, vehicle.entity, &shot)?;
                 shells.fly(now, vehicle.entity.id(), shot);
             }
+            vehicle.step_dual_gun(app, now)?;
 
             // As it is after its shot, its dispersion widened.
             let driven = world.vehicle(vehicle.id);

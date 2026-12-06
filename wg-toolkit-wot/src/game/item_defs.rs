@@ -674,6 +674,27 @@ pub struct MagazineDef {
     pub burst_size: u32,
     /// Seconds between two shells of a burst, from its `rate` per minute.
     pub burst_interval: f32,
+    /// Its two barrels, for a gun tagged `dualGun`.
+    pub dual_gun: Option<DualGunDef>,
+}
+
+/// The two barrels of a dual gun, its `dualGun` section, as `_readGunDualGunParams`
+/// reads it: each fires on its own, in turn, or both at once in a volley that charges
+/// while the trigger is held.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DualGunDef {
+    /// Each barrel's reload, in seconds, the left one's then the right one's.
+    pub reload_times: [f32; 2],
+    /// Seconds between two single shots of the two barrels: the gun switching to the
+    /// other one.
+    pub rate_time: f32,
+    /// How long the trigger is held, in seconds, before the volley starts charging: let
+    /// go before, it fires a single barrel.
+    pub charge_threshold: f32,
+    /// How long the volley charges, in seconds, before both barrels fire.
+    pub charge_time: f32,
+    /// Seconds after a volley before its barrels start reloading.
+    pub reload_lock_time: f32,
 }
 
 impl Default for MagazineDef {
@@ -683,8 +704,39 @@ impl Default for MagazineDef {
             interval: 0.0,
             burst_size: 1,
             burst_interval: 0.0,
+            dual_gun: None,
         }
     }
+}
+
+impl DualGunDef {
+
+    /// Read a gun's `dualGun` section, of the gun of the given name.
+    fn read(section: &Element, gun_name: &str) -> io::Result<Self> {
+
+        let reload_times = section.get_child_string("reloadTimes")
+            .and_then(|times| {
+                let mut times = times.split_whitespace().map(|time| time.parse::<f32>().ok());
+                Some([times.next()??, times.next()??])
+            })
+            .ok_or_else(|| invalid(format!("gun {gun_name} has no valid dualGun/reloadTimes")))?;
+
+        Ok(Self {
+            reload_times,
+            rate_time: Self::read_float(section, "rateTime", gun_name)?,
+            charge_threshold: Self::read_float(section, "chargeThreshold", gun_name)?,
+            charge_time: Self::read_float(section, "chargeTime", gun_name)?,
+            reload_lock_time: Self::read_float(section, "reloadLockTime", gun_name)?,
+        })
+
+    }
+
+    /// Read a float of a gun's `dualGun` section, of the gun of the given name.
+    fn read_float(section: &Element, name: &str, gun_name: &str) -> io::Result<f32> {
+        section.get_child_float(name)
+            .ok_or_else(|| invalid(format!("gun {gun_name} has no dualGun/{name}")))
+    }
+
 }
 
 impl AimingDef {
@@ -1064,11 +1116,16 @@ impl VehicleDef {
             .transpose();
         let (size, interval) = section("clip")?.unwrap_or((1, 0.0));
         let (burst_size, burst_interval) = section("burst")?.unwrap_or((1, 0.0));
+        let dual_gun = [guns.get_child_element(&gun_name), Some(gun_def)].into_iter().flatten()
+            .find_map(|gun| gun.get_child_element("dualGun"))
+            .map(|section| DualGunDef::read(section, &gun_name))
+            .transpose()?;
         let magazine = MagazineDef {
             size,
             interval,
             burst_size,
             burst_interval,
+            dual_gun,
         };
 
         let vision = VisionDef {

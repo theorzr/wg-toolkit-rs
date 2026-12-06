@@ -3,6 +3,7 @@
 //!
 //! ```text
 //!   gun        its ammunition, magazine, bursts and reloads, and its dispersion
+//!   dual_gun   a dual gun's two barrels, fired in turn or in a volley
 //!   shot       a shell's flight, step by step as the battle goes, until it lands
 //!   history    the vehicles as they were on the last ticks, which shells fly against
 //!   speed      a shell's speed, and the armour it pierces at it
@@ -11,6 +12,7 @@
 //! ```
 
 pub mod gun;
+pub mod dual_gun;
 pub mod history;
 pub mod shot;
 pub mod speed;

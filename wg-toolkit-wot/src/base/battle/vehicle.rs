@@ -16,7 +16,7 @@ use wgtk::pickle::Value as PickleValue;
 use crate::game::schema::{
     self, Avatar, AvatarVehiclesInfo, BattleDogTag, DeathInfo, DogTag, DogTagComponent, Fire, GunMarker,
     DrownLevel, GunMarkerComponent, HitPoint, OwnVehicle, PerkEffects, PublicVehicleInfo, SiegeStateStatus,
-    VehicleInfo, VehicleSyncAttrs,
+    VehicleInfo, VehicleSyncAttrs, CooldownInfo, DualGunState, DualGunStatus, DualGunStatusTimes,
 };
 use crate::base::{
     ammo_list, gun_reload_time, targeting_info, vehicle_health_info, vehicle_settings, VehicleLoadout,
@@ -26,6 +26,7 @@ use crate::base::{
 use crate::game::item_defs::{AimingDef, GeneralWheels, MobilityDef, SiegeDef, StunEffects, VehicleDef, VisionDef};
 use crate::base::physics::{GunDispersion, Hull, Vehicle, VehicleId, World};
 use crate::game::collision::{VehicleCollision, VehiclePart};
+use crate::base::ballistics::dual_gun::{DualGun, DualGunChargerStatus};
 use crate::base::ballistics::shot::{Shot, ShotTarget};
 use crate::base::ballistics::gun::GunLoader;
 use crate::base::garage::player::Player;
@@ -483,6 +484,9 @@ impl BattleVehicle {
         own_vehicle.set_vehicleSettings(vehicle_settings(entity_id, &self.gun))?;
         own_vehicle.set_vehicleGunReloadTime(gun_reload_time(loadout.aiming.reload_time, 0.0, 0.0))?;
         own_vehicle.set_vehicleHealthInfo(vehicle_health_info(entity_id, self.health))?;
+        if let Some(dual_gun) = self.gun.dual_gun() {
+            own_vehicle.set_dualGunState(Some(dual_gun_state(dual_gun, 0.0)))?;
+        }
         let own_vehicle = own_vehicle.key();
         let mut marker = entity.add_component::<GunMarkerComponent>(Audience::OwnClient)?;
         marker.set_gunMarker(None)?;
@@ -770,6 +774,48 @@ impl BattleVehicle {
             own_vehicle.set_vehicleSettings(vehicle_settings(self.entity.id(), &self.gun))?;
         }
         Ok(())
+    }
+
+    /// Step its dual gun, if it has one, at game time `now`: its client is told its volley
+    /// starts charging, its trigger held long enough, and its barrels once they change.
+    pub fn step_dual_gun(&mut self, app: &mut base::App, now: f64) -> io::Result<()> {
+
+        let Some(dual_gun) = self.gun.dual_gun_mut() else { return Ok(()) };
+        let charging = dual_gun.starts_charging(now);
+        let changed = dual_gun.take_changed(now);
+
+        if charging {
+            self.show_volley(app, DualGunChargerStatus::Preparing, now)?;
+        }
+        let own_vehicle = self.client_driver().and_then(|driver| driver.own_vehicle);
+        let (Some(own_vehicle), Some(dual_gun), true) = (own_vehicle, self.gun.dual_gun(), changed) else {
+            return Ok(());
+        };
+        app.component(own_vehicle)?.set_dualGunState(Some(dual_gun_state(dual_gun, now)))
+
+    }
+
+    /// Its client, if a client drives it, is told where its dual gun's volley is at game
+    /// time `now`: charging, with how long is left of it, fired, cancelled or not
+    /// possible.
+    pub fn show_volley(&self, app: &mut base::App, status: DualGunChargerStatus, now: f64) -> io::Result<()> {
+
+        let own_vehicle = self.client_driver().and_then(|driver| driver.own_vehicle);
+        let (Some(own_vehicle), Some(dual_gun)) = (own_vehicle, self.gun.dual_gun()) else {
+            return Ok(());
+        };
+
+        // Only a charge lasts: a cancel's time would hold the client's next shot as long.
+        let times = match (status, dual_gun.fires_at()) {
+            (DualGunChargerStatus::Preparing, Some(fires_at)) => DualGunStatusTimes {
+                baseTime: dual_gun.charge_time(),
+                timeLeft: (fires_at - now).max(0.0) as f32,
+                endTime: fires_at as f32,
+            },
+            _ => DualGunStatusTimes { baseTime: 0.0, timeLeft: 0.0, endTime: 0.0 },
+        };
+        app.component(own_vehicle)?.set_dualGunStatus(Some(DualGunStatus { status: status as u8, times }))
+
     }
 
     /// Give its client its gun as it is at game time `now`, if a client drives it.
@@ -1253,6 +1299,23 @@ fn reload_time(gun: &GunLoader, now: f64) -> schema::GunReloadTime {
             gun_reload_time(reload.base_time, reload.end as f32, left)
         }
         None => gun_reload_time(gun.reload_time(), 0.0, 0.0),
+    }
+}
+
+/// The `dualGunState` of a dual gun at game time `now`.
+fn dual_gun_state(dual_gun: &DualGun, now: f64) -> DualGunState {
+    DualGunState {
+        activeGun: dual_gun.active(),
+        gunStates: dual_gun.barrel_states().iter().map(|&state| state as u8).collect(),
+        cooldowns: dual_gun.cooldowns().iter()
+            .enumerate()
+            .map(|(id, cooldown)| CooldownInfo {
+                id: id as u8,
+                endTime: cooldown.end as f32,
+                baseTime: cooldown.base_time,
+                leftTime: cooldown.left(now),
+            })
+            .collect(),
     }
 }
 

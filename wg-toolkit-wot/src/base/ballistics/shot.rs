@@ -75,6 +75,12 @@ pub struct Shot {
     /// client shows them all from the first one, see `showShooting`. None for the others
     /// of a burst.
     pub burst: Option<u32>,
+    /// Which of its gun's barrels fired it, for a dual gun, 0 the left one: its tracer
+    /// starts there. 0 for other guns.
+    pub barrel: u8,
+    /// Whether it is the first of a dual gun's volley: the client shows both barrels
+    /// firing.
+    pub volley: bool,
     /// The times it ricocheted.
     pub ricochets: u32,
     /// How long before the battle's time it meets the vehicles, in seconds, see
@@ -422,6 +428,8 @@ impl Shot {
             id,
             def,
             burst: None,
+            barrel: 0,
+            volley: false,
             ricochets,
             rewind: 0.0,
             start,
