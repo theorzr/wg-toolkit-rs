@@ -239,16 +239,18 @@ impl GunLoader {
 
     /// Fire a dual gun's volley, once charged by game time `now`, see
     /// [`DualGun::take_volley`]: a shell from each barrel, while it has some left, the
-    /// first one showing both barrels firing.
+    /// first one showing both barrels firing. Both go the same way off the aim, within
+    /// the `dispersion`, as one shot.
     pub fn fire_volley(&mut self, now: f64, start: Vec3, direction: Vec3, dispersion: GunDispersion) -> Vec<Shot> {
 
         if !self.dual_gun.as_mut().is_some_and(|dual_gun| dual_gun.take_volley(now)) {
             return Vec::new();
         }
 
+        let direction = disperse(direction.normalize(), dispersion, &mut rand::thread_rng());
         let mut shots = Vec::new();
         for barrel in 0..2 {
-            let Some(mut shot) = self.take_shell(start, direction, dispersion) else { break };
+            let Some(mut shot) = self.take_shell(start, direction, GunDispersion::NONE) else { break };
             shot.barrel = barrel;
             shots.push(shot);
         }
@@ -458,6 +460,11 @@ impl GunLoader {
             })
     }
 
+    /// Whether its magazine is empty: it reloads whole.
+    pub fn magazine_empty(&self) -> bool {
+        self.magazine_shells == 0
+    }
+
     /// Whether the gun has a magazine, or fires bursts: shells come more than one per
     /// reload then.
     pub fn has_magazine(&self) -> bool {
@@ -616,16 +623,10 @@ mod tests {
     use rand::SeedableRng;
 
     use crate::game::items::{item_type, IntCompactDescr};
-    use crate::game::item_defs::ShellKind;
+    use crate::game::item_defs::{DualGunDef, ShellKind};
 
     use super::super::fixtures::shot;
     use super::*;
-
-    /// No dispersion: shots go where the gun points.
-    const AIMED: GunDispersion = GunDispersion {
-        angle: 0.0,
-        focus: 1.0,
-    };
 
     /// An AP shell of this id.
     fn shell_of(id: u16) -> ShotDef {
@@ -662,12 +663,12 @@ mod tests {
 
     /// Fire it at game time `now` from the origin along +Z.
     fn fire(gun: &mut GunLoader, now: f64) -> Option<Shot> {
-        gun.fire(now, Vec3::ZERO, Vec3::Z, AIMED)
+        gun.fire(now, Vec3::ZERO, Vec3::Z, GunDispersion::NONE)
     }
 
     /// Fire its burst on at game time `now` from the origin along +Z.
     fn fire_burst(gun: &mut GunLoader, now: f64) -> Option<Shot> {
-        gun.fire_burst(now, Vec3::ZERO, Vec3::Z, AIMED)
+        gun.fire_burst(now, Vec3::ZERO, Vec3::Z, GunDispersion::NONE)
     }
 
     /// The ids of the shell loaded and of the shell it loads after.
@@ -898,6 +899,33 @@ mod tests {
         assert_eq!(gun.reload(), reloading(1.5, 1.5));
         assert!(fire_burst(&mut gun, 0.4).is_none());
         fire_burst(&mut gun, 0.5).unwrap();
+    }
+
+    #[test]
+    fn fires_both_shells_of_a_volley_the_same_way() {
+
+        let dual_gun = DualGunDef {
+            reload_times: [10.0, 10.0],
+            rate_time: 1.0,
+            charge_threshold: 0.5,
+            charge_time: 2.0,
+            reload_lock_time: 3.0,
+        };
+        let magazine = MagazineDef {
+            dual_gun: Some(dual_gun),
+            ..magazine(1, 1)
+        };
+        let mut gun = GunLoader::new(vec![(shell_of(1), 10)], 10.0).with_magazine(magazine);
+        gun.charge_volley(0.0, DualGunChargerAction::StartImmediately);
+
+        let wide = GunDispersion {
+            angle: 0.1,
+            focus: 0.0,
+        };
+        let shots = gun.fire_volley(2.0, Vec3::ZERO, Vec3::Z, wide);
+        assert_eq!(shots.len(), 2);
+        assert_eq!(shots[0].start_velocity, shots[1].start_velocity);
+
     }
 
     #[test]

@@ -127,9 +127,11 @@ pub struct BattleVehicle {
     pub collision: Arc<VehicleCollision>,
     /// How far it sees and how hard it is to see, unstunned, see [`Self::view_range`].
     pub vision: VisionDef,
-    /// How it moves and aims, unstunned, in its siege mode or out of it: what its
-    /// vehicle in the world does, stunned or not, see [`Self::apply_stun`].
+    /// How it moves, unstunned, in its siege mode or out of it: what its vehicle in the
+    /// world moves as, stunned or not, see [`Self::apply_stun`].
     mobility: MobilityDef,
+    /// How its turret and gun turn, aim and disperse, unstunned: what its vehicle in the
+    /// world aims as, stunned or not, see [`Self::apply_stun`].
     aiming: AimingDef,
     /// The game time it last fired at, which makes it easier to see for a while, see
     /// [`Self::camouflage`].
@@ -142,10 +144,14 @@ pub struct BattleVehicle {
     engine_mode: Option<[u8; 2]>,
     /// The `isStrafing` last sent, see [`STRAFING_SLIDE`].
     strafing: bool,
-    /// The `steeringAngles` and `wheelsScroll` last sent, its general wheels', see
-    /// [`wheels_motion`], and the game time they were sent at, see [`WHEELS_REFRESH`].
+    /// The `steeringAngles` last sent, how its general wheels steer, see
+    /// [`wheels_motion`].
     steering: Vec<u8>,
+    /// The `wheelsScroll` last sent, how fast its general wheels roll, see
+    /// [`wheels_motion`].
     scroll: Vec<u8>,
+    /// The game time its wheels' `steering` and `scroll` were last sent at, sent again
+    /// unchanged after [`WHEELS_REFRESH`].
     wheels_shown: f64,
     /// Its `damageStickers`: where shells pierced it.
     damage_stickers: Vec<HitPoint>,
@@ -155,6 +161,12 @@ pub struct BattleVehicle {
     /// it never loses its last health point, nor drowns, see [`Self::take_damage`] and
     /// [`Self::drowns`]. A dev's `/invincible`.
     pub invincible: Option<i64>,
+    /// What its engine's power is multiplied by, 1 as it comes. A dev's `/power`, see
+    /// [`Self::set_engine_power_factor`].
+    engine_power_factor: f32,
+    /// What its top speeds are multiplied by, 1 as they come. A dev's `/speed`, see
+    /// [`Self::set_top_speed_factor`].
+    top_speed_factor: f32,
     /// Its crew's stun, see [`Self::stun`].
     stun: Option<CrewStun>,
     /// Its siege mode, if it has one, and where it is in switching it.
@@ -322,6 +334,8 @@ impl BattleVehicle {
             damage_stickers: Vec::new(),
             fire: None,
             invincible: None,
+            engine_power_factor: 1.0,
+            top_speed_factor: 1.0,
             stun: None,
             siege: loadout.siege.clone().map(|siege| Siege::new(siege, loadout.mobility.clone())),
             under_water: None,
@@ -392,6 +406,8 @@ impl BattleVehicle {
             damage_stickers: Vec::new(),
             fire: None,
             invincible: None,
+            engine_power_factor: 1.0,
+            top_speed_factor: 1.0,
             stun: None,
             siege: def.siege.clone().map(|siege| Siege::new(siege, def.mobility.clone())),
             under_water: None,
@@ -617,8 +633,10 @@ impl BattleVehicle {
     }
 
     /// Have `driven` in the world move and aim as its crew's stun has it, or as it does
-    /// unstunned, see [`StunEffects`], its gun reload as long, and tell its client, if a
-    /// client drives it, how it aims and how far it sees now.
+    /// unstunned, see [`StunEffects`], its engine's power and top speeds multiplied as
+    /// set, see [`Self::set_engine_power_factor`] and [`Self::set_top_speed_factor`],
+    /// its gun reload as long, and tell its client, if a client drives it, how it aims
+    /// and how far it sees now.
     fn apply_stun(&mut self, app: &mut base::App, driven: &mut Vehicle) -> io::Result<()> {
 
         let effects = self.stun.as_ref().map(|stun| stun.effects.scaled(stun.effect));
@@ -626,6 +644,11 @@ impl BattleVehicle {
             Some(effects) => effects.mobility(&self.mobility),
             None => self.mobility.clone(),
         };
+        let mobility = &mut driven.hull.mobility;
+        mobility.engine_power *= self.engine_power_factor;
+        mobility.speed_forward *= self.top_speed_factor;
+        mobility.speed_backward *= self.top_speed_factor;
+
         driven.turret.aiming = match &effects {
             Some(effects) => effects.aiming(&self.aiming),
             None => self.aiming.clone(),
@@ -643,6 +666,32 @@ impl BattleVehicle {
             gunShotsSpeed: 1.0,
         })
 
+    }
+
+    /// What its engine's power is multiplied by, see
+    /// [`Self::set_engine_power_factor`].
+    pub fn engine_power_factor(&self) -> f32 {
+        self.engine_power_factor
+    }
+
+    /// Have its engine this many times as powerful from now on, `driven` in the world,
+    /// through its stuns and siege mode switches too: it speeds up and climbs faster,
+    /// up to its top speeds.
+    pub fn set_engine_power_factor(&mut self, app: &mut base::App, driven: &mut Vehicle, factor: f32) -> io::Result<()> {
+        self.engine_power_factor = factor;
+        self.apply_stun(app, driven)
+    }
+
+    /// What its top speeds are multiplied by, see [`Self::set_top_speed_factor`].
+    pub fn top_speed_factor(&self) -> f32 {
+        self.top_speed_factor
+    }
+
+    /// Have its top speeds, forward and backward, this many times as high from now on,
+    /// `driven` in the world, through its stuns and siege mode switches too.
+    pub fn set_top_speed_factor(&mut self, app: &mut base::App, driven: &mut Vehicle, factor: f32) -> io::Result<()> {
+        self.top_speed_factor = factor;
+        self.apply_stun(app, driven)
     }
 
     /// How far it sees, in metres, its crew's stun shortening it.
@@ -791,6 +840,18 @@ impl BattleVehicle {
         Ok(())
     }
 
+    /// Its automatic gun fired a shell at game time `now`: its client is told its shells,
+    /// and the whole reload once its magazine is empty. The magazine's interval between
+    /// two shells is no reload to it: the client takes its gun as reloading then, and
+    /// stops confirming its trigger.
+    pub fn show_auto_shot(&self, app: &mut base::App, now: f64) -> io::Result<()> {
+        if self.gun.magazine_empty() {
+            self.show_gun(app, now)
+        } else {
+            self.show_burst(app)
+        }
+    }
+
     /// Step its dual gun, if it has one, at game time `now`: its client is told its volley
     /// starts charging, its trigger held long enough, and its barrels once they change.
     pub fn step_dual_gun(&mut self, app: &mut base::App, now: f64) -> io::Result<()> {
@@ -806,7 +867,15 @@ impl BattleVehicle {
         let (Some(own_vehicle), Some(dual_gun), true) = (own_vehicle, self.gun.dual_gun(), changed) else {
             return Ok(());
         };
-        app.component(own_vehicle)?.set_dualGunState(Some(dual_gun_state(dual_gun, now)))
+
+        let state = dual_gun_state(dual_gun, now);
+        info!(
+            entity_id = %self.entity.id(),
+            active = state.activeGun,
+            states = ?state.gunStates,
+            "Gave the dual gun's barrels",
+        );
+        app.component(own_vehicle)?.set_dualGunState(Some(state))
 
     }
 
@@ -880,6 +949,7 @@ impl BattleVehicle {
             },
             _ => DualGunStatusTimes { baseTime: 0.0, timeLeft: 0.0, endTime: 0.0 },
         };
+        info!(entity_id = %self.entity.id(), ?status, "Gave the volley's charge: {times:?}");
         app.component(own_vehicle)?.set_dualGunStatus(Some(DualGunStatus { status: status as u8, times }))
 
     }

@@ -126,6 +126,10 @@ const DEBUG_HIT_TEXT: Vec4 = Vec4::new(255.0, 255.0, 255.0, 255.0);
 /// [`Battle::reload_command`]. The user's choice.
 const FORCED_RELOAD: f32 = 0.1;
 
+/// The most `/power` and `/speed` multiply a vehicle's engine power and top speeds by,
+/// see [`Battle::power_command`] and [`Battle::speed_command`]. Our choice.
+const MAX_MOBILITY_FACTOR: f32 = 100.0;
+
 
 /// A battle, with its clients, see the module's documentation.
 #[derive(Debug)]
@@ -627,9 +631,12 @@ impl Battle {
 
         let Some(own) = self.own(client).filter(|&own| self.vehicles[own].alive()) else { return Ok(()) };
         let own = &mut self.vehicles[own];
-        let Some(status) = own.gun.charge_volley(now, action) else { return Ok(()) };
-        info!(%client, ?action, "Answered a volley's charge: {status:?}");
-        own.show_volley(app, status, now)
+        let status = own.gun.charge_volley(now, action);
+        info!(%client, ?action, "Received a volley's charge: {status:?}");
+        match status {
+            Some(status) => own.show_volley(app, status, now),
+            None => Ok(()),
+        }
 
     }
 
@@ -814,6 +821,10 @@ impl Battle {
     ///   /invincible [<n>|on|off]
     ///                          its vehicle taking no damage, or n a hit, see
     ///                          `invincible_command`
+    ///   /power [<factor>]      its engine this many times as powerful, see
+    ///                          `power_command`
+    ///   /speed [<factor>]      its top speeds this many times as high, see
+    ///                          `speed_command`
     /// ```
     fn command(&mut self, app: &mut base::App, from: usize, line: &str) -> io::Result<()> {
 
@@ -824,6 +835,8 @@ impl Battle {
             Some("route") => self.route_command(from, words),
             Some("reload") => self.reload_command(from, words),
             Some("invincible") => self.invincible_command(from, words),
+            Some("power") => self.power_command(app, from, words),
+            Some("speed") => self.speed_command(app, from, words),
             Some(name) => Err(format!("Unknown command: /{name}")),
             None => Err("No command after /".to_string()),
         };
@@ -1281,6 +1294,62 @@ impl Battle {
 
     }
 
+    /// The `/power` command of a participant, with the words after it, see
+    /// [`Self::command`], for devs only: what its vehicle's engine power is multiplied by
+    /// after it, see `BattleVehicle::set_engine_power_factor`, else what is wrong.
+    ///
+    /// ```text
+    ///   /power                 the factor it has
+    ///   /power <factor>        this many times its engine's power, its own at 1
+    /// ```
+    fn power_command<'a>(&mut self, app: &mut base::App, from: usize, mut words: impl Iterator<Item = &'a str>) -> Result<String, String> {
+
+        if !self.participants[from].dev {
+            return Err("Only devs may use /power".to_string());
+        }
+
+        let Self { participants, vehicles, world, .. } = self;
+        let vehicle = &mut vehicles[participants[from].vehicle];
+        let Some(word) = words.next() else {
+            return Ok(format!("Engine power: x{}", vehicle.engine_power_factor()));
+        };
+        let factor = mobility_factor(word)?;
+
+        vehicle.set_engine_power_factor(app, world.vehicle_mut(vehicle.id), factor)
+            .map_err(|e| format!("Failed to change the engine power: {e}"))?;
+        info!(battle = self.id, entity_id = %vehicle.entity.id(), factor, "Changed a vehicle's engine power");
+        Ok(format!("Engine power: x{factor}"))
+
+    }
+
+    /// The `/speed` command of a participant, with the words after it, see
+    /// [`Self::command`], for devs only: what its vehicle's top speeds are multiplied by
+    /// after it, see `BattleVehicle::set_top_speed_factor`, else what is wrong.
+    ///
+    /// ```text
+    ///   /speed                 the factor it has
+    ///   /speed <factor>        this many times its top speeds, its own at 1
+    /// ```
+    fn speed_command<'a>(&mut self, app: &mut base::App, from: usize, mut words: impl Iterator<Item = &'a str>) -> Result<String, String> {
+
+        if !self.participants[from].dev {
+            return Err("Only devs may use /speed".to_string());
+        }
+
+        let Self { participants, vehicles, world, .. } = self;
+        let vehicle = &mut vehicles[participants[from].vehicle];
+        let Some(word) = words.next() else {
+            return Ok(format!("Top speed: x{}", vehicle.top_speed_factor()));
+        };
+        let factor = mobility_factor(word)?;
+
+        vehicle.set_top_speed_factor(app, world.vehicle_mut(vehicle.id), factor)
+            .map_err(|e| format!("Failed to change the top speed: {e}"))?;
+        info!(battle = self.id, entity_id = %vehicle.entity.id(), factor, "Changed a vehicle's top speed");
+        Ok(format!("Top speed: x{factor}"))
+
+    }
+
     // -- Its tick --
 
     /// End a tick: go to its next period when due, over once a team is exterminated, see
@@ -1508,9 +1577,9 @@ impl Battle {
                 );
                 vehicle.fired(now);
                 // An automatic gun's dispersion grows with its own factor instead, and
-                // each of its shells starts a reload, the magazine's interval.
+                // its client is only told the reload once its magazine is empty.
                 if automatic {
-                    vehicle.show_gun(app, now)?;
+                    vehicle.show_auto_shot(app, now)?;
                 } else {
                     let driven = world.vehicle_mut(vehicle.id);
                     driven.turret.fired(&driven.hull);
@@ -1900,6 +1969,15 @@ impl Battle {
 
     }
 
+}
+
+/// The factor of a `/power` or `/speed` word: a number above 0 up to
+/// [`MAX_MOBILITY_FACTOR`], or what is wrong.
+fn mobility_factor(word: &str) -> Result<f32, String> {
+    word.parse::<f32>()
+        .ok()
+        .filter(|factor| factor.is_finite() && *factor > 0.0 && *factor <= MAX_MOBILITY_FACTOR)
+        .ok_or_else(|| format!("Not a factor: {word}, above 0 up to {MAX_MOBILITY_FACTOR}"))
 }
 
 /// How late a client shows the battle's vehicles, in seconds: its round trip and

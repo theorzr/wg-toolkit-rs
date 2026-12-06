@@ -43,6 +43,13 @@ pub struct GunDispersion {
     pub focus: f32,
 }
 
+impl GunDispersion {
+
+    /// None: shots go where the gun points.
+    pub const NONE: Self = Self { angle: 0.0, focus: 1.0 };
+
+}
+
 /// A turret and its gun, turning toward what the client aims at at their top speeds,
 /// the gun within its pitch limits at the turret's yaw.
 #[derive(Debug, Clone)]
