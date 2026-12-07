@@ -35,8 +35,9 @@ use crate::net::codec::Codec;
 use crate::pickle;
 
 use super::client::element::{
-    encode_nested_path, ChangedProperties, EntityMethod, IndexedEntityProperty, NrlBody, NrlChild, NrlComponentData,
-    NrlData, NrlIdList, NrlMessage, NrlNode, NrlUnlinkTreeFlag, NrlUpdateNodeFlag, UpdateEntity,
+    encode_nested_path, ChangedProperties, EntityMethod, IndexedEntityProperty, NestedEntityProperty, NrlBody, NrlChild,
+    NrlComponentData, NrlData, NrlIdList, NrlMessage, NrlNode, NrlUnlinkTreeFlag, NrlUpdateNodeFlag, PropertyPathConfig,
+    SliceEntityProperty, UpdateEntity,
 };
 use super::dispatch::{EntityDispatch, MethodCall, MethodDef, ScriptDispatch};
 use super::slots::{SlotKey, Slots};
@@ -846,6 +847,30 @@ pub(crate) struct EntityEvent {
 pub(crate) enum EntityEventKind {
     Call { exposed_id: u16, args: Vec<Value> },
     Property { exposed_id: u16, value: Value },
+    /// A value inside a property, at a path from it, see [`RawEntity::set_property_at`].
+    Nested {
+        /// The property's exposed id.
+        exposed_id: u16,
+        /// The path from the property to the value.
+        path: Vec<PathStep>,
+        /// The value.
+        value: Value,
+        /// The property's value before, whose arrays' lengths the path is encoded by.
+        before: Value,
+    },
+    /// A range of an array property replaced, see [`RawEntity::splice_property`].
+    Slice {
+        /// The property's exposed id.
+        exposed_id: u16,
+        /// The first element replaced.
+        start: u32,
+        /// The element after the last one replaced.
+        end: u32,
+        /// The elements in their place.
+        values: Vec<Value>,
+        /// The property's value before, whose length the range is encoded by.
+        before: Value,
+    },
     /// Several properties in one element.
     Update(ChangedProperties),
 }
@@ -865,6 +890,25 @@ impl EntityEventKind {
             }
             &Self::Property { exposed_id, ref value } => {
                 out.write_selected(IndexedEntityProperty { exposed_id, value: value.clone() }, &dispatch.properties[..])
+            }
+            &Self::Nested { exposed_id, ref path, ref value, ref before } => {
+                let name = Arc::clone(&dispatch.properties[exposed_id as usize].name);
+                let values = HashMap::from([(Arc::clone(&name), before.clone())]);
+                let config = PropertyPathConfig::with_values(&dispatch.properties, Some(&values));
+                let path = std::iter::once(PathStep::Field(name)).chain(path.iter().cloned()).collect();
+                out.write_selected(NestedEntityProperty::Known { path, value: value.clone() }, &config)
+            }
+            &Self::Slice { exposed_id, start, end, ref values, ref before } => {
+                let name = Arc::clone(&dispatch.properties[exposed_id as usize].name);
+                let live = HashMap::from([(Arc::clone(&name), before.clone())]);
+                let config = PropertyPathConfig::with_values(&dispatch.properties, Some(&live));
+                let slice = SliceEntityProperty::Known {
+                    path: vec![PathStep::Field(name)],
+                    start,
+                    end,
+                    values: values.clone(),
+                };
+                out.write_selected(slice, &config)
             }
             Self::Update(properties) => out.write_selected(UpdateEntity(properties.clone()), &dispatch.properties[..]),
         }
@@ -912,6 +956,61 @@ impl RawEntity<'_> {
         let exposed_id = self.bound.properties[index];
         let value = value.into_value(&self.dispatch.properties[exposed_id as usize].ty);
         self.write_property(exposed_id, value)
+    }
+
+    /// Set a value inside the declared property at the given index, at the given path
+    /// from it: its clients only get that value. The property must have a value, with
+    /// the path in it.
+    pub fn set_property_at<V: ScriptType>(&mut self, index: usize, path: Vec<PathStep>, value: V) -> io::Result<()> {
+
+        let exposed_id = self.bound.properties[index];
+        let def = &self.dispatch.properties[exposed_id as usize];
+        let invalid = || io_invalid_data(format_args!("no value at {path:?} in {}", def.name));
+        let ty = path.iter().try_fold(&def.ty, |ty, step| match (kind(ty), step) {
+            (TyKind::Dict(dict), PathStep::Field(name)) => dict.properties.iter().find(|prop| prop.name == *name).map(|prop| &prop.ty),
+            (TyKind::Array(seq) | TyKind::Tuple(seq), PathStep::Index(_)) => Some(&seq.ty),
+            _ => None,
+        }).ok_or_else(invalid)?;
+        let value = value.into_value(ty);
+        let own_client = def.is_own_client();
+
+        let root = self.properties[exposed_id as usize].as_mut().ok_or_else(invalid)?;
+        let before = root.clone();
+        let slot = path.iter().try_fold(root, |value, step| match (value, step) {
+            (Value::Dict(dict), PathStep::Field(name)) => dict.get_mut(name),
+            (Value::Seq(items), PathStep::Index(index)) => items.get_mut(*index as usize),
+            _ => None,
+        }).ok_or_else(invalid)?;
+        *slot = value.clone();
+
+        self.emit(EntityEventKind::Nested { exposed_id, path, value, before }, own_client)
+
+    }
+
+    /// Replace the elements `start..end` of the declared array property at the given
+    /// index with these values, as Python's `array[start:end] = values`: its clients only
+    /// get that change. With `start` and `end` its length, they are appended to it.
+    pub fn splice_property<V: ScriptType>(&mut self, index: usize, start: u32, end: u32, values: Vec<V>) -> io::Result<()> {
+
+        let exposed_id = self.bound.properties[index];
+        let def = &self.dispatch.properties[exposed_id as usize];
+        let TyKind::Array(seq) = kind(&def.ty) else {
+            return Err(io_invalid_data(format_args!("{} is not an array", def.name)));
+        };
+        let values = values.into_iter().map(|value| value.into_value(&seq.ty)).collect::<Vec<_>>();
+        let own_client = def.is_own_client();
+
+        let Some(Value::Seq(items)) = self.properties[exposed_id as usize].as_mut() else {
+            return Err(io_invalid_data(format_args!("{} has no array value", def.name)));
+        };
+        if start > end || end as usize > items.len() {
+            return Err(io_invalid_data(format_args!("{start}..{end} is outside {}", def.name)));
+        }
+        let before = Value::Seq(items.clone());
+        items.splice(start as usize..end as usize, values.iter().cloned());
+
+        self.emit(EntityEventKind::Slice { exposed_id, start, end, values, before }, own_client)
+
     }
 
     /// The declared property at the given index, if its value is known: given at
@@ -1614,6 +1713,23 @@ macro_rules! entity_schema {
                 pub fn [<set_ $base_prop>](&mut self, value: $base_prop_ty) -> ::std::io::Result<()> {
                     self.0.set_property([<__ $name:snake _schema>]::Props::$base_prop as usize, value)
                 }
+                $(#[$base_prop_meta])*
+                pub fn [<set_ $base_prop _at>]<V: $crate::app::entity::ScriptType>(
+                    &mut self,
+                    path: ::std::vec::Vec<$crate::app::entity::PathStep>,
+                    value: V,
+                ) -> ::std::io::Result<()> {
+                    self.0.set_property_at([<__ $name:snake _schema>]::Props::$base_prop as usize, path, value)
+                }
+                $(#[$base_prop_meta])*
+                pub fn [<splice_ $base_prop>]<V: $crate::app::entity::ScriptType>(
+                    &mut self,
+                    start: u32,
+                    end: u32,
+                    values: ::std::vec::Vec<V>,
+                ) -> ::std::io::Result<()> {
+                    self.0.splice_property([<__ $name:snake _schema>]::Props::$base_prop as usize, start, end, values)
+                }
             )*
             $(
                 $(#[$cell_prop_meta])*
@@ -1623,6 +1739,23 @@ macro_rules! entity_schema {
                 $(#[$cell_prop_meta])*
                 pub fn [<set_ $cell_prop>](&mut self, value: $cell_prop_ty) -> ::std::io::Result<()> {
                     self.0.set_property([<__ $name:snake _schema>]::Props::$cell_prop as usize, value)
+                }
+                $(#[$cell_prop_meta])*
+                pub fn [<set_ $cell_prop _at>]<V: $crate::app::entity::ScriptType>(
+                    &mut self,
+                    path: ::std::vec::Vec<$crate::app::entity::PathStep>,
+                    value: V,
+                ) -> ::std::io::Result<()> {
+                    self.0.set_property_at([<__ $name:snake _schema>]::Props::$cell_prop as usize, path, value)
+                }
+                $(#[$cell_prop_meta])*
+                pub fn [<splice_ $cell_prop>]<V: $crate::app::entity::ScriptType>(
+                    &mut self,
+                    start: u32,
+                    end: u32,
+                    values: ::std::vec::Vec<V>,
+                ) -> ::std::io::Result<()> {
+                    self.0.splice_property([<__ $name:snake _schema>]::Props::$cell_prop as usize, start, end, values)
                 }
             )*
         }
@@ -1842,7 +1975,8 @@ mod tests {
                 fn vehicle_shoot();
                 health: i16,
                 fn vehicle_moveWith(flags: u8);
-                engineMode: [u8; 2]
+                engineMode: [u8; 2],
+                stickers: Vec<u8>
             }
         }
     }
@@ -1899,6 +2033,7 @@ mod tests {
             },
         ] }));
         let mode_ty = tys.register(None, TyKind::Array(TySeq { ty: u8_ty.clone(), size: Some(2) }));
+        let stickers_ty = tys.register(None, TyKind::Array(TySeq { ty: u8_ty.clone(), size: None }));
         let empty = tys.register(None, TyKind::Dict(TyDict::default()));
         EntityDispatch {
             base_methods: Vec::new(),
@@ -1916,6 +2051,7 @@ mod tests {
                 property("engineMode", mode_ty, PropertyFlags::AllClients),
                 property("health", i16_ty, PropertyFlags::AllClients),
                 property("name", str_ty, PropertyFlags::BaseAndClient),
+                property("stickers", stickers_ty, PropertyFlags::AllClients),
             ],
             data_ty: empty.clone(),
             cell_data_ty: empty.clone(),
@@ -1928,8 +2064,44 @@ mod tests {
     fn binds_by_name_whatever_the_exposed_ids() {
         let bound = bind::<Tank>(&dispatch()).unwrap();
         assert_eq!(bound.client_methods, [1, 0]);
-        assert_eq!(bound.properties, [2, 1, 0]);
+        assert_eq!(bound.properties, [2, 1, 0, 3]);
         assert_eq!(bound.cell_methods, [Some(1), None, Some(0)]);
+    }
+
+    /// Appending to an array property, then replacing one of its elements, gives its
+    /// clients those changes only, and keeps them in its value, which a client that
+    /// gets it later is created with.
+    #[test]
+    fn keeps_its_spliced_and_nested_changes() {
+
+        let dispatch = dispatch();
+        let bound = bind::<Tank>(&dispatch).unwrap();
+        let mut slots = Slots::default();
+        let mut properties = vec![None, None, None, Some(Value::Seq(Vec::new()))];
+        let mut events = Vec::new();
+        let mut tank = Entity::<Tank>::new(RawEntity {
+            slot: slots.insert(()),
+            id: 1,
+            properties: &mut properties,
+            dispatch: &dispatch,
+            bound: &bound,
+            sink: EntitySink::Space(&mut events),
+            components: None,
+        });
+
+        tank.splice_stickers(0, 0, vec![7u8]).unwrap();
+        tank.splice_stickers(1, 1, vec![8u8]).unwrap();
+        tank.set_stickers_at(vec![PathStep::Index(0)], 9u8).unwrap();
+        assert_eq!(tank.stickers(), Some(vec![9, 8]));
+        drop(tank);
+
+        assert_eq!(properties[3], Some(Value::Seq(vec![Value::UInt8(9), Value::UInt8(8)])));
+        assert!(matches!(&events[..], [
+            EntityEvent { kind: EntityEventKind::Slice { exposed_id: 3, start: 0, end: 0, .. }, .. },
+            EntityEvent { kind: EntityEventKind::Slice { exposed_id: 3, start: 1, end: 1, .. }, .. },
+            EntityEvent { kind: EntityEventKind::Nested { exposed_id: 3, .. }, .. },
+        ]), "{events:?}");
+
     }
 
     #[test]

@@ -32,6 +32,7 @@ pub fn shot(kind: ShellKind, caliber: f32, pen: f32) -> ShotDef {
         caliber,
         effects_index: 0,
         pierced_sticker: None,
+        resisted_sticker: None,
         prefab_effects_index: None,
         speed: 800.0,
         gravity: 9.81,

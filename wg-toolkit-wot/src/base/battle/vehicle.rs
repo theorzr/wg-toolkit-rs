@@ -89,6 +89,10 @@ const DAMAGE_SPREAD: f32 = 0.25;
 /// How long a vehicle burns after its last hit, in seconds.
 const FIRE_DURATION: f64 = 5.0;
 
+/// The most damage stickers a vehicle keeps, see [`BattleVehicle::stick`]: past it, each
+/// new one replaces its oldest. Our choice, for a vehicle hit all over to show it.
+const MAX_DAMAGE_STICKERS: usize = 128;
+
 /// How long after the enemies start spotting a vehicle its commander's sixth sense
 /// lights, in seconds: `commander_sixthSense`'s `delay` in `tankmen/tankmen.xml`, a skill
 /// every commander has.
@@ -172,8 +176,12 @@ pub struct BattleVehicle {
     /// The game time its wheels' `steering` and `scroll` were last sent at, sent again
     /// unchanged after [`WHEELS_REFRESH`].
     wheels_shown: f64,
-    /// Its `damageStickers`: where shells pierced it.
-    damage_stickers: Vec<schema::HitPoint>,
+    /// How many `damageStickers` it has, the marks shells left on it, where they pierced
+    /// it and where they didn't, [`MAX_DAMAGE_STICKERS`] at most, see [`Self::stick`].
+    stickers: usize,
+    /// The index of its oldest damage sticker, which its next one replaces once it has
+    /// [`MAX_DAMAGE_STICKERS`].
+    oldest_sticker: usize,
     /// Its fire, with the game time it goes out at, see [`FIRE_DURATION`].
     fire: Option<(ComponentKey<schema::Fire>, f64)>,
     /// The damage each hit deals it instead of its shell's, if it is invincible: then
@@ -396,7 +404,8 @@ impl BattleVehicle {
             steering: Vec::new(),
             scroll: Vec::new(),
             wheels_shown: 0.0,
-            damage_stickers: Vec::new(),
+            stickers: 0,
+            oldest_sticker: 0,
             fire: None,
             invincible: None,
             mobility_factors: MobilityFactors::default(),
@@ -474,7 +483,8 @@ impl BattleVehicle {
             steering: Vec::new(),
             scroll: Vec::new(),
             wheels_shown: 0.0,
-            damage_stickers: Vec::new(),
+            stickers: 0,
+            oldest_sticker: 0,
             fire: None,
             invincible: None,
             mobility_factors: MobilityFactors::default(),
@@ -1447,10 +1457,6 @@ impl BattleVehicle {
             self.efficiency.blocked(shooter, blocked, &shot.def);
         }
 
-        let stickers = shell_hit.sticker(shot, bounds).map(|sticker| {
-            self.damage_stickers.push(sticker);
-            self.damage_stickers.clone()
-        });
         let damage = Damage {
             shooter,
             amount,
@@ -1458,7 +1464,10 @@ impl BattleVehicle {
             old_health,
             new_health,
         };
-        show_damage(&mut app.entity(self.entity)?, shot, shell_hit, bounds, &damage, stickers)?;
+        show_damage(&mut app.entity(self.entity)?, shot, shell_hit, bounds, &damage)?;
+        if let Some(sticker) = shell_hit.sticker(shot, bounds) {
+            self.stick(app, sticker)?;
+        }
 
         match (self.fire.take(), killed) {
             (Some((fire, _)), true) => app.remove_component(fire)?,
@@ -1474,6 +1483,25 @@ impl BattleVehicle {
             }
         }
         Ok(amount)
+
+    }
+
+    /// A shell left this damage sticker on it, which every client keeps showing: appended
+    /// to its stickers, or, once it has [`MAX_DAMAGE_STICKERS`], in place of its oldest
+    /// one. Its clients get that sticker only, as the real server sends them, a slice
+    /// appending it or a nested update replacing one.
+    fn stick(&mut self, app: &mut base::App, sticker: schema::HitPoint) -> io::Result<()> {
+
+        let mut entity = app.entity(self.entity)?;
+        let count = self.stickers as u32;
+        if self.stickers < MAX_DAMAGE_STICKERS {
+            self.stickers += 1;
+            return entity.splice_damageStickers(count, count, vec![sticker]);
+        }
+
+        let index = self.oldest_sticker;
+        self.oldest_sticker = (index + 1) % MAX_DAMAGE_STICKERS;
+        entity.set_damageStickers_at(vec![PathStep::Index(index as u32)], sticker)
 
     }
 
@@ -1868,17 +1896,17 @@ struct Damage {
 
 /// Show a vehicle taking a shell's damage: from a shot, one hit point, its segment
 /// encoded over the hit part's `bounds`, its params as `HitParamsEncoder` encodes them,
-/// or from an explosion beside it, its center; and the damage, also as a fraction of
-/// its maximum health out of 255. Then, when it took some, its new health, and its
-/// stickers, given when the shell added one, see [`ShellHit::sticker`].
+/// its hit effect as its context, which the clients play the impact from once, or from
+/// an explosion beside it, its center; and the damage, also as a fraction of its
+/// maximum health out of 255. Then, when it took damage, its new health.
 fn show_damage(
     vehicle: &mut Entity<'_, schema::Vehicle>,
     shot: &Shot,
     shell_hit: &ShellHit,
     bounds: [Vec3; 2],
     damage: &Damage,
-    stickers: Option<Vec<schema::HitPoint>>,
 ) -> io::Result<()> {
+
     let def = &shot.def;
     let damage_factor = (damage.amount * 255 / damage.max_health.max(1)).clamp(0, 255) as u8;
     if shell_hit.beside {
@@ -1896,15 +1924,15 @@ fn show_damage(
             0,
         )?;
     }
+
     if damage.amount == 0 {
         return Ok(());
     }
+
     vehicle.set_health(damage.new_health as i16)?;
-    if let Some(stickers) = stickers {
-        vehicle.set_damageStickers(stickers)?;
-    }
     // No extended reason.
     vehicle.onHealthChanged(damage.new_health as i16, damage.old_health as i16, damage.shooter, ATTACK_REASON_SHOT as u8, -1)
+
 }
 
 

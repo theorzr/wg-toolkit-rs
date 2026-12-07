@@ -442,9 +442,12 @@ pub struct ShotDef {
     pub caliber: f32,
     /// Its effects' index in `common/shot_effects.xml`.
     pub effects_index: u8,
-    /// The damage sticker a pierce leaves, as its effects give it: its index in
-    /// `common/damage_stickers.xml`.
+    /// The damage sticker a pierce leaves, as its effects give it, `armorPierced`: its
+    /// index in `common/damage_stickers.xml`.
     pub pierced_sticker: Option<u8>,
+    /// The damage sticker a hit that doesn't pierce leaves, as its effects give it,
+    /// `armorResisted`: its index in `common/damage_stickers.xml`.
+    pub resisted_sticker: Option<u8>,
     /// Its prefab effects' index in `common/prefab_effects/shot_effects.xml`: its own
     /// `prefabEffects`, else its kind's default in `common/vehicle.xml`.
     pub prefab_effects_index: Option<u8>,
@@ -1195,16 +1198,7 @@ impl VehicleDef {
             .map(|(name, _)| name)
             .filter(|name| !name.starts_with("xmlns:"))
             .position(|name| name == effects);
-        // As the server reads stickers, their id is their index, see `_readDamageStickers`.
         let damage_stickers = read_xml(fs, "scripts/item_defs/vehicles/common/damage_stickers.xml")?;
-        let sticker_index = |sticker: &str| damage_stickers.iter_children_all()
-            .map(|(name, _)| name)
-            .filter(|name| !name.starts_with("xmlns:") && *name != "texture")
-            .position(|name| name == sticker);
-        let pierced_sticker = |effects: &str| shot_effects.get_child_element(effects)
-            .and_then(|effects| effects.get_child_element("targetStickers")?.get_child_string("armorPierced"))
-            .and_then(|sticker| sticker_index(sticker))
-            .map(|index| index as u8);
         let prefab_shot_effects = read_xml(fs, "scripts/item_defs/vehicles/common/prefab_effects/shot_effects.xml")?;
         let default_prefab_effects = common.get_child_element("defaultPrefabEffects").and_then(|defaults| defaults.get_child_element("shot"));
         let prefab_effects_index = |shell: &Element, kind: &str| shell.get_child_string("prefabEffects")
@@ -1262,7 +1256,10 @@ impl VehicleDef {
                 caliber,
                 effects_index: shell.get_child_string("effects").and_then(|effects| effects_index(&effects))
                     .ok_or_else(|| invalid(format!("shell {shell_name} has no known effects")))? as u8,
-                pierced_sticker: shell.get_child_string("effects").and_then(|effects| pierced_sticker(effects)),
+                pierced_sticker: shell.get_child_string("effects")
+                    .and_then(|effects| target_sticker(&shot_effects, &damage_stickers, effects, "armorPierced")),
+                resisted_sticker: shell.get_child_string("effects")
+                    .and_then(|effects| target_sticker(&shot_effects, &damage_stickers, effects, "armorResisted")),
                 prefab_effects_index: shell.get_child_string("kind").and_then(|kind| prefab_effects_index(shell, kind)),
                 speed: shot_float("speed")? * projectile_speed_factor,
                 gravity: shot_float("gravity")? * projectile_speed_factor * projectile_speed_factor,
@@ -1681,6 +1678,20 @@ fn speed_limit(vehicle: &Element, name: &str, direction: &str) -> io::Result<f32
         .and_then(|limits| limits.get_child_float(direction))
         .map(|kmh| kmh / 3.6)
         .ok_or_else(|| invalid(format!("{name} has no {direction} speed")))
+}
+
+/// The damage sticker a shell of these shot `effects` leaves on a vehicle as it does,
+/// `armorPierced` or `armorResisted` its `outcome`: its index in `damage_stickers`, as
+/// `_readDamageStickers` numbers them, as `_readShotEffects` reads it.
+fn target_sticker(shot_effects: &Element, damage_stickers: &Element, effects: &str, outcome: &str) -> Option<u8> {
+    let sticker = shot_effects.get_child_element(effects)?
+        .get_child_element("targetStickers")?
+        .get_child_string(outcome)?;
+    damage_stickers.iter_children_all()
+        .map(|(name, _)| name)
+        .filter(|name| !name.starts_with("xmlns:") && *name != "texture")
+        .position(|name| name == sticker)
+        .map(|index| index as u8)
 }
 
 /// How long switching its siege mode takes one way, by its `siege_mode` section's `key`,

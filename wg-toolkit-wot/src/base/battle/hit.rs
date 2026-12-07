@@ -79,6 +79,7 @@ impl ShellHit {
 
     /// A shell's impact on a vehicle, by its outcome on the armour it hit.
     pub fn of_impact(impact: &ShellImpact) -> Self {
+
         let main = impact.hit.material.is_some_and(|material| material.is_main_armor());
         let (effect, flags) = match impact.outcome {
             ShellOutcome::Pierced => (HIT_EFFECT_ARMOR_PIERCED, HIT_FLAGS_PIERCED),
@@ -90,6 +91,7 @@ impl ShellHit {
                 (HIT_EFFECT_ARMOR_NOT_PIERCED, HIT_FLAG_DIRECT | stopped | exploded)
             }
         };
+
         Self {
             hit: impact.hit,
             beside: false,
@@ -97,6 +99,7 @@ impl ShellHit {
             flags,
             damage: impact.damage,
         }
+        
     }
 
     /// An HE shell's explosion beside a vehicle.
@@ -111,14 +114,21 @@ impl ShellHit {
         }
     }
 
-    /// The sticker it leaves, if it pierced and its shell leaves one, as
-    /// `encodeStickerIdData` encodes it (not parametrized: no prefab effects).
+    /// The sticker it leaves on the armour it hit, if its shell leaves one: its
+    /// `armorPierced` one where it pierced, its `armorResisted` one where it didn't, a
+    /// ricochet or a screen it pierced included, as the client shows both with its
+    /// `armorResisted` effects, and none beside the vehicle. As `encodeStickerIdData`
+    /// encodes it (not parametrized: no prefab effects).
     pub fn sticker(&self, shot: &Shot, bounds: [Vec3; 2]) -> Option<schema::HitPoint> {
-        let sticker = shot.def.pierced_sticker.filter(|_| self.pierced())?;
+        if self.beside {
+            return None;
+        }
+        let sticker = if self.pierced() { shot.def.pierced_sticker } else { shot.def.resisted_sticker }?;
         Some(self.point(shot, bounds, sticker & 0x7F))
     }
 
-    /// Whether it pierced the vehicle's armour, leaving a sticker.
+    /// Whether it pierced the vehicle's armour, leaving its pierced sticker, see
+    /// [`Self::sticker`].
     pub fn pierced(&self) -> bool {
         self.effect == HIT_EFFECT_ARMOR_PIERCED
     }

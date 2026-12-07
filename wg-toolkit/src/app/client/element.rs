@@ -4069,6 +4069,65 @@ mod tests {
 
     }
 
+    /// A slice appending to an array, as a server writes it against the array's value
+    /// before, reads back as the same slice against that value, as a client reads it.
+    #[test]
+    fn slice_appending_round_trips() {
+
+        let (properties, ..) = test_properties();
+        let before = HashMap::from([(
+            Arc::from("bar"),
+            Value::Seq((0..5).map(|i| Value::String(StringValue::String(format!("e{i}")))).collect()),
+        )]);
+        let config = PropertyPathConfig::with_values(&properties, Some(&before));
+        let added = vec![Value::String(StringValue::String("new".to_string()))];
+
+        let slice = SliceEntityProperty::Known {
+            path: vec![EntityPropertyPathStep::Field(Arc::from("bar"))],
+            start: 5,
+            end: 5,
+            values: added.clone(),
+        };
+        let mut data = Vec::new();
+        slice.write(&mut data, &config).unwrap();
+
+        let mut cursor = io::Cursor::new(&data[..]);
+        let read = SliceEntityProperty::read(&mut cursor, &config, data.len(), SliceEntityProperty::ID).unwrap();
+        assert!(matches!(&read, SliceEntityProperty::Known { path, start: 5, end: 5, values }
+            if matches!(&path[..], [EntityPropertyPathStep::Field(f)] if &**f == "bar") && values == &added),
+            "got {read:?}");
+
+    }
+
+    /// A nested update of one element of an array, written against the array's value,
+    /// reads back as the same element and value.
+    #[test]
+    fn nested_array_element_round_trips() {
+
+        let (properties, ..) = test_properties();
+        let before = HashMap::from([(
+            Arc::from("bar"),
+            Value::Seq((0..5).map(|i| Value::String(StringValue::String(format!("e{i}")))).collect()),
+        )]);
+        let config = PropertyPathConfig::with_values(&properties, Some(&before));
+        let value = Value::String(StringValue::String("z".to_string()));
+
+        let nested = NestedEntityProperty::Known {
+            path: vec![EntityPropertyPathStep::Field(Arc::from("bar")), EntityPropertyPathStep::Index(2)],
+            value: value.clone(),
+        };
+        let mut data = Vec::new();
+        nested.write(&mut data, &config).unwrap();
+
+        let mut cursor = io::Cursor::new(&data[..]);
+        let read = NestedEntityProperty::read(&mut cursor, &config, data.len(), NestedEntityProperty::ID).unwrap();
+        assert!(matches!(&read, NestedEntityProperty::Known { path, value: read_value }
+            if matches!(&path[..], [EntityPropertyPathStep::Field(f), EntityPropertyPathStep::Index(2)] if &**f == "bar")
+            && read_value == &value),
+            "got {read:?}");
+
+    }
+
     /// An entity created with its components in one `CreateChildren`, as a live battle
     /// sends it: the children's nodes are read, framing stops at the first component
     /// (whose initial state needs its schema), and the stream writes back unchanged.

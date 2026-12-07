@@ -47,6 +47,7 @@ pub struct CollisionModel {
 /// A part's triangles of the same material.
 #[derive(Debug, Clone)]
 pub struct ArmorGroup {
+    /// Its name, its collision body's in the part's model.
     pub name: String,
     /// Its material kind: the armour index, 1 for `armor_1`, or a device's kind.
     pub material_kind: u32,
@@ -99,13 +100,19 @@ pub struct ModelIntersection {
 /// Where a segment hits a vehicle.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct VehicleIntersection {
+    /// How far along the segment, as a share of its length, from 0 at its start to 1
+    /// at its end.
     pub fraction: f32,
     /// How far along the segment, in metres.
     pub distance: f32,
+    /// The part hit, whose model the group is of.
     pub part: VehiclePart,
     /// The index of the group hit in its part's model.
     pub group: usize,
+    /// The group's material kind, see [`ArmorGroup::material_kind`].
     pub material_kind: u32,
+    /// What the group is made of, see [`ArmorGroup::material`]: none for a group the
+    /// vehicle's definitions don't armour.
     pub material: Option<ArmorMaterial>,
     /// Where it hits, in the part's frame.
     pub local_point: Vec3,
@@ -420,6 +427,7 @@ mod tests {
             Vec3::ZERO, def.collision.hull_position, aiming.turret_position, aiming.turret_position + aiming.gun_position,
         ].map(Affine3A::from_translation);
         assert!(def.shot_defs.iter().all(|shot| shot.pierced_sticker.is_some()), "{:?}", def.shot_defs);
+        assert!(def.shot_defs.iter().all(|shot| shot.resisted_sticker.is_some()), "{:?}", def.shot_defs);
         // Its APDS shells get the APCR prefab effects (3), its HESH the HE ones (1).
         assert_eq!(def.shot_defs.iter().map(|shot| shot.prefab_effects_index).collect::<Vec<_>>(), [Some(3), Some(3), Some(1)]);
         let collision = &def.collision;
