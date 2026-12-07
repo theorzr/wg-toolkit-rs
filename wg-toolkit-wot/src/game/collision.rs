@@ -415,13 +415,13 @@ mod tests {
         let fs = ResFilesystem::new(res).unwrap();
         let def = VehicleDef::load(&fs, "uk", "GB98_T95_FV4201_Chieftain").unwrap();
         // Turret and gun straight ahead.
-        let aiming = &def.aiming;
+        let aiming = &def.aiming_def;
         let transforms = [
             Vec3::ZERO, def.collision.hull_position, aiming.turret_position, aiming.turret_position + aiming.gun_position,
         ].map(Affine3A::from_translation);
-        assert!(def.shots.iter().all(|shot| shot.pierced_sticker.is_some()), "{:?}", def.shots);
+        assert!(def.shot_defs.iter().all(|shot| shot.pierced_sticker.is_some()), "{:?}", def.shot_defs);
         // Its APDS shells get the APCR prefab effects (3), its HESH the HE ones (1).
-        assert_eq!(def.shots.iter().map(|shot| shot.prefab_effects_index).collect::<Vec<_>>(), [Some(3), Some(3), Some(1)]);
+        assert_eq!(def.shot_defs.iter().map(|shot| shot.prefab_effects_index).collect::<Vec<_>>(), [Some(3), Some(3), Some(1)]);
         let collision = &def.collision;
         for model in &collision.parts {
             assert!(model.groups.iter().any(|group| !group.triangles.is_empty()), "{model:?}");

@@ -1,0 +1,32 @@
+//! A battle's two teams, see [`Team`].
+
+
+/// One of a battle's two teams, numbered as the clients know them: a vehicle's `team`
+/// in `vehiclesInfo`, the arena's `team1` and `team2` spawns, a battle's winner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Team {
+    /// Team one.
+    One = 1,
+    /// Team two.
+    Two = 2,
+}
+
+impl Team {
+
+    /// Both teams, team one first.
+    pub const ALL: [Team; 2] = [Team::One, Team::Two];
+
+    /// The team it fights.
+    pub fn enemy(self) -> Self {
+        match self {
+            Self::One => Self::Two,
+            Self::Two => Self::One,
+        }
+    }
+
+    /// Its index among a battle's teams, 0 for team one.
+    pub fn index(self) -> usize {
+        self as usize - 1
+    }
+
+}

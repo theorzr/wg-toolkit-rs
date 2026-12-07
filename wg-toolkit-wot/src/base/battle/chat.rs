@@ -1,6 +1,6 @@
 //! A battle's chat, as the client's `bw_chat2` messenger has it: actions, by
 //! `MESSENGER_ACTION_IDS`, the client's through its avatar's base, the server's to its
-//! client, each with its arguments, see [`ChatArgs`].
+//! client, each with its arguments, see [`schema::ChatArgs`].
 //!
 //! ```text
 //!   client                              server
@@ -36,7 +36,7 @@ use wgtk::app::entity::{Bytes, EntityId, EntityKey};
 use wgtk::pickle::{self, Value as PickleValue};
 use wgtk::app::base;
 
-use crate::game::schema::{Avatar, ChatArgs};
+use crate::game::schema;
 
 
 /// The colours of a message of the server, see [`server_message`]: gold, the client's
@@ -53,24 +53,24 @@ pub const ON_BATTLE_MESSAGE_BROADCAST: i16 = 23;
 
 
 /// Set up a client's battle chat, as its avatar is told: its history, none.
-pub fn init(app: &mut base::App, avatar: EntityKey<Avatar>) -> io::Result<()> {
+pub fn init(app: &mut base::App, avatar: EntityKey<schema::Avatar>) -> io::Result<()> {
 
     // `transport.z_dumps([])`: the client loads it, and fails on anything else.
     let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
     pickle::to_writer(&mut encoder, &PickleValue::List(Vec::new()))?;
 
-    app.entity(avatar)?.messenger_onActionByServer_chat2(INIT_BATTLE_CHAT, 0, ChatArgs {
+    app.entity(avatar)?.messenger_onActionByServer_chat2(INIT_BATTLE_CHAT, 0, schema::ChatArgs {
         strArg1: Bytes(encoder.finish()?),
-        ..ChatArgs::default()
+        ..schema::ChatArgs::default()
     })
 
 }
 
 /// Answer a client's request of this id, done.
-pub fn answer(app: &mut base::App, avatar: EntityKey<Avatar>, request_id: u16, action_id: i16) -> io::Result<()> {
-    app.entity(avatar)?.messenger_onActionByServer_chat2(RESPONSE_SUCCESS, request_id, ChatArgs {
+pub fn answer(app: &mut base::App, avatar: EntityKey<schema::Avatar>, request_id: u16, action_id: i16) -> io::Result<()> {
+    app.entity(avatar)?.messenger_onActionByServer_chat2(RESPONSE_SUCCESS, request_id, schema::ChatArgs {
         int32Arg1: action_id.into(),
-        ..ChatArgs::default()
+        ..schema::ChatArgs::default()
     })
 }
 
@@ -78,7 +78,7 @@ pub fn answer(app: &mut base::App, avatar: EntityKey<Avatar>, request_id: u16, a
 /// `common`, else to its team.
 pub fn message(
     app: &mut base::App,
-    avatar: EntityKey<Avatar>,
+    avatar: EntityKey<schema::Avatar>,
     from: EntityId,
     common: bool,
     text: &str,
@@ -88,19 +88,19 @@ pub fn message(
         .duration_since(UNIX_EPOCH)
         .map_or(0.0, |since| since.as_secs_f64());
 
-    app.entity(avatar)?.messenger_onActionByServer_chat2(ON_BATTLE_MESSAGE_BROADCAST, 0, ChatArgs {
+    app.entity(avatar)?.messenger_onActionByServer_chat2(ON_BATTLE_MESSAGE_BROADCAST, 0, schema::ChatArgs {
         int32Arg1: common.into(),
         int64Arg1: from.0.into(),
         floatArg1: sent,
         strArg1: Bytes(text.as_bytes().to_vec()),
-        ..ChatArgs::default()
+        ..schema::ChatArgs::default()
     })
 
 }
 
 /// Show a client a message of the server, to its team, in its colour, see the module's
 /// documentation: an error's red, else gold.
-pub fn server_message(app: &mut base::App, avatar: EntityKey<Avatar>, text: &str, error: bool) -> io::Result<()> {
+pub fn server_message(app: &mut base::App, avatar: EntityKey<schema::Avatar>, text: &str, error: bool) -> io::Result<()> {
     let color = if error { SERVER_ERROR_COLOR } else { SERVER_COLOR };
     let text = format!("<font color='{color}'>{}</font>", escape(text));
     message(app, avatar, EntityId(0), false, &text)

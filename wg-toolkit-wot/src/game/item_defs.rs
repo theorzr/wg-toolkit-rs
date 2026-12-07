@@ -78,27 +78,27 @@ pub struct VehicleDef {
     /// the ammunition.
     pub shells: Vec<(IntCompactDescr, f32)>,
     /// How the default gun fires each of its shells, in the same order.
-    pub shots: Vec<ShotDef>,
+    pub shot_defs: Vec<ShotDef>,
     /// How many shells it carries at most.
     pub max_ammo: u32,
     /// Hull plus default turret, before any battle modifier.
     pub max_health: u32,
     /// How it moves with its default modules.
-    pub mobility: MobilityDef,
+    pub mobility_def: MobilityDef,
     /// How its default turret and gun aim.
-    pub aiming: AimingDef,
+    pub aiming_def: AimingDef,
     /// How its default gun's shells come beyond one per reload, and its gun's part.
-    pub magazine: MagazineDef,
+    pub magazine_def: MagazineDef,
     /// The default gun's CGF prefab, if it has one: its `prefabs/main`, in the vehicle's
     /// turret, else in the shared gun. It holds the gun's muzzle flashes and recoil,
     /// which the clients show only once the server replicates it.
     pub gun_prefab: Option<String>,
     /// How far it sees, and how hard it is to see.
-    pub vision: VisionDef,
+    pub vision_def: VisionDef,
     /// The default modules' collision models.
     pub collision: Arc<VehicleCollision>,
     /// Its siege mode, if it has one: a wheeled vehicle's fast one.
-    pub siege: Option<SiegeDef>,
+    pub siege_def: Option<SiegeDef>,
 }
 
 /// A vehicle's siege mode, which vehicles tagged `siegeMode` switch to and back: how it
@@ -108,7 +108,7 @@ pub struct VehicleDef {
 #[derive(Debug, Clone, PartialEq)]
 pub struct SiegeDef {
     /// How it moves in siege mode.
-    pub mobility: MobilityDef,
+    pub mobility_def: MobilityDef,
     /// How long switching to it takes, in seconds.
     pub switch_on: f32,
     /// How long switching back takes, in seconds.
@@ -171,11 +171,11 @@ pub struct WheelDef {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Wheels {
     /// Its road wheels, the first `road_count` of them.
-    road: [WheelDef; MAX_ROAD_WHEELS],
+    road_defs: [WheelDef; MAX_ROAD_WHEELS],
     /// How many road wheels it has.
     road_count: u8,
     /// The wheels its tracks turn around at their ends, the first `end_count` of them.
-    ends: [WheelDef; MAX_TRACK_ENDS],
+    end_defs: [WheelDef; MAX_TRACK_ENDS],
     /// How many wheels its tracks turn around.
     end_count: u8,
     /// How thick its tracks are, in metres: how far above the ground its road wheels'
@@ -187,29 +187,29 @@ impl Wheels {
 
     /// Wheels of these road wheels and track ends, as many as fit, see
     /// [`MAX_ROAD_WHEELS`] and [`MAX_TRACK_ENDS`].
-    pub fn new(road: &[WheelDef], ends: &[WheelDef], track_thickness: f32) -> Self {
-        let road = &road[..road.len().min(MAX_ROAD_WHEELS)];
-        let ends = &ends[..ends.len().min(MAX_TRACK_ENDS)];
+    pub fn new(road_defs: &[WheelDef], end_defs: &[WheelDef], track_thickness: f32) -> Self {
+        let road_defs = &road_defs[..road_defs.len().min(MAX_ROAD_WHEELS)];
+        let end_defs = &end_defs[..end_defs.len().min(MAX_TRACK_ENDS)];
         let mut wheels = Self {
-            road: std::array::from_fn(|_| WheelDef::default()),
-            road_count: road.len() as u8,
-            ends: std::array::from_fn(|_| WheelDef::default()),
-            end_count: ends.len() as u8,
+            road_defs: std::array::from_fn(|_| WheelDef::default()),
+            road_count: road_defs.len() as u8,
+            end_defs: std::array::from_fn(|_| WheelDef::default()),
+            end_count: end_defs.len() as u8,
             track_thickness,
         };
-        wheels.road[..road.len()].clone_from_slice(road);
-        wheels.ends[..ends.len()].clone_from_slice(ends);
+        wheels.road_defs[..road_defs.len()].clone_from_slice(road_defs);
+        wheels.end_defs[..end_defs.len()].clone_from_slice(end_defs);
         wheels
     }
 
     /// Its road wheels.
     pub fn road(&self) -> &[WheelDef] {
-        &self.road[..self.road_count as usize]
+        &self.road_defs[..self.road_count as usize]
     }
 
     /// The wheels at its tracks' ends, the frontmost and the rearmost of each side.
     pub fn ends(&self) -> &[WheelDef] {
-        &self.ends[..self.end_count as usize]
+        &self.end_defs[..self.end_count as usize]
     }
 
 }
@@ -411,7 +411,7 @@ pub struct ShotDef {
     /// `physicsParams/splashRadius`, and no less than [`Self::explosion_radius`].
     pub splash_radius: f32,
     /// How it stuns the crews of the vehicles near where it explodes, if it does.
-    pub stun: Option<StunDef>,
+    pub stun_def: Option<StunDef>,
 }
 
 /// How a shell stuns, as `gun_readers.readStunParams` reads it from the shell, its
@@ -491,7 +491,7 @@ impl ShotDef {
             ShellKind::ArmorPiercingHe => 2,
             ShellKind::ArmorPiercingCr => 3,
             ShellKind::Smoke => 4,
-            ShellKind::HighExplosive if self.stun.is_some() => 6,
+            ShellKind::HighExplosive if self.stun_def.is_some() => 6,
             ShellKind::HighExplosive => 7,
         }
     }
@@ -604,28 +604,28 @@ impl StunEffects {
 
     /// How a stunned vehicle moves: its engine weaker, its top speeds lower, and its
     /// hull turning slower.
-    pub fn mobility(&self, mobility: &MobilityDef) -> MobilityDef {
+    pub fn mobility(&self, mobility_def: &MobilityDef) -> MobilityDef {
         MobilityDef {
-            engine_power: mobility.engine_power * self.engine_power,
-            speed_forward: mobility.speed_forward * self.max_speed,
-            speed_backward: mobility.speed_backward * self.max_speed,
-            rotation_speed: mobility.rotation_speed.map(|speed| speed * self.rotation_speed),
-            ..mobility.clone()
+            engine_power: mobility_def.engine_power * self.engine_power,
+            speed_forward: mobility_def.speed_forward * self.max_speed,
+            speed_backward: mobility_def.speed_backward * self.max_speed,
+            rotation_speed: mobility_def.rotation_speed.map(|speed| speed * self.rotation_speed),
+            ..mobility_def.clone()
         }
     }
 
     /// How a stunned vehicle aims: its turret slower, its aiming longer, its reload too,
     /// and its gun more dispersed.
-    pub fn aiming(&self, aiming: &AimingDef) -> AimingDef {
+    pub fn aiming(&self, aiming_def: &AimingDef) -> AimingDef {
         AimingDef {
-            turret_rotation_speed: aiming.turret_rotation_speed * self.turret_traverse,
-            aiming_time: aiming.aiming_time * self.aiming_time,
-            reload_time: aiming.reload_time * self.reload_time,
-            dispersion_angle: aiming.dispersion_angle * self.min_dispersion,
-            dispersion_movement: aiming.dispersion_movement * self.movement_dispersion,
-            dispersion_rotation: aiming.dispersion_rotation * self.rotation_dispersion,
-            dispersion_turret_rotation: aiming.dispersion_turret_rotation * self.turret_rotation_dispersion,
-            ..aiming.clone()
+            turret_rotation_speed: aiming_def.turret_rotation_speed * self.turret_traverse,
+            aiming_time: aiming_def.aiming_time * self.aiming_time,
+            reload_time: aiming_def.reload_time * self.reload_time,
+            dispersion_angle: aiming_def.dispersion_angle * self.min_dispersion,
+            dispersion_movement: aiming_def.dispersion_movement * self.movement_dispersion,
+            dispersion_rotation: aiming_def.dispersion_rotation * self.rotation_dispersion,
+            dispersion_turret_rotation: aiming_def.dispersion_turret_rotation * self.turret_rotation_dispersion,
+            ..aiming_def.clone()
         }
     }
 
@@ -705,11 +705,11 @@ pub struct MagazineDef {
     pub burst_interval: f32,
     /// How it fires its magazine while its trigger is held, for a gun tagged
     /// `autoShoot`.
-    pub auto_shoot: Option<AutoShootDef>,
+    pub auto_shoot_def: Option<AutoShootDef>,
     /// Its two barrels, for a gun tagged `dualGun`.
-    pub dual_gun: Option<DualGunDef>,
+    pub dual_gun_def: Option<DualGunDef>,
     /// How it heats as it fires, for a gun with the `temperatureGun` mechanic.
-    pub heat: Option<GunHeatDef>,
+    pub heat_def: Option<GunHeatDef>,
 }
 
 /// How an automatic gun fires its magazine while its trigger is held, its `autoShoot`
@@ -761,9 +761,9 @@ pub struct GunHeatDef {
     /// state under it.
     pub hysteresis: f32,
     /// Its thermal states, coolest first, the last one's top its highest temperature.
-    pub thermal_states: Vec<GunThermalStateDef>,
+    pub thermal_state_defs: Vec<GunThermalStateDef>,
     /// How it overheats, its `mechanics/overheatGun` section.
-    pub overheat: Option<GunOverheatDef>,
+    pub overheat_def: Option<GunOverheatDef>,
 }
 
 /// A thermal state of a heating gun, a `thermalStates/state`: up to its top temperature,
@@ -797,9 +797,9 @@ impl Default for MagazineDef {
             interval: 0.0,
             burst_size: 1,
             burst_interval: 0.0,
-            auto_shoot: None,
-            dual_gun: None,
-            heat: None,
+            auto_shoot_def: None,
+            dual_gun_def: None,
+            heat_def: None,
         }
     }
 }
@@ -857,18 +857,18 @@ impl GunHeatDef {
 
         let Some(section) = mechanics.get_child_element("temperatureGun") else { return Ok(None) };
 
-        let mut thermal_states = section.get_child_element("thermalStates")
+        let mut thermal_state_defs = section.get_child_element("thermalStates")
             .into_iter()
             .flat_map(|states| states.iter_children("state"))
             .filter_map(pxml::Value::as_element)
             .map(|state| GunThermalStateDef::read(state, gun_name))
             .collect::<io::Result<Vec<_>>>()?;
-        if thermal_states.is_empty() {
+        if thermal_state_defs.is_empty() {
             return Err(invalid(format!("gun {gun_name} has no temperatureGun/thermalStates")));
         }
-        thermal_states.sort_by(|a, b| a.max_temperature.total_cmp(&b.max_temperature));
+        thermal_state_defs.sort_by(|a, b| a.max_temperature.total_cmp(&b.max_temperature));
 
-        let overheat = mechanics.get_child_element("overheatGun")
+        let overheat_def = mechanics.get_child_element("overheatGun")
             .map(|section| GunOverheatDef::read(section, gun_name))
             .transpose()?;
 
@@ -877,8 +877,8 @@ impl GunHeatDef {
             cooling_delay: Self::read_float(section, "coolingDelay", gun_name)?,
             cooling_per_sec: Self::read_float(section, "coolingPerSec", gun_name)?,
             hysteresis: Self::read_float(section, "thermalStateHysteresis", gun_name)?,
-            thermal_states,
-            overheat,
+            thermal_state_defs,
+            overheat_def,
         }))
 
     }
@@ -891,7 +891,7 @@ impl GunHeatDef {
 
     /// Its highest temperature, its hottest thermal state's top.
     pub fn max_temperature(&self) -> f32 {
-        self.thermal_states.last().map_or(0.0, |state| state.max_temperature)
+        self.thermal_state_defs.last().map_or(0.0, |state| state.max_temperature)
     }
 
 }
@@ -1102,7 +1102,7 @@ impl VehicleDef {
             .and_then(|effects| prefab_shot_effects.iter_children_all().position(|(name, _)| name == effects))
             .map(|index| index as u8);
         let mut shells = Vec::new();
-        let mut shots = Vec::new();
+        let mut shot_defs = Vec::new();
         for (shell_name, shot) in gun_def.get_child_element("shots").into_iter().flat_map(|shots| shots.iter_children_all()) {
             let shell = shells_components.get_child_element(shell_name)
                 .ok_or_else(|| invalid(format!("no definition for shell {shell_name}")))?;
@@ -1146,7 +1146,7 @@ impl VehicleDef {
                 .and_then(pxml::Value::as_float)
                 .unwrap_or(0.0)
                 .max(explosion_radius);
-            shots.push(ShotDef {
+            shot_defs.push(ShotDef {
                 compact_descr: cd,
                 kind_index: kind,
                 caliber,
@@ -1168,7 +1168,7 @@ impl VehicleDef {
                 jet_pen_loss: 10.0 * shell.get_child_float("piercingPowerLossFactorByDistance").unwrap_or(0.0),
                 explosion_radius,
                 splash_radius,
-                stun: StunDef::read(shell, shot, &stun_defaults, high_explosive, explosion_radius),
+                stun_def: StunDef::read(shell, shot, &stun_defaults, high_explosive, explosion_radius),
             });
         }
 
@@ -1206,7 +1206,7 @@ impl VehicleDef {
         let shot_float = |name: &str| first_shot.get_child_float(name)
             .ok_or_else(|| invalid(format!("gun {gun_name}'s first shot has no {name}")));
 
-        let aiming = AimingDef {
+        let aiming_def = AimingDef {
             turret_rotation_speed: turret.get_child_float("rotationSpeed")
                 .ok_or_else(|| invalid(format!("{name} has no turret rotation speed")))?
                 .to_radians(),
@@ -1272,13 +1272,13 @@ impl VehicleDef {
             chassis_bounds[0].min(hull_bounds[0] + collision.hull_position),
             chassis_bounds[1].max(hull_bounds[1] + collision.hull_position),
         ];
-        let turret_bounds = collision.parts[2].bounds.map(|corner| corner + aiming.turret_position);
+        let turret_bounds = collision.parts[2].bounds.map(|corner| corner + aiming_def.turret_position);
         // Its siege mode's definition differs in how it moves, its modules the same.
-        let siege = if siege_mode {
+        let siege_def = if siege_mode {
             let siege_vehicle = read_xml(fs, &format!("{dir}/{name}_siege_mode.xml"))?;
             let params = vehicle.get_child_element("siege_mode");
             Some(SiegeDef {
-                mobility: mobility(fs, &dir, name, &siege_vehicle, turret, guns.get_child_element(&gun_name), gun_def,
+                mobility_def: mobility(fs, &dir, name, &siege_vehicle, turret, guns.get_child_element(&gun_name), gun_def,
                     speed_limit(&siege_vehicle, name, "forward")?, speed_limit(&siege_vehicle, name, "backward")?, [bounds, turret_bounds])?,
                 switch_on: siege_switch_time(params, "switchOnTime"),
                 switch_off: siege_switch_time(params, "switchOffTime"),
@@ -1287,7 +1287,7 @@ impl VehicleDef {
             None
         };
 
-        let mobility = mobility(fs, &dir, name, &vehicle, turret, guns.get_child_element(&gun_name), gun_def,
+        let mobility_def = mobility(fs, &dir, name, &vehicle, turret, guns.get_child_element(&gun_name), gun_def,
             speed_limit(&vehicle, name, "forward")?, speed_limit(&vehicle, name, "backward")?, [bounds, turret_bounds])?;
 
         let crew_roles = vehicle.get_child_element("crew")
@@ -1322,27 +1322,27 @@ impl VehicleDef {
             .transpose();
         let (size, interval) = section("clip")?.unwrap_or((1, 0.0));
         let (burst_size, burst_interval) = section("burst")?.unwrap_or((1, 0.0));
-        let auto_shoot = [guns.get_child_element(&gun_name), Some(gun_def)].into_iter().flatten()
+        let auto_shoot_def = [guns.get_child_element(&gun_name), Some(gun_def)].into_iter().flatten()
             .find_map(|gun| gun.get_child_element("autoShoot"))
             .map(|section| AutoShootDef::read(section, &gun_name))
             .transpose()?;
-        let dual_gun = [guns.get_child_element(&gun_name), Some(gun_def)].into_iter().flatten()
+        let dual_gun_def = [guns.get_child_element(&gun_name), Some(gun_def)].into_iter().flatten()
             .find_map(|gun| gun.get_child_element("dualGun"))
             .map(|section| DualGunDef::read(section, &gun_name))
             .transpose()?;
-        let heat = [guns.get_child_element(&gun_name), Some(gun_def)].into_iter().flatten()
+        let heat_def = [guns.get_child_element(&gun_name), Some(gun_def)].into_iter().flatten()
             .find_map(|gun| gun.get_child_element("mechanics"))
             .map(|section| GunHeatDef::read(section, &gun_name))
             .transpose()?
             .flatten();
-        let magazine = MagazineDef {
+        let magazine_def = MagazineDef {
             size,
             interval,
             burst_size,
             burst_interval,
-            auto_shoot,
-            dual_gun,
-            heat,
+            auto_shoot_def,
+            dual_gun_def,
+            heat_def,
         };
 
         let gun_prefab = [guns.get_child_element(&gun_name), Some(gun_def)].into_iter().flatten()
@@ -1350,7 +1350,7 @@ impl VehicleDef {
             .and_then(pxml::Value::as_string)
             .map(str::to_string);
 
-        let vision = VisionDef {
+        let vision_def = VisionDef {
             view_range: turret.get_child_float("circularVisionRadius")
                 .ok_or_else(|| invalid(format!("{name} has no turret circularVisionRadius")))?,
             camouflage_still: vehicle.get_child_value_at(&["invisibility", "still"])
@@ -1367,16 +1367,16 @@ impl VehicleDef {
             descr,
             crew_roles,
             shells,
-            shots,
+            shot_defs,
             max_ammo,
             max_health,
-            mobility,
-            aiming,
-            magazine,
+            mobility_def,
+            aiming_def,
+            magazine_def,
             gun_prefab,
-            vision,
+            vision_def,
             collision,
-            siege,
+            siege_def,
         })
 
     }
@@ -1739,7 +1739,7 @@ mod tests {
     fn real_mobility() {
         let Ok(res) = std::env::var("WGT_RES_PATH") else { return };
         let fs = ResFilesystem::new(res).unwrap();
-        let mobility = VehicleDef::load(&fs, "usa", "A83_T110E4").unwrap().mobility;
+        let mobility = VehicleDef::load(&fs, "usa", "A83_T110E4").unwrap().mobility_def;
         assert_eq!(mobility.engine_power, 950.0 * HP_TO_WATTS);
         assert_eq!(mobility.rolling_friction, [0.1127, 0.1288, 0.21735]);
         // 26°/s on firm ground, its terrain resistance 1.4, 1.6 and 2.7.
@@ -1757,7 +1757,7 @@ mod tests {
     fn real_general_wheels() {
         let Ok(res) = std::env::var("WGT_RES_PATH") else { return };
         let fs = ResFilesystem::new(res).unwrap();
-        let mobility = VehicleDef::load(&fs, "france", "F107_Hotchkiss_EBR").unwrap().mobility;
+        let mobility = VehicleDef::load(&fs, "france", "F107_Hotchkiss_EBR").unwrap().mobility_def;
         let wheels = mobility.general_wheels.unwrap();
         let steers: Vec<bool> = wheels.all().iter().map(|wheel| wheel.steers).collect();
         assert_eq!(steers, [true, true, false, false, true, true]);
@@ -1767,12 +1767,12 @@ mod tests {
         assert_eq!(locks, [[-15.0, -5.0], [-15.0, -5.0], [0.0, 0.0], [0.0, 0.0], [15.0, 5.0], [15.0, 5.0]]);
         assert!(!wheels.turns_on_spot);
 
-        let mobility = VehicleDef::load(&fs, "uk", "GB120_Concept_No_5").unwrap().mobility;
+        let mobility = VehicleDef::load(&fs, "uk", "GB120_Concept_No_5").unwrap().mobility_def;
         let wheels = mobility.general_wheels.unwrap();
         let locks: Vec<f32> = wheels.all().iter().filter(|wheel| wheel.steers).map(|wheel| wheel.lock.to_degrees().round()).collect();
         assert_eq!(locks, [6.0, 6.0]);
         assert!(wheels.turns_on_spot);
-        assert!(VehicleDef::load(&fs, "france", "F107_Hotchkiss_EBR").unwrap().siege.is_none());
+        assert!(VehicleDef::load(&fs, "france", "F107_Hotchkiss_EBR").unwrap().siege_def.is_none());
     }
 
     /// With the game's `res` directory in `WGT_RES_PATH`: the EBR 105's siege mode, its
@@ -1783,23 +1783,23 @@ mod tests {
         let Ok(res) = std::env::var("WGT_RES_PATH") else { return };
         let fs = ResFilesystem::new(res).unwrap();
         let def = VehicleDef::load(&fs, "france", "F108_Panhard_EBR_105").unwrap();
-        let siege = def.siege.unwrap();
-        assert_eq!(top_speeds_kmh(&def.mobility), [70.0, 50.0]);
-        assert_eq!(top_speeds_kmh(&siege.mobility), [91.0, 65.0]);
-        assert_eq!(front_lock_degrees(&def.mobility), 33.0);
-        assert_eq!(front_lock_degrees(&siege.mobility), 15.0);
+        let siege = def.siege_def.unwrap();
+        assert_eq!(top_speeds_kmh(&def.mobility_def), [70.0, 50.0]);
+        assert_eq!(top_speeds_kmh(&siege.mobility_def), [91.0, 65.0]);
+        assert_eq!(front_lock_degrees(&def.mobility_def), 33.0);
+        assert_eq!(front_lock_degrees(&siege.mobility_def), 15.0);
         assert_eq!([siege.switch_on, siege.switch_off], [0.0; 2]);
     }
 
     /// Its top speeds forward and backward, in km/h, rounded.
-    fn top_speeds_kmh(mobility: &MobilityDef) -> [f32; 2] {
-        [mobility.speed_forward, mobility.speed_backward].map(|speed| (speed * 3.6).round())
+    fn top_speeds_kmh(mobility_def: &MobilityDef) -> [f32; 2] {
+        [mobility_def.speed_forward, mobility_def.speed_backward].map(|speed| (speed * 3.6).round())
     }
 
     /// The most its general wheels steer at a standstill, to the right, in degrees,
     /// rounded.
-    fn front_lock_degrees(mobility: &MobilityDef) -> f32 {
-        let wheels = mobility.general_wheels.unwrap();
+    fn front_lock_degrees(mobility_def: &MobilityDef) -> f32 {
+        let wheels = mobility_def.general_wheels.unwrap();
         wheels.all().iter().map(|wheel| wheel.lock).fold(0.0, f32::max).to_degrees().round()
     }
 
@@ -1812,7 +1812,7 @@ mod tests {
         let fs = ResFilesystem::new(res).unwrap();
         let def = VehicleDef::load(&fs, "usa", "A1035_Pershing_SM_SCC").unwrap();
         assert_eq!(def.descr.type_id, 409);
-        assert!((def.mobility.rotation_speed[0].to_degrees() - 38.0).abs() < 1e-3);
+        assert!((def.mobility_def.rotation_speed[0].to_degrees() - 38.0).abs() < 1e-3);
         assert_eq!(VehicleDef::load_by_id(&fs, def.descr.nation, 409).unwrap().name, "A1035_Pershing_SM_SCC");
     }
 
@@ -1829,7 +1829,7 @@ mod tests {
 
         let stunning = shot_of(&def, 99);
         assert_eq!(stunning.explosion_radius, 11.6);
-        let stun = stunning.stun.clone().unwrap();
+        let stun = stunning.stun_def.clone().unwrap();
         assert_eq!(stun, StunDef {
             radius: 11.6,
             duration: 33.0,
@@ -1862,12 +1862,12 @@ mod tests {
         assert!((most - 33.0).abs() < 1e-3 && effect == 1.0, "{most} {effect}");
 
         assert_eq!(shot_of(&def, 103).explosion_radius, 6.0);
-        assert!(shot_of(&def, 103).stun.is_none() && shot_of(&def, 9).stun.is_none());
+        assert!(shot_of(&def, 103).stun_def.is_none() && shot_of(&def, 9).stun_def.is_none());
     }
 
     /// A vehicle's shot of the shell of this id.
     fn shot_of(def: &VehicleDef, id: u16) -> &ShotDef {
-        def.shots.iter().find(|shot| shot.compact_descr.id == id).unwrap()
+        def.shot_defs.iter().find(|shot| shot.compact_descr.id == id).unwrap()
     }
 
     /// With the game's `res` directory in `WGT_RES_PATH`: every vehicle's chassis and
@@ -1884,7 +1884,7 @@ mod tests {
                 // Some listed vehicles miss other parts, which this test isn't about.
                 match VehicleDef::load(&fs, nation, name) {
                     Ok(def) => {
-                        assert!(def.mobility.rolling_friction.iter().all(|&friction| friction > 0.0), "{nation}:{name}");
+                        assert!(def.mobility_def.rolling_friction.iter().all(|&friction| friction > 0.0), "{nation}:{name}");
                         loaded += 1;
                     }
                     Err(e) => assert!(!["rolling friction", "terrainResistance", "topRightCarryingPoint"].iter().any(|part| e.to_string().contains(part)), "{nation}:{name}: {e}"),
@@ -1902,7 +1902,7 @@ mod tests {
         let fs = ResFilesystem::new(res).unwrap();
         let mut kinds = std::collections::HashSet::new();
         for (nation, name) in [("uk", "GB98_T95_FV4201_Chieftain"), ("uk", "GB83_FV4005"), ("germany", "G44_JagdTiger"), ("france", "F75_Char_de_25t")] {
-            for shot in VehicleDef::load(&fs, nation, name).unwrap().shots {
+            for shot in VehicleDef::load(&fs, nation, name).unwrap().shot_defs {
                 let angle = shot.ricochet_angle_cos.map(|cos| cos.acos().to_degrees().round());
                 let expected = match shot.kind() {
                     ShellKind::ArmorPiercing |
@@ -1924,13 +1924,13 @@ mod tests {
         let Ok(res) = std::env::var("WGT_RES_PATH") else { return };
         let fs = ResFilesystem::new(res).unwrap();
         let chieftain = VehicleDef::load(&fs, "uk", "GB98_T95_FV4201_Chieftain").unwrap();
-        assert_eq!(chieftain.aiming.yaw_limits, None);
+        assert_eq!(chieftain.aiming_def.yaw_limits, None);
         let jagdtiger = VehicleDef::load(&fs, "germany", "G44_JagdTiger").unwrap();
-        let (min, max) = jagdtiger.aiming.yaw_limits.unwrap();
+        let (min, max) = jagdtiger.aiming_def.yaw_limits.unwrap();
         assert!(min < 0.0 && max > 0.0 && max - min < 30f32.to_radians(), "{:?}", (min.to_degrees(), max.to_degrees()));
         // A turret, but not all around.
         let fv4005 = VehicleDef::load(&fs, "uk", "GB83_FV4005").unwrap();
-        let (min, max) = fv4005.aiming.yaw_limits.unwrap();
+        let (min, max) = fv4005.aiming_def.yaw_limits.unwrap();
         assert!((min.to_degrees() + 90.0).abs() < 1e-3 && (max.to_degrees() - 90.0).abs() < 1e-3, "{:?}", (min, max));
     }
 

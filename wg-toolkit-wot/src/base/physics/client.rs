@@ -79,10 +79,10 @@ impl Hull {
         // Still, or turning in place.
         let speed = self.track_speed();
         let [left, right] = self.tracks;
-        let turning = (left - right) / (2.0 * self.mobility.carrying_point.x.max(1e-3));
-        let top_speed = if speed < 0.0 { self.mobility.speed_backward } else { self.mobility.speed_forward };
+        let turning = (left - right) / (2.0 * self.mobility_def.carrying_point.x.max(1e-3));
+        let top_speed = if speed < 0.0 { self.mobility_def.speed_backward } else { self.mobility_def.speed_forward };
         let share = (speed.abs() / top_speed.max(0.1)).min(1.0);
-        let turn_share = (turning.abs() / self.mobility.rotation_speed[0].max(0.01)).min(1.0);
+        let turn_share = (turning.abs() / self.mobility_def.rotation_speed[0].max(0.01)).min(1.0);
         if share < 0.02 {
             if turn_share < 0.02 {
                 return (0, IDLE_RPM);
@@ -128,7 +128,7 @@ mod tests {
     fn engine_shifts_up_with_speed() {
         let mut hull = chieftain();
         assert_eq!(hull.engine(), (0, IDLE_RPM));
-        let top = hull.mobility.speed_forward;
+        let top = hull.mobility_def.speed_forward;
         let mut last = (0, 0.0);
         // Below 2% of the top speed, it counts as still.
         for step in 2..=100 {

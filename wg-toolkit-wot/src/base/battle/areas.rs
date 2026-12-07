@@ -1,5 +1,6 @@
-//! What broke of a battle's destructibles, as the clients are told: each chunk of the map
-//! that has some has an [`AreaDestructibles`] entity, listing those broken in it, by kind.
+//! What broke of a battle's destructibles, as the clients are told: each chunk of the
+//! map that has some has a [`schema::AreaDestructibles`] entity, listing those broken in
+//! it, by kind.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::f32::consts::PI;
@@ -14,11 +15,11 @@ use wgtk::space::statics::Statics;
 use wgtk::app::entity::EntityKey;
 
 use crate::base::physics::{wrap_angle, DestructibleBreakage, DestructiblePiece, World};
-use crate::game::schema::AreaDestructibles;
+use crate::game::schema;
 
 
-/// How far from the middle of its chunk an [`AreaDestructibles`] entity is, in metres:
-/// `RADIUS_FOR_LOCATION_AD` in the client's `DestructiblesCache.py`.
+/// How far from the middle of its chunk a [`schema::AreaDestructibles`] entity is, in
+/// metres: `RADIUS_FOR_LOCATION_AD` in the client's `DestructiblesCache.py`.
 const AREA_OFFSET: f32 = 4.5;
 /// How fast a vehicle goes for each step of a column's fall speed, in m/s, of 3 at
 /// most. Fitted: the captured Pershing knocked down lamp posts at 5.5 and 12 m/s, which
@@ -36,8 +37,9 @@ pub struct DestructibleAreas {
 /// A chunk's destructibles entity, and what it lists as broken.
 #[derive(Debug)]
 struct Area {
-    /// Its `AreaDestructibles` entity, near the chunk's middle, see [`AREA_OFFSET`].
-    entity: EntityKey<AreaDestructibles>,
+    /// Its `schema::AreaDestructibles` entity, near the chunk's middle, see
+    /// [`AREA_OFFSET`].
+    entity: EntityKey<schema::AreaDestructibles>,
     /// Its `destroyedModules`: each structure's module broken, by its index in the
     /// chunk, big-endian, then the module and whether a shot broke it.
     modules: Vec<[u8; 3]>,
@@ -71,7 +73,7 @@ impl DestructibleAreas {
         let mut areas = HashMap::new();
         for chunk_id in chunk_ids {
             
-            let entity = app.create_entity::<AreaDestructibles>(space, EntityInit {
+            let entity = app.create_entity::<schema::AreaDestructibles>(space, EntityInit {
                 position: area_position(chunk_id),
                 visibility: Visibility::Always,
                 ..EntityInit::default()
@@ -115,8 +117,8 @@ impl DestructibleAreas {
     }
 
     /// List a destructible broken in its chunk's entity, encoded as its kind is, see
-    /// [`AreaDestructibles`], a tree as it falls in `world`: the list it changed, by its
-    /// chunk's id and its kind.
+    /// [`schema::AreaDestructibles`], a tree as it falls in `world`: the list it
+    /// changed, by its chunk's id and its kind.
     fn record(&mut self, battle: u32, breakage: DestructibleBreakage, world: &World) -> Option<(u16, DestructibleKind)> {
 
         let DestructibleBreakage { piece, kind, yaw, speed, shot } = breakage;
@@ -177,8 +179,9 @@ pub fn explosion_obstacle(piece: DestructiblePiece) -> Option<u32> {
     Some(u32::from(piece.chunk_id) << 16 | u32::from(index) << 8 | u32::from(piece.module.unwrap_or(0)))
 }
 
-/// The position of a chunk's [`AreaDestructibles`] entity: near the middle of the chunk,
-/// `areaDestructiblesPositionFromChunkID` in the client's `DestructiblesCache.py`.
+/// The position of a chunk's [`schema::AreaDestructibles`] entity: near the middle of
+/// the chunk, `areaDestructiblesPositionFromChunkID` in the client's
+/// `DestructiblesCache.py`.
 fn area_position(chunk_id: u16) -> Vec3 {
     let x = i32::from(chunk_id >> 8) - 127;
     let z = i32::from(chunk_id & 0xff) - 127;

@@ -141,7 +141,7 @@ impl Bot {
     fn order(&mut self, vehicle: &Vehicle, aim: Option<Vec3>) -> Option<DriveOrder> {
 
         let position = vehicle.hull.position;
-        let face = aim.filter(|_| vehicle.turret.aiming.yaw_limits.is_some());
+        let face = aim.filter(|_| vehicle.turret.aiming_def.yaw_limits.is_some());
         let goal = self.travel.as_mut().and_then(|travel| travel.goal(position, ARRIVE_RANGE));
         if goal.is_none() {
             self.travel = None;
@@ -231,7 +231,7 @@ impl Bot {
     /// `dispersion`: its shells landing within [`FIT_RADIUS`] of its aim, or, too far for
     /// that, its dispersion within [`SETTLED_AIM`] of its gun's best.
     fn aimed(vehicle: &Vehicle, dispersion: GunDispersion, distance: f32) -> bool {
-        let best = vehicle.turret.aiming.dispersion_angle;
+        let best = vehicle.turret.aiming_def.dispersion_angle;
         dispersion.angle.tan() * distance <= FIT_RADIUS || dispersion.angle <= best * SETTLED_AIM
     }
 
@@ -639,7 +639,7 @@ fn steer(off: f32, forward: bool) -> u8 {
 /// How wide a way a vehicle needs, in metres from its middle: its hull's half width and
 /// [`WIDTH_MARGIN`].
 fn way_radius(vehicle: &Vehicle) -> f32 {
-    let [min, max] = vehicle.hull.mobility.bounds;
+    let [min, max] = vehicle.hull.mobility_def.bounds;
     max.x.max(-min.x) + WIDTH_MARGIN
 }
 

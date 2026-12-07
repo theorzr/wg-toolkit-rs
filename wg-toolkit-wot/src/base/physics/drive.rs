@@ -254,13 +254,13 @@ impl Hull {
 
         // 1. What the flags ask, and how fast it turns on this ground.
         let ground = ground_index(ground);
-        let rotation_speed = self.mobility.rotation_speed[ground];
+        let rotation_speed = self.mobility_def.rotation_speed[ground];
         let controls = self.controls();
 
         // 2. Its steering, from the turning it has toward its goal, rising or falling. On
         //    wheels that don't turn on the spot, they turn first, and it turns as they
         //    have it at once, but swinging up on its handbrake.
-        let car = self.mobility.general_wheels.filter(|wheels| !wheels.turns_on_spot);
+        let car = self.mobility_def.general_wheels.filter(|wheels| !wheels.turns_on_spot);
         if let Some(wheels) = &car {
             self.steer_wheels(wheels, &controls, dt);
         }
@@ -272,7 +272,7 @@ impl Hull {
 
         // 3. What its engine and its brakes can do, and which tracks are blocked: on its
         //    handbrake, both, or, turning, its inner one.
-        let mobility = &self.mobility;
+        let mobility = &self.mobility_def;
         let mass = mobility.weight;
         let wheeled = mobility.general_wheels.is_some();
         let (coasting, braking) = if wheeled { (WHEEL_BRAKING, WHEEL_BRAKING) } else { (COASTING, BRAKING) };
@@ -338,7 +338,7 @@ impl Hull {
 
         Controls {
             handbrake,
-            tracked: self.mobility.general_wheels.is_none(),
+            tracked: self.mobility_def.general_wheels.is_none(),
             keys,
             backing,
             way,
@@ -357,8 +357,8 @@ impl Hull {
 
         let turning = self.flags & (ROTATE_LEFT | ROTATE_RIGHT) != 0;
         let no_way = self.flags & (FORWARD | BACKWARD) == 0;
-        if turning && no_way && self.mobility.general_wheels.is_some_and(|wheels| !wheels.turns_on_spot) {
-            return CENTER_ROTATION_SPEED.min(self.mobility.speed_forward);
+        if turning && no_way && self.mobility_def.general_wheels.is_some_and(|wheels| !wheels.turns_on_spot) {
+            return CENTER_ROTATION_SPEED.min(self.mobility_def.speed_forward);
         }
 
         let share = if self.flags & CRUISE_CONTROL25 != 0 {
@@ -369,11 +369,11 @@ impl Hull {
             1.0
         };
 
-        let share = if turning && self.mobility.general_wheels.is_none() { share * SPEED_WHILE_TURNING } else { share };
+        let share = if turning && self.mobility_def.general_wheels.is_none() { share * SPEED_WHILE_TURNING } else { share };
         if self.flags & FORWARD != 0 {
-            self.mobility.speed_forward * share
+            self.mobility_def.speed_forward * share
         } else if self.flags & BACKWARD != 0 {
-            -self.mobility.speed_backward * share
+            -self.mobility_def.speed_backward * share
         } else {
             0.0
         }
@@ -393,7 +393,7 @@ impl Hull {
         if handbrake {
             // Sliding faster than it pivots swings it round faster than it drives.
             let sliding = (self.speed.hypot(self.slide) - pivot.abs()).max(0.0);
-            let (share, rotation, rotation_rise) = if self.mobility.general_wheels.is_some() {
+            let (share, rotation, rotation_rise) = if self.mobility_def.general_wheels.is_some() {
                 let share = (sliding / WHEEL_DRIFT_SPEED).powi(3).min(1.0);
                 (share, WHEEL_HANDBRAKE_ROTATION, WHEEL_HANDBRAKE_ROTATION_RISE)
             } else {
@@ -410,7 +410,7 @@ impl Hull {
             let moving = self.speed.abs() >= ON_SPOT_SPEED || target != 0.0;
             let goal = turn * rotation_speed * if moving { ROTATION_ON_MOVE } else { 1.0 };
             // On wheels, as their locks have it, unless it turns on the spot as tracks do.
-            let Some(wheels) = self.mobility.general_wheels.filter(|wheels| !wheels.turns_on_spot) else {
+            let Some(wheels) = self.mobility_def.general_wheels.filter(|wheels| !wheels.turns_on_spot) else {
                 return (goal, ROTATION_RISE);
             };
             (self.speed * wheels.curvature(self.wheels_steer), ROTATION_RISE)
@@ -424,11 +424,11 @@ impl Hull {
     /// starts with, see `drive_replay.rs`.
     #[cfg(test)]
     pub fn match_tracks(&mut self) {
-        let half_gauge = self.mobility.carrying_point.x;
+        let half_gauge = self.mobility_def.carrying_point.x;
         self.tracks = TrackSide::BOTH
             .map(|side| self.speed - self.yaw_rate * side.way() * half_gauge);
         self.steer = self.yaw_rate;
-        if let Some(wheels) = self.mobility.general_wheels.filter(|_| self.speed.abs() >= ON_SPOT_SPEED) {
+        if let Some(wheels) = self.mobility_def.general_wheels.filter(|_| self.speed.abs() >= ON_SPOT_SPEED) {
             self.wheels_steer = wheels.steering_for(self.yaw_rate / self.speed);
         }
     }
@@ -642,7 +642,7 @@ mod tests {
         // once it rolls, from its second step.
         tick(&mut hull, 0.1, GroundKind::Firm);
         let first = hull.speed;
-        let mobility = &hull.mobility;
+        let mobility = &hull.mobility_def;
         let power = POWER_FACTOR * mobility.engine_power / mobility.weight;
         let resistance = mobility.rolling_friction[0] * GRAVITY;
         let mut expected = 0.0;
@@ -661,7 +661,7 @@ mod tests {
         for _ in 0..300 {
             tick(&mut hull, 0.1, GroundKind::Soft);
         }
-        let mobility = &hull.mobility;
+        let mobility = &hull.mobility_def;
         let held = POWER_FACTOR * mobility.engine_power / (mobility.weight * mobility.rolling_friction[2] * GRAVITY);
         assert!((hull.speed - held).abs() < 0.05, "{} for {held}", hull.speed);
         assert!(hull.position.x > 0.0 && hull.position.z < 0.0);
@@ -712,7 +712,7 @@ mod tests {
         // wheels at their lock, rather than turning on the spot.
         let space = slope(0.0);
         let mut hull = ebr();
-        let wheels = hull.mobility.general_wheels.unwrap();
+        let wheels = hull.mobility_def.general_wheels.unwrap();
         hull.flags = movement_flag::ROTATE_RIGHT;
         for _ in 0..30 {
             hull.advance(0.1, &space, None, &mut Rubble::default());

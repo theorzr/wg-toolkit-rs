@@ -380,7 +380,7 @@ impl Hull {
     /// its tracks' middle, it rests level on flat ground, as the real ones do, rather than
     /// tilted toward its box's middle.
     fn center_of_mass(&self) -> Vec3 {
-        let [min, max] = self.mobility.bounds;
+        let [min, max] = self.mobility_def.bounds;
         Vec3::new(0.0, min.y + (max.y - min.y) * CENTER_OF_MASS_HEIGHT, 0.0)
     }
 
@@ -388,10 +388,10 @@ impl Hull {
     /// see [`HullTick`].
     pub fn tick(&self, dt: f32, drive: DriveForces) -> HullTick {
         HullTick {
-            mass: self.mobility.weight,
+            mass: self.mobility_def.weight,
             center: self.center_of_mass(),
             inertia: self.inertia(),
-            suspension: Suspension::of(self.mobility.weight, &self.contacts),
+            suspension: Suspension::of(self.mobility_def.weight, &self.contacts),
             drive,
             step: dt / SUBSTEPS as f32,
         }
@@ -401,9 +401,9 @@ impl Hull {
     /// kg·m²: a box's of its weight over its collision box, `m (b² + c²) / 12` for each
     /// axis and the box's two other sides.
     fn inertia(&self) -> Vec3 {
-        let [min, max] = self.mobility.bounds;
+        let [min, max] = self.mobility_def.bounds;
         let size = max - min;
-        let share = self.mobility.weight / 12.0;
+        let share = self.mobility_def.weight / 12.0;
         Vec3::new(
             share * (size.y * size.y + size.z * size.z),
             share * (size.x * size.x + size.z * size.z),
@@ -562,7 +562,7 @@ impl Hull {
         touches.clear();
         reactions.clear();
         let mut loads = Loads {
-            force: Vec3::NEG_Y * GRAVITY * self.mobility.weight,
+            force: Vec3::NEG_Y * GRAVITY * self.mobility_def.weight,
             torque: Vec3::ZERO,
             tracks_touching: false,
             tracks_normal: Vec3::Y,
@@ -747,7 +747,7 @@ impl Hull {
             gripping,
             heading: self.orientation * Vec3::Z,
             normal,
-            track_mass: TRACK_MASS * self.mobility.weight,
+            track_mass: TRACK_MASS * self.mobility_def.weight,
         }
     }
 
@@ -757,7 +757,7 @@ impl Hull {
     /// motion first: what hits and walls gave it.
     fn drive_unheld(&mut self, drive: &DriveForces, mass_center: Vec3, step: f32) {
 
-        let mass = self.mobility.weight;
+        let mass = self.mobility_def.weight;
         let (heading, _) = self.axes();
         let origin = self.position - mass_center;
         let speed = (self.linear_velocity + self.angular_velocity.cross(origin)).dot(heading);
@@ -778,7 +778,7 @@ impl Hull {
     fn drag_in_water(&mut self, space: &Space, body: &HullMass, step: f32) {
 
         let Some(level) = space.water.level_at(self.position.x, self.position.z) else { return };
-        let [min, max] = self.mobility.bounds;
+        let [min, max] = self.mobility_def.bounds;
         let wet = (level - self.position.y).min(max.y);
         if wet <= 0.0 {
             return;
@@ -1076,7 +1076,7 @@ impl Hull {
         pressed: f32,
     ) {
 
-        let wheeled = self.mobility.general_wheels.is_some();
+        let wheeled = self.mobility_def.general_wheels.is_some();
         let flat = touch.arm - along * touch.arm.dot(along);
         let normal = along.cross(across);
         let under = if wheeled { flat - normal * flat.dot(normal) } else { raised(flat, normal) };
@@ -1103,7 +1103,7 @@ impl Hull {
     /// How much its blocked tracks hold the ground along them, sliding on it, as a share
     /// of how hard they press: [`SLIDE_GRIP`], on wheels [`WHEEL_SLIDE_GRIP`].
     fn slide_grip(&self) -> f32 {
-        if self.mobility.general_wheels.is_some() { WHEEL_SLIDE_GRIP } else { SLIDE_GRIP }
+        if self.mobility_def.general_wheels.is_some() { WHEEL_SLIDE_GRIP } else { SLIDE_GRIP }
     }
 
     /// One pass of a track's end climbing what it meets head on, its belt gripping it: up
@@ -1626,7 +1626,7 @@ mod tests {
         let space = ground_under(Some(5.0), 0.0);
         let mut hull = chieftain();
         hull.position = Vec3::new(0.0, 5.0, 14.0);
-        hull.speed = hull.mobility.speed_forward;
+        hull.speed = hull.mobility_def.speed_forward;
         hull.flags = movement_flag::FORWARD;
         let mut ticks_in_air = 0;
         let mut height = hull.position.y;
@@ -1677,7 +1677,7 @@ mod tests {
         let space = ground_under(None, 40.0 * 10f32.to_radians().tan());
         let mut hull = chieftain();
         hull.position.z = -10.0;
-        hull.speed = hull.mobility.speed_forward;
+        hull.speed = hull.mobility_def.speed_forward;
         hull.flags = movement_flag::FORWARD;
         let mut ticks_in_air = 0;
         for _ in 0..50 {

@@ -39,6 +39,7 @@ mod efficiency;
 mod areas;
 mod spawn;
 mod chat;
+mod team;
 
 use std::time::{Duration, Instant};
 use std::sync::Arc;
@@ -52,10 +53,6 @@ use wgtk::app::base::{self, CellPlayerInit, ClientKey, EntityInit, Interest, Spa
 use wgtk::app::entity::{AnyEntity, Audience, EntityId, EntityKey};
 use wgtk::space::Space;
 
-use crate::game::schema::{
-    Avatar, AvatarCell, AvatarComponentsData, AvatarInfo, AvatarVehiclesInfo, ChatArgs, ShotResult, VehicleCell,
-    AutoShootGunControllerCell,
-};
 use crate::base::{
     avatar_cell_data, VehicleLoadout, EXPLOSION_STEP, GROUND_EFFECT_MATERIAL, NO_PREFAB_EFFECTS, SETTING_SIEGE_MODE,
     TICK,
@@ -71,21 +68,20 @@ use crate::base::ballistics::history::ShotTargetHistory;
 use crate::game::item_defs::{ShellKind, VehicleDef};
 use crate::game::arena_defs::ArenaTypeDef;
 use crate::base::garage::player::Player;
+use crate::game::schema;
 
 use hit::{ShellHit, ShellHitResult, HIT_FLAG_STUN_STARTED, HIT_FLAG_VEHICLE_KILLED};
 use bot::{Bot, BotAlly, BotFire, BotFireMode, BotRoute, BotSpot, BotTravel};
 use vehicle::{hold_gun, BattleVehicle, Driver, MobilityFactors};
 use areas::{explosion_obstacle, DestructibleAreas};
 use shells::{show_shot, show_tracer, Shells};
-use period::{ArenaPeriod, NO_WINNER};
+use period::ArenaPeriod;
+pub use team::Team;
 use participant::Participant;
 use spotting::Spotting;
 use spawn::TeamStart;
 
 
-
-/// The two teams, as the clients know them.
-const TEAMS: [u8; 2] = [1, 2];
 
 /// The scale of the packed horizontal offsets in position updates, as captured: we only
 /// send detailed ones.
@@ -178,7 +174,7 @@ pub struct BattleOptions {
     /// of going on either team in turn.
     pub same_team: bool,
     /// The vehicles bots drive, each the next, round: the first client's own when none.
-    pub bot_vehicles: Vec<VehicleDef>,
+    pub bot_vehicle_defs: Vec<VehicleDef>,
     /// What it draws to be debugged in its clients' world as it starts, see
     /// [`DebugFrame`]: its clients' `/debug` changes it, see [`Battle::command`].
     pub debug_draw: DebugChannels,
@@ -207,7 +203,7 @@ pub struct Arrival {
     /// The client, connected again to this base app for the battle.
     pub client: ClientKey,
     /// Its avatar, created for it as it entered, base side only until the battle is made.
-    pub avatar: EntityKey<Avatar>,
+    pub avatar: EntityKey<schema::Avatar>,
     /// Who plays it: the name and id the others see.
     pub player: Player,
     /// The vehicle it goes to battle with.
@@ -268,11 +264,11 @@ impl Battle {
         // where the options spawn it, the second's in front of it if the options say so.
         let first_start = match options.spawn {
             Some((at, yaw)) => TeamStart::at(at, yaw, terrain),
-            None => TeamStart::team(map, terrain, TEAMS[0]),
+            None => TeamStart::team(map, terrain, Team::One),
         };
         let second_start = match options.enemy_distance {
             Some(distance) => first_start.facing(distance, terrain),
-            None => TeamStart::team(map, terrain, TEAMS[1]),
+            None => TeamStart::team(map, terrain, Team::Two),
         };
         let mut starts = [first_start, second_start];
         let mut team_sizes = [0; 2];
@@ -284,7 +280,7 @@ impl Battle {
             let slot = team_sizes[side];
             let at = starts[side].slot(slot, terrain);
             let info_index = vehicles.len() as u32;
-            let vehicle = BattleVehicle::player(app, &mut world, *client, *avatar, space, loadout, player.clone(), TEAMS[side], at, info_index)?;
+            let vehicle = BattleVehicle::player(app, &mut world, *client, *avatar, space, loadout, player.clone(), Team::ALL[side], at, info_index)?;
 
             if slot == 0 {
                 let hull = &world.vehicle(vehicle.id).hull;
@@ -310,7 +306,7 @@ impl Battle {
                 direction: hull.direction(),
                 packed_xz_scale: PACKED_XZ_SCALE,
                 data: avatar_cell_data(vehicle.team, vehicle.entity.id()),
-                components_data: AvatarComponentsData::default(),
+                components_data: schema::AvatarComponentsData::default(),
             })?;
             app.set_interest(arrival.client, Interest::Manual)?;
         }
@@ -323,11 +319,11 @@ impl Battle {
             let (def, descr) = match (&own_def, arrivals.first()) {
                 (Some(def), Some(first)) => (def, first.loadout.descr.clone()),
                 _ => {
-                    let def = &options.bot_vehicles[index % options.bot_vehicles.len()];
+                    let def = &options.bot_vehicle_defs[index % options.bot_vehicle_defs.len()];
                     (def, def.descr.encode())
                 }
             };
-            let team = TEAMS[side];
+            let team = Team::ALL[side];
             let at = starts[side].slot(slot, terrain);
             let name = format!("Bot {}", index + 1);
             let info_index = vehicles.len() as u32;
@@ -343,7 +339,7 @@ impl Battle {
                 info_index,
                 index as i32,
             )?;
-            info!(battle = id, entity_id = %bot.entity.id(), team, "Added a bot to the arena: {}, {}", bot.info.name, def.name);
+            info!(battle = id, entity_id = %bot.entity.id(), ?team, "Added a bot to the arena: {}, {}", bot.info.name, def.name);
             vehicles.push(bot);
         }
 
@@ -351,14 +347,14 @@ impl Battle {
         // without an alias are, with the vehicles.
         let mut participants = Vec::with_capacity(arrivals.len());
         for (index, Arrival { client, avatar, player, loadout }) in arrivals.into_iter().enumerate() {
-            let info = app.create_entity::<AvatarInfo>(space, EntityInit {
+            let info = app.create_entity::<schema::AvatarInfo>(space, EntityInit {
                 controlled_by: Some(avatar.any()),
                 visibility: Visibility::Interest,
                 ..EntityInit::default()
             })?;
             let mut entity = app.entity(info)?;
             entity.set_avatarID(avatar.id())?;
-            let mut vehicles_info = entity.add_component::<AvatarVehiclesInfo>(Audience::AllClients)?;
+            let mut vehicles_info = entity.add_component::<schema::AvatarVehiclesInfo>(Audience::AllClients)?;
             vehicles_info.set_vehiclesInfo(vehicles.iter().map(|vehicle| vehicle.info.clone()).collect())?;
             info!(battle = id, %client, entity_id = %info.id(), "Created the arena info");
             participants.push(Participant::new(
@@ -418,18 +414,18 @@ impl Battle {
         self.participants.iter().map(|participant| participant.client)
     }
 
-    /// The winner once a team has no vehicle left alive: the other team, or nobody
-    /// ([`NO_WINNER`]) if neither has.
-    fn exterminated(&self) -> Option<u8> {
-        let [first, second] = TEAMS.map(|team| self.vehicles.iter().any(|vehicle| vehicle.team == team && vehicle.alive()));
+    /// Its winner once a team has no vehicle left alive: the other team, or nobody, a
+    /// draw, if neither has.
+    fn exterminated(&self) -> Option<Option<Team>> {
+        let [first, second] = Team::ALL.map(|team| self.vehicles.iter().any(|vehicle| vehicle.team == team && vehicle.alive()));
         if first && second {
             None
         } else if first {
-            Some(TEAMS[0])
+            Some(Some(Team::One))
         } else if second {
-            Some(TEAMS[1])
+            Some(Some(Team::Two))
         } else {
-            Some(NO_WINNER)
+            Some(None)
         }
     }
 
@@ -439,7 +435,7 @@ impl Battle {
     }
 
     /// Its clients' avatars, which are shown what happens.
-    fn avatars(&self) -> Vec<EntityKey<Avatar>> {
+    fn avatars(&self) -> Vec<EntityKey<schema::Avatar>> {
         self.participants.iter().map(|participant| participant.avatar).collect()
     }
 
@@ -506,36 +502,36 @@ impl Battle {
     }
 
     /// A cell method of its avatar a client called.
-    pub fn avatar_call(&mut self, app: &mut base::App, client: ClientKey, call: AvatarCell) {
+    pub fn avatar_call(&mut self, app: &mut base::App, client: ClientKey, call: schema::AvatarCell) {
 
         match call {
-            AvatarCell::VehicleShoot {} => {
+            schema::AvatarCell::VehicleShoot {} => {
                 if let Err(e) = self.shoot(app, client) {
                     warn!(%client, "Failed to shoot: {e}");
                 }
                 return;
             }
-            AvatarCell::VehicleChangeSetting { code, value } => {
+            schema::AvatarCell::VehicleChangeSetting { code, value } => {
                 if let Err(e) = self.change_setting(app, client, code, value) {
                     warn!(%client, "Failed to change setting {code} to {value}: {e}");
                 }
                 return;
             }
-            AvatarCell::AutoAim { target, .. } => {
+            schema::AvatarCell::AutoAim { target, .. } => {
                 if let Err(e) = self.auto_aim(app, client, target) {
                     warn!(%client, "Failed to lock the auto-aim: {e}");
                 }
                 return;
             }
-            AvatarCell::SetDualGunCharger { action } => {
+            schema::AvatarCell::SetDualGunCharger { action } => {
                 if let Err(e) = self.charge_volley(app, client, action) {
                     warn!(%client, "Failed to charge the volley: {e}");
                 }
                 return;
             }
-            AvatarCell::SwitchViewPointOrBindToVehicle { .. } |
-            AvatarCell::BindToVehicle { .. } |
-            AvatarCell::MoveTo { .. } => {
+            schema::AvatarCell::SwitchViewPointOrBindToVehicle { .. } |
+            schema::AvatarCell::BindToVehicle { .. } |
+            schema::AvatarCell::MoveTo { .. } => {
                 if let Err(e) = self.watch(app, client, call) {
                     warn!(%client, "Failed to switch the viewpoint: {e}");
                 }
@@ -550,18 +546,18 @@ impl Battle {
         };
 
         match call {
-            AvatarCell::VehicleShoot {} |
-            AvatarCell::VehicleChangeSetting { .. } |
-            AvatarCell::AutoAim { .. } |
-            AvatarCell::SetDualGunCharger { .. } |
-            AvatarCell::SwitchViewPointOrBindToVehicle { .. } |
-            AvatarCell::BindToVehicle { .. } |
-            AvatarCell::MoveTo { .. } => unreachable!(),
-            AvatarCell::VehicleMoveWith { flags } => {
+            schema::AvatarCell::VehicleShoot {} |
+            schema::AvatarCell::VehicleChangeSetting { .. } |
+            schema::AvatarCell::AutoAim { .. } |
+            schema::AvatarCell::SetDualGunCharger { .. } |
+            schema::AvatarCell::SwitchViewPointOrBindToVehicle { .. } |
+            schema::AvatarCell::BindToVehicle { .. } |
+            schema::AvatarCell::MoveTo { .. } => unreachable!(),
+            schema::AvatarCell::VehicleMoveWith { flags } => {
                 info!(%client, "Changed the movement flags: {flags:#04x}");
                 driven.hull.flags = flags;
             }
-            AvatarCell::VehicleStopTrackingWithGun { yaw, pitch } => hold_gun(client, driven, yaw, pitch),
+            schema::AvatarCell::VehicleStopTrackingWithGun { yaw, pitch } => hold_gun(client, driven, yaw, pitch),
         }
 
     }
@@ -633,7 +629,7 @@ impl Battle {
     /// while the battle is on and the vehicle alive, or let go, see
     /// [`AutoShootGun`](crate::base::ballistics::auto_shoot::AutoShootGun). It fires,
     /// and its clients are shown it, as the battle steps, see [`Self::step`].
-    pub fn auto_shoot_call(&mut self, client: ClientKey, call: AutoShootGunControllerCell) {
+    pub fn auto_shoot_call(&mut self, client: ClientKey, call: schema::AutoShootGunControllerCell) {
 
         let now = self.game_time();
         let fighting = self.period.fighting();
@@ -648,7 +644,7 @@ impl Battle {
 
         debug!(%client, "Received an automatic gun's call: {call:?}");
         match call {
-            AutoShootGunControllerCell::ActivateShooting {} => {
+            schema::AutoShootGunControllerCell::ActivateShooting {} => {
                 if !fighting || !alive {
                     debug!(%client, "Refused an automatic gun's trigger: the battle is not on, or the vehicle is destroyed");
                 } else if overheated {
@@ -657,7 +653,7 @@ impl Battle {
                     auto_shoot.activate(now);
                 }
             }
-            AutoShootGunControllerCell::DeactivateShooting {} => auto_shoot.release(),
+            schema::AutoShootGunControllerCell::DeactivateShooting {} => auto_shoot.release(),
         }
 
     }
@@ -687,20 +683,20 @@ impl Battle {
     /// [`Participant::watch`], or its avatar follows one, see [`Participant::bind`], or
     /// its free camera, see [`Participant::move_to`]. Its viewpoints, none of which the
     /// battle has, it is refused.
-    fn watch(&mut self, app: &mut base::App, client: ClientKey, call: AvatarCell) -> io::Result<()> {
+    fn watch(&mut self, app: &mut base::App, client: ClientKey, call: schema::AvatarCell) -> io::Result<()> {
 
         let Some(participant) = self.participants.iter_mut().find(|participant| participant.client == client) else {
             return Ok(());
         };
 
         match call {
-            AvatarCell::SwitchViewPointOrBindToVehicle { is_viewpoint: true, id } => {
+            schema::AvatarCell::SwitchViewPointOrBindToVehicle { is_viewpoint: true, id } => {
                 info!(%client, viewpoint = id.0, "Refused to switch the viewpoint: no viewpoints");
                 Ok(())
             }
-            AvatarCell::SwitchViewPointOrBindToVehicle { id, .. } => participant.watch(app, &self.vehicles, &self.world, id),
-            AvatarCell::BindToVehicle { vehicle } => participant.bind(app, &self.vehicles, &self.world, vehicle),
-            AvatarCell::MoveTo { position } => participant.move_to(app, &self.vehicles, position),
+            schema::AvatarCell::SwitchViewPointOrBindToVehicle { id, .. } => participant.watch(app, &self.vehicles, &self.world, id),
+            schema::AvatarCell::BindToVehicle { vehicle } => participant.bind(app, &self.vehicles, &self.world, vehicle),
+            schema::AvatarCell::MoveTo { position } => participant.move_to(app, &self.vehicles, position),
             _ => Ok(()),
         }
 
@@ -718,7 +714,7 @@ impl Battle {
     /// A cell method of its vehicle a client called. Its gun tracks a point given from
     /// where the client shows its vehicle, which is where it was [`view_delay`] ago, see
     /// [`ShotTargetHistory::position_at`].
-    pub fn vehicle_call(&mut self, app: &base::App, client: ClientKey, call: VehicleCell) {
+    pub fn vehicle_call(&mut self, app: &base::App, client: ClientKey, call: schema::VehicleCell) {
 
         let now = self.game_time();
         let Some(own) = self.own(client) else {
@@ -729,7 +725,7 @@ impl Battle {
         let entity_id = self.vehicles[own].entity.id();
 
         match call {
-            VehicleCell::TrackRelativePointWithGun { point } => {
+            schema::VehicleCell::TrackRelativePointWithGun { point } => {
                 let delay = view_delay(app, client);
                 let seen = self.history.position_at(entity_id, now - f64::from(delay));
                 let Vehicle { hull, turret } = self.world.vehicle_mut(id);
@@ -737,7 +733,7 @@ impl Battle {
                 debug!(%client, delay, "Tracked a point with the gun: {point:?}, from {seen:?}, now at {:?}", hull.position);
                 turret.track(seen + point);
             }
-            VehicleCell::StopTrackingWithGun { yaw, pitch } => hold_gun(client, self.world.vehicle_mut(id), yaw, pitch),
+            schema::VehicleCell::StopTrackingWithGun { yaw, pitch } => hold_gun(client, self.world.vehicle_mut(id), yaw, pitch),
         }
 
     }
@@ -753,7 +749,7 @@ impl Battle {
         client: ClientKey,
         action_id: i16,
         request_id: u16,
-        args: ChatArgs,
+        args: schema::ChatArgs,
     ) -> io::Result<()> {
 
         let Some(from) = self.participants.iter().position(|participant| participant.client == client) else {
@@ -1837,7 +1833,7 @@ impl Battle {
     /// stunned has its result flag the stun's start, a result of its own if undamaged.
     fn stun(&mut self, app: &mut base::App, seen: f64, shot: &Shot, results: &mut Vec<ShellHitResult>) -> io::Result<()> {
 
-        let Some(stun) = &shot.def.stun else { return Ok(()) };
+        let Some(stun) = &shot.def.stun_def else { return Ok(()) };
         let now = self.game_time();
         let id = self.id;
         let targets = self.explosion_targets(seen);
@@ -1888,7 +1884,7 @@ impl Battle {
                     .position(|vehicle| vehicle.entity.id() == result.entity_id)
                     .is_some_and(|index| participant.sees(index))
             })
-            .map(|result| ShotResult {
+            .map(|result| schema::ShotResult {
                 gunInstallationIndex: 0,
                 hitFlags: result.flags,
                 vehicleID: result.entity_id,
@@ -2038,7 +2034,7 @@ fn allies_of(vehicles: &[BattleVehicle], world: &World, index: usize) -> Vec<Bot
         .filter(|&(other, ally)| other != index && ally.alive() && ally.team == vehicle.team)
         .map(|(_, ally)| {
             let hull = &world.vehicle(ally.id).hull;
-            let [min, max] = hull.mobility.bounds;
+            let [min, max] = hull.mobility_def.bounds;
             BotAlly {
                 center: ally.hull_center(world),
                 radius: (max - min).length() / 2.0,

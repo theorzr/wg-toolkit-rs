@@ -9,11 +9,11 @@
 use std::collections::HashMap;
 use std::io;
 
-use wgtk::pxml::{self, Element};
 use wgtk::res::fs::ResFilesystem;
+use wgtk::pxml::{self, Element};
 
-use super::item_defs::{self, NATIONS};
 use super::items::{item_type, IntCompactDescr};
+use super::item_defs::{self, NATIONS};
 
 
 /// The currencies a price can be in other than credits, as `_xml.readPrice` reads them.
@@ -45,7 +45,7 @@ pub struct Price {
 #[derive(Debug, Default)]
 pub struct ItemPrices {
     pub prices: Vec<(IntCompactDescr, Price)>,
-    pub not_in_shop: Vec<IntCompactDescr>,
+    pub not_in_shop_descrs: Vec<IntCompactDescr>,
 }
 
 impl ItemPrices {
@@ -136,19 +136,19 @@ impl ItemPrices {
 
     /// Add an item from its definition, which prices it in credits unless it says
     /// otherwise, free if it says nothing.
-    fn add(&mut self, cd: IntCompactDescr, def: &Element) {
+    fn add(&mut self, compact_descr: IntCompactDescr, def: &Element) {
         // The price is an element only to hold its currency's marker.
         let (amount, currency) = match def.get_child("price") {
             Some(pxml::Value::Element(price)) => (price.value.as_integer(), CURRENCIES.iter().copied().find(|&currency| price.get_child(currency).is_some())),
             Some(price) => (price.as_integer(), None),
             None => (None, None),
         };
-        self.prices.push((cd, Price {
+        self.prices.push((compact_descr, Price {
             currency: currency.unwrap_or("credits"),
             amount: amount.unwrap_or(0),
         }));
         if def.get_child_boolean("notInShop") == Some(true) {
-            self.not_in_shop.push(cd);
+            self.not_in_shop_descrs.push(compact_descr);
         }
     }
 

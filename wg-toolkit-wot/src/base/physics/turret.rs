@@ -73,7 +73,7 @@ pub struct Turret {
     pub pitch: f32,
     /// How its vehicle's turret and gun turn, aim and disperse, and where they are on
     /// the hull.
-    pub aiming: AimingDef,
+    pub aiming_def: AimingDef,
     /// The loaded shell's speed, in m/s, which it aims with, as the client aims with its
     /// current shell: the first one until it loads another, see [`Self::load`].
     shot_speed: f32,
@@ -115,13 +115,13 @@ enum Aim {
 
 impl Turret {
 
-    pub fn new(aiming: AimingDef) -> Self {
+    pub fn new(aiming_def: AimingDef) -> Self {
         Self {
             yaw: 0.0,
             pitch: 0.0,
-            shot_speed: aiming.shot_speed,
-            shot_gravity: aiming.shot_gravity,
-            aiming,
+            shot_speed: aiming_def.shot_speed,
+            shot_gravity: aiming_def.shot_gravity,
+            aiming_def,
             target: Aim::Angles(0.0, 0.0),
             marked: None,
             yaw_rate: 0.0,
@@ -146,9 +146,9 @@ impl Turret {
 
     /// Aim with this shell, the gun's loaded one, as the client does once told it is the
     /// current one: its gun rises for its arc.
-    pub fn load(&mut self, shot: &ShotDef) {
-        self.shot_speed = shot.speed;
-        self.shot_gravity = shot.gravity;
+    pub fn load(&mut self, shot_def: &ShotDef) {
+        self.shot_speed = shot_def.speed;
+        self.shot_gravity = shot_def.gravity;
     }
 
     /// The loaded shell's speed, in m/s, see [`Self::load`].
@@ -170,7 +170,7 @@ impl Turret {
 
         // 1. Under water, its ring under the surface, as the client's water sensor says it
         //    is, at the chassis' `hullPosition` plus the hull's `turretPositions`.
-        let ring = hull.position + hull.rotation() * self.aiming.turret_position;
+        let ring = hull.position + hull.rotation() * self.aiming_def.turret_position;
         self.under_water = under_surface(space, ring);
 
         // 2. On its roof, it lies on its turret, and under water it is locked: it keeps
@@ -196,16 +196,16 @@ impl Turret {
 
         let (yaw, pitch) = self.aimed_angles(hull);
 
-        let max_yaw_step = self.aiming.turret_rotation_speed * dt;
-        let yaw_step = match self.aiming.yaw_limits {
+        let max_yaw_step = self.aiming_def.turret_rotation_speed * dt;
+        let yaw_step = match self.aiming_def.yaw_limits {
             Some((min, max)) => wrap_angle(yaw).clamp(min, max) - self.yaw,
             None => wrap_angle(yaw - self.yaw),
         }.clamp(-max_yaw_step, max_yaw_step);
         self.yaw = wrap_angle(self.yaw + yaw_step);
         self.yaw_rate = yaw_step.abs() / dt;
 
-        let pitch = pitch.clamp(self.aiming.min_pitch.at(self.yaw), self.aiming.max_pitch.at(self.yaw));
-        let max_pitch_step = self.aiming.gun_rotation_speed * dt;
+        let pitch = pitch.clamp(self.aiming_def.min_pitch.at(self.yaw), self.aiming_def.max_pitch.at(self.yaw));
+        let max_pitch_step = self.aiming_def.gun_rotation_speed * dt;
         self.pitch += (pitch - self.pitch).clamp(-max_pitch_step, max_pitch_step);
 
     }
@@ -225,7 +225,7 @@ impl Turret {
         self.dispersion_factor = if ideal >= self.dispersion_factor {
             ideal
         } else {
-            ideal + (self.dispersion_factor - ideal) * (-dt / self.aiming.aiming_time).exp()
+            ideal + (self.dispersion_factor - ideal) * (-dt / self.aiming_def.aiming_time).exp()
         };
     }
 
@@ -237,9 +237,9 @@ impl Turret {
     ///   ideal = √( 1 + (speed·kₘ)² + (yaw_rate·kᵣ)² + (turret_rate·kₜ)² + shot² )
     /// ```
     fn ideal_dispersion(&self, hull: &Hull, shot: f32) -> f32 {
-        let movement = hull.speed * self.aiming.dispersion_movement;
-        let rotation = hull.yaw_rate * self.aiming.dispersion_rotation;
-        let turret = self.yaw_rate * self.aiming.dispersion_turret_rotation;
+        let movement = hull.speed * self.aiming_def.dispersion_movement;
+        let rotation = hull.yaw_rate * self.aiming_def.dispersion_rotation;
+        let turret = self.yaw_rate * self.aiming_def.dispersion_turret_rotation;
         (1.0 + movement * movement + rotation * rotation + turret * turret + shot * shot).sqrt()
     }
 
@@ -266,7 +266,7 @@ impl Turret {
     /// hull's and the turret's motion call for, as the client's does when its gun fires,
     /// then settles over the aiming time again, see [`Self::step_dispersion`].
     pub fn fired(&mut self, hull: &Hull) {
-        let ideal = self.ideal_dispersion(hull, self.aiming.dispersion_after_shot);
+        let ideal = self.ideal_dispersion(hull, self.aiming_def.dispersion_after_shot);
         self.dispersion_factor = self.dispersion_factor.max(ideal);
     }
 
@@ -343,7 +343,7 @@ impl Turret {
         let direction = hull.rotation() * gun * Vec3::Z;
 
         let dispersion = GunDispersion {
-            angle: self.aiming.dispersion_angle * self.dispersion_factor,
+            angle: self.aiming_def.dispersion_angle * self.dispersion_factor,
             focus: (1.0 - (hull.speed.hypot(hull.slide) / UNIFORM_SPEED).min(1.0))
                 / (self.dispersion_factor * self.dispersion_factor),
         };
@@ -361,7 +361,7 @@ impl Turret {
     pub fn gun_angles_packed(&self) -> u16 {
         use std::f32::consts::{PI, TAU};
         let yaw = ((1024.0 * (self.yaw + PI) / TAU).round() as u16) & 1023;
-        let (min_pitch, max_pitch) = self.aiming.absolute_pitch_limits();
+        let (min_pitch, max_pitch) = self.aiming_def.absolute_pitch_limits();
         let t = if max_pitch == min_pitch { 0.0 } else { ((self.pitch - min_pitch) / (max_pitch - min_pitch)).clamp(0.0, 1.0) };
         yaw << 6 | (63.0 * t).round() as u16
     }
@@ -375,7 +375,7 @@ fn under_surface(space: &Space, point: Vec3) -> bool {
 
 /// Where the gun fires from: its pivot on the turret, turned with it, on the hull.
 fn gun_position(hull: &Hull, turret: &Turret) -> Vec3 {
-    let aiming = &turret.aiming;
+    let aiming = &turret.aiming_def;
     hull.position + hull.rotation() * (aiming.turret_position + Quat::from_rotation_y(turret.yaw) * aiming.gun_position)
 }
 

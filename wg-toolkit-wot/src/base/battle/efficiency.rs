@@ -7,8 +7,8 @@ use std::io;
 use wgtk::app::entity::{ComponentKey, EntityId};
 use wgtk::app::base;
 
-use crate::game::schema::{BattleEvent, BattleEventsSummary, OwnVehicle};
 use crate::game::item_defs::ShotDef;
+use crate::game::schema;
 
 use super::vehicle::ATTACK_REASON_SHOT;
 
@@ -37,7 +37,7 @@ pub struct VehicleEfficiency {
     /// Who destroyed it and why, an `ATTACK_REASONS` index, once destroyed.
     death: Option<(EntityId, i8)>,
     /// What it did and took since its client was last shown.
-    events: Vec<BattleEvent>,
+    events: Vec<schema::BattleEvent>,
     /// Whether its totals changed since its client was last shown them.
     changed: bool,
 }
@@ -86,7 +86,7 @@ impl VehicleEfficiency {
     /// Its client, if it has `own_vehicle`, is shown what it did and took since last
     /// time, in one `onBattleEvents`, then its totals if they changed, which set its
     /// counters: those the events add to, and those of the damage it wasn't shown.
-    pub fn show(&mut self, app: &mut base::App, own_vehicle: Option<ComponentKey<OwnVehicle>>) -> io::Result<()> {
+    pub fn show(&mut self, app: &mut base::App, own_vehicle: Option<ComponentKey<schema::OwnVehicle>>) -> io::Result<()> {
 
         let events = std::mem::take(&mut self.events);
         let changed = std::mem::take(&mut self.changed);
@@ -105,9 +105,9 @@ impl VehicleEfficiency {
 
     /// Its totals, as its client's counters show them, and who destroyed it: no assist,
     /// nor extended reason.
-    fn summary(&self) -> BattleEventsSummary {
+    fn summary(&self) -> schema::BattleEventsSummary {
         let (killer, reason) = self.death.unwrap_or((EntityId(0), ATTACK_REASON_NONE as i8));
-        BattleEventsSummary {
+        schema::BattleEventsSummary {
             damage: self.damage,
             trackAssist: 0,
             radioAssist: 0,
@@ -125,8 +125,8 @@ impl VehicleEfficiency {
 
 /// A `BATTLE_EVENT` of a `kind`, a `BATTLE_EVENT_TYPE`, with the other vehicle, and the
 /// details its kind packs, once.
-fn battle_event(kind: u8, target: EntityId, details: u64) -> BattleEvent {
-    BattleEvent { eventType: kind, targetID: target, details, count: 1 }
+fn battle_event(kind: u8, target: EntityId, details: u64) -> schema::BattleEvent {
+    schema::BattleEvent { eventType: kind, targetID: target, details, count: 1 }
 }
 
 /// A shell's damage, `amount`, as `BATTLE_EVENT_TYPE.packDamage` packs it: by a shot,

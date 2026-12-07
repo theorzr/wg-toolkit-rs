@@ -14,8 +14,8 @@ use std::io;
 use flate2::write::ZlibEncoder;
 use flate2::Compression;
 
-use wgtk::pickle::{self, Value};
 use wgtk::res::fs::ResFilesystem;
+use wgtk::pickle::{self, Value};
 use wgtk::pxml::Element;
 
 use crate::game::items::{item_type, IntCompactDescr, TankmanDescr, VehicleDescr};
@@ -46,7 +46,7 @@ pub struct GarageVehicle {
     pub descr: VehicleDescr,
     /// Its crew, in crew order, whose inventory ids follow those of the crews of the
     /// vehicles before.
-    pub crew: Vec<TankmanDescr>,
+    pub crew_descrs: Vec<TankmanDescr>,
     /// Its shells, by integer descriptor, and how many of each.
     pub shells: Vec<(IntCompactDescr, u32)>,
 }
@@ -54,16 +54,16 @@ pub struct GarageVehicle {
 impl Garage {
 
     /// An account with the given vehicles.
-    pub fn new(fs: &ResFilesystem, defs: &[VehicleDef]) -> io::Result<Self> {
+    pub fn new(fs: &ResFilesystem, vehicle_defs: &[VehicleDef]) -> io::Result<Self> {
         let mut passports = HashMap::new();
         let mut vehicles = Vec::new();
-        for def in defs {
+        for def in vehicle_defs {
             let nation = def.descr.nation;
             if !passports.contains_key(&nation) {
                 passports.insert(nation, Passports::load(fs, nation)?);
             }
             let passports = &passports[&nation];
-            let crew = def.crew_roles.iter().enumerate().map(|(i, &role)| TankmanDescr {
+            let crew_descrs = def.crew_roles.iter().enumerate().map(|(i, &role)| TankmanDescr {
                 nation,
                 flags: vec![0],
                 vehicle_type_id: def.descr.type_id,
@@ -81,7 +81,7 @@ impl Garage {
             }).collect();
             vehicles.push(GarageVehicle {
                 descr: def.descr.clone(),
-                crew,
+                crew_descrs,
                 shells: def.default_ammo(),
             });
         }
@@ -138,7 +138,7 @@ impl Garage {
             ] {
                 vehicles.entry(table).or_default().insert(Value::from(id), value);
             }
-            for (&tankman_id, tankman) in crew.iter().zip(&vehicle.crew) {
+            for (&tankman_id, tankman) in crew.iter().zip(&vehicle.crew_descrs) {
                 tankmen.entry("compDescr").or_default().insert(Value::from(tankman_id), Value::Bytes(tankman.encode()));
                 tankmen.entry("vehicle").or_default().insert(Value::from(tankman_id), Value::from(id));
             }
@@ -167,8 +167,8 @@ impl Garage {
     fn vehicles(&self) -> impl Iterator<Item = (i64, Vec<i64>, &GarageVehicle)> {
         let mut next_tankman_id = 1;
         self.vehicles.iter().zip(1..).map(move |(vehicle, id)| {
-            let crew = (next_tankman_id..).take(vehicle.crew.len()).collect();
-            next_tankman_id += vehicle.crew.len() as i64;
+            let crew = (next_tankman_id..).take(vehicle.crew_descrs.len()).collect();
+            next_tankman_id += vehicle.crew_descrs.len() as i64;
             (id, crew, vehicle)
         })
     }

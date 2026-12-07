@@ -9,8 +9,8 @@ use wgtk::app::base;
 
 use crate::base::ballistics::shot::{Shot, ShotLanding, ShotObstacles, ShotPiece};
 use crate::base::ballistics::history::ShotTargetHistory;
-use crate::game::schema::{self, Avatar};
 use crate::base::NO_PREFAB_EFFECTS;
+use crate::game::schema;
 
 
 /// The gun index of `showShooting` for all of a vehicle's barrels at once, as
@@ -73,7 +73,7 @@ impl Shells {
 
 /// Show a shot to the players of these avatars: its tracer, and the gun firing on the
 /// shooter.
-pub fn show_shot(app: &mut base::App, avatars: &[EntityKey<Avatar>], shooter: EntityKey<schema::Vehicle>, shot: &Shot) -> io::Result<()> {
+pub fn show_shot(app: &mut base::App, avatars: &[EntityKey<schema::Avatar>], shooter: EntityKey<schema::Vehicle>, shot: &Shot) -> io::Result<()> {
     show_tracer(app, avatars, shooter.id(), shot, false)?;
     // Its whole burst from its barrel, on its first shell, or both barrels of a volley.
     let guns = if shot.volley { ALL_GUNS } else { shot.barrel as i8 };
@@ -86,7 +86,7 @@ pub fn show_shot(app: &mut base::App, avatars: &[EntityKey<Avatar>], shooter: En
 /// Show a shell's tracer to the players of these avatars, flying from its start, off
 /// what it ricocheted off for a ricochet: the client then shows it from there, not from
 /// the gun.
-pub fn show_tracer(app: &mut base::App, avatars: &[EntityKey<Avatar>], shooter: EntityId, shot: &Shot, ricochet: bool) -> io::Result<()> {
+pub fn show_tracer(app: &mut base::App, avatars: &[EntityKey<schema::Avatar>], shooter: EntityId, shot: &Shot, ricochet: bool) -> io::Result<()> {
     let def = &shot.def;
     for &avatar in avatars {
         app.entity(avatar)?.showTracer(

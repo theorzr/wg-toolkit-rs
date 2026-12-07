@@ -66,7 +66,8 @@ use crate::base::debug::{self, DebugChannel, DebugPlace};
 use crate::base::physics::World;
 
 use super::vehicle::BattleVehicle;
-use super::{TEAMS, VIEW_RANGE};
+use super::team::Team;
+use super::VIEW_RANGE;
 
 
 /// How close an enemy is always spotted, in metres on the ground plane from hull to hull,
@@ -208,7 +209,7 @@ const POINTS: [Point; 6] = [Point::Top, Point::Gun, Point::Front, Point::Rear, P
 #[derive(Debug, Clone, Copy)]
 struct Sighting {
     /// The team that spotted it, the enemy's enemies.
-    by: u8,
+    by: Team,
     /// The game time it last did at.
     at: f64,
 }
@@ -297,7 +298,7 @@ impl Spotting {
             // 6. Spotted: its enemies' sighting is now. Else their last one lingers,
             //    spotting it still for LINGER, see `Self::spotted`.
             if best.is_some_and(|best| best.spots()) {
-                let by = TEAMS.into_iter().find(|&team| team != target.team).unwrap_or_default();
+                let by = target.team.enemy();
                 self.sightings[index] = Some(Sighting { by, at: now });
             }
 
@@ -312,7 +313,7 @@ impl Spotting {
 
     /// Whether `team` spots the battle's `index`th vehicle at game time `now`: it did
     /// within [`LINGER`]. Its own it doesn't, see [`Self::update`].
-    pub fn spotted(&self, team: u8, index: usize, now: f64) -> bool {
+    pub fn spotted(&self, team: Team, index: usize, now: f64) -> bool {
         self.sightings[index].is_some_and(|sighting| sighting.by == team && now - sighting.at <= LINGER)
     }
 
@@ -364,7 +365,7 @@ impl Spotting {
             });
 
             if let Some(look) = look {
-                let enemies = if vehicle.team == TEAMS[0] { 1 } else { 0 };
+                let enemies = vehicle.team.enemy().index();
                 let shade = if look.spots() { 1.0 } else { DEBUG_HIDDEN_SHADE };
                 debug::line(DebugChannel::Points, look.eye, look.at, DEBUG_TEAM_COLORS[enemies] * shade);
             }
@@ -394,8 +395,8 @@ impl Look {
 fn viewed(world: &World, vehicle: &BattleVehicle) -> Viewed {
 
     let driven = world.vehicle(vehicle.id);
-    let mobility = &driven.hull.mobility;
-    let pivot = driven.turret.aiming.turret_position;
+    let mobility = &driven.hull.mobility_def;
+    let pivot = driven.turret.aiming_def.turret_position;
     let [chassis, _, turret, gun] = driven.part_transforms(vehicle.collision.hull_position);
 
     // Both boxes in the vehicle's frame, the turret's as it faces ahead.

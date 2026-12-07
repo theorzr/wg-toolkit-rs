@@ -177,7 +177,7 @@ impl Hull {
             }
         }
 
-        let weight = self.mobility.weight / UNIT_VEHICLE_MASS;
+        let weight = self.mobility_def.weight / UNIT_VEHICLE_MASS;
         let (heading, _) = self.axes();
         let asked = heading.xz() * self.target_speed();
         for (piece, destructible, against, center) in hits {
@@ -197,8 +197,8 @@ impl Hull {
             // 3. Damaged by the energy of the hit and by its pressing. Grazing one breaks
             //    it too: the real T110E4 drove on along a fence.
             let speed = point.length();
-            let energy = KINETIC_DAMAGE * self.mobility.weight * speed * speed / 2.0;
-            let pressing = RAM_PRESS * press_force(&self.mobility) * dt;
+            let energy = KINETIC_DAMAGE * self.mobility_def.weight * speed * speed / 2.0;
+            let pressing = RAM_PRESS * press_force(&self.mobility_def) * dt;
             let Some((health, done)) = rubble.damage(destructible, piece, energy + pressing) else { continue };
             if done < health {
                 continue;
@@ -248,8 +248,8 @@ fn fall_yaw(velocity: Vec2, center: Vec2) -> f32 {
 /// The force a vehicle presses against a destructible with, in newtons: its engine's
 /// power spread over [`PRESS_SPEED`], as its drive spreads it over its speed, at most
 /// what its drive gives at a standstill, see the `drive` module.
-fn press_force(mobility: &MobilityDef) -> f32 {
-    (POWER_FACTOR * mobility.engine_power / PRESS_SPEED).min(mobility.weight * MAX_ACCELERATION)
+fn press_force(mobility_def: &MobilityDef) -> f32 {
+    (POWER_FACTOR * mobility_def.engine_power / PRESS_SPEED).min(mobility_def.weight * MAX_ACCELERATION)
 }
 
 /// Where a hull's footprint touches a piece it rams, from its middle: its corner deepest
@@ -536,7 +536,7 @@ mod tests {
         // It lost a little of its energy, its engine winning a little back within the
         // tick.
         let (before, after) = broke.unwrap();
-        let weight = hull.mobility.weight / UNIT_VEHICLE_MASS;
+        let weight = hull.mobility_def.weight / UNIT_VEHICLE_MASS;
         let kept = (before * before - 2.0 * RAM_COST * 10.0 / weight).sqrt();
         assert!(after > kept && after < kept + 0.2, "{after} for {kept}");
         let broken: Vec<DestructibleBreakage> = rubble.take_breakages().collect();
@@ -547,7 +547,7 @@ mod tests {
         let space = fence(10.0, false);
         let mut rubble = Rubble::default();
         let mut hull = chieftain();
-        hull.position.z = 10.0 - hull.mobility.bounds[1].z - 0.05;
+        hull.position.z = 10.0 - hull.mobility_def.bounds[1].z - 0.05;
         hull.flags = movement_flag::ROTATE_LEFT;
         for _ in 0..30 {
             hull.advance(0.1, &space, None, &mut rubble);
@@ -568,7 +568,7 @@ mod tests {
         let space = fence(50.0, true);
         let mut rubble = Rubble::default();
         let mut hull = chieftain();
-        hull.position.z = 10.0 - hull.mobility.bounds[1].z - 0.01;
+        hull.position.z = 10.0 - hull.mobility_def.bounds[1].z - 0.01;
         hull.flags = movement_flag::FORWARD;
         for _ in 0..40 {
             hull.advance(0.1, &space, None, &mut rubble);
@@ -587,9 +587,9 @@ mod tests {
             let space = tree(173.0, 0.0);
             let mut rubble = Rubble::default();
             let mut hull = chieftain();
-            hull.mobility.weight = weight;
-            hull.mobility.engine_power = horsepower * 735.5;
-            hull.position.z = 9.4 - hull.mobility.bounds[1].z;
+            hull.mobility_def.weight = weight;
+            hull.mobility_def.engine_power = horsepower * 735.5;
+            hull.position.z = 9.4 - hull.mobility_def.bounds[1].z;
             hull.flags = movement_flag::FORWARD;
             let broken = (0..60).position(|_| {
                 hull.advance(0.1, &space, None, &mut rubble);

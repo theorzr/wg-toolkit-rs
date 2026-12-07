@@ -103,7 +103,7 @@ pub struct ShellExplosion {
 /// hits at `point`, flying along `direction`, after flying `distance` metres, at
 /// `speed_factor` of its speed from its gun, see [`speed::pen_at_speed`].
 pub fn hit(
-    shot: &ShotDef,
+    shot_def: &ShotDef,
     distance: f32,
     speed_factor: f32,
     point: Vec3,
@@ -119,23 +119,23 @@ pub fn hit(
     let hits = collision.hits(transforms, from, point + direction * TRACE_FORWARD);
 
     // Its penetration, by its speed, varied as the game varies it.
-    let average = speed::pen_at_speed(shot, speed_factor);
-    let pen = randomize(average, shot.pen_randomization, rng);
+    let average = speed::pen_at_speed(shot_def, speed_factor);
+    let pen = randomize(average, shot_def.pen_randomization, rng);
 
     let debugging = debug::draws(DebugChannel::Shells);
     let mut trace = Vec::new();
     if debugging {
-        trace.push(debug_pen(shot, distance, speed_factor, average, pen));
+        trace.push(debug_pen(shot_def, distance, speed_factor, average, pen));
     }
 
-    let (outcome, index) = penetrate(shot, pen, direction, &hits, debugging.then_some(&mut trace))?;
+    let (outcome, index) = penetrate(shot_def, pen, direction, &hits, debugging.then_some(&mut trace))?;
     let hit = hits[index];
 
     // Its damage once pierced, as much as the armour it pierced lets through.
     let damage = match outcome {
         ShellOutcome::Pierced => {
             let factor = hit.material.map_or(1.0, |material| material.vehicle_damage_factor);
-            shot.damage_at(distance) * factor
+            shot_def.damage_at(distance) * factor
         }
         _ => 0.0,
     };
@@ -147,13 +147,13 @@ pub fn hit(
         exploded: false,
         trace,
     };
-    if shot.kind() != ShellKind::HighExplosive || outcome == ShellOutcome::Pierced {
+    if shot_def.kind() != ShellKind::HighExplosive || outcome == ShellOutcome::Pierced {
         return Some(impact);
     }
 
     // An HE shell explodes on the armour that stops it, just before it.
     let center = from + direction * (hit.distance - EXPLOSION_STANDOFF);
-    let Some(explosion) = explosion(shot, center, collision, transforms) else {
+    let Some(explosion) = explosion(shot_def, center, collision, transforms) else {
         return Some(ShellImpact {
             exploded: true,
             ..impact
@@ -177,14 +177,14 @@ pub fn hit(
 /// radius, less what each armour on its way absorbs, screens included. None when its
 /// main armour is out of reach.
 pub fn explosion(
-    shot: &ShotDef,
+    shot_def: &ShotDef,
     center: Vec3,
     collision: &VehicleCollision,
     transforms: &[Affine3A; 4],
 ) -> Option<ShellExplosion> {
 
     // The nearest of its main armour, within its radius.
-    let radius = shot.explosion_radius;
+    let radius = shot_def.explosion_radius;
     let (closest, distance) = collision.closest_point(transforms, center, |group| {
         group.material.is_some_and(|material| material.is_main_armor())
     })?;
@@ -216,7 +216,7 @@ pub fn explosion(
     }
 
     // Weaker the farther away, see `explosion_damage`.
-    let damage = (explosion_damage(shot, distance) - absorbed).max(0.0);
+    let damage = (explosion_damage(shot_def, distance) - absorbed).max(0.0);
 
     let mut trace = Vec::new();
     if debug::draws(DebugChannel::Shells) {
@@ -240,15 +240,15 @@ pub fn explosion(
 /// its armour: half its damage at its centre, down to [`EXPLOSION_EDGE_DAMAGE_FACTOR`]
 /// of that at its radius, [`ShotDef::explosion_radius`]. What its main armour takes
 /// less what absorbs it on the way, see [`explosion`].
-pub fn explosion_damage(shot: &ShotDef, distance: f32) -> f32 {
-    EXPLOSION_DAMAGE_FACTOR * shot.damage_near * explosion_falloff(distance, shot.explosion_radius)
+pub fn explosion_damage(shot_def: &ShotDef, distance: f32) -> f32 {
+    EXPLOSION_DAMAGE_FACTOR * shot_def.damage_near * explosion_falloff(distance, shot_def.explosion_radius)
 }
 
 /// The damage an HE shell's explosion deals a destructible `distance` metres away: as
 /// a vehicle, but down to its edge's share at [`ShotDef::splash_radius`], as far as the
 /// client's explosion pushes what it broke, and with no armour to absorb it.
-pub fn splash_damage(shot: &ShotDef, distance: f32) -> f32 {
-    EXPLOSION_DAMAGE_FACTOR * shot.damage_near * explosion_falloff(distance, shot.splash_radius)
+pub fn splash_damage(shot_def: &ShotDef, distance: f32) -> f32 {
+    EXPLOSION_DAMAGE_FACTOR * shot_def.damage_near * explosion_falloff(distance, shot_def.splash_radius)
 }
 
 /// The share of its damage an explosion of this radius deals `distance` metres away:
@@ -263,7 +263,7 @@ fn explosion_falloff(distance: f32, radius: f32) -> f32 {
 /// met told in `trace`, if any, see [`ShellImpact::trace`]. None when it meets no
 /// armour.
 fn penetrate(
-    shot: &ShotDef,
+    shot_def: &ShotDef,
     mut pen: f32,
     direction: Vec3,
     hits: &[VehicleIntersection],
@@ -288,7 +288,7 @@ fn penetrate(
         if let Some(start) = jet {
             let flown = hit.distance - start;
             if flown > 0.0 {
-                let loss = (1.0 - flown * shot.jet_pen_loss).max(0.0);
+                let loss = (1.0 - flown * shot_def.jet_pen_loss).max(0.0);
                 pen *= loss;
                 if let Some(trace) = &mut trace {
                     trace.push(format!("Jet over {flown:.2} m: {pen:.0} mm pen left ({:.0}% kept)", loss * 100.0));
@@ -303,17 +303,17 @@ fn penetrate(
             1.0
         };
 
-        if jet.is_none() && ricochets(shot, &material, hit_angle_cos) {
+        if jet.is_none() && ricochets(shot_def, &material, hit_angle_cos) {
             if let Some(trace) = &mut trace {
-                trace.push(debug_ricochet(shot, hit, &material, hit_angle_cos));
+                trace.push(debug_ricochet(shot_def, hit, &material, hit_angle_cos));
             }
             return Some((ShellOutcome::Ricochet, index));
         }
 
         // Through it if it pierces its thickness along its way.
-        let thickness = penetration_armor(shot, &material, hit_angle_cos);
+        let thickness = penetration_armor(shot_def, &material, hit_angle_cos);
         if let Some(trace) = &mut trace {
-            trace.push(debug_armor(shot, hit, &material, hit_angle_cos, thickness, pen));
+            trace.push(debug_armor(shot_def, hit, &material, hit_angle_cos, thickness, pen));
         }
 
         pen -= thickness;
@@ -325,7 +325,7 @@ fn penetrate(
         }
 
         // Through a screen, a HEAT shell goes on as a jet.
-        if shot.kind() == ShellKind::HollowCharge && jet.is_none() {
+        if shot_def.kind() == ShellKind::HollowCharge && jet.is_none() {
             jet = Some(hit.distance);
         }
 
@@ -338,9 +338,9 @@ fn penetrate(
 /// Whether a shell ricochets off armour of this material it meets at this angle, as
 /// `_shouldRicochet` decides: past its ricochet angle, unless it overmatches the armour,
 /// see [`overmatches`].
-fn ricochets(shot: &ShotDef, material: &ArmorMaterial, hit_angle_cos: f32) -> bool {
+fn ricochets(shot_def: &ShotDef, material: &ArmorMaterial, hit_angle_cos: f32) -> bool {
 
-    let Some(ricochet_angle_cos) = shot.ricochet_angle_cos else {
+    let Some(ricochet_angle_cos) = shot_def.ricochet_angle_cos else {
         return false
     };
 
@@ -348,21 +348,21 @@ fn ricochets(shot: &ShotDef, material: &ArmorMaterial, hit_angle_cos: f32) -> bo
         return false;
     }
 
-    !overmatches(shot, material)
+    !overmatches(shot_def, material)
 
 }
 
 /// The thickness of armour of this material a shell goes through, meeting it at this
 /// angle, as `_computePenetrationArmor` computes it: turned toward its normal by its
 /// normalization angle first, see [`normalization`].
-fn penetration_armor(shot: &ShotDef, material: &ArmorMaterial, hit_angle_cos: f32) -> f32 {
+fn penetration_armor(shot_def: &ShotDef, material: &ArmorMaterial, hit_angle_cos: f32) -> f32 {
 
     if !material.use_hit_angle {
         return material.armor;
     }
 
     let mut cos = hit_angle_cos;
-    let normalization = normalization(shot, material);
+    let normalization = normalization(shot_def, material);
     if normalization > 0.0 && cos < 1.0 {
         let angle = cos.acos() - normalization;
         cos = if angle < 0.0 { 1.0 } else { angle.min(MAX_HIT_ANGLE).cos() };
@@ -377,9 +377,9 @@ fn penetration_armor(shot: &ShotDef, material: &ArmorMaterial, hit_angle_cos: f3
 /// A line of a shell's trace, see [`ShellImpact::trace`]: its kind, the distance it
 /// flew, its speed, of its speed from its gun, when it pierces by it, its penetration
 /// rolled, then its average there.
-fn debug_pen(shot: &ShotDef, distance: f32, speed_factor: f32, average: f32, pen: f32) -> String {
+fn debug_pen(shot_def: &ShotDef, distance: f32, speed_factor: f32, average: f32, pen: f32) -> String {
 
-    let kind = match shot.kind() {
+    let kind = match shot_def.kind() {
         ShellKind::HollowCharge => "HEAT",
         ShellKind::HighExplosive => "HE",
         ShellKind::ArmorPiercing => "AP",
@@ -388,7 +388,7 @@ fn debug_pen(shot: &ShotDef, distance: f32, speed_factor: f32, average: f32, pen
         ShellKind::Smoke => "Smoke",
     };
 
-    if speed::is_kinetic(shot) {
+    if speed::is_kinetic(shot_def) {
         format!(
             "{kind} from {distance:.0} m at {:.0}% speed: {pen:.0} mm pen ({average:.0} average)",
             speed_factor * 100.0,
@@ -402,12 +402,12 @@ fn debug_pen(shot: &ShotDef, distance: f32, speed_factor: f32, average: f32, pen
 /// A line of a shell's trace, see [`ShellImpact::trace`]: armour it ricocheted off, at
 /// this angle from its normal, over the shell's ricochet angle.
 fn debug_ricochet(
-    shot: &ShotDef,
+    shot_def: &ShotDef,
     hit: &VehicleIntersection,
     material: &ArmorMaterial,
     hit_angle_cos: f32,
 ) -> String {
-    let ricochet = shot.ricochet_angle_cos.map_or(0.0, |cos| cos.acos().to_degrees());
+    let ricochet = shot_def.ricochet_angle_cos.map_or(0.0, |cos| cos.acos().to_degrees());
     format!(
         "{} at {:.1}°: ricochet (over {ricochet:.0}°)",
         debug_armor_name(hit, material),
@@ -419,7 +419,7 @@ fn debug_ricochet(
 /// angle from its normal, then normalized, and `thickness` that way, then the
 /// penetration it has left of `pen`, or how much it fell short.
 fn debug_armor(
-    shot: &ShotDef,
+    shot_def: &ShotDef,
     hit: &VehicleIntersection,
     material: &ArmorMaterial,
     hit_angle_cos: f32,
@@ -440,7 +440,7 @@ fn debug_armor(
     }
 
     let angle = hit_angle_cos.acos();
-    let normalization = normalization(shot, material);
+    let normalization = normalization(shot_def, material);
     let normalized = if normalization > 0.0 {
         format!(" ({:.1}° normalized)", (angle - normalization).max(0.0).to_degrees())
     } else {
@@ -450,7 +450,7 @@ fn debug_armor(
     format!(
         "{name} at {:.1}°{normalized}{}: {thickness:.0} mm effective, {result}",
         angle.to_degrees(),
-        if overmatches(shot, material) { ", overmatched" } else { "" },
+        if overmatches(shot_def, material) { ", overmatched" } else { "" },
     )
 
 }
@@ -468,10 +468,10 @@ fn debug_armor_name(hit: &VehicleIntersection, material: &ArmorMaterial) -> Stri
 /// The angle a shell turns toward the normal of armour of this material, in radians:
 /// its normalization angle, an AP, APCR or APHE shell's only, as `_SHELL_EXTRA_DATA`
 /// says, more for a caliber over twice the armour's thickness.
-fn normalization(shot: &ShotDef, material: &ArmorMaterial) -> f32 {
+fn normalization(shot_def: &ShotDef, material: &ArmorMaterial) -> f32 {
 
     let normalizes = matches!(
-        shot.kind(),
+        shot_def.kind(),
         ShellKind::ArmorPiercing | ShellKind::ArmorPiercingCr | ShellKind::ArmorPiercingHe,
     );
     if !normalizes {
@@ -479,11 +479,11 @@ fn normalization(shot: &ShotDef, material: &ArmorMaterial) -> f32 {
     }
 
     // More for a caliber over twice the armour's thickness.
-    let normalization = shot.normalization_angle;
+    let normalization = shot_def.normalization_angle;
     let armor = material.armor;
-    let big_caliber = material.check_caliber_for_hit_angle_norm && armor > 0.0 && shot.caliber > armor * 2.0;
+    let big_caliber = material.check_caliber_for_hit_angle_norm && armor > 0.0 && shot_def.caliber > armor * 2.0;
     if normalization > 0.0 && big_caliber {
-        normalization * 1.4 * shot.caliber / (armor * 2.0)
+        normalization * 1.4 * shot_def.caliber / (armor * 2.0)
     } else {
         normalization
     }
@@ -492,9 +492,9 @@ fn normalization(shot: &ShotDef, material: &ArmorMaterial) -> f32 {
 
 /// Whether a shell is too big to ricochet off armour of this material: an AP or APCR
 /// shell over three times its thickness.
-fn overmatches(shot: &ShotDef, material: &ArmorMaterial) -> bool {
-    let checks_caliber = matches!(shot.kind(), ShellKind::ArmorPiercing | ShellKind::ArmorPiercingCr);
-    checks_caliber && material.check_caliber_for_ricochet && material.armor * 3.0 < shot.caliber
+fn overmatches(shot_def: &ShotDef, material: &ArmorMaterial) -> bool {
+    let checks_caliber = matches!(shot_def.kind(), ShellKind::ArmorPiercing | ShellKind::ArmorPiercingCr);
+    checks_caliber && material.check_caliber_for_ricochet && material.armor * 3.0 < shot_def.caliber
 }
 
 /// A penetration varied by up to `randomization` of it either way, normally, most shots
@@ -528,11 +528,11 @@ mod tests {
 
     /// A shell coming down `z` at this angle from the plates' normal, at full speed,
     /// onto the origin's plate at `z`.
-    fn impact(shot: &ShotDef, angle: f32, z: f32, plates: Vec<ArmorGroup>) -> Option<ShellImpact> {
+    fn impact(shot_def: &ShotDef, angle: f32, z: f32, plates: Vec<ArmorGroup>) -> Option<ShellImpact> {
         let (collision, transforms) = vehicle(plates);
         let direction = Vec3::new(angle.to_radians().sin(), 0.0, -angle.to_radians().cos());
         let point = Vec3::new(0.0, 0.0, z);
-        hit(shot, 100.0, 1.0, point, direction, &collision, &transforms, &mut StdRng::seed_from_u64(1))
+        hit(shot_def, 100.0, 1.0, point, direction, &collision, &transforms, &mut StdRng::seed_from_u64(1))
     }
 
     #[test]
@@ -653,20 +653,20 @@ mod tests {
         [
             Vec3::ZERO,
             def.collision.hull_position,
-            def.aiming.turret_position,
-            def.aiming.turret_position + def.aiming.gun_position,
+            def.aiming_def.turret_position,
+            def.aiming_def.turret_position + def.aiming_def.gun_position,
         ].map(Affine3A::from_translation)
     }
 
     /// A shell fired from 100 m ahead at this height onto a vehicle, at full speed.
-    fn fire_at(shot: &ShotDef, at: &VehicleDef, height: f32) -> ShellImpact {
-        let transforms = placed(at);
+    fn fire_at(shot_def: &ShotDef, vehicle_def: &VehicleDef, height: f32) -> ShellImpact {
+        let transforms = placed(vehicle_def);
         let from = Vec3::new(0.0, height, 100.0);
         let to = Vec3::new(0.0, height, -10.0);
-        let first = at.collision.first_hit(&transforms, from, to).unwrap();
+        let first = vehicle_def.collision.first_hit(&transforms, from, to).unwrap();
         let point = from.lerp(to, first.fraction);
         let mut rng = StdRng::seed_from_u64(1);
-        hit(shot, 100.0, 1.0, point, to - from, &at.collision, &transforms, &mut rng).unwrap()
+        hit(shot_def, 100.0, 1.0, point, to - from, &vehicle_def.collision, &transforms, &mut rng).unwrap()
     }
 
     /// With the game's `res` directory in `WGT_RES_PATH`: the Pz. I's 20 mm against the
@@ -679,13 +679,13 @@ mod tests {
         let chieftain = VehicleDef::load(&fs, "uk", "GB98_T95_FV4201_Chieftain").unwrap();
         let pz1 = VehicleDef::load(&fs, "germany", "G53_PzI").unwrap();
 
-        for shot in &pz1.shots {
+        for shot in &pz1.shot_defs {
             let impact = fire_at(shot, &chieftain, 1.2);
             assert_ne!(impact.outcome, ShellOutcome::Pierced, "{shot:?}: {impact:?}");
             assert_eq!(impact.damage, 0.0, "{shot:?}: {impact:?}");
         }
 
-        for shot in &chieftain.shots {
+        for shot in &chieftain.shot_defs {
             let impact = fire_at(shot, &pz1, 1.0);
             assert!(impact.damage > 0.0, "{:?}: {impact:?}", shot.kind());
         }

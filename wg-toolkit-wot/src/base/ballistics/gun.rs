@@ -72,7 +72,7 @@ pub struct Gun {
     /// the first shell it has some left of instead.
     next_shell: usize,
     /// How the gun's shells come beyond one per reload: its magazine and its bursts.
-    magazine: MagazineDef,
+    magazine_def: MagazineDef,
     /// The shells of `loaded_shell` in the gun: those it fires before reloading whole,
     /// at most [`Self::magazine_size`], 1 for a gun without a magazine. Fired, they
     /// leave `ammo` too. Empty, the magazine fills again once its whole reload ends, as
@@ -138,7 +138,7 @@ impl Gun {
             ammo,
             loaded_shell: loaded,
             next_shell: loaded,
-            magazine: MagazineDef::default(),
+            magazine_def: MagazineDef::default(),
             magazine_shells: 0,
             burst_shells: None,
             reload_time,
@@ -174,11 +174,11 @@ impl Gun {
     /// The same gun with this magazine and these bursts, its magazine full, its two
     /// barrels for a dual gun, its trigger for an automatic gun, and its temperature
     /// for a gun that heats, cold.
-    pub fn with_magazine(mut self, magazine: MagazineDef) -> Self {
-        self.dual_gun = magazine.dual_gun.clone().map(DualGun::new);
-        self.auto_shoot = magazine.auto_shoot.clone().map(|def| AutoShootGun::new(def, magazine.interval));
-        self.heat = magazine.heat.clone().map(GunHeat::new);
-        self.magazine = magazine;
+    pub fn with_magazine(mut self, magazine_def: MagazineDef) -> Self {
+        self.dual_gun = magazine_def.dual_gun_def.clone().map(DualGun::new);
+        self.auto_shoot = magazine_def.auto_shoot_def.clone().map(|def| AutoShootGun::new(def, magazine_def.interval));
+        self.heat = magazine_def.heat_def.clone().map(GunHeat::new);
+        self.magazine_def = magazine_def;
         self.magazine_shells = self.full_magazine();
         self
     }
@@ -205,16 +205,16 @@ impl Gun {
             return None;
         }
 
-        let burst = self.magazine.burst_size.min(self.magazine_shells);
+        let burst = self.magazine_def.burst_size.min(self.magazine_shells);
         let mut shot = self.shoot(now, aim)?;
         shot.burst = Some(burst);
 
         // The rest of its burst to come, then the magazine's interval, or a whole reload
         // once the burst empties it.
         if burst > 1 {
-            let burst_time = (burst - 1) as f32 * self.magazine.burst_interval;
+            let burst_time = (burst - 1) as f32 * self.magazine_def.burst_interval;
             let wait = if self.magazine_shells > burst - 1 { self.interval() } else { self.reload_time() };
-            self.burst_shells = Some((burst - 1, now + f64::from(self.magazine.burst_interval)));
+            self.burst_shells = Some((burst - 1, now + f64::from(self.magazine_def.burst_interval)));
             self.start_reload(now, burst_time + wait);
         } else {
             self.after_shots(now);
@@ -330,7 +330,7 @@ impl Gun {
             shots.push(shot);
 
             if left > 1 {
-                self.burst_shells = Some((left - 1, at + f64::from(self.magazine.burst_interval)));
+                self.burst_shells = Some((left - 1, at + f64::from(self.magazine_def.burst_interval)));
             } else {
                 self.burst_shells = None;
                 if self.magazine_shells == 0 {
@@ -599,7 +599,7 @@ impl Gun {
     /// The wait between two shots of its magazine, in seconds, unless forced as its
     /// reloads are.
     fn interval(&self) -> f32 {
-        self.forced_reload.unwrap_or(self.magazine.interval)
+        self.forced_reload.unwrap_or(self.magazine_def.interval)
     }
 
     /// Have its whole reloads from now on take as long as this factor of their own, a
@@ -660,7 +660,7 @@ impl Gun {
     /// The shells the gun holds once reloaded: its magazine's, or its burst's when it
     /// fires bursts without a magazine, as the client counts them; 1 without either.
     fn magazine_size(&self) -> u32 {
-        self.magazine.size.max(self.magazine.burst_size).max(1)
+        self.magazine_def.size.max(self.magazine_def.burst_size).max(1)
     }
 
 }
@@ -742,9 +742,9 @@ mod tests {
             interval: 2.0,
             burst_size,
             burst_interval: 0.5,
-            auto_shoot: None,
-            dual_gun: None,
-            heat: None,
+            auto_shoot_def: None,
+            dual_gun_def: None,
+            heat_def: None,
         }
     }
 
@@ -1016,7 +1016,7 @@ mod tests {
             reload_lock_time: 3.0,
         };
         let magazine = MagazineDef {
-            dual_gun: Some(dual_gun),
+            dual_gun_def: Some(dual_gun),
             ..magazine(1, 1)
         };
         let mut gun = Gun::new(vec![(shell_of(1), 10)], 10.0).with_magazine(magazine);
@@ -1046,7 +1046,7 @@ mod tests {
         };
         let magazine = MagazineDef {
             interval: 0.05,
-            auto_shoot: Some(auto_shoot),
+            auto_shoot_def: Some(auto_shoot),
             ..magazine(64, 1)
         };
         let mut gun = Gun::new(vec![(shell_of(1), 100)], 17.0).with_magazine(magazine);

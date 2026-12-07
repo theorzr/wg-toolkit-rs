@@ -10,13 +10,13 @@ use glam::Vec3;
 use wgtk::app::entity::{ComponentKey, EntityId, EntityKey};
 use wgtk::app::base::{self, ClientKey};
 
-use crate::game::schema::{Avatar, AvatarVehiclesInfo};
 use crate::base::{VehicleLoadout, TICK};
 use crate::base::physics::World;
+use crate::game::schema;
 
+use super::period::{winner_wire, ArenaPeriod};
 use super::vehicle::BattleVehicle;
 use super::spotting::Spotting;
-use super::period::ArenaPeriod;
 
 
 /// `TARGET_LOST_FLAGS.INVALID` in the client's constants.py: its auto-aim can't lock
@@ -37,13 +37,13 @@ pub struct Participant {
     /// Its client, which the battle tells what it sees.
     pub client: ClientKey,
     /// Its avatar, the player's entity, told the battle's period and shots.
-    pub avatar: EntityKey<Avatar>,
+    pub avatar: EntityKey<schema::Avatar>,
     /// Its vehicle's configuration.
     pub loadout: VehicleLoadout,
     /// Its vehicle, by its index among the battle's.
     pub vehicle: usize,
     /// The arena's vehicles, on its own info entity.
-    pub vehicles_info: ComponentKey<AvatarVehiclesInfo>,
+    pub vehicles_info: ComponentKey<schema::AvatarVehiclesInfo>,
     /// Whether it sees each of the battle's vehicles, by index, see [`Self::spot`].
     spotted: Vec<bool>,
     /// The vehicle its auto-aim is locked on, by index, see [`Self::auto_aim`].
@@ -64,10 +64,10 @@ impl Participant {
     /// and whether its player is a dev.
     pub fn new(
         client: ClientKey,
-        avatar: EntityKey<Avatar>,
+        avatar: EntityKey<schema::Avatar>,
         loadout: VehicleLoadout,
         vehicle: usize,
-        vehicles_info: ComponentKey<AvatarVehiclesInfo>,
+        vehicles_info: ComponentKey<schema::AvatarVehiclesInfo>,
         vehicles: usize,
         dev: bool,
     ) -> Self {
@@ -109,7 +109,7 @@ impl Participant {
                 app.hide(self.client, vehicle.entity)?;
             }
 
-            info!(client = %self.client, entity_id = %vehicle.entity.id(), team = vehicle.team, "{} a vehicle", if spotted { "Spotted" } else { "Lost" });
+            info!(client = %self.client, entity_id = %vehicle.entity.id(), team = ?vehicle.team, "{} a vehicle", if spotted { "Spotted" } else { "Lost" });
 
         }
 
@@ -269,8 +269,8 @@ impl Participant {
     pub fn show_period(&self, app: &mut base::App, period: ArenaPeriod) -> io::Result<()> {
 
         if let ArenaPeriod::AfterBattle { winner, reason, .. } = period {
-            app.entity(self.avatar)?.onRoundFinished(winner as i8, reason)?;
-            info!(client = %self.client, winner, reason, "Told the battle's end");
+            app.entity(self.avatar)?.onRoundFinished(winner_wire(winner) as i8, reason)?;
+            info!(client = %self.client, ?winner, reason, "Told the battle's end");
         }
 
         let game_time = f64::from(app.ticks(self.client).unwrap_or(0)) * TICK.as_secs_f64();

@@ -43,7 +43,7 @@ fn shop(prices: &ItemPrices) -> Value {
         .map(|(cd, price)| (Value::from(cd.to_int()), Value::dict([(price.currency, Value::from(price.amount))])))
         .collect());
     let item_prices = Value::object(Global::new("items", "ItemsPrices"), Value::dict([("_itemsPriceInfo", item_prices)]));
-    let not_in_shop = Value::Set(prices.not_in_shop.iter().map(|cd| Value::from(cd.to_int())).collect());
+    let not_in_shop = Value::Set(prices.not_in_shop_descrs.iter().map(|cd| Value::from(cd.to_int())).collect());
 
     wgtk::pickle!({
         "rev": 1,

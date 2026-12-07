@@ -72,16 +72,16 @@ pub type HullContacts = SmallVec<[HullContact; MAX_CONTACTS]>;
 /// [`general_wheel_contacts`], else its road wheels', see [`wheel_contacts`], else, its
 /// wheels unknown, [`SPRINGS_PER_TRACK`] along each track, see [`even_wheel_contacts`].
 /// Then its boxes.
-pub fn contacts_of(mobility: &MobilityDef) -> HullContacts {
+pub fn contacts_of(mobility_def: &MobilityDef) -> HullContacts {
 
     let mut contacts = SmallVec::new();
-    let [min, max] = mobility.bounds;
-    let hull = if let Some(wheels) = &mobility.general_wheels {
+    let [min, max] = mobility_def.bounds;
+    let hull = if let Some(wheels) = &mobility_def.general_wheels {
         general_wheel_contacts(wheels, &mut contacts)
-    } else if let Some(wheels) = &mobility.wheels {
+    } else if let Some(wheels) = &mobility_def.wheels {
         wheel_contacts(wheels, &mut contacts)
     } else {
-        even_wheel_contacts(mobility, &mut contacts)
+        even_wheel_contacts(mobility_def, &mut contacts)
     };
 
     // Its hull: its belly between its road wheels, from its clearance up, then all its
@@ -93,7 +93,7 @@ pub fn contacts_of(mobility: &MobilityDef) -> HullContacts {
             Vec3::new(max.x, max.y, hull.belly[1].min(max.z)),
         ),
         (min.with_y(hull.ends.clamp(min.y, top)), max),
-        (mobility.turret_bounds[0], mobility.turret_bounds[1]),
+        (mobility_def.turret_bounds[0], mobility_def.turret_bounds[1]),
     ];
     
     for (low, high) in boxes {
@@ -250,9 +250,9 @@ fn wheel_contacts(wheels: &Wheels, contacts: &mut HullContacts) -> HullShape {
 /// `MobilityDef::carrying_point`; and what of its hull they leave to its boxes: its
 /// belly over that length, [`CLEARANCE`] high, and over its tracks' ends from
 /// [`ENDS_HEIGHT`].
-fn even_wheel_contacts(mobility: &MobilityDef, contacts: &mut HullContacts) -> HullShape {
+fn even_wheel_contacts(mobility_def: &MobilityDef, contacts: &mut HullContacts) -> HullShape {
     
-    let carrying = mobility.carrying_point;
+    let carrying = mobility_def.carrying_point;
     for index in 0..2 * SPRINGS_PER_TRACK {
         let side = if index < SPRINGS_PER_TRACK { 1.0 } else { -1.0 };
         let share = (index % SPRINGS_PER_TRACK) as f32 / (SPRINGS_PER_TRACK - 1) as f32;

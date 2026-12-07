@@ -19,9 +19,11 @@ use flate2::Compression;
 use wgtk::pickle::{self, Value as PickleValue};
 use wgtk::app::entity::Bytes;
 
+use super::team::Team;
 
-/// The team that wins a draw: none.
-pub const NO_WINNER: u8 = 0;
+
+/// The winner the clients are told of a draw: no team.
+const NO_WINNER: u8 = 0;
 
 /// The arena periods, `ARENA_PERIOD`.
 const ARENA_PERIOD_PREBATTLE: u8 = 2;
@@ -55,19 +57,18 @@ pub enum ArenaPeriod {
     Countdown(Instant),
     /// Fighting, until when.
     Battle(Instant),
-    /// Still fighting, a team exterminated: over at `at`, won by `winner`, or a draw
-    /// ([`NO_WINNER`]).
+    /// Still fighting, a team exterminated: over at `at`, won by `winner`, or a draw.
     Exterminated {
-        /// The team left alive, or [`NO_WINNER`].
-        winner: u8,
+        /// The team left alive, none for a draw.
+        winner: Option<Team>,
         /// When the battle is over, [`EXTERMINATION_DELAY`] after.
         at: Instant,
     },
-    /// Over: won by a team, or a draw ([`NO_WINNER`]), why, as `FINISH_REASON`, and
-    /// until when its clients stay before they are sent back.
+    /// Over: won by a team, or a draw, why, as `FINISH_REASON`, and until when its
+    /// clients stay before they are sent back.
     AfterBattle {
-        /// The team that won, or [`NO_WINNER`].
-        winner: u8,
+        /// The team that won, none for a draw.
+        winner: Option<Team>,
         /// Why it is over, as `FINISH_REASON`: a team exterminated, or its time up.
         reason: u8,
         /// When its clients are sent back to their garage.
@@ -85,8 +86,8 @@ impl ArenaPeriod {
     /// The period it goes to now, if due: the countdown once its clients are all
     /// `ready`, or after [`READY_WAIT`] whoever is; the battle once counted down; over
     /// [`EXTERMINATION_DELAY`] after a team is `exterminated` while fighting, its enemy
-    /// (or nobody) the winner as given, or once its time is up, a draw.
-    pub fn next(self, ready: bool, exterminated: Option<u8>) -> Option<Self> {
+    /// the winner as given, or none for a draw, or once its time is up, a draw.
+    pub fn next(self, ready: bool, exterminated: Option<Option<Team>>) -> Option<Self> {
         let now = Instant::now();
         match (self, exterminated) {
             (Self::Waiting(since), _) if ready || now >= since + READY_WAIT => Some(Self::Countdown(now + PREBATTLE_LENGTH)),
@@ -95,14 +96,14 @@ impl ArenaPeriod {
                 winner,
                 at: now + EXTERMINATION_DELAY,
             }),
-            (Self::Battle(until), None) if now >= until => Some(Self::after_battle(NO_WINNER, FINISH_REASON_TIMEOUT, now)),
+            (Self::Battle(until), None) if now >= until => Some(Self::after_battle(None, FINISH_REASON_TIMEOUT, now)),
             (Self::Exterminated { winner, at }, _) if now >= at => Some(Self::after_battle(winner, FINISH_REASON_EXTERMINATION, now)),
             _ => None,
         }
     }
 
     /// Over from `now`, won by this team for this reason.
-    fn after_battle(winner: u8, reason: u8, now: Instant) -> Self {
+    fn after_battle(winner: Option<Team>, reason: u8, now: Instant) -> Self {
         Self::AfterBattle {
             winner,
             reason,
@@ -133,7 +134,7 @@ impl ArenaPeriod {
             Self::Battle(until) => (ARENA_PERIOD_BATTLE, until, BATTLE_LENGTH, PickleValue::List(Vec::new())),
             Self::AfterBattle { winner, reason, until } => {
                 let extra = PickleValue::Tuple(vec![
-                    PickleValue::I64(winner.into()),
+                    PickleValue::I64(winner_wire(winner).into()),
                     PickleValue::I64(reason.into()),
                 ]);
                 (ARENA_PERIOD_AFTERBATTLE, until, AFTER_BATTLE_LENGTH, extra)
@@ -155,6 +156,12 @@ impl ArenaPeriod {
 
 }
 
+/// A battle's winner as its clients number it: its team, or [`NO_WINNER`] for a draw.
+pub fn winner_wire(winner: Option<Team>) -> u8 {
+    winner.map_or(NO_WINNER, |team| team as u8)
+}
+
+
 #[cfg(test)]
 mod tests {
 
@@ -169,31 +176,31 @@ mod tests {
         // Fighting on, until a team is exterminated: still a while, then its enemy wins,
         // or nobody.
         assert_eq!(ArenaPeriod::Battle(later).next(true, None), None);
-        let Some(exterminated @ ArenaPeriod::Exterminated { winner: 2, .. }) = ArenaPeriod::Battle(later).next(true, Some(2)) else {
+        let Some(exterminated @ ArenaPeriod::Exterminated { winner: Some(Team::Two), .. }) = ArenaPeriod::Battle(later).next(true, Some(Some(Team::Two))) else {
             panic!("not exterminated");
         };
         assert!(exterminated.fighting());
-        assert_eq!(exterminated.next(true, Some(2)), None);
+        assert_eq!(exterminated.next(true, Some(Some(Team::Two))), None);
         let due = ArenaPeriod::Exterminated {
-            winner: 2,
+            winner: Some(Team::Two),
             at: ago,
         };
-        let Some(ArenaPeriod::AfterBattle { winner, reason, .. }) = due.next(true, Some(2)) else {
+        let Some(ArenaPeriod::AfterBattle { winner, reason, .. }) = due.next(true, Some(Some(Team::Two))) else {
             panic!("not over");
         };
-        assert_eq!((winner, reason), (2, FINISH_REASON_EXTERMINATION));
+        assert_eq!((winner, reason), (Some(Team::Two), FINISH_REASON_EXTERMINATION));
 
         // Out of time, a draw.
         let Some(ArenaPeriod::AfterBattle { winner, reason, .. }) = ArenaPeriod::Battle(ago).next(true, None) else {
             panic!("not over");
         };
-        assert_eq!((winner, reason), (NO_WINNER, FINISH_REASON_TIMEOUT));
+        assert_eq!((winner, reason), (None, FINISH_REASON_TIMEOUT));
 
         // Over, it stays so, done once its time is up.
-        let over = ArenaPeriod::after_battle(1, FINISH_REASON_EXTERMINATION, Instant::now());
-        assert_eq!(over.next(true, Some(1)), None);
+        let over = ArenaPeriod::after_battle(Some(Team::One), FINISH_REASON_EXTERMINATION, Instant::now());
+        assert_eq!(over.next(true, Some(Some(Team::One))), None);
         assert!(!over.done() && !over.fighting());
-        let done = ArenaPeriod::after_battle(1, FINISH_REASON_EXTERMINATION, ago.checked_sub(AFTER_BATTLE_LENGTH).unwrap());
+        let done = ArenaPeriod::after_battle(Some(Team::One), FINISH_REASON_EXTERMINATION, ago.checked_sub(AFTER_BATTLE_LENGTH).unwrap());
         assert!(done.done());
 
     }

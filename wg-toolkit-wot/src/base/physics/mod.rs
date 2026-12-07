@@ -827,10 +827,10 @@ pub struct Vehicle {
 
 impl Vehicle {
 
-    pub fn new(position: Vec3, direction: Vec3, mobility: MobilityDef, aiming: AimingDef) -> Self {
+    pub fn new(position: Vec3, direction: Vec3, mobility_def: MobilityDef, aiming_def: AimingDef) -> Self {
         Self {
-            hull: Hull::new(position, direction, mobility),
-            turret: Turret::new(aiming),
+            hull: Hull::new(position, direction, mobility_def),
+            turret: Turret::new(aiming_def),
         }
     }
 
@@ -842,7 +842,7 @@ impl Vehicle {
 
         let hull = &mut self.hull;
         let flags = hull.flags;
-        let mobility = &hull.mobility;
+        let mobility = &hull.mobility_def;
 
         // Its controls: which way it goes along its aim, which way it turns.
         let speed = if flags & movement_flag::FORWARD != 0 {
@@ -884,7 +884,7 @@ impl Vehicle {
     /// Where its chassis, hull, turret and gun are in the world, as transforms from
     /// each part's frame, the hull sitting at `hull_position` on the chassis.
     pub fn part_transforms(&self, hull_position: Vec3) -> [Affine3A; 4] {
-        let aiming = &self.turret.aiming;
+        let aiming = &self.turret.aiming_def;
         let turret_rotation = Quat::from_rotation_y(self.turret.yaw);
         let gun_rotation = Quat::from_rotation_x(self.turret.pitch);
         let chassis = Affine3A::from_rotation_translation(self.hull.rotation(), self.hull.position);
@@ -948,7 +948,7 @@ pub struct Hull {
     wrecks: Vec<DestructiblePiece>,
     /// The latest `vehicle_moveWith` flags.
     pub flags: u8,
-    pub mobility: MobilityDef,
+    pub mobility_def: MobilityDef,
     /// Whether it flies through everything, held by nothing and weighing nothing, a dev's
     /// `/noclip`: its body left out of the world's steps, see [`Vehicle::fly`].
     pub noclip: bool,
@@ -956,7 +956,7 @@ pub struct Hull {
 
 impl Hull {
 
-    pub fn new(position: Vec3, direction: Vec3, mobility: MobilityDef) -> Self {
+    pub fn new(position: Vec3, direction: Vec3, mobility_def: MobilityDef) -> Self {
         Self {
             position,
             orientation: rotation_of(direction),
@@ -972,10 +972,10 @@ impl Hull {
             touching: true,
             still: 0,
             depths: [f32::NAN; MAX_CONTACTS],
-            contacts: contacts_of(&mobility),
+            contacts: contacts_of(&mobility_def),
             wrecks: Vec::new(),
             flags: 0,
-            mobility,
+            mobility_def,
             noclip: false,
         }
     }
@@ -1176,7 +1176,7 @@ impl Hull {
         let (sin, cos) = self.yaw().sin_cos();
         let heading = Vec2::new(sin, cos);
         let right = Vec2::new(cos, -sin);
-        let [min, max] = self.mobility.bounds;
+        let [min, max] = self.mobility_def.bounds;
         let center = (min + max) / 2.0;
         let half = (max - min) / 2.0;
         Footprint {
@@ -1315,7 +1315,7 @@ mod tests {
         vehicle.hull.flags = movement_flag::FORWARD;
 
         vehicle.fly(1.0, None);
-        let top = vehicle.hull.mobility.speed_forward;
+        let top = vehicle.hull.mobility_def.speed_forward;
         let expected = Vec3::new(0.0, 0.5, 30f32.to_radians().cos()) * top;
         assert!(vehicle.hull.position.distance(expected) < 1e-3, "{:?} for {expected:?}", vehicle.hull.position);
         assert!((vehicle.hull.rotation() * Vec3::Y).y > 0.9999);

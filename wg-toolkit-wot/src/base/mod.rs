@@ -43,11 +43,6 @@ use wgtk::space::Space;
 use wgtk::app::base;
 use wgtk::pxml;
 
-use crate::game::schema::{
-    self, Account, AccountBase, AmmoViews, Avatar, AvatarBase, AvatarCell, AvatarCellData, AvatarData, BattleChatRestriction,
-    ChatArgs, GunReloadTime, PlayLimits, RemoteCamera, ServerStats, TargetingInfo, VehicleAmmo, VehicleCell,
-    VehicleHealthInfo, VehicleSetting, AutoShootGunControllerCell,
-};
 use crate::game::account_commands::{
     token_type, CMD_ADD_INT_USER_SETTINGS, CMD_DEQUEUE_FROM_BATTLE_QUEUE, CMD_ENQUEUE_IN_BATTLE_QUEUE, CMD_LOG_CLIENT_XMPP_EVENTS,
     CMD_REQ_QUEUE_INFO, CMD_REQ_SERVER_STATS, CMD_RESET_SESSION_STAT, CMD_SET_ACTIVE_VEH_SEASON, CMD_SYNC_DATA, CMD_SYNC_DOSSIERS,
@@ -60,8 +55,9 @@ use crate::game::arena_defs::{ArenaTypeDef, STANDARD_GAMEPLAY};
 use crate::link::{ClientHost, LinkEvent, LinkStream, Message};
 use crate::game::collision::VehicleCollision;
 use crate::game::item_prices::ItemPrices;
+use crate::game::schema;
 
-use battle::{Arrival, Battle, BattleOptions, BattleSetup, Gathering};
+use battle::{Arrival, Battle, BattleOptions, BattleSetup, Gathering, Team};
 use garage::player::{AccountIds, Player};
 use garage::account::{self, Garage};
 use ballistics::gun::Gun;
@@ -169,7 +165,7 @@ pub struct BaseThread {
     /// Each logged in client's player.
     players: HashMap<ClientKey, Player>,
     /// Each client's account, outside of battles.
-    accounts: HashMap<ClientKey, EntityKey<Account>>,
+    accounts: HashMap<ClientKey, EntityKey<schema::Account>>,
     /// Clients waiting in the battle queue, with the inventory id of their vehicle, and
     /// since when the first of them waits: they all go into a battle [`Self::queue_wait`]
     /// later, see [`Self::launch_battle`].
@@ -183,7 +179,8 @@ pub struct BaseThread {
     /// Clients told to switch base app back to their account, leaving their battle, by
     /// the session key they will log in with, likewise.
     pending_returns: HashMap<u32, (IpAddr, Arc<Blowfish>, Player)>,
-    /// Clients connected for a battle, which get an `Avatar` rather than an `Account`.
+    /// Clients connected for a battle, which get a `schema::Avatar` rather than a
+    /// `schema::Account`.
     battle_clients: HashMap<ClientKey, BattleClient>,
     /// The battles waiting for their clients, those made, by id, and the next battle's.
     gatherings: HashMap<u32, Gathering>,
@@ -206,7 +203,7 @@ struct BattleClient {
     /// Its vehicle's configuration.
     loadout: VehicleLoadout,
     /// Its avatar, once created.
-    avatar: Option<EntityKey<Avatar>>,
+    avatar: Option<EntityKey<schema::Avatar>>,
 }
 
 #[derive(Debug)]
@@ -251,7 +248,7 @@ impl BaseThread {
         let battle_options = BattleOptions {
             team_size: args.team_size,
             same_team: args.same_team,
-            bot_vehicles: args.bot_vehicle.iter().map(load_vehicle).collect::<CliResult<Vec<_>>>()?,
+            bot_vehicle_defs: args.bot_vehicle.iter().map(load_vehicle).collect::<CliResult<Vec<_>>>()?,
             debug_draw: DebugChannels::of(&args.debug_draw),
             enemy_distance: args.enemy_distance,
             spawn: args.spawn.map(|(x, z, yaw)| (Vec2::new(x, z), yaw.to_radians())),
@@ -271,7 +268,7 @@ impl BaseThread {
             .map_err(|e| format!("Failed to create the account: {e}"))?;
 
         for vehicle in &vehicles {
-            info!(descr = ?vehicle.descr, ammo = ?vehicle.default_ammo(), magazine = ?vehicle.magazine, vision = ?vehicle.vision, "Gave the account a vehicle: {}", vehicle.name);
+            info!(descr = ?vehicle.descr, ammo = ?vehicle.default_ammo(), magazine = ?vehicle.magazine_def, vision = ?vehicle.vision_def, "Gave the account a vehicle: {}", vehicle.name);
         }
 
         let required_version = required_version(&fs)
@@ -281,7 +278,7 @@ impl BaseThread {
         let prices = ItemPrices::load(&fs)
             .map_err(|e| format!("Failed to read the item prices: {e}"))?;
         
-        info!("Read the prices of {} items, {} not in the shop, in {:.1?}", prices.prices.len(), prices.not_in_shop.len(), start.elapsed());
+        info!("Read the prices of {} items, {} not in the shop, in {:.1?}", prices.prices.len(), prices.not_in_shop_descrs.len(), start.elapsed());
         
         let shop = Shop::new(&prices).map_err(|e| format!("Failed to encode the shop: {e}"))?;
 
@@ -419,23 +416,23 @@ impl BaseThread {
                         continue;
                     };
                     info!(client = %event.client, entity = %event.entity, "Received a base method call: {name} {args:?}");
-                    match self.app.decode::<AvatarBase>(event.entity, &event.call) {
-                        Some((_, AvatarBase::SetClientReady {})) => {
+                    match self.app.decode::<schema::AvatarBase>(event.entity, &event.call) {
+                        Some((_, schema::AvatarBase::SetClientReady {})) => {
                             if let Err(e) = self.client_ready(event.client) {
                                 warn!(client = %event.client, "Failed to tell the arena's period: {e}");
                             }
                         }
-                        Some((_, AvatarBase::LeaveArena {})) => {
+                        Some((_, schema::AvatarBase::LeaveArena {})) => {
                             if let Err(e) = self.leave_battle(event.client) {
                                 warn!(client = %event.client, "Failed to leave the battle: {e}");
                             }
                         }
-                        Some((_, AvatarBase::MessengerOnActionByClientChat2 { action_id, request_id, args })) => {
+                        Some((_, schema::AvatarBase::MessengerOnActionByClientChat2 { action_id, request_id, args })) => {
                             if let Err(e) = self.battle_chat(event.client, action_id, request_id, args) {
                                 warn!(client = %event.client, action_id, "Failed to answer a chat action: {e}");
                             }
                         }
-                        None => match self.app.decode::<AccountBase>(event.entity, &event.call) {
+                        None => match self.app.decode::<schema::AccountBase>(event.entity, &event.call) {
                             Some((account, request)) => {
                                 if let Err(e) = self.account_request(event.client, account, request, name) {
                                     warn!(client = %event.client, "Failed to answer {name}: {e}");
@@ -573,19 +570,19 @@ impl BaseThread {
         Ok(VehicleLoadout {
             descr: vehicle.descr.encode(),
             max_health: def.max_health,
-            crew: vehicle.crew.iter().map(TankmanDescr::encode).collect(),
+            crew: vehicle.crew_descrs.iter().map(TankmanDescr::encode).collect(),
             setups: vehicle.setups(),
             setup_indexes: wgtk::pickle!({}),
-            mobility: def.mobility,
+            mobility_def: def.mobility_def,
             ammo,
-            shots: def.shots,
-            aiming: def.aiming,
-            magazine: def.magazine,
+            shot_defs: def.shot_defs,
+            aiming_def: def.aiming_def,
+            magazine_def: def.magazine_def,
             type_descr: vehicle.descr.int_descr(),
             gun_prefab: def.gun_prefab,
-            vision: def.vision,
+            vision_def: def.vision_def,
             collision: def.collision,
-            siege: def.siege,
+            siege_def: def.siege_def,
         })
     }
 
@@ -652,7 +649,7 @@ impl BaseThread {
         };
         self.app.add_space_geometry_mapping(space, entry_id, &map.def.geometry)?;
 
-        let own_def = match (self.battle_options.bot_vehicles.is_empty(), arrivals.first()) {
+        let own_def = match (self.battle_options.bot_vehicle_defs.is_empty(), arrivals.first()) {
             (true, Some(first)) => {
                 let decoded = VehicleDescr::decode(&first.loadout.descr).map_err(|e| invalid_data(&e.to_string()))?;
                 Some(VehicleDef::load_by_id(&ResFilesystem::new(self.game_dir.join("res"))?, decoded.nation, decoded.type_id)?)
@@ -780,7 +777,7 @@ impl BaseThread {
             .and_then(|battle_client| self.gatherings.get(&battle_client.battle))
             .map_or(0, |gathering| gathering.map);
         let data = avatar_data(player.name.clone(), self.maps[map].def.type_id);
-        let avatar = self.app.create_base_player::<Avatar>(client, data)?;
+        let avatar = self.app.create_base_player::<schema::Avatar>(client, data)?;
         if let Some(battle) = self.battle_clients.get_mut(&client) {
             battle.avatar = Some(avatar);
         }
@@ -794,7 +791,7 @@ impl BaseThread {
     /// A client switched into a battle entered it, with its avatar: the battle gathers it,
     /// and is made once due, see [`Self::make_battles`]. One coming after its battle was
     /// made is sent back to its account.
-    fn gather(&mut self, client: ClientKey, avatar: EntityKey<Avatar>, player: Player) -> io::Result<()> {
+    fn gather(&mut self, client: ClientKey, avatar: EntityKey<schema::Avatar>, player: Player) -> io::Result<()> {
 
         let Some(battle_client) = self.battle_clients.get(&client) else { return Ok(()) };
         let (id, loadout) = (battle_client.battle, battle_client.loadout.clone());
@@ -815,7 +812,7 @@ impl BaseThread {
     }
 
     /// Bring a client that enabled entities to its account, as the captured server did:
-    /// the `Account` entity, then `showGUI`.
+    /// the `schema::Account` entity, then `showGUI`.
     fn enter_account(&mut self, client: ClientKey) -> io::Result<()> {
 
         let Some(player) = self.players.get(&client) else { return Ok(()) };
@@ -827,7 +824,7 @@ impl BaseThread {
             requiredVersion_2420: self.required_version.clone(),
             initialServerSettings: server_settings(),
         };
-        let account = self.app.create_base_player::<Account>(client, data)?;
+        let account = self.app.create_base_player::<schema::Account>(client, data)?;
         self.accounts.insert(client, account);
         info!(%client, %account, "Created the account");
 
@@ -845,7 +842,7 @@ impl BaseThread {
     }
 
     /// A chat action of the client in its battle, see `Battle::chat`.
-    fn battle_chat(&mut self, client: ClientKey, action_id: i16, request_id: u16, args: ChatArgs) -> io::Result<()> {
+    fn battle_chat(&mut self, client: ClientKey, action_id: i16, request_id: u16, args: schema::ChatArgs) -> io::Result<()> {
         let Self { app, battle_clients, battles, .. } = self;
         let Some(battle) = battle_clients.get(&client).and_then(|c| battles.get_mut(&c.battle)) else { return Ok(()) };
         battle.chat(app, client, action_id, request_id, args)
@@ -853,14 +850,14 @@ impl BaseThread {
 
     /// A request of the client's account, those we don't know being left unanswered. The
     /// arena is ready as soon as the client first asks how the queue is going.
-    fn account_request(&mut self, client: ClientKey, account: EntityKey<Account>, request: AccountBase, name: &str) -> io::Result<()> {
+    fn account_request(&mut self, client: ClientKey, account: EntityKey<schema::Account>, request: schema::AccountBase, name: &str) -> io::Result<()> {
         match request {
-            AccountBase::DoCmdInt3 { cmd: CMD_REQ_SERVER_STATS, .. } => {
+            schema::AccountBase::DoCmdInt3 { cmd: CMD_REQ_SERVER_STATS, .. } => {
                 let online = self.players.len() as u32;
-                self.app.entity(account)?.receiveServerStats(ServerStats { clusterCCU: online, regionCCU: online })?;
+                self.app.entity(account)?.receiveServerStats(schema::ServerStats { clusterCCU: online, regionCCU: online })?;
             }
             // `[revision, len, crc32]` of the client's cached shop.
-            AccountBase::DoCmdInt3 { request_id, cmd: CMD_SYNC_SHOP, arg1: len, arg2: crc32, .. } => {
+            schema::AccountBase::DoCmdInt3 { request_id, cmd: CMD_SYNC_SHOP, arg1: len, arg2: crc32, .. } => {
                 if self.shop.is_cached(len, crc32) {
                     self.app.entity(account)?.onCmdResponse(request_id, RES_CACHE, String::new())?;
                 } else {
@@ -870,7 +867,7 @@ impl BaseThread {
             }
             // `[revision, crc32 of the cached data, 0]`: a full sync from revision 0, else
             // nothing new, the updates being sent as they happen.
-            AccountBase::DoCmdInt3 { request_id, cmd: CMD_SYNC_DATA, arg0: revision, .. } => {
+            schema::AccountBase::DoCmdInt3 { request_id, cmd: CMD_SYNC_DATA, arg0: revision, .. } => {
                 let current = self.players.get(&client)
                     .ok_or_else(|| invalid_data("Syncing the account of no player"))?
                     .revision;
@@ -885,22 +882,22 @@ impl BaseThread {
             // `[cache version, latest change time in cache, 0]`, answered with the
             // `(cache version, [(vehicle type, change time, dossier)])` changed since,
             // and there are no vehicle dossiers yet.
-            AccountBase::DoCmdInt3 { request_id, cmd: CMD_SYNC_DOSSIERS, .. } => {
+            schema::AccountBase::DoCmdInt3 { request_id, cmd: CMD_SYNC_DOSSIERS, .. } => {
                 let data = account::compress(&wgtk::pickle!((DOSSIERS_VERSION, [])))?;
                 self.stream(client, account, request_id, &data)?;
             }
             // `[key, value, ...]` of the settings to set, kept by the client only for now.
-            AccountBase::DoCmdIntArr { request_id, cmd: CMD_ADD_INT_USER_SETTINGS, args: settings, .. } => {
+            schema::AccountBase::DoCmdIntArr { request_id, cmd: CMD_ADD_INT_USER_SETTINGS, args: settings, .. } => {
                 let settings = settings.chunks_exact(2).map(|pair| (PickleValue::from(pair[0]), PickleValue::from(pair[1])));
                 self.update(client, account, [("intUserSettings", PickleValue::Dict(settings.collect()))])?;
                 self.app.entity(account)?.onCmdResponse(request_id, RES_SUCCESS, String::new())?;
             }
-            AccountBase::DoCmdInt3 { cmd: CMD_REQ_QUEUE_INFO, .. } => {
+            schema::AccountBase::DoCmdInt3 { cmd: CMD_REQ_QUEUE_INFO, .. } => {
                 let players = self.enqueued.len();
                 self.app.entity(account)?.receiveQueueInfo(queue_info(players))?;
             }
             // `[queue type, vehicle inventory id, ...]`.
-            AccountBase::DoCmdIntArr { cmd: CMD_ENQUEUE_IN_BATTLE_QUEUE, args: queue_args, .. } => {
+            schema::AccountBase::DoCmdIntArr { cmd: CMD_ENQUEUE_IN_BATTLE_QUEUE, args: queue_args, .. } => {
                 let (Some(&queue_type), Some(&vehicle_id)) = (queue_args.first(), queue_args.get(1)) else {
                     return Err(invalid_data("Missing the queue type or the vehicle"));
                 };
@@ -910,30 +907,30 @@ impl BaseThread {
                 info!(%client, vehicle_id, queued = self.enqueued.len(), "Enqueued a client");
             }
             // Told it left whether it was in the queue or not, so that it shows it left.
-            AccountBase::DoCmdInt { cmd: CMD_DEQUEUE_FROM_BATTLE_QUEUE, arg: queue_type, .. } => {
+            schema::AccountBase::DoCmdInt { cmd: CMD_DEQUEUE_FROM_BATTLE_QUEUE, arg: queue_type, .. } => {
                 self.dequeue(client);
                 self.app.entity(account)?.onDequeued(queue_type as u8)?;
                 info!(%client, queued = self.enqueued.len(), "Dequeued a client");
             }
             // Only logged by the real server, but answered when asked.
-            AccountBase::DoCmdIntArrStrArr { request_id, cmd: CMD_LOG_CLIENT_XMPP_EVENTS, .. } => {
+            schema::AccountBase::DoCmdIntArrStrArr { request_id, cmd: CMD_LOG_CLIENT_XMPP_EVENTS, .. } => {
                 if request_id != REQUEST_ID_NO_RESPONSE {
                     self.app.entity(account)?.onCmdResponse(request_id, RES_SUCCESS, String::new())?;
                 }
             }
-            AccountBase::RequestToken { request_id, token_type } => {
+            schema::AccountBase::RequestToken { request_id, token_type } => {
                 let id = self.players.get(&client)
                     .ok_or_else(|| invalid_data("Asking a token for no player"))?
                     .id;
                 self.app.entity(account)?.onTokenReceived(request_id, token_type, token_data(token_type, id))?;
             }
             // No chat yet, and the captured server answered nothing.
-            AccountBase::ChatCommandFromClient { action, .. } => {
+            schema::AccountBase::ChatCommandFromClient { action, .. } => {
                 debug!(%client, "Ignored a chat action: {action}");
             }
             // Accepted without effect, as nothing depends on them yet.
-            AccountBase::DoCmdInt2 { request_id, cmd: CMD_SET_ACTIVE_VEH_SEASON, .. }
-            | AccountBase::DoCmdStr { request_id, cmd: CMD_RESET_SESSION_STAT, .. } => {
+            schema::AccountBase::DoCmdInt2 { request_id, cmd: CMD_SET_ACTIVE_VEH_SEASON, .. }
+            | schema::AccountBase::DoCmdStr { request_id, cmd: CMD_RESET_SESSION_STAT, .. } => {
                 self.app.entity(account)?.onCmdResponse(request_id, RES_SUCCESS, String::new())?;
             }
             _ => warn!(%client, "Left a request unanswered: {name}"),
@@ -942,13 +939,13 @@ impl BaseThread {
     }
 
     /// Answer an account command with a stream of its data, zlib-compressed.
-    fn stream(&mut self, client: ClientKey, account: EntityKey<Account>, request_id: i16, data: &[u8]) -> io::Result<()> {
+    fn stream(&mut self, client: ClientKey, account: EntityKey<schema::Account>, request_id: i16, data: &[u8]) -> io::Result<()> {
         self.app.entity(account)?.onCmdResponse(request_id, RES_STREAM, String::new())?;
         self.app.push_resource(client, request_id as u16, account::resource_description(data), data)
     }
 
     /// Update the client's account data with the given sections, to its next revision.
-    fn update(&mut self, client: ClientKey, account: EntityKey<Account>, diff: impl IntoIterator<Item = (&'static str, PickleValue)>) -> io::Result<()> {
+    fn update(&mut self, client: ClientKey, account: EntityKey<schema::Account>, diff: impl IntoIterator<Item = (&'static str, PickleValue)>) -> io::Result<()> {
         let player = self.players.get_mut(&client)
             .ok_or_else(|| invalid_data("Updating the account of no player"))?;
         let prev_rev = player.revision;
@@ -964,9 +961,9 @@ impl BaseThread {
             debug!(%client, %entity, "Ignored a cell method call out of a battle: {call:?}");
             return;
         };
-        if let Some((_, call)) = app.decode::<AvatarCell>(entity, call) {
+        if let Some((_, call)) = app.decode::<schema::AvatarCell>(entity, call) {
             battle.avatar_call(app, client, call);
-        } else if let Some((_, call)) = app.decode::<VehicleCell>(entity, call) {
+        } else if let Some((_, call)) = app.decode::<schema::VehicleCell>(entity, call) {
             battle.vehicle_call(app, client, call);
         } else {
             debug!(%client, %entity, "Ignored a cell method call: {call:?}");
@@ -980,7 +977,7 @@ impl BaseThread {
             debug!(%client, ?component, "Ignored a component's cell method call out of a battle: {call:?}");
             return;
         };
-        if let Some((_, call)) = app.decode_component::<AutoShootGunControllerCell>(component, call) {
+        if let Some((_, call)) = app.decode_component::<schema::AutoShootGunControllerCell>(component, call) {
             battle.auto_shoot_call(client, call);
         } else {
             debug!(%client, ?component, "Ignored a component's cell method call: {call:?}");
@@ -1041,25 +1038,25 @@ pub struct VehicleLoadout {
     /// The loadouts selected, of each kind.
     setup_indexes: pickle::Value,
     /// How it moves: its speeds, engine power, weight, rolling friction and bounds.
-    mobility: MobilityDef,
+    mobility_def: MobilityDef,
     /// How its turret and gun aim: their speeds, limits, dispersion and reload.
-    aiming: AimingDef,
+    aiming_def: AimingDef,
     /// How its gun's shells come beyond one per reload: its magazine and bursts.
-    magazine: MagazineDef,
+    magazine_def: MagazineDef,
     /// Its type's integer compact descriptor.
     type_descr: IntCompactDescr,
     /// Its gun's CGF prefab, if it has one.
     gun_prefab: Option<String>,
     /// How far it sees and how hard it is to see.
-    vision: VisionDef,
+    vision_def: VisionDef,
     /// Its shells, by integer descriptor, and how many of each.
     ammo: Vec<(i64, u32)>,
     /// How its gun fires each of its shells, in the order of `ammo`.
-    shots: Vec<ShotDef>,
+    shot_defs: Vec<ShotDef>,
     /// Its parts' collision models and armour, which shells hit.
     collision: Arc<VehicleCollision>,
     /// Its siege mode, if it has one.
-    siege: Option<SiegeDef>,
+    siege_def: Option<SiegeDef>,
 }
 
 /// The client version the server requires, which the client checks against the
@@ -1106,13 +1103,13 @@ fn space_properties(space_id: u32) -> impl Iterator<Item = Vec<u8>> {
 
 /// The base data of a random battle's avatar, for the given player and map: no limits,
 /// boosters nor modifiers, and no kill cam, whose data the server sends.
-fn avatar_data(name: String, arena_type_id: i32) -> AvatarData {
+fn avatar_data(name: String, arena_type_id: i32) -> schema::AvatarData {
     let extra_data = PickleValue::Dict([
         (PickleValue::Bytes(b"battleLevel".to_vec()), PickleValue::I64(BATTLE_LEVEL)),
         (PickleValue::Bytes(b"bonusCapsOverrides".to_vec()), PickleValue::Dict(Default::default())),
         (PickleValue::Bytes(b"postmortemSettings".to_vec()), postmortem_settings()),
     ].into_iter().collect());
-    AvatarData {
+    schema::AvatarData {
         name,
         sessionID: String::new(),
         arenaUniqueID: OsRng.next_u64(),
@@ -1124,13 +1121,13 @@ fn avatar_data(name: String, arena_type_id: i32) -> AvatarData {
         denunciationsLeft: DENUNCIATIONS,
         clientCtx: String::new(),
         tkillIsSuspected: false,
-        playLimits: PlayLimits {
+        playLimits: schema::PlayLimits {
             curfew: -1,
             weeklyPlayLimit: -1,
             dailyPlayLimit: -1,
             sessionLimit: -1,
         },
-        battleChatRestriction: BattleChatRestriction {
+        battleChatRestriction: schema::BattleChatRestriction {
             isBattleChatDisabled: false,
             restrictionReasonID: -1,
         },
@@ -1289,21 +1286,21 @@ fn token_data(token_type: u8, account_id: u64) -> Pickle {
 
 /// The cell data of a random battle's avatar, in the given team on the given vehicle:
 /// not observing nor observed, its vehicle at rest until it moves.
-fn avatar_cell_data(team: u8, vehicle_id: EntityId) -> AvatarCellData {
-    AvatarCellData {
-        team,
+fn avatar_cell_data(team: Team, vehicle_id: EntityId) -> schema::AvatarCellData {
+    schema::AvatarCellData {
+        team: team as u8,
         playerVehicleID: vehicle_id,
         isGunLocked: false,
         ownVehicleGear: 0,
         ownVehicleAuxPhysicsData: 0,
         ownVehicleHullAimingPitchPacked: 0,
-        ammoViews: AmmoViews::default(),
+        ammoViews: schema::AmmoViews::default(),
         customizationDisplayType: CUSTOMIZATION_DISPLAY_TYPE,
         isObserverBothTeams: false,
         isObserverFPV: false,
         numOfObservers: 0,
         observableTeamID: 0,
-        remoteCamera: RemoteCamera::default(),
+        remoteCamera: schema::RemoteCamera::default(),
         shouldSendKillcamSimulationData: false,
     }
 }
@@ -1312,26 +1309,26 @@ fn avatar_cell_data(team: u8, vehicle_id: EntityId) -> AvatarCellData {
 /// radians, their speeds and the dispersion factors, its gun's dispersion this many times
 /// its own, without the crew's and equipment's bonuses. A client given a slower turret
 /// takes its angles.
-fn targeting_info(aiming: &AimingDef, dispersion_factor: f32, yaw: f32, pitch: f32) -> TargetingInfo {
-    TargetingInfo {
+fn targeting_info(aiming_def: &AimingDef, dispersion_factor: f32, yaw: f32, pitch: f32) -> schema::TargetingInfo {
+    schema::TargetingInfo {
         turretYaw: yaw,
         gunPitch: pitch,
-        maxTurretRotationSpeed: aiming.turret_rotation_speed,
-        maxGunRotationSpeed: aiming.gun_rotation_speed,
+        maxTurretRotationSpeed: aiming_def.turret_rotation_speed,
+        maxGunRotationSpeed: aiming_def.gun_rotation_speed,
         shotDispMultiplierFactor: dispersion_factor,
-        gunShotDispersionFactorsTurretRotation: aiming.dispersion_turret_rotation,
-        chassisShotDispersionFactorsMovement: aiming.dispersion_movement,
-        chassisShotDispersionFactorsRotation: aiming.dispersion_rotation,
-        aimingTime: aiming.aiming_time,
-        gunShotDispersionFactorsAfterShot: aiming.dispersion_after_shot,
+        gunShotDispersionFactorsTurretRotation: aiming_def.dispersion_turret_rotation,
+        chassisShotDispersionFactorsMovement: aiming_def.dispersion_movement,
+        chassisShotDispersionFactorsRotation: aiming_def.dispersion_rotation,
+        aimingTime: aiming_def.aiming_time,
+        gunShotDispersionFactorsAfterShot: aiming_def.dispersion_after_shot,
     }
 }
 
 /// The `vehicleSettings` of a vehicle with this gun: its shell loaded, then the next one.
-fn vehicle_settings(entity_id: EntityId, gun: &Gun) -> Vec<VehicleSetting> {
+fn vehicle_settings(entity_id: EntityId, gun: &Gun) -> Vec<schema::VehicleSetting> {
     let (loaded, next) = gun.shells();
     [(SETTING_CURRENT_SHELLS, loaded), (SETTING_NEXT_SHELLS, next)].into_iter()
-        .map(|(code, shell)| VehicleSetting {
+        .map(|(code, shell)| schema::VehicleSetting {
             code,
             value: shell.map_or(0, |def| def.compact_descr.to_int() as i32),
             vehicleID: entity_id,
@@ -1340,8 +1337,8 @@ fn vehicle_settings(entity_id: EntityId, gun: &Gun) -> Vec<VehicleSetting> {
 }
 
 /// The `vehicleHealthInfo` of a vehicle with this health.
-fn vehicle_health_info(entity_id: EntityId, health: i64) -> VehicleHealthInfo {
-    VehicleHealthInfo {
+fn vehicle_health_info(entity_id: EntityId, health: i64) -> schema::VehicleHealthInfo {
+    schema::VehicleHealthInfo {
         deathReasonExtID: -1,
         deathReasonID: -1,
         health: health as i16,
@@ -1353,8 +1350,8 @@ fn vehicle_health_info(entity_id: EntityId, health: i64) -> VehicleHealthInfo {
 
 /// The `vehicleAmmoList` of a vehicle with these shells, by integer descriptor, count
 /// and count in the magazine, and the standard consumables.
-fn ammo_list(shells: impl Iterator<Item = (i64, u32, u32)>) -> Vec<VehicleAmmo> {
-    let ammo = |compact_descr: i64, quantity: u16, in_clip: u16, stage: u16, total_time: i16| VehicleAmmo {
+fn ammo_list(shells: impl Iterator<Item = (i64, u32, u32)>) -> Vec<schema::VehicleAmmo> {
+    let ammo = |compact_descr: i64, quantity: u16, in_clip: u16, stage: u16, total_time: i16| schema::VehicleAmmo {
         compactDescr: compact_descr as i32,
         endTime: 0.0,
         index: 0,
@@ -1371,8 +1368,8 @@ fn ammo_list(shells: impl Iterator<Item = (i64, u32, u32)>) -> Vec<VehicleAmmo> 
 
 /// The `vehicleGunReloadTime` of a gun reloading in `base_time` seconds, done at game
 /// time `end_time` with `time_left` seconds to go.
-fn gun_reload_time(base_time: f32, end_time: f32, time_left: f32) -> GunReloadTime {
-    GunReloadTime {
+fn gun_reload_time(base_time: f32, end_time: f32, time_left: f32) -> schema::GunReloadTime {
+    schema::GunReloadTime {
         baseTime: base_time,
         clipTime: 0.0,
         endTime: end_time,

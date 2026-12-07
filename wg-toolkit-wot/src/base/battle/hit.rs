@@ -9,7 +9,7 @@ use wgtk::app::entity::EntityId;
 use crate::base::ballistics::impact::{ShellImpact, ShellExplosion, ShellOutcome};
 use crate::game::collision::VehicleIntersection;
 use crate::base::ballistics::shot::Shot;
-use crate::game::schema::HitPoint;
+use crate::game::schema;
 
 
 /// `VEHICLE_HIT_FLAGS` of a shell piercing a vehicle, as captured: a direct projectile,
@@ -113,7 +113,7 @@ impl ShellHit {
 
     /// The sticker it leaves, if it pierced and its shell leaves one, as
     /// `encodeStickerIdData` encodes it (not parametrized: no prefab effects).
-    pub fn sticker(&self, shot: &Shot, bounds: [Vec3; 2]) -> Option<HitPoint> {
+    pub fn sticker(&self, shot: &Shot, bounds: [Vec3; 2]) -> Option<schema::HitPoint> {
         let sticker = shot.def.pierced_sticker.filter(|_| self.pierced())?;
         Some(self.point(shot, bounds, sticker & 0x7F))
     }
@@ -126,10 +126,10 @@ impl ShellHit {
     /// Its `VEHICLE_HIT_POINT`, its segment encoded over the hit part's `bounds` with
     /// `context`: its effect for `showDamageFromShot`, a sticker id for
     /// `damageStickers`. Its params are as `HitParamsEncoder` encodes them.
-    pub fn point(&self, shot: &Shot, bounds: [Vec3; 2], context: u8) -> HitPoint {
+    pub fn point(&self, shot: &Shot, bounds: [Vec3; 2], context: u8) -> schema::HitPoint {
         let def = &shot.def;
         let params = ((def.caliber * 10.0) as u32 & 0xFFFF) << 8 | u32::from(def.kind_index & 15) << 4 | u32::from(self.effect);
-        HitPoint {
+        schema::HitPoint {
             networkID: 0,
             segment: self.hit.encode_segment(bounds, context),
             params,

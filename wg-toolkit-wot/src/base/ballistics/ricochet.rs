@@ -125,14 +125,14 @@ pub fn off_armor(velocity: Vec3, normal: Vec3) -> Vec3 {
 /// material and this upward `normal` where it meets it, if it does: AP and APCR shells
 /// only, HE and HEAT going off on it.
 pub fn off_ground(
-    shot: &ShotDef,
+    shot_def: &ShotDef,
     velocity: Vec3,
     normal: Vec3,
     ground: &GroundMaterial,
     rng: &mut impl Rng,
 ) -> Option<Vec3> {
 
-    if !matches!(shot.kind(), ShellKind::ArmorPiercing | ShellKind::ArmorPiercingCr) {
+    if !matches!(shot_def.kind(), ShellKind::ArmorPiercing | ShellKind::ArmorPiercingCr) {
         return None;
     }
 

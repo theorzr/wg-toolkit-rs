@@ -9,6 +9,8 @@ use wgtk::space::terrain::Terrain;
 
 use crate::game::arena_defs::{ArenaTypeDef, Spawn};
 
+use super::team::Team;
+
 
 /// How far behind its base a team starts, in metres, on maps without spawn points: about
 /// as captured.
@@ -37,15 +39,15 @@ impl TeamStart {
     /// Where a team's vehicle starts on a map: at its spawn point, else
     /// [`SPAWN_BEHIND_BASE`] behind its base, facing the enemy's spawn, inside the map and
     /// on the ground.
-    pub fn team(map: &ArenaTypeDef, terrain: &Terrain, team: u8) -> Self {
-        let own = map.spawns[team as usize - 1];
-        let enemy = map.spawns[2 - team as usize];
+    pub fn team(map_def: &ArenaTypeDef, terrain: &Terrain, team: Team) -> Self {
+        let own = map_def.spawns[team.index()];
+        let enemy = map_def.spawns[team.enemy().index()];
         let forward = (spawn_point(enemy) - spawn_point(own)).normalize_or_zero();
         let at = match own {
             Spawn::Point(at) => at,
             Spawn::Base(at) => at - forward * SPAWN_BEHIND_BASE,
         };
-        let (min, max) = map.bounds;
+        let (min, max) = map_def.bounds;
         let at = at.clamp(min + SPAWN_MARGIN, max - SPAWN_MARGIN);
         let height = terrain.height_at(at.x, at.y).unwrap_or(0.0);
         Self {

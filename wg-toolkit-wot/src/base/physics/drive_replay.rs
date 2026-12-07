@@ -89,20 +89,20 @@ impl CapturedSetup {
     };
 
     /// A stock vehicle's mobility, set up as the drive's was.
-    fn apply(&self, mobility: MobilityDef) -> MobilityDef {
-        let [firm, medium, soft] = mobility.rolling_friction;
+    fn apply(&self, mobility_def: MobilityDef) -> MobilityDef {
+        let [firm, medium, soft] = mobility_def.rolling_friction;
         MobilityDef {
-            speed_forward: mobility.speed_forward + self.top_speed,
-            speed_backward: mobility.speed_backward + self.top_speed,
+            speed_forward: mobility_def.speed_forward + self.top_speed,
+            speed_backward: mobility_def.speed_backward + self.top_speed,
             // The driver divides every resistance, and the weight slows the turn.
             rotation_speed: {
-                let factor = self.driver * mobility.weight / (mobility.weight + self.equipment_weight);
-                let [firm, medium, soft] = mobility.rotation_speed.map(|speed| speed * factor);
+                let factor = self.driver * mobility_def.weight / (mobility_def.weight + self.equipment_weight);
+                let [firm, medium, soft] = mobility_def.rotation_speed.map(|speed| speed * factor);
                 [firm, medium * self.medium_ground, soft]
             },
-            weight: mobility.weight + self.equipment_weight,
+            weight: mobility_def.weight + self.equipment_weight,
             rolling_friction: [firm / self.driver, medium / (self.driver * self.medium_ground), soft / self.driver],
-            ..mobility
+            ..mobility_def
         }
     }
 
@@ -139,11 +139,11 @@ struct CapturedDrive {
 
 impl CapturedDrive {
 
-    /// How its vehicle moves at `t`: as `siege` says in its siege mode, else as
-    /// `mobility` does.
-    fn mobility_at(&self, t: f64, mobility: &MobilityDef, siege: Option<&MobilityDef>) -> MobilityDef {
+    /// How its vehicle moves at `t`: as `siege_mobility_def` says in its siege mode,
+    /// else as `mobility_def` does.
+    fn mobility_at(&self, t: f64, mobility_def: &MobilityDef, siege_mobility_def: Option<&MobilityDef>) -> MobilityDef {
         let on = self.siege.iter().rev().find(|&&(at, _)| at <= t).is_some_and(|&(_, on)| on);
-        siege.filter(|_| on).unwrap_or(mobility).clone()
+        siege_mobility_def.filter(|_| on).unwrap_or(mobility_def).clone()
     }
 
 }
@@ -152,8 +152,8 @@ impl CapturedDrive {
 /// [`OTHER_WEIGHT`]: its track already holds how the real hull pushed it, so the hull
 /// gets all of the push, and its speed into it.
 struct Other<'a> {
-    mobility: MobilityDef,
-    aiming: AimingDef,
+    mobility_def: MobilityDef,
+    aiming_def: AimingDef,
     updates: &'a [Update],
 }
 
@@ -173,10 +173,10 @@ impl Other<'_> {
         if t - at.t > OTHER_TIMEOUT {
             return None;
         }
-        let mut vehicle = Vehicle::new(at.position, at.direction, self.mobility.clone(), self.aiming.clone());
+        let mut vehicle = Vehicle::new(at.position, at.direction, self.mobility_def.clone(), self.aiming_def.clone());
         let velocity = (at.position - before.position).with_y(0.0) / (at.t - before.t).max(1e-3) as f32;
         // Faster than it drives, it jumped where the capture lost it: still.
-        let velocity = if velocity.length() > 2.0 * self.mobility.speed_forward { Vec3::ZERO } else { velocity };
+        let velocity = if velocity.length() > 2.0 * self.mobility_def.speed_forward { Vec3::ZERO } else { velocity };
         let heading = Vec3::new(at.direction.z.sin(), 0.0, at.direction.z.cos());
         let right = Vec3::new(at.direction.z.cos(), 0.0, -at.direction.z.sin());
         vehicle.hull.speed = velocity.dot(heading);
@@ -334,8 +334,8 @@ impl Errors {
 #[allow(clippy::too_many_arguments)]
 fn replay(
     drive: &CapturedDrive,
-    (mobility, siege): (&MobilityDef, Option<&MobilityDef>),
-    aiming: &AimingDef,
+    (mobility_def, siege_mobility_def): (&MobilityDef, Option<&MobilityDef>),
+    aiming_def: &AimingDef,
     others: &[Other],
     space: &Arc<Space>,
     bounds: Option<(Vec2, Vec2)>,
@@ -361,7 +361,7 @@ fn replay(
         // The real state: where it is, and how fast it moves and turns.
         let dt = ticks_between(before.t, from.t);
         let mut world = World::new(space.clone(), bounds);
-        let me = world.add(Vehicle::new(from.position, from.direction, drive.mobility_at(from.t, mobility, siege), aiming.clone()));
+        let me = world.add(Vehicle::new(from.position, from.direction, drive.mobility_at(from.t, mobility_def, siege_mobility_def), aiming_def.clone()));
         let hull = &mut world.vehicle_mut(me).hull;
         let heading = Vec3::new(from.direction.z.sin(), 0.0, from.direction.z.cos());
         let right = Vec3::new(from.direction.z.cos(), 0.0, -from.direction.z.sin());
@@ -389,7 +389,7 @@ fn replay(
         for pair in updates[start..=end].windows(2) {
             let dt = ticks_between(pair[0].t, pair[1].t);
             world.vehicle_mut(me).hull.flags = controls_at(pair[0].t);
-            world.vehicle_mut(me).hull.mobility = drive.mobility_at(pair[0].t, mobility, siege);
+            world.vehicle_mut(me).hull.mobility_def = drive.mobility_at(pair[0].t, mobility_def, siege_mobility_def);
             for (other, id) in others.iter().zip(&mut present) {
                 match (other.at(pair[0].t), *id) {
                     (Some(vehicle), Some(known)) => *world.vehicle_mut(known) = vehicle,
@@ -430,11 +430,11 @@ fn rotation_of(direction: Vec3) -> Quat {
 /// How far the hull, left to rest on its suspension for [`REST_TIME`] where the real
 /// vehicle was, tilts from it: the median and 90th percentile pitch and roll errors, in
 /// degrees, over every tenth position, those on the ground.
-fn tilt_errors(drive: &CapturedDrive, mobility: &MobilityDef, space: &Space) -> [(f32, f32); 2] {
+fn tilt_errors(drive: &CapturedDrive, mobility_def: &MobilityDef, space: &Space) -> [(f32, f32); 2] {
     let mut pitch = Vec::new();
     let mut roll = Vec::new();
     for update in drive.updates.iter().step_by(10) {
-        let mut hull = Hull::new(update.position, update.direction, mobility.clone());
+        let mut hull = Hull::new(update.position, update.direction, mobility_def.clone());
         let mut rubble = Rubble::default();
         for _ in 0..(REST_TIME / 0.1) as usize {
             hull.advance(0.1, space, None, &mut rubble);
@@ -470,10 +470,10 @@ fn hull_follows_the_real_server() {
         let decoded = VehicleDescr::decode(&drive.descr).unwrap();
         let def = VehicleDef::load_by_id(&res, decoded.nation, decoded.type_id).unwrap();
         println!("{name} ({}): {} controls, {} positions over {:.0} s, {:?}", def.name, drive.controls.len(),
-            drive.updates.len(), drive.updates.last().unwrap().t - drive.updates[0].t, def.mobility);
+            drive.updates.len(), drive.updates.last().unwrap().t - drive.updates[0].t, def.mobility_def);
 
-        let mobility = drive.setup.apply(def.mobility.clone());
-        let siege = def.siege.clone().map(|siege| drive.setup.apply(siege.mobility));
+        let mobility = drive.setup.apply(def.mobility_def.clone());
+        let siege = def.siege_def.clone().map(|siege| drive.setup.apply(siege.mobility_def));
         let mobilities = (&mobility, siege.as_ref());
         let space = drive.space.as_ref()
             .map(|space| Space::load(&res, &format!("spaces/{space}"), STANDARD_GAMEPLAY).unwrap())
@@ -490,22 +490,22 @@ fn hull_follows_the_real_server() {
                 let decoded = VehicleDescr::decode(&other.descr).unwrap();
                 let def = VehicleDef::load_by_id(&res, decoded.nation, decoded.type_id).unwrap();
                 Other {
-                    mobility: MobilityDef {
+                    mobility_def: MobilityDef {
                         weight: OTHER_WEIGHT,
-                        ..def.mobility
+                        ..def.mobility_def
                     },
-                    aiming: def.aiming,
+                    aiming_def: def.aiming_def,
                     updates: &other.updates,
                 }
             })
             .collect::<Vec<_>>();
         for delay in [-0.1, -0.08, -0.06, -0.04, -0.02, 0.0] {
-            replay(&drive, mobilities, &def.aiming, &others, &space, bounds, 1.0, delay).report(&format!("  delay {delay}"));
+            replay(&drive, mobilities, &def.aiming_def, &others, &space, bounds, 1.0, delay).report(&format!("  delay {delay}"));
         }
         if !others.is_empty() {
             for window in [1.0, 3.0] {
-                let (alone, with) = (replay(&drive, mobilities, &def.aiming, &[], &space, bounds, window, CONTROL_DELAY),
-                    replay(&drive, mobilities, &def.aiming, &others, &space, bounds, window, CONTROL_DELAY));
+                let (alone, with) = (replay(&drive, mobilities, &def.aiming_def, &[], &space, bounds, window, CONTROL_DELAY),
+                    replay(&drive, mobilities, &def.aiming_def, &others, &space, bounds, window, CONTROL_DELAY));
                 for (from, to) in [(254.0, 258.0), (267.0, 271.0), (272.0, 282.0)] {
                     let ((alone, alone_yaw, count), (with, with_yaw, _)) = (alone.median_between(from, to), with.median_between(from, to));
                     println!("  {window} s windows from {from} to {to} s: {alone:.2} m {alone_yaw:.1}° alone, {with:.2} m {with_yaw:.1}° with the others ({count})");
@@ -513,7 +513,7 @@ fn hull_follows_the_real_server() {
             }
         }
         for &(window, max) in &drive.max_median_error {
-            let errors = replay(&drive, mobilities, &def.aiming, &others, &space, bounds, window, CONTROL_DELAY);
+            let errors = replay(&drive, mobilities, &def.aiming_def, &others, &space, bounds, window, CONTROL_DELAY);
             errors.report(&format!("  {window} s windows"));
             errors.report_worst(6);
             assert!(errors.median_distance() <= max, "{name}: median error over {window} s windows: {} m", errors.median_distance());

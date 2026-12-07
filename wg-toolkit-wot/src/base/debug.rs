@@ -1,6 +1,6 @@
 //! What a battle draws in its clients' world to be debugged, by channel, those chosen
-//! with `--debug-draw`, then by its clients' `/debug`: a [`DebugDrawEntity`], every
-//! client seeing it.
+//! with `--debug-draw`, then by its clients' `/debug`: a [`schema::DebugDrawEntity`],
+//! every client seeing it.
 //!
 //! A battle has a [`DebugFrame`], kept from a tick to the next. Each tick, it opens it
 //! on its thread, cleared, see [`DebugFrame::begin`], then whatever has something to
@@ -45,14 +45,14 @@ use std::cell::RefCell;
 use std::fmt;
 use std::io;
 
-use clap::ValueEnum;
 use glam::{Affine3A, Quat, Vec3, Vec4};
+use clap::ValueEnum;
 
 use wgtk::app::base::{self, EntityInit, SpaceKey, Visibility};
 use wgtk::app::entity::{EntityId, EntityKey};
 
-use crate::game::schema::{DebugDrawEntity, DebugDrawObject, DebugLine, DebugSphere, DebugText};
 use crate::base::physics::VehicleId;
+use crate::game::schema;
 
 
 /// How finely what is drawn is placed, in metres, see the module's documentation.
@@ -120,7 +120,7 @@ pub enum DebugPlace {
 #[derive(Debug)]
 pub struct DebugFrame {
     /// Its entity, at the middle of the map.
-    entity: EntityKey<DebugDrawEntity>,
+    entity: EntityKey<schema::DebugDrawEntity>,
     /// The channels it draws.
     channels: DebugChannels,
     /// Where what is drawn goes now, see [`at`].
@@ -148,7 +148,7 @@ pub struct DebugFrame {
 struct Group {
     channel: DebugChannel,
     vehicle: Option<VehicleId>,
-    object: DebugDrawObject,
+    object: schema::DebugDrawObject,
     used: bool,
 }
 
@@ -165,9 +165,9 @@ struct Lasting {
 /// A shape drawn, in the frame it is drawn in.
 #[derive(Debug, Clone)]
 enum Shape {
-    Sphere(DebugSphere),
-    Line(DebugLine),
-    Text(DebugText),
+    Sphere(schema::DebugSphere),
+    Line(schema::DebugLine),
+    Text(schema::DebugText),
 }
 
 /// A group a [`DebugFrame`] draws: which of its groups, the id of the entity it follows,
@@ -270,7 +270,7 @@ impl DebugFrame {
         channels: DebugChannels,
     ) -> io::Result<Self> {
 
-        let entity = app.create_entity::<DebugDrawEntity>(space, EntityInit {
+        let entity = app.create_entity::<schema::DebugDrawEntity>(space, EntityInit {
             position: center,
             visibility: Visibility::Always,
             ..EntityInit::default()
@@ -308,7 +308,7 @@ impl DebugFrame {
 
         self.groups.retain(|group| group.used);
         for group in &mut self.groups {
-            let DebugDrawObject { lines, boxes, spheres, texts, .. } = &mut group.object;
+            let schema::DebugDrawObject { lines, boxes, spheres, texts, .. } = &mut group.object;
             lines.clear();
             boxes.clear();
             spheres.clear();
@@ -405,7 +405,7 @@ impl DebugFrame {
                     Some(entity_id) => format!("entity:{entity_id}:{}", group.channel.name()),
                 };
 
-                DebugDrawObject {
+                schema::DebugDrawObject {
                     name,
                     version: drawn.version,
                     destroyTime: -1.0,
@@ -489,7 +489,7 @@ pub fn muted<R>(draw: impl FnOnce() -> R) -> R {
 
 /// A sphere at `center`, in the world, of this radius, in metres.
 pub fn sphere(channel: DebugChannel, center: Vec3, radius: f32) {
-    draw(channel, |local| Shape::Sphere(DebugSphere {
+    draw(channel, |local| Shape::Sphere(schema::DebugSphere {
         position: snap(local.transform_point3(center)),
         radius: Vec3::splat(radius),
     }));
@@ -502,7 +502,7 @@ pub fn line(channel: DebugChannel, from: Vec3, to: Vec3, color: Vec4) {
     let [red, green, blue, _] = color.to_array()
         .map(|channel| channel.clamp(0.0, 255.0) as u32);
 
-    draw(channel, |local| Shape::Line(DebugLine {
+    draw(channel, |local| Shape::Line(schema::DebugLine {
         points: [
             snap(local.transform_point3(from)),
             snap(local.transform_point3(to)),
@@ -550,7 +550,7 @@ pub fn mesh(channel: DebugChannel, transform: &Affine3A, triangles: &[[Vec3; 3]]
 /// A text at `at`, in the world, of several lines, in this colour, red, green, blue and
 /// alpha, of 255. Made only if [`draws`] says it is kept.
 pub fn text(channel: DebugChannel, at: Vec3, text: String, color: Vec4) {
-    draw(channel, |local| Shape::Text(DebugText {
+    draw(channel, |local| Shape::Text(schema::DebugText {
         position: snap(local.transform_point3(at)),
         text,
         color,
@@ -627,7 +627,7 @@ fn group_in(
     groups: &mut Vec<Group>,
     channel: DebugChannel,
     vehicle: Option<VehicleId>,
-) -> &mut DebugDrawObject {
+) -> &mut schema::DebugDrawObject {
 
     let found = groups.iter()
         .position(|group| group.channel == channel && group.vehicle == vehicle);
@@ -637,7 +637,7 @@ fn group_in(
             groups.push(Group {
                 channel,
                 vehicle,
-                object: DebugDrawObject::default(),
+                object: schema::DebugDrawObject::default(),
                 used: false,
             });
             groups.len() - 1
@@ -651,7 +651,7 @@ fn group_in(
 }
 
 /// Add a shape to what a group draws.
-fn add(object: &mut DebugDrawObject, shape: Shape) {
+fn add(object: &mut schema::DebugDrawObject, shape: Shape) {
     match shape {
         Shape::Sphere(sphere) => object.spheres.push(sphere),
         Shape::Line(line) => object.lines.push(line),
@@ -673,7 +673,7 @@ fn hash_of<T: Hash + ?Sized>(value: &T) -> u64 {
 
 /// A hash of what a group draws, whatever its name and version: the same shapes, the
 /// same hash.
-fn shapes_hash(object: &DebugDrawObject) -> u64 {
+fn shapes_hash(object: &schema::DebugDrawObject) -> u64 {
 
     let mut hasher = DefaultHasher::new();
     for sphere in &object.spheres {

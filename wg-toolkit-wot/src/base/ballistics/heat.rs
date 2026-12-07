@@ -108,7 +108,7 @@ impl GunHeat {
 
         if self.state == GunHeatState::Cooling {
 
-            let off = self.def.overheat.as_ref()
+            let off = self.def.overheat_def.as_ref()
                 .filter(|_| self.overheat == GunOverheatState::Overheated)
                 .map(|overheat| overheat.off_temperature);
             if let Some(off) = off {
@@ -164,7 +164,7 @@ impl GunHeat {
 
     /// What its cooling is multiplied by: its overheat's factor while overheated, else 1.
     pub fn cooling_factor(&self) -> f32 {
-        match (&self.def.overheat, self.overheat) {
+        match (&self.def.overheat_def, self.overheat) {
             (Some(overheat), GunOverheatState::Overheated) => overheat.cooling_factor,
             _ => 1.0,
         }
@@ -176,7 +176,7 @@ impl GunHeat {
     /// its hysteresis under that state's top.
     fn update(&mut self, temperature: f32) {
 
-        let states = &self.def.thermal_states;
+        let states = &self.def.thermal_state_defs;
         let mut thermal = self.thermal;
         while thermal + 1 < states.len() && temperature > states[thermal].max_temperature {
             thermal += 1;
@@ -190,7 +190,7 @@ impl GunHeat {
             self.thermal_changed = true;
         }
 
-        let Some(overheat) = &self.def.overheat else { return };
+        let Some(overheat) = &self.def.overheat_def else { return };
         let state = if self.overheat == GunOverheatState::Overheated || temperature >= overheat.on_temperature {
             GunOverheatState::Overheated
         } else if temperature >= overheat.warn_temperature {
@@ -242,7 +242,7 @@ impl GunHeat {
 
     /// What its thermal state multiplies its dispersion by.
     pub fn dispersion_factor(&self) -> f32 {
-        self.def.thermal_states.get(self.thermal).map_or(1.0, |state| state.dispersion_factor)
+        self.def.thermal_state_defs.get(self.thermal).map_or(1.0, |state| state.dispersion_factor)
     }
 
     /// Whether it is overheated, for a gun that overheats.
@@ -252,7 +252,7 @@ impl GunHeat {
 
     /// Whether it overheats at all.
     pub fn overheats(&self) -> bool {
-        self.def.overheat.is_some()
+        self.def.overheat_def.is_some()
     }
 
     /// Whether what its clients are told changed since last asked.
@@ -284,12 +284,12 @@ mod tests {
             cooling_delay: 2.0,
             cooling_per_sec: 10.0,
             hysteresis: 1.0,
-            thermal_states: vec![
+            thermal_state_defs: vec![
                 GunThermalStateDef { max_temperature: 50.0, dispersion_factor: 1.0 },
                 GunThermalStateDef { max_temperature: 88.0, dispersion_factor: 1.25 },
                 GunThermalStateDef { max_temperature: 100.0, dispersion_factor: 1.5 },
             ],
-            overheat: Some(GunOverheatDef {
+            overheat_def: Some(GunOverheatDef {
                 cooling_factor: 0.5,
                 on_temperature: 100.0,
                 off_temperature: 0.0,
