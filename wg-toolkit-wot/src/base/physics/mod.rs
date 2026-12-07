@@ -969,8 +969,9 @@ pub struct Hull {
     /// [`Self::aim_turn`].
     pub aim: Option<f32>,
     /// How far its suspension tilts it, for its gun to pitch, in radians, positive nose
-    /// down, about its middle (`hull_aiming/pitch/wheelCorrectionCenterZ`): its body
-    /// stays on its tracks, its turret and gun aiming from it tilted, see
+    /// down, about its origin, its middle: the game tilts a Type 71 about a point 0.35 m
+    /// ahead (`hull_aiming/pitch/wheelCorrectionCenterZ`), which moves its gun 3 cm at
+    /// most. Its body stays on its tracks, its turret and gun aiming from it tilted, see
     /// [`Self::aiming_rotation`], and its clients shown it tilted, see
     /// [`Self::shown_direction`], their suspension keeping its tracks on the ground, as
     /// the game's `forceGroundPlacingMatrix` has it, its own client told the tilt too,
@@ -1457,13 +1458,13 @@ mod tests {
     #[test]
     fn its_suspension_tilts_it_for_a_gun_that_barely_pitches() {
 
-        // A gun pitching 2° either way, its hull tilting 11° either way at 7.5°/s, a
-        // point 10° up ahead.
+        // A turret's gun pitching 2° either way, its hull tilting 11° either way at
+        // 7.5°/s, not turning to aim, a point 10° up ahead.
         let aiming = AimingDef {
             min_pitch: pitch_all_around(-2.0),
             max_pitch: pitch_all_around(2.0),
             hull_aiming: Some(HullAimingDef {
-                yaw: true,
+                yaw: false,
                 pitch: Some(HullPitchDef {
                     speed: 7.5f32.to_radians(),
                     min: -11f32.to_radians(),
@@ -1488,6 +1489,36 @@ mod tests {
         assert!((vehicle.hull.tilt + 8f32.to_radians()).abs() < 1e-3, "{}", vehicle.hull.tilt.to_degrees());
         assert!(body.abs() < 0.5f32.to_radians(), "{}", body.to_degrees());
         assert!((gun.y.asin() - up).abs() < 0.5f32.to_radians(), "{}", gun.y.asin().to_degrees());
+
+        // Behind, its turret turned back, it tilts nose down.
+        world.vehicle_mut(id).turret.track(Vec3::new(0.0, up.sin(), -up.cos()) * 100.0 + Vec3::Y * GUN_HEIGHT);
+        for _ in 0..80 {
+            world.step(0.1);
+        }
+        let tilt = world.vehicle(id).hull.tilt;
+        assert!((tilt - 8f32.to_radians()).abs() < 1f32.to_radians(), "{}", tilt.to_degrees());
+
+        // Back and to the right, at a point 5° up, it tilts nose down enough for its
+        // gun to reach it, though tilting pitches the gun less there.
+        let up = 5f32.to_radians();
+        let back_right = Vec3::new(1.0, 0.0, -1.0).normalize() * up.cos() + Vec3::Y * up.sin();
+        world.vehicle_mut(id).turret.track(back_right * 100.0 + Vec3::Y * GUN_HEIGHT);
+        for _ in 0..80 {
+            world.step(0.1);
+        }
+        let vehicle = world.vehicle(id);
+        let gun = vehicle.turret.gun_aim(&vehicle.hull).velocity.normalize();
+        assert!(vehicle.hull.tilt > 3f32.to_radians(), "{}", vehicle.hull.tilt.to_degrees());
+        assert!((gun.y.asin() - up).abs() < 0.5f32.to_radians(), "{}", gun.y.asin().to_degrees());
+
+        // Aside, it doesn't tilt at all.
+        let up = 10f32.to_radians();
+        world.vehicle_mut(id).turret.track(Vec3::new(up.cos(), up.sin(), 0.0) * 100.0 + Vec3::Y * GUN_HEIGHT);
+        for _ in 0..80 {
+            world.step(0.1);
+        }
+        let tilt = world.vehicle(id).hull.tilt;
+        assert!(tilt.abs() < 0.5f32.to_radians(), "{}", tilt.to_degrees());
 
     }
 

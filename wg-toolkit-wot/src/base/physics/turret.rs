@@ -40,6 +40,11 @@ const TURRET_UPRIGHT: f32 = 0.0;
 /// still while the aim moves a little there. Our choice, 3°.
 const HULL_AIM_MARGIN: f32 = 0.05;
 
+/// The cosine of its turret's yaw under which a hull that tilts for its gun tilts less
+/// and less, see [`Turret::hull_tilt`], down to none as the turret faces aside, where
+/// tilting doesn't pitch the gun. Our choice, 70° off ahead or back.
+const HULL_TILT_FACING: f32 = 0.34;
+
 /// How fast a hull goes, in m/s, for its shots to spread uniformly over the dispersion's
 /// disc, see [`GunDispersion::focus`]. Our choice, 20 km/h.
 const UNIFORM_SPEED: f32 = 20.0 / 3.6;
@@ -312,13 +317,12 @@ impl Turret {
 
     }
 
-    /// Whether it was under water in its last step, its ring under the surface: locked,
-    /// and its vehicle drowning.
     /// Where its hull's suspension is to tilt it, if it tilts for its gun, see
     /// [`HullPitchDef`]: for its gun to pitch toward the point it tracks within its own
-    /// limits, tilting no further than its definition's; holding angles, which tilt with
-    /// the hull, or locked, as it is. None for a gun its hull doesn't tilt for, its
-    /// suspension levelling it back.
+    /// limits, tilting no further than its definition's, the other way as its turret
+    /// faces back, less and less as it faces aside, where tilting doesn't pitch it, see
+    /// [`HULL_TILT_FACING`]; holding angles, which tilt with the hull, or locked, as it
+    /// is. None for a gun its hull doesn't tilt for, its suspension levelling it back.
     ///
     /// [`HullPitchDef`]: crate::game::item_defs::HullPitchDef
     pub fn hull_tilt(&self, hull: &Hull) -> Option<HullTilt> {
@@ -329,14 +333,22 @@ impl Turret {
         }
 
         // The pitch it aims at from its hull as it would be untilted, positive downward:
-        // a hull tilted nose down has its gun pitch up as much more.
-        let pitch = self.aimed_angles(hull).1 + hull.tilt;
+        // a hull tilted nose down has a gun facing ahead pitch up as much more, one facing
+        // back down, by the cosine of its turret's yaw. Past its gun's own limits, its
+        // hull tilts by as much over that cosine, for the gun to make up the rest, and
+        // from the sides by that cosine only, for it to level off there.
+        let facing = self.yaw.cos();
+        let pitch = self.aimed_angles(hull).1 + hull.tilt * facing;
         let (min, max) = self.pitch_limits();
-        let goal = (pitch - pitch.clamp(min, max)).clamp(pitch_def.min, pitch_def.max);
+        let excess = pitch - pitch.clamp(min, max);
+        let goal = excess * facing / facing.powi(2).max(HULL_TILT_FACING.powi(2));
+        let goal = goal.clamp(pitch_def.min, pitch_def.max);
         Some(HullTilt { goal, speed: pitch_def.speed })
 
     }
 
+    /// Whether it was under water in its last step, its ring under the surface: locked,
+    /// and its vehicle drowning.
     pub fn under_water(&self) -> bool {
         self.under_water
     }

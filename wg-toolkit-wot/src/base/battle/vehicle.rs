@@ -1117,17 +1117,46 @@ impl BattleVehicle {
 
     // -- Its siege mode --
 
-    /// Its client switches its siege mode on or off at game time `now`, `driven` in the
-    /// world: it takes its definition's time to, stopped meanwhile if its definition
-    /// stops its engine, its gun at its static yaw and pitch, then moves and aims as in
-    /// its new mode, see
-    /// [`Self::finish_switching`]. Without one, it stays as it is.
-    pub fn switch_siege(&mut self, app: &mut base::App, driven: &mut Vehicle, client: ClientKey, now: f64, on: bool) -> io::Result<()> {
+    /// Step its siege mode at game time `now`, `driven` in the world: one that switches
+    /// on its own, see [`AutoSiegeDef`](crate::game::item_defs::AutoSiegeDef), switches
+    /// on below its speed and off above its own, then its switching ends once due, see
+    /// [`Self::finish_switching`].
+    pub fn step_siege(&mut self, app: &mut base::App, driven: &mut Vehicle, now: f64) -> io::Result<()> {
 
-        let Some(siege) = &mut self.siege else {
+        let auto = self.siege.as_ref()
+            .and_then(|siege| siege.def.auto_siege_def.as_ref().map(|auto| (siege.state, auto.on_below, auto.off_above)));
+        
+        if let Some((state, on_below, off_above)) = auto {
+            let speed = driven.hull.speed.abs();
+            if state == SIEGE_DISABLED && speed < on_below {
+                self.start_switching(app, driven, now, true)?;
+            } else if state == SIEGE_ENABLED && speed > off_above {
+                self.start_switching(app, driven, now, false)?;
+            }
+        }
+
+        self.finish_switching(app, driven, now)
+
+    }
+
+    /// Its client switches its siege mode on or off at game time `now`, `driven` in the
+    /// world, see [`Self::start_switching`]. Without one, it stays as it is.
+    pub fn switch_siege(&mut self, app: &mut base::App, driven: &mut Vehicle, client: ClientKey, now: f64, on: bool) -> io::Result<()> {
+        if self.siege.is_none() {
             warn!(%client, on, "Ignored a siege mode switch without one");
             return Ok(());
-        };
+        }
+        self.start_switching(app, driven, now, on)
+    }
+
+    /// Switch its siege mode on or off at game time `now`, `driven` in the world, unless
+    /// it is already: it takes its definition's time to, stopped meanwhile if its
+    /// definition stops its engine, its gun at its static yaw and pitch, then moves and
+    /// aims as in its new mode, see [`Self::finish_switching`].
+    fn start_switching(&mut self, app: &mut base::App, driven: &mut Vehicle, now: f64, on: bool) -> io::Result<()> {
+
+        let entity_id = self.entity.id();
+        let Some(siege) = &mut self.siege else { return Ok(()) };
 
         let (state, time) = if on {
             (SIEGE_SWITCHING_ON, siege.def.switch_on)
@@ -1141,7 +1170,7 @@ impl BattleVehicle {
             siege.until = now + f64::from(time);
             driven.hull.engine_stopped = siege.def.stop_engine;
             driven.turret.switching = true;
-            info!(%client, on, time, "Switched the siege mode");
+            info!(%entity_id, on, time, "Switched the siege mode");
         }
 
         self.show_siege(app, now)?;
@@ -1171,7 +1200,7 @@ impl BattleVehicle {
     /// moves and aims as in its new mode, as its crew's stun has it, see
     /// [`Self::apply_modifiers`], its engine on again, its gun free, and the clients are
     /// told.
-    pub fn finish_switching(&mut self, app: &mut base::App, driven: &mut Vehicle, now: f64) -> io::Result<()> {
+    fn finish_switching(&mut self, app: &mut base::App, driven: &mut Vehicle, now: f64) -> io::Result<()> {
 
         let Some(siege) = &mut self.siege else { return Ok(()) };
         if now < siege.until {

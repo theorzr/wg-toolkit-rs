@@ -1475,7 +1475,7 @@ impl Battle {
 
         for vehicle in vehicles.iter_mut() {
             let driven = world.vehicle_mut(vehicle.id);
-            vehicle.finish_switching(app, driven, now)?;
+            vehicle.step_siege(app, driven, now)?;
             if let (Some(loaded), _) = vehicle.gun.shells() {
                 driven.turret.load(loaded);
             }

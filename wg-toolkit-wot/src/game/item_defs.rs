@@ -121,6 +121,22 @@ pub struct SiegeDef {
     /// unless it says otherwise, and never for a vehicle that switches on its own, tagged
     /// `autoSiege`.
     pub stop_engine: bool,
+    /// When it switches on its own, if it does, tagged `autoSiege`: an STB-1's, whose
+    /// siege mode is its hull tilting to aim.
+    pub auto_siege_def: Option<AutoSiegeDef>,
+}
+
+/// When a vehicle tagged `autoSiege` switches its siege mode on its own, as
+/// `_readSiegeModeParams` reads its `siege_mode` section, in km/h there: its client never
+/// asks to.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AutoSiegeDef {
+    /// The speed it switches on below, in m/s: `autoSwitchOnRequiredVehicleSpeed`, 0.1
+    /// km/h unless it says otherwise.
+    pub on_below: f32,
+    /// The speed it switches off above, in m/s: `autoSwitchOffRequiredVehicleSpeed`, 1
+    /// km/h unless it says otherwise.
+    pub off_above: f32,
 }
 
 /// How a vehicle moves with its default modules: the values the game derives its
@@ -712,6 +728,8 @@ pub struct HullPitchDef {
     pub min: f32,
     /// The most it tilts nose down: `wheelsCorrectionAngles/pitchMax`.
     pub max: f32,
+    // TODO: Read `isFlexible`, which the STB-1's and the Type 71's set, once we know
+    // what it changes in how they tilt.
 }
 
 /// How far the vehicle sees with its default turret, and how hard it is to see, as the
@@ -1278,6 +1296,10 @@ impl VehicleDef {
                 switch_on: siege_switch_time(params, "switchOnTime"),
                 switch_off: siege_switch_time(params, "switchOffTime"),
                 stop_engine: stop_engine && !auto_siege,
+                auto_siege_def: auto_siege.then(|| AutoSiegeDef {
+                    on_below: params.and_then(|params| params.get_child_float("autoSwitchOnRequiredVehicleSpeed")).unwrap_or(0.1) / 3.6,
+                    off_above: params.and_then(|params| params.get_child_float("autoSwitchOffRequiredVehicleSpeed")).unwrap_or(1.0) / 3.6,
+                }),
             })
         } else {
             None
@@ -1912,6 +1934,26 @@ mod tests {
         assert_eq!([siege.switch_on, siege.switch_off], [0.0; 2]);
     }
 
+    /// With the game's `res` directory in `WGT_RES_PATH`: the STB-1's siege mode, which
+    /// it switches on below 30 km/h and off above, at once, its hull tilting 6° either way
+    /// to aim at 10°/s, never turning to.
+    #[test]
+    fn real_auto_siege_mode() {
+        let Ok(res) = std::env::var("WGT_RES_PATH") else { return };
+        let fs = ResFilesystem::new(res).unwrap();
+        let def = VehicleDef::load(&fs, "japan", "J16_ST_B1").unwrap();
+        let siege = def.siege_def.unwrap();
+        let auto = siege.auto_siege_def.unwrap();
+        assert_eq!([auto.on_below, auto.off_above].map(|speed| (speed * 3.6).round()), [30.0; 2]);
+        assert!(!siege.stop_engine);
+        assert_eq!([siege.switch_on, siege.switch_off], [0.0; 2]);
+        let hull_aiming = siege.aiming_def.hull_aiming.unwrap();
+        let pitch = hull_aiming.pitch.unwrap();
+        assert!(!hull_aiming.yaw);
+        assert_eq!([pitch.min, pitch.max].map(|angle| angle.to_degrees().round()), [-6.0, 6.0]);
+        assert!(def.aiming_def.hull_aiming.unwrap().pitch.is_none());
+    }
+
     /// With the game's `res` directory in `WGT_RES_PATH`: the Strv 103B's siege mode,
     /// its hull tilting to aim, stopping it while it switches, its gun's pitch between -4° and 2° where it stays
     /// at -1° out of it, aiming in 1 s where it takes 3, more accurate, slower to 10 km/h.
@@ -1921,7 +1963,7 @@ mod tests {
         let fs = ResFilesystem::new(res).unwrap();
         let def = VehicleDef::load(&fs, "sweden", "S11_Strv_103B").unwrap();
         let siege = def.siege_def.unwrap();
-        assert!(siege.stop_engine);
+        assert!(siege.stop_engine && siege.auto_siege_def.is_none());
         assert_eq!([siege.switch_on, siege.switch_off], [2.0, 1.3]);
         assert_eq!(top_speeds_kmh(&siege.mobility_def), [10.0, 10.0]);
         assert_eq!(pitch_degrees(&def.aiming_def), [-1.0, -1.0]);
