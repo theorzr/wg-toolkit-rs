@@ -1043,6 +1043,7 @@ mod tests {
             dispersion_per_shot: 0.0625,
             max_dispersion: 10.0,
             group_size: 1,
+            aiming_delay: 0.0,
         };
         let magazine = MagazineDef {
             interval: 0.05,

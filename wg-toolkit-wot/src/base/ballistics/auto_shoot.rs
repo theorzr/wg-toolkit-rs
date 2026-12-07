@@ -4,14 +4,17 @@
 //!
 //! ```text
 //!   pressed        a discrete shot: its first shell, as soon as it is loaded
-//!   held 0.25 s    continuous shooting, its dispersion growing as it fires
+//!   held 0.25 s    a gun firing faster than every 0.25 s shoots continuously, its
+//!                  dispersion growing as it fires; a slower one fires discrete shots on
 //!   let go         or unconfirmed for 2 s, or its magazine empty: it stops, and its
 //!                  dispersion falls back; let go before its first shell, once fired
 //! ```
 //!
 //! While held, its shells come every interval of its magazine, each at the time it is
-//! due, see [`AutoShootGun::next_shell`], several a tick for the fastest guns. Each one
-//! is shown to its clients, see [`AutoShootGun::take_shots`].
+//! due, see [`AutoShootGun::next_shell`], several a tick for the fastest guns. Its
+//! clients are shown each discrete shot, its flash and its sound, see
+//! [`AutoShootGun::take_shots`], while continuous shooting has its own, a sound loop
+//! played from its start to its end.
 
 use crate::game::item_defs::AutoShootDef;
 use crate::base::TICK;
@@ -21,8 +24,10 @@ use crate::base::TICK;
 /// client's `BURST_CONFIRMATION_TIMEOUT`, four of its 0.5 s confirmations.
 const CONFIRMATION_TIMEOUT: f64 = 2.0;
 
-/// How long the trigger is held, in seconds, before the gun shoots continuously: the
-/// client's `DISCRETE_SHOOTING_THRESHOLD`.
+/// The client's `DISCRETE_SHOOTING_THRESHOLD`, in seconds: a gun firing faster than
+/// this shoots continuously once its trigger is held this long, a slower one shoots
+/// discrete shots. The fast guns' sounds have a continuous loop, the slow ones only a
+/// single shot.
 const DISCRETE_THRESHOLD: f64 = 0.25;
 
 
@@ -42,7 +47,7 @@ pub struct AutoShootGun {
     /// Whether its state or its dispersion changed since last told, see
     /// [`Self::take_changed`].
     changed: bool,
-    /// The shells it fired since last told, see [`Self::take_shots`].
+    /// The discrete shots it fired since last told, see [`Self::take_shots`].
     shots: u32,
 }
 
@@ -65,9 +70,9 @@ struct AutoShootTrigger {
 pub enum AutoShootGunState {
     /// Its trigger let go.
     None = 0,
-    /// Its trigger held past the discrete threshold.
+    /// Its trigger held past the discrete threshold, a fast gun.
     Continuous = 1,
-    /// Its trigger just pressed: one shell, unless held on.
+    /// Its trigger just pressed, or held on a slow gun: shell by shell.
     Discrete = 2,
 }
 
@@ -151,8 +156,8 @@ impl AutoShootGun {
     }
 
     /// Settle it at game time `now`: its trigger lapsed, it stops; held past the
-    /// discrete threshold, it shoots continuously, its dispersion growing from there by
-    /// each shell's share every interval.
+    /// discrete threshold, a fast gun shoots continuously, its dispersion growing from
+    /// there by each shell's share every interval.
     pub fn settle(&mut self, now: f64) {
 
         let Some(trigger) = self.trigger else { return };
@@ -161,7 +166,9 @@ impl AutoShootGun {
             return;
         }
 
-        let continuous = !trigger.released && now - trigger.since >= DISCRETE_THRESHOLD;
+        let fast = f64::from(self.interval) < DISCRETE_THRESHOLD;
+        let held = !trigger.released && now - trigger.since >= DISCRETE_THRESHOLD;
+        let continuous = fast && held;
         if self.state == AutoShootGunState::Discrete && continuous {
             self.state = AutoShootGunState::Continuous;
             self.dispersion = AutoShootDispersion {
@@ -193,18 +200,18 @@ impl AutoShootGun {
         Some(trigger.next.map_or(now, |next| next.max(now - TICK.as_secs_f64())))
     }
 
-    /// It fired a shell at game time `now`, the next one due `interval` seconds later,
-    /// its clients to be shown it whether it shoots discretely or continuously: a
-    /// discrete shot adds its share to its dispersion at once, continuous ones grow it
-    /// as they go. Its trigger let go before, it stops.
+    /// It fired a shell at game time `now`, the next one due `interval` seconds later: a
+    /// discrete shot, shown to its clients, adds its share to its dispersion at once;
+    /// continuous ones grow it as they go, heard in its continuous sound. Its trigger
+    /// let go before, it stops.
     pub fn fired(&mut self, now: f64, interval: f32) {
 
         let Some(trigger) = &mut self.trigger else { return };
         trigger.next = Some(now + f64::from(interval));
         let released = trigger.released;
-        self.shots += 1;
 
         if self.state == AutoShootGunState::Discrete {
+            self.shots += 1;
             let factor = self.dispersion.at(now) + self.def.dispersion_per_shot;
             self.dispersion = AutoShootDispersion {
                 factor: factor.min(self.def.max_dispersion),
@@ -247,9 +254,8 @@ impl AutoShootGun {
         std::mem::take(&mut self.changed)
     }
 
-    /// The shells it fired since last asked: each one the client's `onDiscreteShot`,
-    /// which shows its flash and sound, continuous shooting only adding its own effects
-    /// around them.
+    /// The discrete shots it fired since last asked, which the client's `onDiscreteShot`
+    /// shows, its flash and its sound: continuous shooting has its own.
     pub fn take_shots(&mut self) -> u32 {
         std::mem::take(&mut self.shots)
     }
@@ -269,35 +275,65 @@ mod tests {
             dispersion_per_shot: 0.45,
             max_dispersion: 10.0,
             group_size: 1,
+            aiming_delay: 0.3,
         };
         AutoShootGun::new(def, 0.3)
+    }
+
+    /// A gun firing every 0.054 s, each shell adding 0.05 to its dispersion, up to 5:
+    /// about the Tesák's.
+    fn tesak() -> AutoShootGun {
+        let def = AutoShootDef {
+            dispersion_per_shot: 0.05,
+            max_dispersion: 5.0,
+            group_size: 1,
+            aiming_delay: 0.0,
+        };
+        AutoShootGun::new(def, 0.054)
     }
 
     #[test]
     fn fires_a_discrete_shot_then_continuously() {
 
-        let mut gun = ares();
+        let mut gun = tesak();
         gun.activate(1.0);
         assert!(gun.next_shell(0.0).is_some());
         assert_eq!(gun.state(), AutoShootGunState::Discrete);
         assert!(gun.take_changed());
 
-        gun.fired(1.0, 0.3);
+        gun.fired(1.0, 0.054);
         assert_eq!(gun.take_shots(), 1);
-        assert!((gun.dispersion().at(1.0) - 0.45).abs() < 1e-6);
+        assert!((gun.dispersion().at(1.0) - 0.05).abs() < 1e-6);
 
-        // Held past the threshold, growing by 1.5 a second.
+        // Held past the threshold, growing by its shells' share, its shots unshown.
         gun.settle(1.25);
         assert_eq!(gun.state(), AutoShootGunState::Continuous);
-        gun.fired(1.3, 0.3);
-        assert_eq!(gun.take_shots(), 1);
-        assert!((gun.dispersion().at(2.25) - 1.95).abs() < 1e-4);
-        assert!((gun.dispersion().at(100.0) - 10.0).abs() < 1e-6);
+        gun.fired(1.3, 0.054);
+        assert_eq!(gun.take_shots(), 0);
+        let rate = 0.05 / 0.054;
+        assert!((gun.dispersion().at(2.25) - (0.05 + rate)).abs() < 1e-4);
+        assert!((gun.dispersion().at(100.0) - 5.0).abs() < 1e-6);
 
         gun.release();
         assert!(gun.next_shell(0.0).is_none());
         assert_eq!(gun.state(), AutoShootGunState::None);
         assert_eq!(gun.dispersion().at(3.0), 0.0);
+
+    }
+
+    #[test]
+    fn fires_a_slow_gun_shot_by_shot() {
+
+        let mut gun = ares();
+        gun.activate(1.0);
+        gun.fired(1.0, 0.3);
+
+        // Held past the threshold, still discrete: each shell shown, its share added.
+        gun.settle(1.25);
+        assert_eq!(gun.state(), AutoShootGunState::Discrete);
+        gun.fired(1.3, 0.3);
+        assert_eq!(gun.take_shots(), 2);
+        assert!((gun.dispersion().at(5.0) - 0.9).abs() < 1e-6);
 
     }
 

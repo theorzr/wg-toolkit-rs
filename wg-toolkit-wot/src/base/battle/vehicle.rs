@@ -871,8 +871,10 @@ impl BattleVehicle {
     }
 
     /// Every client is shown its automatic gun, if a client drives it: whether it
-    /// shoots, and what its shells add to its dispersion, once they changed, and each of
-    /// the `shots` it fired.
+    /// shoots, and what its shells add to its dispersion, once they changed, and that it
+    /// fired discrete shots, if it did, once a tick however many `shots`: the client
+    /// plays the shots of one tick together. Continuous fire is heard in its own sound
+    /// loop, which the client plays while it shoots continuously.
     fn show_auto_shoot(&mut self, app: &mut base::App, shots: u32) -> io::Result<()> {
 
         let component = self.client_driver().and_then(|driver| driver.auto_shoot);
@@ -898,7 +900,7 @@ impl BattleVehicle {
                 maxShotDispersion: dispersion.max,
             }))?;
         }
-        for _ in 0..shots {
+        if shots > 0 {
             component.onDiscreteShot()?;
         }
         Ok(())

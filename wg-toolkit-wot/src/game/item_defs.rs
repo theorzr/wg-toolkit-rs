@@ -724,6 +724,10 @@ pub struct AutoShootDef {
     pub max_dispersion: f32,
     /// The shells it fires at once, every magazine interval.
     pub group_size: u32,
+    /// Its `aimingDelay`, in seconds, 0 when absent: 0.3 on the Ares guns. Only the
+    /// server uses it, perhaps a delay before its first shell (`DELAY_SHOOT`).
+    // TODO: Use it, once a capture or a real gameplay says what it delays.
+    pub aiming_delay: f32,
 }
 
 /// The two barrels of a dual gun, its `dualGun` section, as `_readGunDualGunParams`
@@ -814,6 +818,7 @@ impl AutoShootDef {
             max_dispersion: section.get_child_float("maxShotDispersion")
                 .ok_or_else(|| invalid(format!("gun {gun_name} has no autoShoot/maxShotDispersion")))?,
             group_size: section.get_child_integer("groupSize").unwrap_or(1).max(1) as u32,
+            aiming_delay: section.get_child_float("aimingDelay").unwrap_or(0.0),
         })
     }
 
