@@ -24,6 +24,7 @@ pub fn register(app: &mut base::App) -> Result<(), BindError> {
     app.register_component::<AutoShootGunController>()?;
     app.register_component::<TemperatureGunController>()?;
     app.register_component::<OverheatGunComponent>()?;
+    app.register_component::<RocketAccelerationController>()?;
     app.register_component::<NetworkReplicationPointComponent>()?;
     app.register_component::<NetworkVehicleHierarchy>()?;
     Ok(())
@@ -508,6 +509,38 @@ component_schema! {
             /// An `OVERHEAT_GUN_STATE`: idle, warned, or overheated.
             state: u8,
         }
+    }
+}
+
+component_schema! {
+    /// The rocket boosters of a vehicle tagged `rocketAcceleration`: the client lights
+    /// them through it, and shows them and their flames from it.
+    pub RocketAccelerationController {
+        cell {
+            /// The vehicle's type, as an integer compact descriptor: the client shows the
+            /// boosters' flames, its `mechanicEffects` prefab, only on a vehicle of it.
+            vehTypeCD: u32,
+            /// Where the boosters are: deploying, ready, burning, reloading or spent.
+            stateStatus: Option<RocketAccelerationStateStatus>,
+            /// The boosters are to light, sent while they are ready.
+            fn tryActivate();
+        }
+    }
+}
+
+script_dict! {
+    /// `ROCKET_ACCELERATION_STATE_STATUS`: where a vehicle's rocket boosters are.
+    #[derive(Debug, Clone)]
+    pub struct RocketAccelerationStateStatus {
+        /// A `ROCKET_ACCELERATION_STATE`.
+        pub status: u8,
+        /// The game time its state ends at, 0 for one that doesn't.
+        pub endTime: f32,
+        /// How long its state lasts in all, in whole seconds, 0 for one that doesn't
+        /// end.
+        pub timeLeft: u16,
+        /// How many times they light still, -1 for no end.
+        pub reuseCount: i8,
     }
 }
 

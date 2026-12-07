@@ -99,6 +99,52 @@ pub struct VehicleDef {
     pub collision: Arc<VehicleCollision>,
     /// Its siege mode, if it has one: a wheeled vehicle's fast one.
     pub siege_def: Option<SiegeDef>,
+    /// Its rocket boosters, if it has some, tagged `rocketAcceleration`: a BZ-75's.
+    pub rocket_acceleration_def: Option<RocketAccelerationDef>,
+}
+
+/// A vehicle's rocket boosters, as `_readRocketAccelerationParams` reads its
+/// `rocketAcceleration` section: lit, they burn a while, its engine stronger and its
+/// top speed forward higher, but backing and turning slower, and push it as they light;
+/// then they reload, so many times. They light once deployed, a while into the battle.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RocketAccelerationDef {
+    /// How long they take to deploy as the battle starts, in seconds: `deployTime`.
+    pub deploy_time: f32,
+    /// How long they take to reload once burnt out, in seconds: `reloadTime`.
+    pub reload_time: f32,
+    /// How many times they light, none for no end: `reuseCount`, -1 for no end.
+    pub uses: Option<u8>,
+    /// How long they burn, in seconds: `duration`.
+    pub duration: f32,
+    /// How they push it as they light.
+    pub push_def: RocketPushDef,
+    /// What its engine's power is multiplied by while they burn:
+    /// `dynAttrs/engine/power`.
+    pub engine_power: f32,
+    /// What its top speed forward is multiplied by while they burn:
+    /// `dynAttrs/vehicle/maxSpeed/forward`.
+    pub speed_forward: f32,
+    /// What its top speed backward is multiplied by while they burn:
+    /// `dynAttrs/vehicle/maxSpeed/backward`.
+    pub speed_backward: f32,
+    /// What how fast its hull turns is multiplied by while they burn, on every ground:
+    /// `dynAttrs/vehicle/rotationSpeed`.
+    pub rotation_speed: f32,
+}
+
+/// How rocket boosters push their vehicle ahead as they light, their `impulse`
+/// section, which only the server reads.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RocketPushDef {
+    /// How hard they push, in newtons: `magnitude`, which we read as kilonewtons.
+    pub force: f32,
+    /// Where they push it, in the vehicle's frame (x right, y up, z forward), from its
+    /// centre of mass, which we read `applyPoint` as from: below and behind it, which
+    /// lifts its nose.
+    pub point: Vec3,
+    /// How long they push, in seconds: `duration`.
+    pub duration: f32,
 }
 
 /// A vehicle's siege mode, which vehicles tagged `siegeMode` switch to and back: how it
@@ -1305,6 +1351,13 @@ impl VehicleDef {
             None
         };
 
+        let rocket_acceleration_def = tags.split_whitespace()
+            .any(|tag| tag == "rocketAcceleration")
+            .then(|| vehicle.get_child_element("rocketAcceleration")
+                .ok_or_else(|| invalid(format!("{name} has no rocketAcceleration section")))
+                .and_then(|section| RocketAccelerationDef::read(section, name)))
+            .transpose()?;
+
         let mobility_def = mobility(fs, &dir, name, &vehicle, turret, guns.get_child_element(&gun_name), gun_def,
             speed_limit(&vehicle, name, "forward")?, speed_limit(&vehicle, name, "backward")?, [bounds, turret_bounds])?;
 
@@ -1395,6 +1448,7 @@ impl VehicleDef {
             vision_def,
             collision,
             siege_def,
+            rocket_acceleration_def,
         })
 
     }
@@ -1410,6 +1464,57 @@ impl VehicleDef {
             *first = (*first + self.max_ammo).saturating_sub(total);
         }
         ammo
+    }
+
+}
+
+impl RocketAccelerationDef {
+
+    /// Read a vehicle's `rocketAcceleration` section, of the vehicle of the given name.
+    fn read(section: &Element, name: &str) -> io::Result<Self> {
+
+        let push = section.get_child_element("impulse")
+            .ok_or_else(|| invalid(format!("{name} has no rocketAcceleration/impulse")))?;
+        let push_def = RocketPushDef {
+            force: Self::read_float(push, "magnitude", name)? * 1000.0,
+            point: push.get_child_vec3("applyPoint").unwrap_or(Vec3::ZERO),
+            duration: Self::read_float(push, "duration", name)?,
+        };
+
+        let uses = section.get_child_integer("reuseCount")
+            .ok_or_else(|| invalid(format!("{name} has no rocketAcceleration/reuseCount")))?;
+
+        Ok(Self {
+            deploy_time: Self::read_float(section, "deployTime", name)?,
+            reload_time: Self::read_float(section, "reloadTime", name)?,
+            uses: u8::try_from(uses).ok(),
+            duration: Self::read_float(section, "duration", name)?,
+            push_def,
+            engine_power: Self::read_factor(section, "dynAttrs/engine/power"),
+            speed_forward: Self::read_factor(section, "dynAttrs/vehicle/maxSpeed/forward"),
+            speed_backward: Self::read_factor(section, "dynAttrs/vehicle/maxSpeed/backward"),
+            rotation_speed: Self::read_factor(section, "dynAttrs/vehicle/rotationSpeed"),
+        })
+
+    }
+
+    /// Read a float of a vehicle's `rocketAcceleration` section, or of its `impulse`,
+    /// of the vehicle of the given name.
+    fn read_float(section: &Element, key: &str, name: &str) -> io::Result<f32> {
+        section.get_child_float(key)
+            .ok_or_else(|| invalid(format!("{name} has no rocketAcceleration {key}")))
+    }
+
+    /// The product of a `rocketAcceleration` section's `modifiers/mul` of the given
+    /// attribute, 1 without any.
+    fn read_factor(section: &Element, attribute: &str) -> f32 {
+        section.get_child_element("modifiers")
+            .into_iter()
+            .flat_map(|modifiers| modifiers.iter_children("mul"))
+            .filter_map(pxml::Value::as_element)
+            .filter(|modifier| modifier.get_child_string("name") == Some(attribute))
+            .filter_map(|modifier| modifier.get_child_float("value"))
+            .product()
     }
 
 }
@@ -1952,6 +2057,24 @@ mod tests {
         assert!(!hull_aiming.yaw);
         assert_eq!([pitch.min, pitch.max].map(|angle| angle.to_degrees().round()), [-6.0, 6.0]);
         assert!(def.aiming_def.hull_aiming.unwrap().pitch.is_none());
+    }
+
+    /// With the game's `res` directory in `WGT_RES_PATH`: the BZ-75's rocket boosters,
+    /// deployed in 5 s, burning 10 s six times, 4 s apart, its engine 2.5 times as strong,
+    /// 1.5 times as fast forward, a tenth backward, turning 0.15 times as fast, pushed
+    /// 70 kN for 0.5 s as they light; none on an STB-1.
+    #[test]
+    fn real_rocket_acceleration() {
+        let Ok(res) = std::env::var("WGT_RES_PATH") else { return };
+        let fs = ResFilesystem::new(res).unwrap();
+        let def = VehicleDef::load(&fs, "china", "Ch48_BZ_75").unwrap();
+        let rockets = def.rocket_acceleration_def.unwrap();
+        assert_eq!([rockets.deploy_time, rockets.reload_time, rockets.duration], [5.0, 4.0, 10.0]);
+        assert_eq!(rockets.uses, Some(6));
+        assert_eq!([rockets.engine_power, rockets.speed_forward, rockets.speed_backward, rockets.rotation_speed], [2.5, 1.5, 0.1, 0.15]);
+        assert_eq!([rockets.push_def.force, rockets.push_def.duration], [70_000.0, 0.5]);
+        assert_eq!(rockets.push_def.point, Vec3::new(-0.062, -1.743, -2.12));
+        assert!(VehicleDef::load(&fs, "japan", "J16_ST_B1").unwrap().rocket_acceleration_def.is_none());
     }
 
     /// With the game's `res` directory in `WGT_RES_PATH`: the Strv 103B's siege mode,

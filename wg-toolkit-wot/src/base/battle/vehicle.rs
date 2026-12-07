@@ -19,7 +19,7 @@ use crate::base::{
     SETTING_RESET_FULL_CLIP,
 };
 use crate::game::item_defs::{AimingDef, GeneralWheels, MobilityDef, SiegeDef, StunEffects, VehicleDef, VisionDef};
-use crate::base::physics::{GunAim, Hull, Vehicle, VehicleId, World};
+use crate::base::physics::{GunAim, Hull, HullThrust, Vehicle, VehicleId, World};
 use crate::base::ballistics::dual::{DualGun, DualGunChargerStatus};
 use crate::game::collision::{VehicleCollision, VehiclePart};
 use crate::base::ballistics::shot::{Shot, ShotTarget};
@@ -30,6 +30,7 @@ use crate::base::ballistics::gun::Gun;
 use crate::game::schema;
 
 use super::efficiency::VehicleEfficiency;
+use super::rockets::RocketBoosters;
 use super::spawn::TeamStart;
 use super::hit::ShellHit;
 use super::view_delay;
@@ -186,6 +187,8 @@ pub struct BattleVehicle {
     stun: Option<CrewStun>,
     /// Its siege mode, if it has one, and where it is in switching it.
     siege: Option<Siege>,
+    /// Its rocket boosters, if it has some.
+    boosters: Option<RocketBoosters>,
     /// The game time it went under water at, its turret's ring under the surface, see
     /// [`Self::drowns`]: it drowns [`DROWN_TIME`] later.
     under_water: Option<f64>,
@@ -291,6 +294,9 @@ pub struct ClientDriver {
     /// The vehicle's component of whether its gun is overheated, for one that
     /// overheats: the client fires it not while it is.
     overheat_gun: Option<ComponentKey<schema::OverheatGunComponent>>,
+    /// The vehicle's component of its rocket boosters, for one that has some, which the
+    /// client lights them through, and every client shows them from.
+    rocket_acceleration: Option<ComponentKey<schema::RocketAccelerationController>>,
     /// The avatar's `ownVehicleGear` last sent, sent again only once it changes.
     engine_gear: Option<u8>,
     /// The avatar's `ownVehicleHullAimingPitchPacked` last sent, its hull's tilt, sent
@@ -369,6 +375,7 @@ impl BattleVehicle {
                 auto_shoot: None,
                 temperature_gun: None,
                 overheat_gun: None,
+                rocket_acceleration: None,
                 engine_gear: None,
                 hull_tilt: None,
                 observed: None,
@@ -397,6 +404,7 @@ impl BattleVehicle {
             siege: loadout.siege_def.clone().map(|siege_def| {
                 Siege::new(siege_def, loadout.mobility_def.clone(), loadout.aiming_def.clone())
             }),
+            boosters: loadout.rocket_acceleration_def.clone().map(RocketBoosters::new),
             under_water: None,
             gun_locked: false,
             efficiency: VehicleEfficiency::default(),
@@ -474,6 +482,7 @@ impl BattleVehicle {
             siege: def.siege_def.clone().map(|siege_def| {
                 Siege::new(siege_def, def.mobility_def.clone(), def.aiming_def.clone())
             }),
+            boosters: def.rocket_acceleration_def.clone().map(RocketBoosters::new),
             under_water: None,
             gun_locked: false,
             efficiency: VehicleEfficiency::default(),
@@ -487,7 +496,8 @@ impl BattleVehicle {
     /// server reticle, the `schema::AutoShootGunController` of an automatic gun, which
     /// the client fires it through, and the `schema::TemperatureGunController` and
     /// `schema::OverheatGunComponent` of a gun that heats as it fires, which its clients
-    /// show it hot from.
+    /// show it hot from, and the `schema::RocketAccelerationController` of rocket
+    /// boosters, which the client lights them through, and its clients show them from.
     pub fn enter(&mut self, app: &mut base::App, loadout: &VehicleLoadout) -> io::Result<()> {
 
         let Driver::Client(driver) = &mut self.driver else { return Ok(()) };
@@ -533,6 +543,13 @@ impl BattleVehicle {
                 overheat.set_state(heat.overheat() as u8)?;
                 driver.overheat_gun = Some(overheat.key());
             }
+        }
+
+        if let Some(boosters) = &self.boosters {
+            let mut rockets = entity.add_component::<schema::RocketAccelerationController>(Audience::AllClients)?;
+            rockets.set_vehTypeCD(loadout.type_descr.to_int() as u32)?;
+            rockets.set_stateStatus(Some(boosters.status()))?;
+            driver.rocket_acceleration = Some(rockets.key());
         }
 
         Ok(())
@@ -1074,7 +1091,8 @@ impl BattleVehicle {
 
     /// Have `driven` in the world move and aim as its crew's stun has it, or as it does
     /// unstunned, see [`StunEffects`], its engine's power, top speeds and traverse
-    /// multiplied as set, see [`Self::set_mobility_factors`], its gun reload as long, its
+    /// multiplied as set, see [`Self::set_mobility_factors`], and as its rocket boosters
+    /// have them while they burn, see [`RocketBoosters`], its gun reload as long, its
     /// gun as dispersed as its temperature's thermal state has it too, see
     /// [`GunHeat::dispersion_factor`], and tell its client, if a client drives it, how
     /// it aims and how far it sees now.
@@ -1085,13 +1103,25 @@ impl BattleVehicle {
             Some(effects) => effects.mobility(&self.mobility_def),
             None => self.mobility_def.clone(),
         };
+        
         let factors = self.mobility_factors;
         let mobility = &mut driven.hull.mobility_def;
         mobility.engine_power *= factors.engine_power;
         mobility.speed_forward *= factors.top_speed;
         mobility.speed_backward *= factors.top_speed;
+
         for speed in &mut mobility.rotation_speed {
             *speed *= factors.traverse;
+        }
+
+        if let Some(boosters) = self.boosters.as_ref().filter(|boosters| boosters.burning()) {
+            let def = &boosters.def;
+            mobility.engine_power *= def.engine_power;
+            mobility.speed_forward *= def.speed_forward;
+            mobility.speed_backward *= def.speed_backward;
+            for speed in &mut mobility.rotation_speed {
+                *speed *= def.rotation_speed;
+            }
         }
 
         let heat_dispersion = self.gun.heat().map_or(1.0, GunHeat::dispersion_factor);
@@ -1105,6 +1135,7 @@ impl BattleVehicle {
         let Some(own_vehicle) = self.client_driver().and_then(|driver| driver.own_vehicle) else { return Ok(()) };
         let turret = &driven.turret;
         let dispersion_factor = effects.as_ref().map_or(1.0, |effects| effects.min_dispersion) * heat_dispersion;
+        
         let mut own_vehicle = app.component(own_vehicle)?;
         own_vehicle.set_targetingInfo(Some(targeting_info(&turret.aiming_def, dispersion_factor, turret.yaw, turret.pitch)))?;
         own_vehicle.set_syncVehicleAttrs(schema::VehicleSyncAttrs {
@@ -1219,6 +1250,85 @@ impl BattleVehicle {
         driven.turret.switching = false;
         self.apply_modifiers(app, driven)?;
         self.show_siege(app, now)
+
+    }
+
+    // -- Its rocket boosters --
+
+    /// Step its rocket boosters, if it has some, at game time `now`, while the battle is
+    /// `fighting` or not, `driven` in the world, see [`RocketBoosters::step`]: out of
+    /// use once it is destroyed, they push it as they light, and its clients are told
+    /// where they are as that changes, it moving as they have it, see
+    /// [`Self::apply_modifiers`].
+    pub fn step_boosters(&mut self, app: &mut base::App, driven: &mut Vehicle, now: f64, fighting: bool) -> io::Result<()> {
+
+        let entity_id = self.entity.id();
+        let alive = self.alive();
+        let Some(boosters) = &mut self.boosters else { return Ok(()) };
+
+        let changed = if alive { 
+            boosters.step(now, fighting) 
+        } else { 
+            boosters.disable(now)
+        };
+
+        driven.hull.thrust = boosters.pushing(now).then(|| HullThrust {
+            force: Vec3::Z * boosters.def.push_def.force,
+            point: boosters.def.push_def.point,
+        });
+        
+        if !changed {
+            return Ok(());
+        }
+
+        debug!(%entity_id, state = ?boosters.state(), "Changed the rocket boosters' state");
+        self.apply_modifiers(app, driven)?;
+        self.show_boosters(app)
+
+    }
+
+    /// Tell the clients where its rocket boosters are, if a client drives it.
+    fn show_boosters(&self, app: &mut base::App) -> io::Result<()> {
+        let Some(boosters) = &self.boosters else { return Ok(()) };
+        let Some(rockets) = self.client_driver().and_then(|driver| driver.rocket_acceleration) else { return Ok(()) };
+        app.component(rockets)?.set_stateStatus(Some(boosters.status()))
+    }
+
+    /// Its client lights its rocket boosters at game time `now`, `driven` in the world,
+    /// while the battle is `fighting` and it is alive, if they are ready, see
+    /// [`RocketBoosters::light`]: it moves as they have it, see
+    /// [`Self::apply_modifiers`], they push it from its next step, see
+    /// [`Self::step_boosters`], and its clients are told.
+    pub fn light_boosters(
+        &mut self,
+        app: &mut base::App,
+        driven: &mut Vehicle,
+        client: ClientKey,
+        now: f64,
+        fighting: bool,
+    ) -> io::Result<()> {
+
+        let entity_id = self.entity.id();
+        let alive = self.alive();
+
+        let Some(boosters) = &mut self.boosters else {
+            warn!(%client, "Ignored rocket boosters without any");
+            return Ok(());
+        };
+
+        if !fighting || !alive {
+            debug!(%client, "Refused rocket boosters: the battle is not on, or the vehicle is destroyed");
+            return Ok(());
+        }
+
+        if !boosters.light(now) {
+            debug!(%client, state = ?boosters.state(), "Refused rocket boosters: they are not ready");
+            return Ok(());
+        }
+
+        info!(%client, %entity_id, uses = boosters.status().reuseCount, "Lit the rocket boosters");
+        self.apply_modifiers(app, driven)?;
+        self.show_boosters(app)
 
     }
 

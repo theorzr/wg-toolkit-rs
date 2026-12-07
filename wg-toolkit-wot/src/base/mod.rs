@@ -48,7 +48,9 @@ use crate::game::account_commands::{
     CMD_REQ_QUEUE_INFO, CMD_REQ_SERVER_STATS, CMD_RESET_SESSION_STAT, CMD_SET_ACTIVE_VEH_SEASON, CMD_SYNC_DATA, CMD_SYNC_DOSSIERS,
     CMD_SYNC_SHOP, REQUEST_ID_NO_RESPONSE, RES_CACHE, RES_STREAM, RES_SUCCESS,
 };
-use crate::game::item_defs::{self, AimingDef, MagazineDef, MobilityDef, ShotDef, SiegeDef, VehicleDef, VisionDef};
+use crate::game::item_defs::{
+    self, AimingDef, MagazineDef, MobilityDef, RocketAccelerationDef, ShotDef, SiegeDef, VehicleDef, VisionDef,
+};
 use crate::{init_tracing, load_script, AppBaseArgs, BaseArgs, CliResult};
 use crate::game::items::{IntCompactDescr, TankmanDescr, VehicleDescr};
 use crate::game::arena_defs::{ArenaTypeDef, STANDARD_GAMEPLAY};
@@ -586,6 +588,7 @@ impl BaseThread {
             vision_def: def.vision_def,
             collision: def.collision,
             siege_def: def.siege_def,
+            rocket_acceleration_def: def.rocket_acceleration_def,
         })
     }
 
@@ -982,6 +985,8 @@ impl BaseThread {
         };
         if let Some((_, call)) = app.decode_component::<schema::AutoShootGunControllerCell>(component, call) {
             battle.auto_shoot_call(client, call);
+        } else if let Some((_, call)) = app.decode_component::<schema::RocketAccelerationControllerCell>(component, call) {
+            battle.rocket_call(app, client, call);
         } else {
             debug!(%client, ?component, "Ignored a component's cell method call: {call:?}");
         }
@@ -1060,6 +1065,8 @@ pub struct VehicleLoadout {
     collision: Arc<VehicleCollision>,
     /// Its siege mode, if it has one.
     siege_def: Option<SiegeDef>,
+    /// Its rocket boosters, if it has some.
+    rocket_acceleration_def: Option<RocketAccelerationDef>,
 }
 
 /// The client version the server requires, which the client checks against the

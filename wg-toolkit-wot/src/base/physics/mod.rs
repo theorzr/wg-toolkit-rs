@@ -908,6 +908,16 @@ pub struct HullTilt {
     pub speed: f32,
 }
 
+/// A force pushing a hull, a rocket booster's as it lights, see [`Hull::thrust`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HullThrust {
+    /// The force, in newtons, in the hull's frame (x right, y up, z forward).
+    pub force: Vec3,
+    /// Where it pushes, from the hull's centre of mass, in the hull's frame: off it, it
+    /// turns the hull too.
+    pub point: Vec3,
+}
+
 /// A vehicle's hull, moving as the client drives it: a rigid body, held up by its
 /// suspension, see [`Self::begin_step`]. Its motion is kept both on the ground plane and
 /// in 3D, see "Two views of the same motion" in the module's documentation.
@@ -982,6 +992,9 @@ pub struct Hull {
     /// How fast its suspension tilts, in rad/s: the last it was given, which it levels
     /// back at too.
     tilt_speed: f32,
+    /// What pushes it besides its tracks and the ground, if anything: its rocket
+    /// boosters, as they light. It keeps it awake, see [`Self::is_still`].
+    pub thrust: Option<HullThrust>,
     /// How it moves.
     pub mobility_def: MobilityDef,
     /// Whether it flies through everything, held by nothing and weighing nothing, a dev's
@@ -1015,6 +1028,7 @@ impl Hull {
             tilt: 0.0,
             tilt_goal: 0.0,
             tilt_speed: 0.0,
+            thrust: None,
             mobility_def,
             noclip: false,
         }
@@ -1085,6 +1099,7 @@ impl Hull {
         self.touching
             && self.drive_flags() == 0
             && self.aim_turn().is_none()
+            && self.thrust.is_none()
             && self.speed.abs() < REST_SPEED
             && self.slide.abs() < REST_SPEED
             && self.yaw_rate.abs() < REST_SPIN
@@ -1431,10 +1446,40 @@ mod tests {
 
 
     #[test]
+    fn a_thrust_pushes_it_ahead_and_lifts_its_nose() {
+
+        // Two Chieftains driving ahead from a standstill, one pushed 70 kN for half a
+        // second from below and behind its centre of mass, as a BZ-75's boosters push.
+        let mut world = World::new(Arc::new(slope(0.0)), None);
+        let pushed = world.add(Vehicle::new(Vec3::ZERO, Vec3::ZERO, chieftain_mobility(), chieftain_aiming()));
+        let other = world.add(Vehicle::new(Vec3::X * 20.0, Vec3::ZERO, chieftain_mobility(), chieftain_aiming()));
+        for id in [pushed, other] {
+            world.vehicle_mut(id).hull.flags = movement_flag::FORWARD;
+        }
+        world.vehicle_mut(pushed).hull.thrust = Some(HullThrust {
+            force: Vec3::Z * 70_000.0,
+            point: Vec3::new(0.0, -1.7, -2.1),
+        });
+
+        let mut lift: f32 = 0.0;
+        for _ in 0..5 {
+            world.step(0.1);
+            lift = lift.max((world.vehicle(pushed).hull.rotation() * Vec3::Z).y.asin());
+        }
+
+        // It went faster, its nose up a little while pushed.
+        let speeds = [pushed, other].map(|id| world.vehicle(id).hull.speed);
+        assert!(speeds[0] > speeds[1] + 0.3, "{speeds:?}");
+        assert!(lift > 0.0, "{}", lift.to_degrees());
+
+    }
+
+    #[test]
     fn its_hull_turns_for_a_turret_that_turns_only_so_far() {
 
         // A turret turning 10° either way, a point 40° left of +Z: the hull turns until
-        // the point is within them, by its margin, give or take how close it turns.
+        // the point is at their edge, 30° left, at full speed, a Chieftain's 28°/s, give
+        // or take what it carries on once there.
         let aiming = AimingDef {
             yaw_limits: Some((-10f32.to_radians(), 10f32.to_radians())),
             ..chieftain_aiming()
@@ -1444,12 +1489,12 @@ mod tests {
         let left = -40f32.to_radians();
         world.vehicle_mut(id).turret.track(Vec3::new(left.sin(), 0.0, left.cos()) * 100.0);
 
-        for _ in 0..50 {
+        for _ in 0..12 {
             world.step(0.1);
         }
         let vehicle = world.vehicle(id);
         let hull_yaw = vehicle.hull.yaw();
-        assert!(hull_yaw < -30f32.to_radians() && hull_yaw > -34f32.to_radians(), "{}", hull_yaw.to_degrees());
+        assert!((hull_yaw + 30f32.to_radians()).abs() < 0.3f32.to_radians(), "{}", hull_yaw.to_degrees());
         assert!((hull_yaw + vehicle.turret.yaw - left).abs() < 0.5f32.to_radians(), "{}", vehicle.turret.yaw.to_degrees());
 
     }

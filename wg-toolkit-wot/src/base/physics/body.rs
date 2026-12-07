@@ -539,7 +539,8 @@ impl Hull {
     }
 
     /// The forces on its body in a step, and where its contacts touch the space, see
-    /// [`Loads`]: its weight, at its centre of mass; its springs' rays down to what
+    /// [`Loads`]: its weight, at its centre of mass; its thrust, if anything pushes it,
+    /// see [`Hull::thrust`]; its springs' rays down to what
     /// `keep` keeps of the space, or to the `others`' boxes, but its `own`, and the
     /// pushes of those in it, those on the others pushing them back; and its tracks'
     /// ends' and its boxes' contacts with the space, its tracks' ends pushing as springs
@@ -567,6 +568,11 @@ impl Hull {
             tracks_touching: false,
             tracks_normal: Vec3::Y,
         };
+        if let Some(thrust) = &self.thrust {
+            let force = self.orientation * thrust.force;
+            loads.force += force;
+            loads.torque += (self.orientation * thrust.point).cross(force);
+        }
         let down = self.orientation * Vec3::NEG_Y;
 
         // 1. Its springs' rays, down its hull from each road wheel's centre, to what is

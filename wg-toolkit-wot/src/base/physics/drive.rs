@@ -97,11 +97,13 @@
 //!
 //! A hull that turns for its turret, one that turns only so far or a Strv 103's gun,
 //! standing with no flags and its engine on, turns toward the aim, `aim` how far it is
-//! to turn, see `Turret::hull_aim`, slowing as it nears it, practically all the way, see
-//! [`HULL_AIM_PRECISION`]:
+//! to turn, see `Turret::hull_aim`, at its full turning speed, braking only as late as
+//! it can to stop on it, at half the rate its turning falls at, then settling on it
+//! over [`HULL_AIM_SETTLE`], practically all the way, see [`HULL_AIM_PRECISION`]:
 //!
 //! ```text
-//!   goal = clamp(aim / HULL_AIM_TIME, ±rotation_speed(ground))
+//!   braking = √(rotation_speed(ground) · |aim| / ROTATION_FALL)
+//!   goal    = sign(aim) · min(rotation_speed(ground), braking, |aim| / HULL_AIM_SETTLE)
 //! ```
 //!
 //! # On wheels
@@ -254,13 +256,13 @@ const WHEEL_DRIFT_SPEED: f32 = 4.0;
 /// settles at 1.8 m/s turning at its 41.9°/s while moving, on medium ground.
 const PIVOT_RADIUS: f32 = 2.5;
 /// How close a hull that turns for its turret turns to its aim, in radians: practically
-/// all the way, slower as it nears it, see [`HULL_AIM_TIME`], for a Strv 103's gun, which
-/// its client draws straight along its hull, to follow the aim. Only for it to rest once
-/// there. Our choice.
+/// all the way, for a Strv 103's gun, which its client draws straight along its hull, to
+/// follow the aim. Only for it to rest once there. Our choice.
 const HULL_AIM_PRECISION: f32 = 1e-4;
-/// How long a hull that aims its gun would take to turn to its aim at the turning speed
-/// it has for it, in seconds: it slows as it nears it, rather than overshoot. Our choice.
-const HULL_AIM_TIME: f32 = 0.3;
+/// How long a hull that turns for its turret takes to settle on its aim once nearly
+/// there, in seconds: within a couple of degrees, it turns as fast as it would cover
+/// what is left in that time, which keeps it from overshooting. Our choice.
+const HULL_AIM_SETTLE: f32 = 0.1;
 
 impl Hull {
 
@@ -432,7 +434,10 @@ impl Hull {
             let rise = if drifting > pivoting { rotation_rise / swing.max(1e-3) } else { rotation_rise };
             (turn * drifting.max(pivoting), rise)
         } else if let Some(aim) = self.aim_turn() {
-            ((aim / HULL_AIM_TIME).clamp(-rotation_speed, rotation_speed), ROTATION_RISE)
+            // Braking at half the rate its turning falls at, rather than overshoot.
+            let braking = (rotation_speed * aim.abs() / ROTATION_FALL).sqrt();
+            let settling = aim.abs() / HULL_AIM_SETTLE;
+            (aim.signum() * rotation_speed.min(braking).min(settling), ROTATION_RISE)
         } else {
             let moving = self.speed.abs() >= ON_SPOT_SPEED || target != 0.0;
             let goal = turn * rotation_speed * if moving { ROTATION_ON_MOVE } else { 1.0 };

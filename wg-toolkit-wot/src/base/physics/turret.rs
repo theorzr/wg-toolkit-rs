@@ -35,11 +35,6 @@ use super::{movement_flag, wrap_angle, Hull, HullTilt};
 /// height: upside down, on its roof, it lies on its turret. Our choice.
 const TURRET_UPRIGHT: f32 = 0.0;
 
-/// How far within its yaw limits the hull of a turret that turns only so far brings its
-/// aim, in radians, see [`Turret::hull_aim`]: it stops short of their edge, and keeps
-/// still while the aim moves a little there. Our choice, 3°.
-const HULL_AIM_MARGIN: f32 = 0.05;
-
 /// The cosine of its turret's yaw under which a hull that tilts for its gun tilts less
 /// and less, see [`Turret::hull_tilt`], down to none as the turret faces aside, where
 /// tilting doesn't pitch the gun. Our choice, 70° off ahead or back.
@@ -295,8 +290,8 @@ impl Turret {
     /// How far its hull is to turn for it to aim, in radians, positive rightward, toward
     /// the point it tracks, while its hull auto-rotates and it is not locked: a hull
     /// that aims its gun, see [`HullAimingDef::yaw`], all the way to it, the hull of a
-    /// turret that turns only so far until it is [`HULL_AIM_MARGIN`] within its yaw
-    /// limits. None when it holds angles, which turn with the hull, and for a turret
+    /// turret that turns only so far until its aim is at the edge of its yaw limits, as
+    /// the real server holds it. None when it holds angles, which turn with the hull, and for a turret
     /// that turns all around.
     ///
     /// [`HullAimingDef::yaw`]: crate::game::item_defs::HullAimingDef::yaw
@@ -312,8 +307,7 @@ impl Turret {
         }
 
         let (min, max) = self.aiming_def.yaw_limits?;
-        let margin = HULL_AIM_MARGIN.min((max - min) / 2.0);
-        Some(yaw - yaw.clamp(min + margin, max - margin))
+        Some(yaw - yaw.clamp(min, max))
 
     }
 

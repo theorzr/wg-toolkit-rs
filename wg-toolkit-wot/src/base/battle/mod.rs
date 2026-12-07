@@ -20,6 +20,7 @@
 //!   spotting     what each team spots of the other's vehicles
 //!   period       waiting, counting down, fighting
 //!   vehicle      a vehicle of it, a player's or a bot's: shown, its gun, damaged
+//!   rockets      a vehicle's rocket boosters: deployed, lit, burning, reloading
 //!   bot          the server driving a vehicle as a dev orders it: where, at what
 //!   shells       its shells in flight, and their tracers
 //!   hit          what a shell does to a vehicle, as the clients are told
@@ -32,6 +33,7 @@ mod participant;
 mod spotting;
 mod period;
 mod vehicle;
+mod rockets;
 mod bot;
 mod shells;
 mod hit;
@@ -654,6 +656,30 @@ impl Battle {
                 }
             }
             schema::AutoShootGunControllerCell::DeactivateShooting {} => auto_shoot.release(),
+        }
+
+    }
+
+    /// A cell method of its vehicle's rocket boosters a client called: they light, see
+    /// [`BattleVehicle::light_boosters`].
+    pub fn rocket_call(&mut self, app: &mut base::App, client: ClientKey, call: schema::RocketAccelerationControllerCell) {
+
+        let now = self.game_time();
+        let fighting = self.period.fighting();
+        let Some(own) = self.own(client) else { return };
+        let Self { vehicles, world, .. } = self;
+        let vehicle = &mut vehicles[own];
+        let driven = world.vehicle_mut(vehicle.id);
+
+        debug!(%client, "Received a rocket boosters' call: {call:?}");
+        let result = match call {
+            schema::RocketAccelerationControllerCell::TryActivate {} => {
+                vehicle.light_boosters(app, driven, client, now, fighting)
+            }
+        };
+        
+        if let Err(e) = result {
+            warn!(%client, "Failed to light the rocket boosters: {e}");
         }
 
     }
@@ -1453,7 +1479,9 @@ impl Battle {
 
     }
 
-    /// Step it by a tick: every vehicle's gun aims with the shell it has loaded, see
+    /// Step it by a tick: every vehicle's siege mode and rocket boosters step, see
+    /// [`BattleVehicle::step_siege`] and [`BattleVehicle::step_boosters`], its gun aims
+    /// with the shell it has loaded, see
     /// [`Turret::load`](crate::base::physics::Turret::load), and every vehicle moves as
     /// its driver drives it, a bot as it is ordered, see [`Bot::drive`], its fire order
     /// dropped once its target is destroyed, a wreck or one nobody drives stopping
@@ -1476,6 +1504,7 @@ impl Battle {
         for vehicle in vehicles.iter_mut() {
             let driven = world.vehicle_mut(vehicle.id);
             vehicle.step_siege(app, driven, now)?;
+            vehicle.step_boosters(app, driven, now, fighting)?;
             if let (Some(loaded), _) = vehicle.gun.shells() {
                 driven.turret.load(loaded);
             }
