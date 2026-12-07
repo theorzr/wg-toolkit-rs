@@ -15,7 +15,7 @@ use wgtk::pickle::Value as PickleValue;
 
 use crate::base::{
     ammo_list, gun_reload_time, targeting_info, vehicle_health_info, vehicle_settings, VehicleLoadout,
-    NO_PREFAB_EFFECTS, SETTING_AUTOROTATION, SETTING_CURRENT_SHELLS, SETTING_NEXT_SHELLS, SETTING_RELOAD_PARTIAL_CLIP,
+    NO_PREFAB_EFFECTS, SETTING_CURRENT_SHELLS, SETTING_NEXT_SHELLS, SETTING_RELOAD_PARTIAL_CLIP,
     SETTING_RESET_FULL_CLIP,
 };
 use crate::game::item_defs::{AimingDef, GeneralWheels, MobilityDef, SiegeDef, StunEffects, VehicleDef, VisionDef};
@@ -293,6 +293,9 @@ pub struct ClientDriver {
     overheat_gun: Option<ComponentKey<schema::OverheatGunComponent>>,
     /// The avatar's `ownVehicleGear` last sent, sent again only once it changes.
     engine_gear: Option<u8>,
+    /// The avatar's `ownVehicleHullAimingPitchPacked` last sent, its hull's tilt, sent
+    /// again only once it changes.
+    hull_tilt: Option<u16>,
     /// Since when, in game time, the enemies spot the vehicle, while they do, and whether
     /// its sixth sense lit since, see [`ClientDriver::sense`].
     observed: Option<(f64, bool)>,
@@ -367,6 +370,7 @@ impl BattleVehicle {
                 temperature_gun: None,
                 overheat_gun: None,
                 engine_gear: None,
+                hull_tilt: None,
                 observed: None,
             }),
             id: world.add(driven),
@@ -626,7 +630,7 @@ impl BattleVehicle {
     pub fn show(&mut self, app: &mut base::App, driven: &Vehicle, now: f64) -> io::Result<()> {
 
         let Vehicle { hull, turret } = driven;
-        app.set_position(self.entity, hull.position, hull.direction())?;
+        app.set_position(self.entity, hull.position, hull.shown_direction())?;
         let mut view = app.entity(self.entity)?;
         view.set_gunAnglesPacked(turret.gun_angles_packed())?;
 
@@ -995,9 +999,7 @@ impl BattleVehicle {
                 info!(%client, reloads, "Reloaded the magazine");
                 reloads
             }
-            // Only the client turns the hull in sniper mode here, and no gun empties its
-            // full magazine on demand.
-            SETTING_AUTOROTATION |
+            // No gun empties its full magazine on demand.
             SETTING_RESET_FULL_CLIP => return Ok(()),
             _ => {
                 debug!(%client, "Ignored a setting: {code} = {value}");
@@ -1117,7 +1119,8 @@ impl BattleVehicle {
 
     /// Its client switches its siege mode on or off at game time `now`, `driven` in the
     /// world: it takes its definition's time to, stopped meanwhile if its definition
-    /// stops its engine, then moves and aims as in its new mode, see
+    /// stops its engine, its gun at its static yaw and pitch, then moves and aims as in
+    /// its new mode, see
     /// [`Self::finish_switching`]. Without one, it stays as it is.
     pub fn switch_siege(&mut self, app: &mut base::App, driven: &mut Vehicle, client: ClientKey, now: f64, on: bool) -> io::Result<()> {
 
@@ -1137,6 +1140,7 @@ impl BattleVehicle {
             siege.state = state;
             siege.until = now + f64::from(time);
             driven.hull.engine_stopped = siege.def.stop_engine;
+            driven.turret.switching = true;
             info!(%client, on, time, "Switched the siege mode");
         }
 
@@ -1165,7 +1169,8 @@ impl BattleVehicle {
 
     /// Once its siege mode's switching ends, by game time `now`, `driven` in the world
     /// moves and aims as in its new mode, as its crew's stun has it, see
-    /// [`Self::apply_modifiers`], its engine on again, and the clients are told.
+    /// [`Self::apply_modifiers`], its engine on again, its gun free, and the clients are
+    /// told.
     pub fn finish_switching(&mut self, app: &mut base::App, driven: &mut Vehicle, now: f64) -> io::Result<()> {
 
         let Some(siege) = &mut self.siege else { return Ok(()) };
@@ -1182,6 +1187,7 @@ impl BattleVehicle {
         self.mobility_def = mobility_def.clone();
         self.aiming_def = aiming_def.clone();
         driven.hull.engine_stopped = false;
+        driven.turret.switching = false;
         self.apply_modifiers(app, driven)?;
         self.show_siege(app, now)
 
@@ -1423,7 +1429,7 @@ impl ClientDriver {
     /// Give its client what only it knows of its vehicle, `driven` in the world: its
     /// server reticle, its gun's marker from its `aim`, its avatar where it is, what it
     /// aims from, which must turn with the hull, and the engine's RPM, then its gear
-    /// when it shifts.
+    /// when it shifts, and its hull's tilt when it changes.
     fn show(&mut self, app: &mut base::App, driven: &Vehicle, aim: GunAim) -> io::Result<()> {
         let (client, avatar) = (self.client, self.avatar);
         let Vehicle { hull, turret } = driven;
@@ -1444,6 +1450,11 @@ impl ClientDriver {
         if self.engine_gear != Some(gear) {
             self.engine_gear = Some(gear);
             avatar_view.set_ownVehicleGear(gear)?;
+        }
+        let tilt = hull.hull_aiming_pitch();
+        if self.hull_tilt != Some(tilt) {
+            self.hull_tilt = Some(tilt);
+            avatar_view.set_ownVehicleHullAimingPitchPacked(tilt)?;
         }
         Ok(())
     }

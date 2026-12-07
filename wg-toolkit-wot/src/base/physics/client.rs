@@ -2,7 +2,7 @@
 //! RPM, which its engine sound and its tracks' scroll follow, and the aux physics data
 //! its own client aims from and animates its tracks with.
 
-use super::Hull;
+use super::{movement_flag, Hull};
 
 
 /// The engine's relative RPM at idle, and just after shifting up. Captured: the RPM
@@ -21,10 +21,15 @@ impl Hull {
 
     /// The vehicle's `engineMode`, which the client's track scroll follows: idle (1)
     /// without flags, accelerating (3) until its tracks are at the speed the flags ask
-    /// for, then cruising (2), and the flags themselves, those it drives by.
+    /// for, then cruising (2), and the flags themselves, those it drives by, or, while
+    /// it turns for its turret, see [`Hull::aim_turn`], the way it turns.
     pub fn engine_mode(&self) -> [u8; 2] {
 
-        let flags = self.drive_flags();
+        let flags = match self.aim_turn() {
+            Some(aim) if aim > 0.0 => movement_flag::ROTATE_RIGHT,
+            Some(_) => movement_flag::ROTATE_LEFT,
+            None => self.drive_flags(),
+        };
         let mode = if flags == 0 {
             1
         } else if (self.target_speed() - self.track_speed()).abs() > 0.01 {
@@ -43,19 +48,19 @@ impl Hull {
         (left + right) / 2.0
     }
 
-    /// The hull's orientation and its tracks' speeds, as the avatar's
-    /// `ownVehicleAuxPhysicsData` carries them for the client to aim from and animate the
-    /// tracks with, see `WoT.packAuxVehiclePhysicsData`. From the lowest bit: yaw on 15
-    /// bits over a turn, pitch on 12 bits over ±π/2, roll on 13 bits over a turn, the left
-    /// then right track speeds on 8 bits each over -15..30 m/s, and the engine's relative
-    /// RPM on 8 bits over 0..1.2, see [`Self::engine`].
+    /// The hull's orientation as shown, see [`Hull::shown_direction`], and its tracks'
+    /// speeds, as the avatar's `ownVehicleAuxPhysicsData` carries them for the client to
+    /// aim from and animate the tracks with, see `WoT.packAuxVehiclePhysicsData`. From
+    /// the lowest bit: yaw on 15 bits over a turn, pitch on 12 bits over ±π/2, roll on 13
+    /// bits over a turn, the left then right track speeds on 8 bits each over -15..30
+    /// m/s, and the engine's relative RPM on 8 bits over 0..1.2, see [`Self::engine`].
     pub fn aux_physics_data(&self) -> u64 {
 
         use std::f32::consts::FRAC_PI_2;
 
         let [left, right] = self.tracks;
 
-        let direction = self.direction();
+        let direction = self.shown_direction();
         let roll = direction.x;
         let pitch = direction.y;
         let yaw = direction.z;
@@ -66,6 +71,15 @@ impl Hull {
             | pack_range(pitch, -FRAC_PI_2, FRAC_PI_2, 12) << 15
             | pack_angle(yaw, 15)
 
+    }
+
+    /// Its suspension's tilt, see [`Hull::tilt`], as the avatar's
+    /// `ownVehicleHullAimingPitchPacked` carries it for its own client, see
+    /// `packHullAimingPitch`: on 16 bits over ±π/2, positive nose up, as the game's
+    /// physics have their `hullAiming` limits, the opposite of the definitions'.
+    pub fn hull_aiming_pitch(&self) -> u16 {
+        use std::f32::consts::FRAC_PI_2;
+        pack_range(-self.tilt, -FRAC_PI_2, FRAC_PI_2, 16) as u16
     }
 
     /// The engine's gear and its RPM relative to its maximum, which the client's engine

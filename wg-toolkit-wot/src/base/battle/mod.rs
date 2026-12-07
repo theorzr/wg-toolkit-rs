@@ -54,8 +54,8 @@ use wgtk::app::entity::{AnyEntity, Audience, EntityId, EntityKey};
 use wgtk::space::Space;
 
 use crate::base::{
-    avatar_cell_data, VehicleLoadout, EXPLOSION_STEP, GROUND_EFFECT_MATERIAL, NO_PREFAB_EFFECTS, SETTING_SIEGE_MODE,
-    TICK,
+    avatar_cell_data, VehicleLoadout, EXPLOSION_STEP, GROUND_EFFECT_MATERIAL, NO_PREFAB_EFFECTS, SETTING_AUTOROTATION,
+    SETTING_SIEGE_MODE, TICK,
 };
 use crate::base::ballistics::shot::{Shot, ShotLanding, ShotObstacles, ShotTarget, DEBUG_SHOT_SECONDS};
 use crate::base::debug::{self, DebugChannel, DebugChannels, DebugFrame};
@@ -659,8 +659,9 @@ impl Battle {
     }
 
     /// A client changes one of its vehicle's settings, see
-    /// [`BattleVehicle::change_setting`], or switches its siege mode, see
-    /// [`BattleVehicle::switch_siege`].
+    /// [`BattleVehicle::change_setting`], switches its siege mode, see
+    /// [`BattleVehicle::switch_siege`], or its hull auto-rotation, see
+    /// `Turret::hull_auto_rotate`.
     fn change_setting(&mut self, app: &mut base::App, client: ClientKey, code: u8, value: i32) -> io::Result<()> {
         
         let now = self.game_time();
@@ -673,6 +674,11 @@ impl Battle {
         if code == SETTING_SIEGE_MODE {
             let driven = self.world.vehicle_mut(vehicle.id);
             return vehicle.switch_siege(app, driven, client, now, value != 0);
+        }
+        if code == SETTING_AUTOROTATION {
+            self.world.vehicle_mut(vehicle.id).turret.hull_auto_rotate = value != 0;
+            info!(%client, on = value != 0, "Switched the hull auto-rotation");
+            return Ok(());
         }
 
         vehicle.change_setting(app, client, now, code, value)

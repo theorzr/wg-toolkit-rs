@@ -679,6 +679,39 @@ pub struct AimingDef {
     pub turret_position: Vec3,
     /// Where the gun pitches, from the turret's pivot, turning with it.
     pub gun_position: Vec3,
+    /// The yaw its turret stays at, in radians, as `staticTurretYaw` has it: its yaw
+    /// limits close onto it while its hull drives or switches its siege mode, as the
+    /// client's `VehicleGunRotator` closes them. None for most guns.
+    pub static_yaw: Option<f32>,
+    /// The pitch its gun stays at, in radians, as `staticPitch` has it: its pitch limits
+    /// close onto it while it switches its siege mode. None for most guns.
+    pub static_pitch: Option<f32>,
+    /// How its hull aims its gun, if it does: a Strv 103's, its `hull_aiming` section.
+    pub hull_aiming: Option<HullAimingDef>,
+}
+
+/// How a vehicle's hull aims its gun, its `hull_aiming` section, as
+/// `_readHullAimingParams` reads it, for a gun that barely turns on its own.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HullAimingDef {
+    /// Whether its hull turns toward the point its gun tracks, unless `yawDisabled`.
+    pub yaw: bool,
+    /// How its suspension tilts its hull for its gun to pitch, if it does, `pitch`
+    /// enabled: a Strv 103's in siege mode.
+    pub pitch: Option<HullPitchDef>,
+}
+
+/// How a vehicle's suspension tilts its hull for its gun to pitch, its
+/// `hull_aiming/pitch` section, as `_readHullAimingParams` reads it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HullPitchDef {
+    /// How fast it tilts, in rad/s: `wheelsCorrectionSpeed`.
+    pub speed: f32,
+    /// The most it tilts nose up, in radians, positive downward as a gun's pitch:
+    /// `wheelsCorrectionAngles/pitchMin`.
+    pub min: f32,
+    /// The most it tilts nose down: `wheelsCorrectionAngles/pitchMax`.
+    pub max: f32,
 }
 
 /// How far the vehicle sees with its default turret, and how hard it is to see, as the
@@ -1391,7 +1424,7 @@ fn read_armor(materials: &Element, armor: &Element) -> HashMap<String, ArmorMate
 
 /// How the vehicle `name` aims with its default turret and gun, as its definition
 /// `vehicle` has it, `<name>.xml` or its siege mode's: their speeds, aiming time,
-/// dispersion and limits, the vehicle's own values for its gun before those of the
+/// dispersion and limits, its hull's aiming, the vehicle's own values for its gun before those of the
 /// shared gun `gun_def`, and its gun's first shell's flight, scaled by
 /// `projectile_speed_factor` as every shell is, see `gun_readers.readShot`.
 fn aiming(vehicle: &Element, name: &str, gun_def: &Element, projectile_speed_factor: f32) -> io::Result<AimingDef> {
@@ -1444,6 +1477,14 @@ fn aiming(vehicle: &Element, name: &str, gun_def: &Element, projectile_speed_fac
         turret_position,
         gun_position: turret.get_child_vec3("gunPosition")
             .ok_or_else(|| invalid(format!("{name} has no gun position")))?,
+        static_yaw: gun_float(own_gun, gun_def, gun_name, &["staticTurretYaw"]).ok().map(f32::to_radians),
+        static_pitch: gun_float(own_gun, gun_def, gun_name, &["staticPitch"]).ok().map(f32::to_radians),
+        hull_aiming: vehicle.get_child_element("hull_aiming").map(|hull_aiming| HullAimingDef {
+            yaw: hull_aiming.get_child_value("yawDisabled").is_none(),
+            pitch: hull_aiming.get_child_element("pitch")
+                .filter(|pitch| pitch.get_child_boolean("isEnabled") == Some(true))
+                .map(hull_pitch),
+        }),
     })
 
 }
@@ -1488,6 +1529,22 @@ fn pitch_limit(own_gun: Option<&Element>, gun_def: &Element, gun_name: &str, lim
         .find_map(|gun| gun.get_child_element("pitchLimits")?.get_child_string(limit))
         .and_then(PitchCurve::parse)
         .ok_or_else(|| invalid(format!("no valid {limit} for gun {gun_name}")))
+}
+
+/// How a hull's suspension tilts it for its gun to pitch, by its enabled
+/// `hull_aiming/pitch` section, in degrees there.
+fn hull_pitch(pitch: &Element) -> HullPitchDef {
+    HullPitchDef {
+        speed: pitch.get_child_float("wheelsCorrectionSpeed").unwrap_or(0.0).to_radians(),
+        min: pitch.get_child_value_at(&["wheelsCorrectionAngles", "pitchMin"])
+            .and_then(pxml::Value::as_float)
+            .unwrap_or(0.0)
+            .to_radians(),
+        max: pitch.get_child_value_at(&["wheelsCorrectionAngles", "pitchMax"])
+            .and_then(pxml::Value::as_float)
+            .unwrap_or(0.0)
+            .to_radians(),
+    }
 }
 
 /// A vehicle's top speed one way, `forward` or `backward`, in m/s, from its
@@ -1856,7 +1913,7 @@ mod tests {
     }
 
     /// With the game's `res` directory in `WGT_RES_PATH`: the Strv 103B's siege mode,
-    /// stopping it while it switches, its gun's pitch between -4° and 2° where it stays
+    /// its hull tilting to aim, stopping it while it switches, its gun's pitch between -4° and 2° where it stays
     /// at -1° out of it, aiming in 1 s where it takes 3, more accurate, slower to 10 km/h.
     #[test]
     fn real_strv_siege_mode() {
@@ -1871,6 +1928,13 @@ mod tests {
         assert_eq!(pitch_degrees(&siege.aiming_def), [-4.0, 2.0]);
         assert_eq!([def.aiming_def.aiming_time, siege.aiming_def.aiming_time], [3.0, 1.0]);
         assert!(siege.aiming_def.dispersion_angle < def.aiming_def.dispersion_angle);
+        // Its hull turns to aim in both, and tilts in siege mode only, 11° either way.
+        let travel = def.aiming_def.hull_aiming.unwrap();
+        let siege_aiming = siege.aiming_def.hull_aiming.unwrap();
+        assert!(travel.yaw && siege_aiming.yaw && travel.pitch.is_none());
+        let pitch = siege_aiming.pitch.unwrap();
+        assert_eq!([pitch.min, pitch.max].map(|angle| angle.to_degrees().round()), [-11.0, 11.0]);
+        assert!((pitch.speed.to_degrees() - 7.5).abs() < 1e-4);
     }
 
     /// Its gun's pitch limits forward, `minPitch` then `maxPitch`, in degrees, rounded.

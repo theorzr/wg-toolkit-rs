@@ -465,10 +465,12 @@ impl<S: Deref<Target = Space>> World<S> {
         // 1. Where each vehicle starts the tick, to tell jumps.
         self.remember();
 
-        // 2. Each on its own: its drive model, on the ground under it, then it rests or
-        //    sets off.
+        // 2. Each on its own: where its turret has its hull turn and tilt, if it does, its
+        //    drive model, on the ground under it, then it rests or sets off.
         for (_, placed) in self.vehicles.iter_mut() {
-            let hull = &mut placed.vehicle.hull;
+            let Vehicle { hull, turret } = &mut placed.vehicle;
+            hull.aim = turret.hull_aim(hull);
+            hull.aim_tilt(turret.hull_tilt(hull));
             if hull.noclip {
                 placed.moving = false;
                 continue;
@@ -896,6 +898,16 @@ impl Vehicle {
 
 }
 
+/// Where a hull's suspension is to tilt it for its gun to pitch, see
+/// `Turret::hull_tilt`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HullTilt {
+    /// The tilt it moves toward, in radians, positive nose down.
+    pub goal: f32,
+    /// How fast it moves toward it, in rad/s.
+    pub speed: f32,
+}
+
 /// A vehicle's hull, moving as the client drives it: a rigid body, held up by its
 /// suspension, see [`Self::begin_step`]. Its motion is kept both on the ground plane and
 /// in 3D, see "Two views of the same motion" in the module's documentation.
@@ -952,6 +964,23 @@ pub struct Hull {
     /// Whether its engine is stopped, as while it switches its siege mode: its flags
     /// ask nothing of it, and it stops.
     pub engine_stopped: bool,
+    /// How far it is to turn for its turret to aim, if it turns for it, in radians,
+    /// positive rightward, see `Turret::hull_aim`: standing, it turns toward it, see
+    /// [`Self::aim_turn`].
+    pub aim: Option<f32>,
+    /// How far its suspension tilts it, for its gun to pitch, in radians, positive nose
+    /// down, about its middle (`hull_aiming/pitch/wheelCorrectionCenterZ`): its body
+    /// stays on its tracks, its turret and gun aiming from it tilted, see
+    /// [`Self::aiming_rotation`], and its clients shown it tilted, see
+    /// [`Self::shown_direction`], their suspension keeping its tracks on the ground, as
+    /// the game's `forceGroundPlacingMatrix` has it, its own client told the tilt too,
+    /// see [`Self::hull_aiming_pitch`].
+    pub tilt: f32,
+    /// The tilt its suspension moves toward, see [`Self::aim_tilt`].
+    tilt_goal: f32,
+    /// How fast its suspension tilts, in rad/s: the last it was given, which it levels
+    /// back at too.
+    tilt_speed: f32,
     /// How it moves.
     pub mobility_def: MobilityDef,
     /// Whether it flies through everything, held by nothing and weighing nothing, a dev's
@@ -981,6 +1010,10 @@ impl Hull {
             wrecks: Vec::new(),
             flags: 0,
             engine_stopped: false,
+            aim: None,
+            tilt: 0.0,
+            tilt_goal: 0.0,
+            tilt_speed: 0.0,
             mobility_def,
             noclip: false,
         }
@@ -1019,12 +1052,23 @@ impl Hull {
         self.still <= REST_TICKS
     }
 
-    /// The start of a tick of `dt` seconds, on this `ground`: the drive model says how
-    /// hard its engine, its brakes and its steering push it, for its tracks to pass on
-    /// where they grip, and what holds of its body over the tick.
+    /// The start of a tick of `dt` seconds, on this `ground`: its suspension tilts on
+    /// toward its goal, see [`Self::aim_tilt`], the drive model says how hard its
+    /// engine, its brakes and its steering push it, for its tracks to pass on where they
+    /// grip, and what holds of its body over the tick.
     pub fn start(&mut self, dt: f32, ground: GroundKind) -> HullTick {
+        self.tilt = approach(self.tilt, self.tilt_goal, self.tilt_speed * dt);
         let drive = self.drive(dt, ground);
         self.tick(dt, drive)
+    }
+
+    /// Where its suspension is to tilt it, and how fast, see `Turret::hull_tilt`: none
+    /// levels it back, as fast as it last tilted.
+    pub fn aim_tilt(&mut self, tilt: Option<HullTilt>) {
+        self.tilt_goal = tilt.map_or(0.0, |tilt| tilt.goal);
+        if let Some(tilt) = tilt {
+            self.tilt_speed = tilt.speed;
+        }
     }
 
     /// Whether it rests this tick, still on the ground long enough: nothing to move,
@@ -1039,6 +1083,7 @@ impl Hull {
     fn is_still(&self) -> bool {
         self.touching
             && self.drive_flags() == 0
+            && self.aim_turn().is_none()
             && self.speed.abs() < REST_SPEED
             && self.slide.abs() < REST_SPEED
             && self.yaw_rate.abs() < REST_SPIN
@@ -1080,6 +1125,14 @@ impl Hull {
         Vec3::new(roll, pitch, yaw)
     }
 
+    /// Its roll, pitch and yaw as its clients are shown them, see [`Self::direction`]:
+    /// tilted by its suspension about its middle, see [`Self::tilt`], which they draw
+    /// its hull and its suspension from.
+    pub fn shown_direction(&self) -> Vec3 {
+        let (yaw, pitch, roll) = self.aiming_rotation().to_euler(EulerRot::YXZ);
+        Vec3::new(roll, pitch, yaw)
+    }
+
     /// Turn it to a roll, pitch and yaw, see [`Self::direction`].
     #[cfg(test)]
     pub fn set_direction(&mut self, direction: Vec3) {
@@ -1095,6 +1148,12 @@ impl Hull {
     /// about Z (right side up), as the client's matrices compose them.
     pub fn rotation(&self) -> Quat {
         self.orientation
+    }
+
+    /// The orientation its turret and gun aim from: the hull's, pitched by its
+    /// suspension's tilt about its middle, see [`Self::tilt`].
+    pub fn aiming_rotation(&self) -> Quat {
+        self.orientation * Quat::from_rotation_x(self.tilt)
     }
 
     /// Whether its place, its orientation and its speeds are all finite numbers, as a
@@ -1248,7 +1307,9 @@ mod tests {
 
     use wgtk::space::statics::{StaticBodyKind, Statics};
 
-    use super::fixtures::{blocks, chieftain, chieftain_aiming, chieftain_mobility};
+    use crate::game::item_defs::{HullAimingDef, HullPitchDef, PitchCurve};
+
+    use super::fixtures::{blocks, chieftain, chieftain_aiming, chieftain_mobility, slope, GUN_HEIGHT};
     use super::*;
 
     /// A wall 40 m wide and 3 m high across +Z at 40 m, shells passing it if
@@ -1327,4 +1388,114 @@ mod tests {
         assert!((vehicle.hull.rotation() * Vec3::Y).y > 0.9999);
 
     }
+
+    #[test]
+    fn its_hull_aims_a_gun_that_barely_turns() {
+
+        // A gun turning 3° either way, a point 30° right of +Z.
+        let aiming = AimingDef {
+            yaw_limits: Some((-3f32.to_radians(), 3f32.to_radians())),
+            hull_aiming: Some(HullAimingDef { yaw: true, pitch: None }),
+            ..chieftain_aiming()
+        };
+        let mut world = World::new(Arc::new(slope(0.0)), None);
+        let id = world.add(Vehicle::new(Vec3::ZERO, Vec3::ZERO, chieftain_mobility(), aiming));
+        let right = 30f32.to_radians();
+        world.vehicle_mut(id).turret.track(Vec3::new(right.sin(), 0.0, right.cos()) * 100.0);
+
+        // Its hull turns to it, its gun doing the rest.
+        for _ in 0..50 {
+            world.step(0.1);
+        }
+        let vehicle = world.vehicle(id);
+        let hull_yaw = vehicle.hull.yaw();
+        assert!((hull_yaw - right).abs() < 0.001, "{}", hull_yaw.to_degrees());
+        assert!((hull_yaw + vehicle.turret.yaw - right).abs() < 0.5f32.to_radians(), "{}", vehicle.turret.yaw.to_degrees());
+
+        // Its hull locked, it stays.
+        world.vehicle_mut(id).turret.hull_auto_rotate = false;
+        world.vehicle_mut(id).turret.track(Vec3::new(-100.0, 0.0, 0.0));
+        world.step(0.1);
+        assert_eq!(world.vehicle(id).hull.aim, None);
+        world.vehicle_mut(id).turret.hull_auto_rotate = true;
+
+        // Driven, its hull is the driver's, its gun straight.
+        let vehicle = world.vehicle_mut(id);
+        vehicle.turret.aiming_def.static_yaw = Some(0.0);
+        vehicle.hull.flags = movement_flag::FORWARD;
+        world.step(0.1);
+        assert_eq!(world.vehicle(id).turret.yaw, 0.0);
+
+    }
+
+
+    #[test]
+    fn its_hull_turns_for_a_turret_that_turns_only_so_far() {
+
+        // A turret turning 10° either way, a point 40° left of +Z: the hull turns until
+        // the point is within them, by its margin, give or take how close it turns.
+        let aiming = AimingDef {
+            yaw_limits: Some((-10f32.to_radians(), 10f32.to_radians())),
+            ..chieftain_aiming()
+        };
+        let mut world = World::new(Arc::new(slope(0.0)), None);
+        let id = world.add(Vehicle::new(Vec3::ZERO, Vec3::ZERO, chieftain_mobility(), aiming));
+        let left = -40f32.to_radians();
+        world.vehicle_mut(id).turret.track(Vec3::new(left.sin(), 0.0, left.cos()) * 100.0);
+
+        for _ in 0..50 {
+            world.step(0.1);
+        }
+        let vehicle = world.vehicle(id);
+        let hull_yaw = vehicle.hull.yaw();
+        assert!(hull_yaw < -30f32.to_radians() && hull_yaw > -34f32.to_radians(), "{}", hull_yaw.to_degrees());
+        assert!((hull_yaw + vehicle.turret.yaw - left).abs() < 0.5f32.to_radians(), "{}", vehicle.turret.yaw.to_degrees());
+
+    }
+
+
+    #[test]
+    fn its_suspension_tilts_it_for_a_gun_that_barely_pitches() {
+
+        // A gun pitching 2° either way, its hull tilting 11° either way at 7.5°/s, a
+        // point 10° up ahead.
+        let aiming = AimingDef {
+            min_pitch: pitch_all_around(-2.0),
+            max_pitch: pitch_all_around(2.0),
+            hull_aiming: Some(HullAimingDef {
+                yaw: true,
+                pitch: Some(HullPitchDef {
+                    speed: 7.5f32.to_radians(),
+                    min: -11f32.to_radians(),
+                    max: 11f32.to_radians(),
+                }),
+            }),
+            ..chieftain_aiming()
+        };
+        let mut world = World::new(Arc::new(slope(0.0)), None);
+        let id = world.add(Vehicle::new(Vec3::ZERO, Vec3::ZERO, chieftain_mobility(), aiming));
+        let up = 10f32.to_radians();
+        world.vehicle_mut(id).turret.track(Vec3::new(0.0, up.sin(), up.cos()) * 100.0 + Vec3::Y * GUN_HEIGHT);
+
+        // Its hull tilts nose up as it aims, its body on its tracks, its gun doing the
+        // rest.
+        for _ in 0..40 {
+            world.step(0.1);
+        }
+        let vehicle = world.vehicle(id);
+        let body = (vehicle.hull.rotation() * Vec3::Z).y.asin();
+        let gun = vehicle.turret.gun_aim(&vehicle.hull).velocity.normalize();
+        assert!((vehicle.hull.tilt + 8f32.to_radians()).abs() < 1e-3, "{}", vehicle.hull.tilt.to_degrees());
+        assert!(body.abs() < 0.5f32.to_radians(), "{}", body.to_degrees());
+        assert!((gun.y.asin() - up).abs() < 0.5f32.to_radians(), "{}", gun.y.asin().to_degrees());
+
+    }
+
+
+    /// A pitch limit of `degrees` whatever the turret's yaw.
+    fn pitch_all_around(degrees: f32) -> PitchCurve {
+        let pitch = degrees.to_radians();
+        PitchCurve(vec![(0.0, pitch), (std::f32::consts::TAU, pitch)])
+    }
+
 }

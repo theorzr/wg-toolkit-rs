@@ -155,6 +155,9 @@ entity_schema! {
             // RPM.
             ownVehicleAuxPhysicsData: u64,
             ownVehicleGear: u8,
+            /// How far its vehicle's suspension tilts its hull for its gun to pitch, a Strv
+            /// 103's in siege mode, see `packHullAimingPitch`.
+            ownVehicleHullAimingPitchPacked: u16,
             /// Whether its vehicle's gun is locked, under water say: the client neither
             /// turns it nor fires it.
             isGunLocked: bool,

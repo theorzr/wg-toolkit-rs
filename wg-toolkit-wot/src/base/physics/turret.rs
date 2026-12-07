@@ -10,6 +10,12 @@
 //! when the hull is stopped and the gun aimed, and spread uniformly once it moves or
 //! while the dispersion is wide, see [`GunDispersion`].
 //!
+//! A gun that barely turns on its own, a Strv 103's, has its hull aim it: standing, its
+//! hull turns toward the point the gun tracks, see [`Turret::hull_aim`], its suspension
+//! tilting it for the gun to pitch where it can't alone, see [`Turret::hull_tilt`], and
+//! its own few degrees close onto its static yaw and pitch while its hull drives or
+//! switches its siege mode, as the client's `VehicleGunRotator` closes them.
+//!
 //! It is locked, as the game locks a gun, on its roof, the hull resting on its turret
 //! (see [`TURRET_UPRIGHT`]), and under water, its ring under the surface (see
 //! [`Turret::under_water`]): it turns not, nor its gun, until it is back on its tracks or
@@ -22,12 +28,17 @@ use wgtk::space::Space;
 
 use crate::game::item_defs::{AimingDef, ShotDef};
 
-use super::{wrap_angle, Hull};
+use super::{movement_flag, wrap_angle, Hull, HullTilt};
 
 
 /// How upright its hull must be for its turret and its gun to turn, as its up axis'
 /// height: upside down, on its roof, it lies on its turret. Our choice.
 const TURRET_UPRIGHT: f32 = 0.0;
+
+/// How far within its yaw limits the hull of a turret that turns only so far brings its
+/// aim, in radians, see [`Turret::hull_aim`]: it stops short of their edge, and keeps
+/// still while the aim moves a little there. Our choice, 3°.
+const HULL_AIM_MARGIN: f32 = 0.05;
 
 /// How fast a hull goes, in m/s, for its shots to spread uniformly over the dispersion's
 /// disc, see [`GunDispersion::focus`]. Our choice, 20 km/h.
@@ -100,6 +111,12 @@ pub struct Turret {
     /// Whether it was locked in its last step, on its roof or under water, see
     /// [`Self::locked`].
     locked: bool,
+    /// Whether its vehicle switches its siege mode: its turret and gun stay at their
+    /// static yaw and pitch, if they have them.
+    pub switching: bool,
+    /// Whether its hull turns for it to aim, see [`Self::hull_aim`]: its client's
+    /// `AUTOROTATION_ENABLED` setting, on unless its player locks the hull.
+    pub hull_auto_rotate: bool,
 }
 
 /// What the turret turns toward.
@@ -130,6 +147,8 @@ impl Turret {
             under_water: false,
             gun_under_water: false,
             locked: false,
+            switching: false,
+            hull_auto_rotate: true,
         }
     }
 
@@ -197,17 +216,42 @@ impl Turret {
         let (yaw, pitch) = self.aimed_angles(hull);
 
         let max_yaw_step = self.aiming_def.turret_rotation_speed * dt;
-        let yaw_step = match self.aiming_def.yaw_limits {
+        let yaw_step = match self.yaw_limits(hull) {
             Some((min, max)) => wrap_angle(yaw).clamp(min, max) - self.yaw,
             None => wrap_angle(yaw - self.yaw),
         }.clamp(-max_yaw_step, max_yaw_step);
         self.yaw = wrap_angle(self.yaw + yaw_step);
         self.yaw_rate = yaw_step.abs() / dt;
 
-        let pitch = pitch.clamp(self.aiming_def.min_pitch.at(self.yaw), self.aiming_def.max_pitch.at(self.yaw));
+        let (min_pitch, max_pitch) = self.pitch_limits();
+        let pitch = pitch.clamp(min_pitch, max_pitch);
         let max_pitch_step = self.aiming_def.gun_rotation_speed * dt;
         self.pitch += (pitch - self.pitch).clamp(-max_pitch_step, max_pitch_step);
 
+    }
+
+    /// Its turret's yaw limits on the given hull, as `VehicleGunRotator` has them: its
+    /// static yaw alone while its hull drives forward or backward or it switches its
+    /// siege mode, if it has one, else its definition's.
+    fn yaw_limits(&self, hull: &Hull) -> Option<(f32, f32)> {
+
+        let driving = hull.drive_flags() & (movement_flag::FORWARD | movement_flag::BACKWARD) != 0;
+        if let Some(yaw) = self.aiming_def.static_yaw.filter(|_| driving || self.switching) {
+            return Some((yaw, yaw));
+        }
+
+        self.aiming_def.yaw_limits
+
+    }
+
+    /// Its gun's pitch limits at its turret's yaw, as `VehicleGunRotator` has them: its
+    /// static pitch alone while it switches its siege mode, if it has one, else its
+    /// definition's.
+    fn pitch_limits(&self) -> (f32, f32) {
+        match self.aiming_def.static_pitch.filter(|_| self.switching) {
+            Some(pitch) => (pitch, pitch),
+            None => (self.aiming_def.min_pitch.at(self.yaw), self.aiming_def.max_pitch.at(self.yaw)),
+        }
     }
 
     /// The dispersion's part of a step, as the client's `getOwnVehicleShotDispersionAngle`
@@ -243,8 +287,56 @@ impl Turret {
         (1.0 + movement * movement + rotation * rotation + turret * turret + shot * shot).sqrt()
     }
 
+    /// How far its hull is to turn for it to aim, in radians, positive rightward, toward
+    /// the point it tracks, while its hull auto-rotates and it is not locked: a hull
+    /// that aims its gun, see [`HullAimingDef::yaw`], all the way to it, the hull of a
+    /// turret that turns only so far until it is [`HULL_AIM_MARGIN`] within its yaw
+    /// limits. None when it holds angles, which turn with the hull, and for a turret
+    /// that turns all around.
+    ///
+    /// [`HullAimingDef::yaw`]: crate::game::item_defs::HullAimingDef::yaw
+    pub fn hull_aim(&self, hull: &Hull) -> Option<f32> {
+
+        if !self.hull_auto_rotate || self.locked || !matches!(self.target, Aim::Point(_)) {
+            return None;
+        }
+
+        let yaw = wrap_angle(self.aimed_angles(hull).0);
+        if self.aiming_def.hull_aiming.as_ref().is_some_and(|hull_aiming| hull_aiming.yaw) {
+            return Some(yaw);
+        }
+
+        let (min, max) = self.aiming_def.yaw_limits?;
+        let margin = HULL_AIM_MARGIN.min((max - min) / 2.0);
+        Some(yaw - yaw.clamp(min + margin, max - margin))
+
+    }
+
     /// Whether it was under water in its last step, its ring under the surface: locked,
     /// and its vehicle drowning.
+    /// Where its hull's suspension is to tilt it, if it tilts for its gun, see
+    /// [`HullPitchDef`]: for its gun to pitch toward the point it tracks within its own
+    /// limits, tilting no further than its definition's; holding angles, which tilt with
+    /// the hull, or locked, as it is. None for a gun its hull doesn't tilt for, its
+    /// suspension levelling it back.
+    ///
+    /// [`HullPitchDef`]: crate::game::item_defs::HullPitchDef
+    pub fn hull_tilt(&self, hull: &Hull) -> Option<HullTilt> {
+
+        let pitch_def = self.aiming_def.hull_aiming.as_ref()?.pitch.as_ref()?;
+        if self.locked || !matches!(self.target, Aim::Point(_)) {
+            return Some(HullTilt { goal: hull.tilt, speed: pitch_def.speed });
+        }
+
+        // The pitch it aims at from its hull as it would be untilted, positive downward:
+        // a hull tilted nose down has its gun pitch up as much more.
+        let pitch = self.aimed_angles(hull).1 + hull.tilt;
+        let (min, max) = self.pitch_limits();
+        let goal = (pitch - pitch.clamp(min, max)).clamp(pitch_def.min, pitch_def.max);
+        Some(HullTilt { goal, speed: pitch_def.speed })
+
+    }
+
     pub fn under_water(&self) -> bool {
         self.under_water
     }
@@ -289,13 +381,13 @@ impl Turret {
     }
 
     /// The yaw and pitch it aims at, on the hull: those held, or those that drop the
-    /// shell onto the point it tracks, in the hull's frame, which the turret and gun
-    /// turn in.
+    /// shell onto the point it tracks, in the hull's frame as it aims, tilted, see
+    /// `Hull::aiming_rotation`, which the turret and gun turn in.
     fn aimed_angles(&self, hull: &Hull) -> (f32, f32) {
         match self.target {
             Aim::Point(point) => {
                 let direction = self.ballistic_direction(point - gun_position(hull, self));
-                let to = hull.rotation().inverse() * direction;
+                let to = hull.aiming_rotation().inverse() * direction;
                 let horizontal = (to.x * to.x + to.z * to.z).sqrt();
                 (to.x.atan2(to.z), -to.y.atan2(horizontal))
             }
@@ -338,9 +430,9 @@ impl Turret {
     /// shot, 4 times say, spreads them almost uniformly.
     pub fn gun_aim(&self, hull: &Hull) -> GunAim {
 
-        // Turret yaw, then gun pitch (positive downward), on the hull.
+        // Turret yaw, then gun pitch (positive downward), on the hull as it aims, tilted.
         let gun = Quat::from_rotation_y(self.yaw) * Quat::from_rotation_x(self.pitch);
-        let direction = hull.rotation() * gun * Vec3::Z;
+        let direction = hull.aiming_rotation() * gun * Vec3::Z;
 
         let dispersion = GunDispersion {
             angle: self.aiming_def.dispersion_angle * self.dispersion_factor,
@@ -373,10 +465,11 @@ fn under_surface(space: &Space, point: Vec3) -> bool {
     space.water.level_at(point.x, point.z).is_some_and(|level| level > point.y)
 }
 
-/// Where the gun fires from: its pivot on the turret, turned with it, on the hull.
+/// Where the gun fires from: its pivot on the turret, turned with it, on the hull as it
+/// aims, tilted.
 fn gun_position(hull: &Hull, turret: &Turret) -> Vec3 {
     let aiming = &turret.aiming_def;
-    hull.position + hull.rotation() * (aiming.turret_position + Quat::from_rotation_y(turret.yaw) * aiming.gun_position)
+    hull.position + hull.aiming_rotation() * (aiming.turret_position + Quat::from_rotation_y(turret.yaw) * aiming.gun_position)
 }
 
 

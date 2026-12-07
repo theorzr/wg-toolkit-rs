@@ -95,6 +95,15 @@
 //! `pivot = pivoting · PIVOT_RADIUS`, the target along its heading. Blocked are both its
 //! tracks, or, turning, its inner one.
 //!
+//! A hull that turns for its turret, one that turns only so far or a Strv 103's gun,
+//! standing with no flags and its engine on, turns toward the aim, `aim` how far it is
+//! to turn, see `Turret::hull_aim`, slowing as it nears it, practically all the way, see
+//! [`HULL_AIM_PRECISION`]:
+//!
+//! ```text
+//!   goal = clamp(aim / HULL_AIM_TIME, ±rotation_speed(ground))
+//! ```
+//!
 //! # On wheels
 //!
 //! A wheeled vehicle, its chassis' general wheels known, turns as a car does, on the
@@ -244,6 +253,14 @@ const WHEEL_DRIFT_SPEED: f32 = 4.0;
 /// its outer one drives it. Fitted: backing up into a turn on its handbrake, the Type 64
 /// settles at 1.8 m/s turning at its 41.9°/s while moving, on medium ground.
 const PIVOT_RADIUS: f32 = 2.5;
+/// How close a hull that turns for its turret turns to its aim, in radians: practically
+/// all the way, slower as it nears it, see [`HULL_AIM_TIME`], for a Strv 103's gun, which
+/// its client draws straight along its hull, to follow the aim. Only for it to rest once
+/// there. Our choice.
+const HULL_AIM_PRECISION: f32 = 1e-4;
+/// How long a hull that aims its gun would take to turn to its aim at the turning speed
+/// it has for it, in seconds: it slows as it nears it, rather than overshoot. Our choice.
+const HULL_AIM_TIME: f32 = 0.3;
 
 impl Hull {
 
@@ -390,7 +407,8 @@ impl Hull {
     /// The turning speed its controls ask for, and how long it takes to get there from
     /// rest, in seconds: its ground's turning speed on the spot, less while moving, on
     /// wheels as they turn it, see "On wheels" in the module's documentation; on
-    /// its handbrake, faster the faster it slides, see [`HANDBRAKE_ROTATION`].
+    /// its handbrake, faster the faster it slides, see [`HANDBRAKE_ROTATION`]; standing,
+    /// toward its turret's aim, see [`Self::aim_turn`].
     fn steer_goal(&self, controls: &Controls, rotation_speed: f32) -> (f32, f32) {
 
         let Controls { handbrake, target, .. } = *controls;
@@ -413,6 +431,8 @@ impl Hull {
             let swing = (sliding / HANDBRAKE_SWING_SPEED).powi(2).min(1.0);
             let rise = if drifting > pivoting { rotation_rise / swing.max(1e-3) } else { rotation_rise };
             (turn * drifting.max(pivoting), rise)
+        } else if let Some(aim) = self.aim_turn() {
+            ((aim / HULL_AIM_TIME).clamp(-rotation_speed, rotation_speed), ROTATION_RISE)
         } else {
             let moving = self.speed.abs() >= ON_SPOT_SPEED || target != 0.0;
             let goal = turn * rotation_speed * if moving { ROTATION_ON_MOVE } else { 1.0 };
@@ -423,6 +443,13 @@ impl Hull {
             (self.speed * wheels.curvature(self.wheels_steer), ROTATION_RISE)
         }
 
+    }
+
+    /// How far it turns for its turret to aim, see [`Self::aim`], in radians, positive
+    /// rightward: while it stands with no flags and its engine on, and is off by more
+    /// than [`HULL_AIM_PRECISION`].
+    pub fn aim_turn(&self) -> Option<f32> {
+        self.aim.filter(|aim| aim.abs() > HULL_AIM_PRECISION && self.drive_flags() == 0 && !self.engine_stopped)
     }
 
 

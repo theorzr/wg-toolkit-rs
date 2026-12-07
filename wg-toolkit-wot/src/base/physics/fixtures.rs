@@ -168,6 +168,9 @@ pub fn chieftain_aiming() -> AimingDef {
         reload_time: 16.0,
         turret_position: Vec3::new(0.0, 1.4, 0.0),
         gun_position: Vec3::new(0.0, GUN_HEIGHT - 1.4, 0.0),
+        static_yaw: None,
+        static_pitch: None,
+        hull_aiming: None,
     }
 }
 

@@ -167,12 +167,13 @@ impl Value {
     /// Try to get this value as a boolean is possible.
     ///
     /// If the underlying value is not a boolean, then the value may be interpreted from
-    /// a `true` or `false` string.
+    /// a `true` or `false` string, whatever its case, as BigWorld's `readBool` reads it.
     #[inline]
     pub fn as_boolean(&self) -> Option<bool> {
         match self {
             &Self::Boolean(b) => Some(b),
-            Self::String(s) => s.trim().parse::<bool>().ok(),
+            Self::String(s) if s.trim().eq_ignore_ascii_case("true") => Some(true),
+            Self::String(s) if s.trim().eq_ignore_ascii_case("false") => Some(false),
             _ => None
         }
     }

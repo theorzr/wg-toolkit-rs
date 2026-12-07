@@ -77,6 +77,9 @@ const BATTLE_LEVEL: i64 = 10;
 const DENUNCIATIONS: i16 = 10;
 /// The avatar's `customizationDisplayType`, as captured.
 const CUSTOMIZATION_DISPLAY_TYPE: u8 = 2;
+/// The avatar's `ownVehicleHullAimingPitchPacked` for a level hull, see
+/// `Hull::hull_aiming_pitch`: 0 on 16 bits over ±π/2, as `packHullAimingPitch` packs it.
+const HULL_AIMING_PITCH_LEVEL: u16 = 32768;
 /// The account's sessions count, enough not to be a new player, until accounts are
 /// stored.
 const ACCOUNT_SESSIONS: u64 = 1000;
@@ -1293,7 +1296,7 @@ fn avatar_cell_data(team: Team, vehicle_id: EntityId) -> schema::AvatarCellData 
         isGunLocked: false,
         ownVehicleGear: 0,
         ownVehicleAuxPhysicsData: 0,
-        ownVehicleHullAimingPitchPacked: 0,
+        ownVehicleHullAimingPitchPacked: HULL_AIMING_PITCH_LEVEL,
         ammoViews: schema::AmmoViews::default(),
         customizationDisplayType: CUSTOMIZATION_DISPLAY_TYPE,
         isObserverBothTeams: false,
