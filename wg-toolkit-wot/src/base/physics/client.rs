@@ -21,10 +21,11 @@ impl Hull {
 
     /// The vehicle's `engineMode`, which the client's track scroll follows: idle (1)
     /// without flags, accelerating (3) until its tracks are at the speed the flags ask
-    /// for, then cruising (2), and the flags themselves.
+    /// for, then cruising (2), and the flags themselves, those it drives by.
     pub fn engine_mode(&self) -> [u8; 2] {
 
-        let mode = if self.flags == 0 {
+        let flags = self.drive_flags();
+        let mode = if flags == 0 {
             1
         } else if (self.target_speed() - self.track_speed()).abs() > 0.01 {
             3
@@ -32,7 +33,7 @@ impl Hull {
             2
         };
 
-        [mode, self.flags]
+        [mode, flags]
 
     }
 

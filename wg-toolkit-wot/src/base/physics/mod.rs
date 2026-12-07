@@ -946,8 +946,13 @@ pub struct Hull {
     /// The wrecks it drives out of, which stop the others: those of the pieces that
     /// broke around it, see [`Self::find_wrecks`].
     wrecks: Vec<DestructiblePiece>,
-    /// The latest `vehicle_moveWith` flags.
+    /// The latest `vehicle_moveWith` flags, which it drives by unless its engine is
+    /// stopped, see [`Self::drive_flags`].
     pub flags: u8,
+    /// Whether its engine is stopped, as while it switches its siege mode: its flags
+    /// ask nothing of it, and it stops.
+    pub engine_stopped: bool,
+    /// How it moves.
     pub mobility_def: MobilityDef,
     /// Whether it flies through everything, held by nothing and weighing nothing, a dev's
     /// `/noclip`: its body left out of the world's steps, see [`Vehicle::fly`].
@@ -975,6 +980,7 @@ impl Hull {
             contacts: contacts_of(&mobility_def),
             wrecks: Vec::new(),
             flags: 0,
+            engine_stopped: false,
             mobility_def,
             noclip: false,
         }
@@ -1032,7 +1038,7 @@ impl Hull {
     /// to speak of, on the ground plane or in 3D, see [`REST_SPEED`] and [`REST_SPIN`].
     fn is_still(&self) -> bool {
         self.touching
-            && self.flags == 0
+            && self.drive_flags() == 0
             && self.speed.abs() < REST_SPEED
             && self.slide.abs() < REST_SPEED
             && self.yaw_rate.abs() < REST_SPIN

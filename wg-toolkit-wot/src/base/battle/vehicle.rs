@@ -226,14 +226,16 @@ struct CrewStun {
     effects: StunEffects,
 }
 
-/// A vehicle's siege mode, see [`SiegeDef`], how it moves out of it, and where it is in
-/// switching it.
+/// A vehicle's siege mode, see [`SiegeDef`], how it moves and aims out of it, and where
+/// it is in switching it.
 #[derive(Debug, Clone)]
 struct Siege {
-    /// How it moves in siege mode, and how long switching takes.
+    /// How it moves and aims in siege mode, and how switching goes.
     def: SiegeDef,
     /// How it moves out of siege mode.
     default_mobility_def: MobilityDef,
+    /// How it aims out of siege mode.
+    default_aiming_def: AimingDef,
     /// Where it is in switching, as `VEHICLE_SIEGE_STATE`.
     state: u8,
     /// The game time it ends switching at.
@@ -243,11 +245,12 @@ struct Siege {
 impl Siege {
 
     /// The siege mode of this definition, out of it, moving as `default_mobility_def`
-    /// out of it.
-    fn new(def: SiegeDef, default_mobility_def: MobilityDef) -> Self {
+    /// and aiming as `default_aiming_def` out of it.
+    fn new(def: SiegeDef, default_mobility_def: MobilityDef, default_aiming_def: AimingDef) -> Self {
         Self {
             def,
             default_mobility_def,
+            default_aiming_def,
             state: SIEGE_DISABLED,
             until: 0.0,
         }
@@ -387,7 +390,9 @@ impl BattleVehicle {
             invincible: None,
             mobility_factors: MobilityFactors::default(),
             stun: None,
-            siege: loadout.siege_def.clone().map(|siege| Siege::new(siege, loadout.mobility_def.clone())),
+            siege: loadout.siege_def.clone().map(|siege_def| {
+                Siege::new(siege_def, loadout.mobility_def.clone(), loadout.aiming_def.clone())
+            }),
             under_water: None,
             gun_locked: false,
             efficiency: VehicleEfficiency::default(),
@@ -462,7 +467,9 @@ impl BattleVehicle {
             invincible: None,
             mobility_factors: MobilityFactors::default(),
             stun: None,
-            siege: def.siege_def.clone().map(|siege| Siege::new(siege, def.mobility_def.clone())),
+            siege: def.siege_def.clone().map(|siege_def| {
+                Siege::new(siege_def, def.mobility_def.clone(), def.aiming_def.clone())
+            }),
             under_water: None,
             gun_locked: false,
             efficiency: VehicleEfficiency::default(),
@@ -1109,7 +1116,8 @@ impl BattleVehicle {
     // -- Its siege mode --
 
     /// Its client switches its siege mode on or off at game time `now`, `driven` in the
-    /// world: it takes its definition's time to, then moves as in its new mode, see
+    /// world: it takes its definition's time to, stopped meanwhile if its definition
+    /// stops its engine, then moves and aims as in its new mode, see
     /// [`Self::finish_switching`]. Without one, it stays as it is.
     pub fn switch_siege(&mut self, app: &mut base::App, driven: &mut Vehicle, client: ClientKey, now: f64, on: bool) -> io::Result<()> {
 
@@ -1128,6 +1136,7 @@ impl BattleVehicle {
         if siege.state != done {
             siege.state = state;
             siege.until = now + f64::from(time);
+            driven.hull.engine_stopped = siege.def.stop_engine;
             info!(%client, on, time, "Switched the siege mode");
         }
 
@@ -1155,8 +1164,8 @@ impl BattleVehicle {
     }
 
     /// Once its siege mode's switching ends, by game time `now`, `driven` in the world
-    /// moves as in its new mode, as its crew's stun has it, see [`Self::apply_modifiers`], and
-    /// the clients are told.
+    /// moves and aims as in its new mode, as its crew's stun has it, see
+    /// [`Self::apply_modifiers`], its engine on again, and the clients are told.
     pub fn finish_switching(&mut self, app: &mut base::App, driven: &mut Vehicle, now: f64) -> io::Result<()> {
 
         let Some(siege) = &mut self.siege else { return Ok(()) };
@@ -1164,13 +1173,15 @@ impl BattleVehicle {
             return Ok(());
         }
 
-        let (state, mobility) = match siege.state {
-            SIEGE_SWITCHING_ON => (SIEGE_ENABLED, siege.def.mobility_def.clone()),
-            SIEGE_SWITCHING_OFF => (SIEGE_DISABLED, siege.default_mobility_def.clone()),
+        let (state, mobility_def, aiming_def) = match siege.state {
+            SIEGE_SWITCHING_ON => (SIEGE_ENABLED, &siege.def.mobility_def, &siege.def.aiming_def),
+            SIEGE_SWITCHING_OFF => (SIEGE_DISABLED, &siege.default_mobility_def, &siege.default_aiming_def),
             _ => return Ok(()),
         };
         siege.state = state;
-        self.mobility_def = mobility;
+        self.mobility_def = mobility_def.clone();
+        self.aiming_def = aiming_def.clone();
+        driven.hull.engine_stopped = false;
         self.apply_modifiers(app, driven)?;
         self.show_siege(app, now)
 

@@ -318,8 +318,9 @@ impl Hull {
 
         use movement_flag::*;
 
-        let handbrake = self.flags & BLOCK_TRACKS != 0;
-        let keys = match self.flags & (ROTATE_LEFT | ROTATE_RIGHT) {
+        let flags = self.drive_flags();
+        let handbrake = flags & BLOCK_TRACKS != 0;
+        let keys = match flags & (ROTATE_LEFT | ROTATE_RIGHT) {
             ROTATE_LEFT => -1.0,
             ROTATE_RIGHT => 1.0,
             _ => 0.0,
@@ -328,9 +329,9 @@ impl Hull {
         let backing = if handbrake && self.speed.abs() >= ON_SPOT_SPEED {
             self.speed < 0.0
         } else {
-            self.flags & BACKWARD != 0
+            flags & BACKWARD != 0
         };
-        let way = match self.flags & (FORWARD | BACKWARD) {
+        let way = match flags & (FORWARD | BACKWARD) {
             FORWARD => 1.0,
             BACKWARD => -1.0,
             _ => 0.0,
@@ -342,10 +343,15 @@ impl Hull {
             keys,
             backing,
             way,
-            turning: self.flags & (ROTATE_LEFT | ROTATE_RIGHT) != 0,
+            turning: flags & (ROTATE_LEFT | ROTATE_RIGHT) != 0,
             target: if handbrake { 0.0 } else { self.target_speed() },
         }
 
+    }
+
+    /// The flags it drives by: its latest ones, none while its engine is stopped.
+    pub fn drive_flags(&self) -> u8 {
+        if self.engine_stopped { 0 } else { self.flags }
     }
 
     /// The speed the flags ask for: the top speed in their direction, reduced by cruise
@@ -355,24 +361,25 @@ impl Hull {
 
         use movement_flag::*;
 
-        let turning = self.flags & (ROTATE_LEFT | ROTATE_RIGHT) != 0;
-        let no_way = self.flags & (FORWARD | BACKWARD) == 0;
+        let flags = self.drive_flags();
+        let turning = flags & (ROTATE_LEFT | ROTATE_RIGHT) != 0;
+        let no_way = flags & (FORWARD | BACKWARD) == 0;
         if turning && no_way && self.mobility_def.general_wheels.is_some_and(|wheels| !wheels.turns_on_spot) {
             return CENTER_ROTATION_SPEED.min(self.mobility_def.speed_forward);
         }
 
-        let share = if self.flags & CRUISE_CONTROL25 != 0 {
+        let share = if flags & CRUISE_CONTROL25 != 0 {
             0.25
-        } else if self.flags & CRUISE_CONTROL50 != 0 {
+        } else if flags & CRUISE_CONTROL50 != 0 {
             0.5
         } else {
             1.0
         };
 
         let share = if turning && self.mobility_def.general_wheels.is_none() { share * SPEED_WHILE_TURNING } else { share };
-        if self.flags & FORWARD != 0 {
+        if flags & FORWARD != 0 {
             self.mobility_def.speed_forward * share
-        } else if self.flags & BACKWARD != 0 {
+        } else if flags & BACKWARD != 0 {
             -self.mobility_def.speed_backward * share
         } else {
             0.0

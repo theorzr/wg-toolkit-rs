@@ -102,17 +102,25 @@ pub struct VehicleDef {
 }
 
 /// A vehicle's siege mode, which vehicles tagged `siegeMode` switch to and back: how it
-/// moves in it, from its own definition, `<name>_siege_mode.xml`, and how long it takes
-/// to switch to it and back, in seconds, `siege_mode/switchOnTime` and `switchOffTime`.
+/// moves and aims in it, from its own definition, `<name>_siege_mode.xml`, how long it
+/// takes to switch to it and back, in seconds, `siege_mode/switchOnTime` and
+/// `switchOffTime`, and whether it stops meanwhile.
 /// A wheeled vehicle's is its fast one: faster, steering less.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SiegeDef {
     /// How it moves in siege mode.
     pub mobility_def: MobilityDef,
+    /// How its turret and gun aim in siege mode: a Strv 103's gun pitches, aims faster
+    /// and is more accurate.
+    pub aiming_def: AimingDef,
     /// How long switching to it takes, in seconds.
     pub switch_on: f32,
     /// How long switching back takes, in seconds.
     pub switch_off: f32,
+    /// Whether it stops while switching, its engine off: `stopEngineOnSwitch`, true
+    /// unless it says otherwise, and never for a vehicle that switches on its own, tagged
+    /// `autoSiege`.
+    pub stop_engine: bool,
 }
 
 /// How a vehicle moves with its default modules: the values the game derives its
@@ -641,7 +649,7 @@ fn interpolate_by_distance([near, far]: [f32; 2], distance: f32) -> f32 {
 
 /// How the default turret and gun aim, in the units the client's own item loader
 /// converts them to: speeds in rad/s, dispersion factors per m/s and per rad/s.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct AimingDef {
     pub turret_rotation_speed: f32,
     pub gun_rotation_speed: f32,
@@ -961,7 +969,7 @@ impl AimingDef {
 
 /// A gun pitch limit over the turret's yaw, as `(yaw, pitch)` points in radians, the yaw
 /// going from 0 (forward) to 2π, both ends having the same pitch.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct PitchCurve(pub Vec<(f32, f32)>);
 
 impl PitchCurve {
@@ -1182,63 +1190,7 @@ impl VehicleDef {
             .map(|(hull, turret)| (hull + turret) as u32)
             .ok_or_else(|| invalid(format!("{name} has no health")))?;
 
-        // The vehicle may set its own values for a shared gun.
-        let gun_float = |path: &[&str]| [guns.get_child_element(&gun_name), Some(gun_def)].into_iter().flatten()
-            .find_map(|gun| gun.get_child_value_at(path).and_then(pxml::Value::as_float))
-            .ok_or_else(|| invalid(format!("no {} for gun {gun_name}", path.join("/"))));
-        let chassis_float = |path: &[&str]| vehicle.get_child_element("chassis")
-            .and_then(|chassis| chassis.iter_children_all().next())
-            .and_then(|(_, chassis)| chassis.as_element()?.get_child_value_at(path).and_then(pxml::Value::as_float))
-            .ok_or_else(|| invalid(format!("{name} has no chassis {}", path.join("/"))));
-        let pitch_curve = |limit: &str| [guns.get_child_element(&gun_name), Some(gun_def)].into_iter().flatten()
-            .find_map(|gun| gun.get_child_element("pitchLimits")?.get_child_string(limit))
-            .and_then(PitchCurve::parse)
-            .ok_or_else(|| invalid(format!("no valid {limit} for gun {gun_name}")));
-        // As `_readGunLocals` reads them, in degrees.
-        let yaw_limits = [guns.get_child_element(&gun_name), Some(gun_def)].into_iter().flatten()
-            .find_map(|gun| gun.get_child_string("turretYawLimits"))
-            .map(|limits| match limits.split_whitespace().map(str::parse::<f32>).collect::<Result<Vec<_>, _>>().as_deref() {
-                Ok(&[min, max]) if min <= max => Ok((min > -179.0 || max < 179.0).then(|| (min.to_radians(), max.to_radians()))),
-                _ => Err(invalid(format!("invalid turretYawLimits for gun {gun_name}: {limits}"))),
-            })
-            .transpose()?
-            .flatten();
-        // The first shell's flight, scaled as every shell is, see `gun_readers.readShot`.
-        let first_shot = gun_def.get_child_element("shots")
-            .and_then(|shots| shots.iter_children_all().next())
-            .and_then(|(_, shot)| shot.as_element())
-            .ok_or_else(|| invalid(format!("gun {gun_name} has no shot")))?;
-        let shot_float = |name: &str| first_shot.get_child_float(name)
-            .ok_or_else(|| invalid(format!("gun {gun_name}'s first shot has no {name}")));
-
-        let aiming_def = AimingDef {
-            turret_rotation_speed: turret.get_child_float("rotationSpeed")
-                .ok_or_else(|| invalid(format!("{name} has no turret rotation speed")))?
-                .to_radians(),
-            gun_rotation_speed: gun_float(&["rotationSpeed"])?.to_radians(),
-            aiming_time: gun_float(&["aimingTime"])?,
-            dispersion_turret_rotation: gun_float(&["shotDispersionFactors", "turretRotation"])?.to_degrees(),
-            dispersion_after_shot: gun_float(&["shotDispersionFactors", "afterShot"])?,
-            dispersion_movement: chassis_float(&["shotDispersionFactors", "vehicleMovement"])? * 3.6,
-            dispersion_rotation: chassis_float(&["shotDispersionFactors", "vehicleRotation"])?.to_degrees(),
-            yaw_limits,
-            min_pitch: pitch_curve("minPitch")?,
-            max_pitch: pitch_curve("maxPitch")?,
-            dispersion_angle: (gun_float(&["shotDispersionRadius"])? / 100.0).atan(),
-            shot_speed: shot_float("speed")? * projectile_speed_factor,
-            shot_gravity: shot_float("gravity")? * projectile_speed_factor * projectile_speed_factor,
-            reload_time: gun_float(&["reloadTime"])?,
-            turret_position: vehicle.get_child_element("chassis")
-                .and_then(|chassis| chassis.iter_children_all().next())
-                .and_then(|(_, chassis)| chassis.as_element()?.get_child_vec3("hullPosition"))
-                .ok_or_else(|| invalid(format!("{name} has no hull position")))?
-                + vehicle.get_child_element("hull")
-                .and_then(|hull| hull.get_child_element("turretPositions"))
-                .and_then(|positions| positions.get_child_vec3("turret"))
-                .ok_or_else(|| invalid(format!("{name} has no turret position")))?,
-            gun_position: turret.get_child_vec3("gunPosition")
-                .ok_or_else(|| invalid(format!("{name} has no gun position")))?,
-        };
+        let aiming_def = aiming(&vehicle, name, gun_def, projectile_speed_factor)?;
 
         // The gun's hit tester is the vehicle's own for it, or the shared gun's.
         let chassis = vehicle.get_child_element("chassis")
@@ -1278,15 +1230,21 @@ impl VehicleDef {
             chassis_bounds[1].max(hull_bounds[1] + collision.hull_position),
         ];
         let turret_bounds = collision.parts[2].bounds.map(|corner| corner + aiming_def.turret_position);
-        // Its siege mode's definition differs in how it moves, its modules the same.
+        // Its siege mode's definition differs in how it moves and aims, its modules the
+        // same. As `_readSiegeModeParams` reads it, and `Avatar.updateSiegeStateStatus`
+        // stops a vehicle switching it unless it switches on its own.
         let siege_def = if siege_mode {
             let siege_vehicle = read_xml(fs, &format!("{dir}/{name}_siege_mode.xml"))?;
             let params = vehicle.get_child_element("siege_mode");
+            let auto_siege = tags.split_whitespace().any(|tag| tag == "autoSiege");
+            let stop_engine = params.and_then(|params| params.get_child_boolean("stopEngineOnSwitch")).unwrap_or(true);
             Some(SiegeDef {
                 mobility_def: mobility(fs, &dir, name, &siege_vehicle, turret, guns.get_child_element(&gun_name), gun_def,
                     speed_limit(&siege_vehicle, name, "forward")?, speed_limit(&siege_vehicle, name, "backward")?, [bounds, turret_bounds])?,
+                aiming_def: aiming(&siege_vehicle, name, gun_def, projectile_speed_factor)?,
                 switch_on: siege_switch_time(params, "switchOnTime"),
                 switch_off: siege_switch_time(params, "switchOffTime"),
+                stop_engine: stop_engine && !auto_siege,
             })
         } else {
             None
@@ -1364,7 +1322,7 @@ impl VehicleDef {
             camouflage_moving: vehicle.get_child_value_at(&["invisibility", "moving"])
                 .and_then(pxml::Value::as_float)
                 .ok_or_else(|| invalid(format!("{name} has no invisibility/moving")))?,
-            camouflage_at_shot: gun_float(&["invisibilityFactorAtShot"])?,
+            camouflage_at_shot: gun_float(guns.get_child_element(&gun_name), gun_def, &gun_name, &["invisibilityFactorAtShot"])?,
         };
 
         Ok(Self {
@@ -1429,6 +1387,107 @@ fn read_armor(materials: &Element, armor: &Element) -> HashMap<String, ArmorMate
             Some((name.clone(), material))
         })
         .collect()
+}
+
+/// How the vehicle `name` aims with its default turret and gun, as its definition
+/// `vehicle` has it, `<name>.xml` or its siege mode's: their speeds, aiming time,
+/// dispersion and limits, the vehicle's own values for its gun before those of the
+/// shared gun `gun_def`, and its gun's first shell's flight, scaled by
+/// `projectile_speed_factor` as every shell is, see `gun_readers.readShot`.
+fn aiming(vehicle: &Element, name: &str, gun_def: &Element, projectile_speed_factor: f32) -> io::Result<AimingDef> {
+
+    let turret = vehicle.get_child_element("turrets0")
+        .and_then(|turrets| turrets.iter_children_all().next())
+        .and_then(|(_, turret)| turret.as_element())
+        .ok_or_else(|| invalid(format!("{name} has no turret")))?;
+    let (gun_name, own_gun) = turret.get_child_element("guns")
+        .and_then(|guns| guns.iter_children_all().next())
+        .map(|(gun_name, gun)| (gun_name.as_str(), gun.as_element()))
+        .ok_or_else(|| invalid(format!("{name} has no guns")))?;
+
+    let first_shot = gun_def.get_child_element("shots")
+        .and_then(|shots| shots.iter_children_all().next())
+        .and_then(|(_, shot)| shot.as_element())
+        .ok_or_else(|| invalid(format!("gun {gun_name} has no shot")))?;
+    let shot_speed = first_shot.get_child_float("speed")
+        .ok_or_else(|| invalid(format!("gun {gun_name}'s first shot has no speed")))?;
+    let shot_gravity = first_shot.get_child_float("gravity")
+        .ok_or_else(|| invalid(format!("gun {gun_name}'s first shot has no gravity")))?;
+
+    let chassis = vehicle.get_child_element("chassis")
+        .and_then(|chassis| chassis.iter_children_all().next())
+        .and_then(|(_, chassis)| chassis.as_element());
+    let turret_position = chassis.and_then(|chassis| chassis.get_child_vec3("hullPosition"))
+        .ok_or_else(|| invalid(format!("{name} has no hull position")))?
+        + vehicle.get_child_element("hull")
+        .and_then(|hull| hull.get_child_element("turretPositions"))
+        .and_then(|positions| positions.get_child_vec3("turret"))
+        .ok_or_else(|| invalid(format!("{name} has no turret position")))?;
+
+    Ok(AimingDef {
+        turret_rotation_speed: turret.get_child_float("rotationSpeed")
+            .ok_or_else(|| invalid(format!("{name} has no turret rotation speed")))?
+            .to_radians(),
+        gun_rotation_speed: gun_float(own_gun, gun_def, gun_name, &["rotationSpeed"])?.to_radians(),
+        aiming_time: gun_float(own_gun, gun_def, gun_name, &["aimingTime"])?,
+        dispersion_turret_rotation: gun_float(own_gun, gun_def, gun_name, &["shotDispersionFactors", "turretRotation"])?.to_degrees(),
+        dispersion_after_shot: gun_float(own_gun, gun_def, gun_name, &["shotDispersionFactors", "afterShot"])?,
+        dispersion_movement: chassis_float(chassis, name, &["shotDispersionFactors", "vehicleMovement"])? * 3.6,
+        dispersion_rotation: chassis_float(chassis, name, &["shotDispersionFactors", "vehicleRotation"])?.to_degrees(),
+        yaw_limits: yaw_limits(own_gun, gun_def, gun_name)?,
+        min_pitch: pitch_limit(own_gun, gun_def, gun_name, "minPitch")?,
+        max_pitch: pitch_limit(own_gun, gun_def, gun_name, "maxPitch")?,
+        dispersion_angle: (gun_float(own_gun, gun_def, gun_name, &["shotDispersionRadius"])? / 100.0).atan(),
+        shot_speed: shot_speed * projectile_speed_factor,
+        shot_gravity: shot_gravity * projectile_speed_factor * projectile_speed_factor,
+        reload_time: gun_float(own_gun, gun_def, gun_name, &["reloadTime"])?,
+        turret_position,
+        gun_position: turret.get_child_vec3("gunPosition")
+            .ok_or_else(|| invalid(format!("{name} has no gun position")))?,
+    })
+
+}
+
+/// A float of the gun `gun_name` at `path`: the vehicle's own value for it, in
+/// `own_gun`, else the shared gun's, `gun_def`.
+fn gun_float(own_gun: Option<&Element>, gun_def: &Element, gun_name: &str, path: &[&str]) -> io::Result<f32> {
+    [own_gun, Some(gun_def)].into_iter().flatten()
+        .find_map(|gun| gun.get_child_value_at(path).and_then(pxml::Value::as_float))
+        .ok_or_else(|| invalid(format!("no {} for gun {gun_name}", path.join("/"))))
+}
+
+/// A float of the default chassis `chassis` of the vehicle `name`, at `path`.
+fn chassis_float(chassis: Option<&Element>, name: &str, path: &[&str]) -> io::Result<f32> {
+    chassis.and_then(|chassis| chassis.get_child_value_at(path).and_then(pxml::Value::as_float))
+        .ok_or_else(|| invalid(format!("{name} has no chassis {}", path.join("/"))))
+}
+
+/// How far the gun `gun_name` turns its turret either way, in radians, as
+/// `_readGunLocals` reads its `turretYawLimits` in degrees: none when it turns all
+/// around, or nearly. The vehicle's own value for it, in `own_gun`, else the shared
+/// gun's, `gun_def`.
+fn yaw_limits(own_gun: Option<&Element>, gun_def: &Element, gun_name: &str) -> io::Result<Option<(f32, f32)>> {
+
+    let Some(limits) = [own_gun, Some(gun_def)].into_iter().flatten()
+        .find_map(|gun| gun.get_child_string("turretYawLimits")) else {
+        return Ok(None);
+    };
+
+    match limits.split_whitespace().map(str::parse::<f32>).collect::<Result<Vec<_>, _>>().as_deref() {
+        Ok(&[min, max]) if min <= max => Ok((min > -179.0 || max < 179.0).then(|| (min.to_radians(), max.to_radians()))),
+        _ => Err(invalid(format!("invalid turretYawLimits for gun {gun_name}: {limits}"))),
+    }
+
+}
+
+/// The pitch limit `limit` of the gun `gun_name`, `minPitch` or `maxPitch`, in its
+/// `pitchLimits`: the vehicle's own value for it, in `own_gun`, else the shared gun's,
+/// `gun_def`.
+fn pitch_limit(own_gun: Option<&Element>, gun_def: &Element, gun_name: &str, limit: &str) -> io::Result<PitchCurve> {
+    [own_gun, Some(gun_def)].into_iter().flatten()
+        .find_map(|gun| gun.get_child_element("pitchLimits")?.get_child_string(limit))
+        .and_then(PitchCurve::parse)
+        .ok_or_else(|| invalid(format!("no valid {limit} for gun {gun_name}")))
 }
 
 /// A vehicle's top speed one way, `forward` or `backward`, in m/s, from its
@@ -1794,6 +1853,29 @@ mod tests {
         assert_eq!(front_lock_degrees(&def.mobility_def), 33.0);
         assert_eq!(front_lock_degrees(&siege.mobility_def), 15.0);
         assert_eq!([siege.switch_on, siege.switch_off], [0.0; 2]);
+    }
+
+    /// With the game's `res` directory in `WGT_RES_PATH`: the Strv 103B's siege mode,
+    /// stopping it while it switches, its gun's pitch between -4° and 2° where it stays
+    /// at -1° out of it, aiming in 1 s where it takes 3, more accurate, slower to 10 km/h.
+    #[test]
+    fn real_strv_siege_mode() {
+        let Ok(res) = std::env::var("WGT_RES_PATH") else { return };
+        let fs = ResFilesystem::new(res).unwrap();
+        let def = VehicleDef::load(&fs, "sweden", "S11_Strv_103B").unwrap();
+        let siege = def.siege_def.unwrap();
+        assert!(siege.stop_engine);
+        assert_eq!([siege.switch_on, siege.switch_off], [2.0, 1.3]);
+        assert_eq!(top_speeds_kmh(&siege.mobility_def), [10.0, 10.0]);
+        assert_eq!(pitch_degrees(&def.aiming_def), [-1.0, -1.0]);
+        assert_eq!(pitch_degrees(&siege.aiming_def), [-4.0, 2.0]);
+        assert_eq!([def.aiming_def.aiming_time, siege.aiming_def.aiming_time], [3.0, 1.0]);
+        assert!(siege.aiming_def.dispersion_angle < def.aiming_def.dispersion_angle);
+    }
+
+    /// Its gun's pitch limits forward, `minPitch` then `maxPitch`, in degrees, rounded.
+    fn pitch_degrees(aiming_def: &AimingDef) -> [f32; 2] {
+        [aiming_def.min_pitch.at(0.0), aiming_def.max_pitch.at(0.0)].map(|pitch| pitch.to_degrees().round())
     }
 
     /// Its top speeds forward and backward, in km/h, rounded.
