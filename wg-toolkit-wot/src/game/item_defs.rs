@@ -68,7 +68,9 @@ const SIEGE_SWITCH_TIME: f32 = 2.0;
 /// modules, its crew and its default ammunition.
 #[derive(Debug, Clone)]
 pub struct VehicleDef {
+    /// Its name, as its nation's list gives it, `G42_Maus` say.
     pub name: String,
+    /// Its descriptor, with its default modules.
     pub descr: VehicleDescr,
     /// Each crew member's main role, as a role index, in the vehicle's crew order.
     pub crew_roles: Vec<u8>,
@@ -77,12 +79,21 @@ pub struct VehicleDef {
     pub shells: Vec<(IntCompactDescr, f32)>,
     /// How the default gun fires each of its shells, in the same order.
     pub shots: Vec<ShotDef>,
+    /// How many shells it carries at most.
     pub max_ammo: u32,
     /// Hull plus default turret, before any battle modifier.
     pub max_health: u32,
+    /// How it moves with its default modules.
     pub mobility: MobilityDef,
+    /// How its default turret and gun aim.
     pub aiming: AimingDef,
+    /// How its default gun's shells come beyond one per reload, and its gun's part.
     pub magazine: MagazineDef,
+    /// The default gun's CGF prefab, if it has one: its `prefabs/main`, in the vehicle's
+    /// turret, else in the shared gun. It holds the gun's muzzle flashes and recoil,
+    /// which the clients show only once the server replicates it.
+    pub gun_prefab: Option<String>,
+    /// How far it sees, and how hard it is to see.
     pub vision: VisionDef,
     /// The default modules' collision models.
     pub collision: Arc<VehicleCollision>,
@@ -96,8 +107,11 @@ pub struct VehicleDef {
 /// A wheeled vehicle's is its fast one: faster, steering less.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SiegeDef {
+    /// How it moves in siege mode.
     pub mobility: MobilityDef,
+    /// How long switching to it takes, in seconds.
     pub switch_on: f32,
+    /// How long switching back takes, in seconds.
     pub switch_off: f32,
 }
 
@@ -105,8 +119,9 @@ pub struct SiegeDef {
 /// physics from, see `VehicleDescriptor.physics`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MobilityDef {
-    /// Top speeds forward and backward, in m/s.
+    /// Top speed forward, in m/s.
     pub speed_forward: f32,
+    /// Top speed backward, in m/s.
     pub speed_backward: f32,
     /// How fast the vehicle turns on the spot on firm, medium and soft ground, in rad/s:
     /// its chassis' `rotationSpeed` on firm ground, slower on the others as their
@@ -143,7 +158,9 @@ pub struct MobilityDef {
 /// A wheel of a chassis: its centre, in the vehicle's frame, and its radius, in metres.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct WheelDef {
+    /// Its centre, in the vehicle's frame.
     pub center: Vec3,
+    /// Its radius, in metres.
     pub radius: f32,
 }
 
@@ -153,9 +170,13 @@ pub struct WheelDef {
 /// and sprockets, `isLeading`. The return rollers, on top of its tracks, aren't kept.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Wheels {
+    /// Its road wheels, the first `road_count` of them.
     road: [WheelDef; MAX_ROAD_WHEELS],
+    /// How many road wheels it has.
     road_count: u8,
+    /// The wheels its tracks turn around at their ends, the first `end_count` of them.
     ends: [WheelDef; MAX_TRACK_ENDS],
+    /// How many wheels its tracks turn around.
     end_count: u8,
     /// How thick its tracks are, in metres: how far above the ground its road wheels'
     /// bottoms are, on average, its origin on the ground.
@@ -197,14 +218,19 @@ impl Wheels {
 /// vehicle's frame, its radius, in metres, and whether it steers.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct GeneralWheel {
+    /// Its centre, in the vehicle's frame.
     pub center: Vec3,
+    /// Its radius, in metres.
     pub radius: f32,
+    /// Whether it steers.
     pub steers: bool,
-    /// How far its axle steers it at most, in radians, positive to the right, the
-    /// vehicle turning right, the inner wheel's: turning with no way asked, its axle's
-    /// `axleSteeringLockAngles`, and driving, its `axleSteeringAngles`. Negative for an
-    /// axle steering against the front's, none for one that doesn't steer.
+    /// How far its axle steers it at most turning with no way asked, in radians,
+    /// positive to the right, the vehicle turning right, the inner wheel's: its axle's
+    /// `axleSteeringLockAngles`. Negative for an axle steering against the front's,
+    /// none for one that doesn't steer.
     pub lock: f32,
+    /// How far its axle steers it at most driving, as `lock`: its axle's
+    /// `axleSteeringAngles`.
     pub on_move: f32,
 }
 
@@ -241,8 +267,11 @@ impl GeneralWheel {
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GeneralWheels {
+    /// Its wheels, by their index, the first `count` of them.
     wheels: [GeneralWheel; MAX_GENERAL_WHEELS],
+    /// How many wheels it has.
     count: u8,
+    /// Whether it turns on the spot, as tracks do: `isWheeledOnSpotRotation`.
     pub turns_on_spot: bool,
 }
 
@@ -679,6 +708,8 @@ pub struct MagazineDef {
     pub auto_shoot: Option<AutoShootDef>,
     /// Its two barrels, for a gun tagged `dualGun`.
     pub dual_gun: Option<DualGunDef>,
+    /// How it heats as it fires, for a gun with the `temperatureGun` mechanic.
+    pub heat: Option<GunHeatDef>,
 }
 
 /// How an automatic gun fires its magazine while its trigger is held, its `autoShoot`
@@ -714,6 +745,51 @@ pub struct DualGunDef {
     pub reload_lock_time: f32,
 }
 
+/// How a gun heats as it fires, its `mechanics/temperatureGun` section, as
+/// `TemperatureGunParams` reads it: each shell heats it, and it cools some time after
+/// the last one, more dispersed the hotter it is; and how it overheats, its
+/// `mechanics/overheatGun` section, if it has one.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GunHeatDef {
+    /// The degrees each shell heats it by.
+    pub heating_per_shot: f32,
+    /// Seconds after its last shell before it starts cooling.
+    pub cooling_delay: f32,
+    /// The degrees it cools by a second.
+    pub cooling_per_sec: f32,
+    /// The degrees it must cool below a thermal state's top before it falls back to the
+    /// state under it.
+    pub hysteresis: f32,
+    /// Its thermal states, coolest first, the last one's top its highest temperature.
+    pub thermal_states: Vec<GunThermalStateDef>,
+    /// How it overheats, its `mechanics/overheatGun` section.
+    pub overheat: Option<GunOverheatDef>,
+}
+
+/// A thermal state of a heating gun, a `thermalStates/state`: up to its top temperature,
+/// its dispersion is multiplied by its `dynAttrs/multShotDispersionFactor` modifiers.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GunThermalStateDef {
+    /// Its top temperature, in degrees.
+    pub max_temperature: f32,
+    /// What its gun's dispersion is multiplied by, 1 without a modifier.
+    pub dispersion_factor: f32,
+}
+
+/// How a heating gun overheats, as `OverheatGunParams` reads it: from a temperature on
+/// it fires not, until cooled down to another, cooling slower meanwhile.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GunOverheatDef {
+    /// What its cooling is multiplied by while overheated.
+    pub cooling_factor: f32,
+    /// The temperature it overheats at.
+    pub on_temperature: f32,
+    /// The temperature it fires again at, once overheated.
+    pub off_temperature: f32,
+    /// The temperature its client warns from.
+    pub warn_temperature: f32,
+}
+
 impl Default for MagazineDef {
     fn default() -> Self {
         Self {
@@ -723,6 +799,7 @@ impl Default for MagazineDef {
             burst_interval: 0.0,
             auto_shoot: None,
             dual_gun: None,
+            heat: None,
         }
     }
 }
@@ -768,6 +845,102 @@ impl DualGunDef {
     fn read_float(section: &Element, name: &str, gun_name: &str) -> io::Result<f32> {
         section.get_child_float(name)
             .ok_or_else(|| invalid(format!("gun {gun_name} has no dualGun/{name}")))
+    }
+
+}
+
+impl GunHeatDef {
+
+    /// Read a gun's `mechanics` section, of the gun of the given name: its
+    /// `temperatureGun` mechanic, if it has one, and its `overheatGun` one.
+    fn read(mechanics: &Element, gun_name: &str) -> io::Result<Option<Self>> {
+
+        let Some(section) = mechanics.get_child_element("temperatureGun") else { return Ok(None) };
+
+        let mut thermal_states = section.get_child_element("thermalStates")
+            .into_iter()
+            .flat_map(|states| states.iter_children("state"))
+            .filter_map(pxml::Value::as_element)
+            .map(|state| GunThermalStateDef::read(state, gun_name))
+            .collect::<io::Result<Vec<_>>>()?;
+        if thermal_states.is_empty() {
+            return Err(invalid(format!("gun {gun_name} has no temperatureGun/thermalStates")));
+        }
+        thermal_states.sort_by(|a, b| a.max_temperature.total_cmp(&b.max_temperature));
+
+        let overheat = mechanics.get_child_element("overheatGun")
+            .map(|section| GunOverheatDef::read(section, gun_name))
+            .transpose()?;
+
+        Ok(Some(Self {
+            heating_per_shot: Self::read_float(section, "heatingPerShot", gun_name)?,
+            cooling_delay: Self::read_float(section, "coolingDelay", gun_name)?,
+            cooling_per_sec: Self::read_float(section, "coolingPerSec", gun_name)?,
+            hysteresis: Self::read_float(section, "thermalStateHysteresis", gun_name)?,
+            thermal_states,
+            overheat,
+        }))
+
+    }
+
+    /// Read a float of a gun's `temperatureGun` section, of the gun of the given name.
+    fn read_float(section: &Element, name: &str, gun_name: &str) -> io::Result<f32> {
+        section.get_child_float(name)
+            .ok_or_else(|| invalid(format!("gun {gun_name} has no temperatureGun/{name}")))
+    }
+
+    /// Its highest temperature, its hottest thermal state's top.
+    pub fn max_temperature(&self) -> f32 {
+        self.thermal_states.last().map_or(0.0, |state| state.max_temperature)
+    }
+
+}
+
+impl GunThermalStateDef {
+
+    /// Read a `thermalStates/state` section, of the gun of the given name: its
+    /// dispersion factor, the product of its `dynAttrs/multShotDispersionFactor`
+    /// modifiers.
+    fn read(section: &Element, gun_name: &str) -> io::Result<Self> {
+
+        let max_temperature = section.get_child_float("maxTemperature")
+            .ok_or_else(|| invalid(format!("gun {gun_name} has a thermal state without maxTemperature")))?;
+
+        let dispersion_factor = section.get_child_element("modifiers")
+            .into_iter()
+            .flat_map(|modifiers| modifiers.iter_children("mul"))
+            .filter_map(pxml::Value::as_element)
+            .filter(|modifier| modifier.get_child_string("name") == Some("dynAttrs/multShotDispersionFactor"))
+            .filter_map(|modifier| modifier.get_child_float("value"))
+            .product();
+
+        Ok(Self { max_temperature, dispersion_factor })
+
+    }
+
+}
+
+impl GunOverheatDef {
+
+    /// Read a gun's `overheatGun` section, of the gun of the given name, its warning
+    /// from the temperature it overheats at unless it sets one.
+    fn read(section: &Element, gun_name: &str) -> io::Result<Self> {
+
+        let on_temperature = Self::read_float(section, "tempOverheatOnThreshold", gun_name)?;
+
+        Ok(Self {
+            cooling_factor: Self::read_float(section, "coolingPerSecFactor", gun_name)?,
+            on_temperature,
+            off_temperature: Self::read_float(section, "tempOverheatOffThreshold", gun_name)?,
+            warn_temperature: section.get_child_float("tempOverheatWarnThreshold").unwrap_or(on_temperature),
+        })
+
+    }
+
+    /// Read a float of a gun's `overheatGun` section, of the gun of the given name.
+    fn read_float(section: &Element, name: &str, gun_name: &str) -> io::Result<f32> {
+        section.get_child_float(name)
+            .ok_or_else(|| invalid(format!("gun {gun_name} has no overheatGun/{name}")))
     }
 
 }
@@ -1157,6 +1330,11 @@ impl VehicleDef {
             .find_map(|gun| gun.get_child_element("dualGun"))
             .map(|section| DualGunDef::read(section, &gun_name))
             .transpose()?;
+        let heat = [guns.get_child_element(&gun_name), Some(gun_def)].into_iter().flatten()
+            .find_map(|gun| gun.get_child_element("mechanics"))
+            .map(|section| GunHeatDef::read(section, &gun_name))
+            .transpose()?
+            .flatten();
         let magazine = MagazineDef {
             size,
             interval,
@@ -1164,7 +1342,13 @@ impl VehicleDef {
             burst_interval,
             auto_shoot,
             dual_gun,
+            heat,
         };
+
+        let gun_prefab = [guns.get_child_element(&gun_name), Some(gun_def)].into_iter().flatten()
+            .find_map(|gun| gun.get_child_value_at(&["prefabs", "main"]))
+            .and_then(pxml::Value::as_string)
+            .map(str::to_string);
 
         let vision = VisionDef {
             view_range: turret.get_child_float("circularVisionRadius")
@@ -1189,6 +1373,7 @@ impl VehicleDef {
             mobility,
             aiming,
             magazine,
+            gun_prefab,
             vision,
             collision,
             siege,

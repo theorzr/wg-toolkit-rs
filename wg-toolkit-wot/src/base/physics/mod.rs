@@ -204,7 +204,7 @@ use self::contacts::{contacts_of, HullContacts, MAX_CONTACTS};
 use self::nav::NavGrid;
 
 pub use self::rubble::{DestructibleBreakage, DestructiblePiece, Rubble};
-pub use self::turret::{GunDispersion, Turret};
+pub use self::turret::{GunAim, GunDispersion, Turret};
 pub use self::fall::DestructibleFall;
 pub use self::ground::ground_at;
 

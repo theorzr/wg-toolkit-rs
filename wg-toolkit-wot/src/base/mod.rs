@@ -21,8 +21,8 @@ mod debug;
 
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::net::{IpAddr, SocketAddr, SocketAddrV4};
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::io;
 
@@ -55,16 +55,16 @@ use crate::game::account_commands::{
 };
 use crate::game::item_defs::{self, AimingDef, MagazineDef, MobilityDef, ShotDef, SiegeDef, VehicleDef, VisionDef};
 use crate::{init_tracing, load_script, AppBaseArgs, BaseArgs, CliResult};
+use crate::game::items::{IntCompactDescr, TankmanDescr, VehicleDescr};
 use crate::game::arena_defs::{ArenaTypeDef, STANDARD_GAMEPLAY};
 use crate::link::{ClientHost, LinkEvent, LinkStream, Message};
-use crate::game::items::{TankmanDescr, VehicleDescr};
 use crate::game::collision::VehicleCollision;
 use crate::game::item_prices::ItemPrices;
 
 use battle::{Arrival, Battle, BattleOptions, BattleSetup, Gathering};
 use garage::player::{AccountIds, Player};
 use garage::account::{self, Garage};
-use ballistics::gun::GunLoader;
+use ballistics::gun::Gun;
 use debug::DebugChannels;
 use garage::shop::Shop;
 
@@ -581,6 +581,8 @@ impl BaseThread {
             shots: def.shots,
             aiming: def.aiming,
             magazine: def.magazine,
+            type_descr: vehicle.descr.int_descr(),
+            gun_prefab: def.gun_prefab,
             vision: def.vision,
             collision: def.collision,
             siege: def.siege,
@@ -1044,6 +1046,10 @@ pub struct VehicleLoadout {
     aiming: AimingDef,
     /// How its gun's shells come beyond one per reload: its magazine and bursts.
     magazine: MagazineDef,
+    /// Its type's integer compact descriptor.
+    type_descr: IntCompactDescr,
+    /// Its gun's CGF prefab, if it has one.
+    gun_prefab: Option<String>,
     /// How far it sees and how hard it is to see.
     vision: VisionDef,
     /// Its shells, by integer descriptor, and how many of each.
@@ -1322,7 +1328,7 @@ fn targeting_info(aiming: &AimingDef, dispersion_factor: f32, yaw: f32, pitch: f
 }
 
 /// The `vehicleSettings` of a vehicle with this gun: its shell loaded, then the next one.
-fn vehicle_settings(entity_id: EntityId, gun: &GunLoader) -> Vec<VehicleSetting> {
+fn vehicle_settings(entity_id: EntityId, gun: &Gun) -> Vec<VehicleSetting> {
     let (loaded, next) = gun.shells();
     [(SETTING_CURRENT_SHELLS, loaded), (SETTING_NEXT_SHELLS, next)].into_iter()
         .map(|(code, shell)| VehicleSetting {

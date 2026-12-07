@@ -8,8 +8,13 @@
 //!   let go         or unconfirmed for 2 s, or its magazine empty: it stops, and its
 //!                  dispersion falls back; let go before its first shell, once fired
 //! ```
+//!
+//! While held, its shells come every interval of its magazine, each at the time it is
+//! due, see [`AutoShootGun::next_shell`], several a tick for the fastest guns. Each one
+//! is shown to its clients, see [`AutoShootGun::take_shots`].
 
 use crate::game::item_defs::AutoShootDef;
+use crate::base::TICK;
 
 
 /// How long the trigger stays held after its client last confirmed it, in seconds: the
@@ -24,6 +29,7 @@ const DISCRETE_THRESHOLD: f64 = 0.25;
 /// An automatic gun, see the module's documentation.
 #[derive(Debug, Clone)]
 pub struct AutoShootGun {
+    /// How its dispersion grows, and its shells' groups.
     def: AutoShootDef,
     /// Seconds between two groups of its shells, its magazine's interval.
     interval: f32,
@@ -36,25 +42,28 @@ pub struct AutoShootGun {
     /// Whether its state or its dispersion changed since last told, see
     /// [`Self::take_changed`].
     changed: bool,
-    /// Whether it fired a discrete shot since last told, see
-    /// [`Self::take_discrete_shot`].
-    discrete_shot: bool,
+    /// The shells it fired since last told, see [`Self::take_shots`].
+    shots: u32,
 }
 
-/// An automatic gun's trigger held: the game time it was pressed at, and the one it
-/// lapses at unless its client confirms it again; whether the gun fired since, and
-/// whether its client let it go before, see [`AutoShootGun::release`].
+/// An automatic gun's trigger, held, see the module's documentation.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct AutoShootTrigger {
+    /// The game time it was pressed at.
     since: f64,
+    /// The game time it lapses at, unless its client confirms it again.
     until: f64,
-    fired: bool,
+    /// The game time its next shell is due at, once it fired one: an interval after
+    /// that one. None before its first, which is due as soon as the gun is loaded.
+    next: Option<f64>,
+    /// Whether its client let it go before the gun fired.
     released: bool,
 }
 
 /// Whether an automatic gun shoots, as `AutoShootGunState`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AutoShootGunState {
+    /// Its trigger let go.
     None = 0,
     /// Its trigger held past the discrete threshold.
     Continuous = 1,
@@ -67,9 +76,13 @@ pub enum AutoShootGunState {
 /// `rate` a second up to `max`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AutoShootDispersion {
+    /// What its shells add at game time `since`.
     pub factor: f32,
+    /// The game time `factor` is as of.
     pub since: f64,
+    /// How much it grows by a second from there.
     pub rate: f32,
+    /// The most it grows to.
     pub max: f32,
 }
 
@@ -101,7 +114,7 @@ impl AutoShootGun {
             state: AutoShootGunState::None,
             dispersion,
             changed: false,
-            discrete_shot: false,
+            shots: 0,
         }
     }
 
@@ -120,7 +133,7 @@ impl AutoShootGun {
         self.trigger = Some(AutoShootTrigger {
             since: now,
             until,
-            fired: false,
+            next: None,
             released: false,
         });
         self.state = AutoShootGunState::Discrete;
@@ -132,14 +145,9 @@ impl AutoShootGun {
     /// not yet, for a tap within a tick to fire one.
     pub fn release(&mut self) {
         match &mut self.trigger {
-            Some(trigger) if !trigger.fired => trigger.released = true,
+            Some(trigger) if trigger.next.is_none() => trigger.released = true,
             _ => self.stop(),
         }
-    }
-
-    /// Whether its trigger is held, as settled.
-    pub fn held(&self) -> bool {
-        self.trigger.is_some()
     }
 
     /// Settle it at game time `now`: its trigger lapsed, it stops; held past the
@@ -177,14 +185,24 @@ impl AutoShootGun {
         }
     }
 
-    /// It fired a shell at game time `now`: a discrete shot adds its share to its
-    /// dispersion at once, continuous ones grow it as they go. Its trigger let go
-    /// before, it stops.
-    pub fn fired(&mut self, now: f64) {
+    /// The game time its next shell is due at, while its trigger is held: as soon as
+    /// pressed, then an interval after the last one, a tick late at most, the shells
+    /// missed further back skipped.
+    pub fn next_shell(&self, now: f64) -> Option<f64> {
+        let trigger = self.trigger?;
+        Some(trigger.next.map_or(now, |next| next.max(now - TICK.as_secs_f64())))
+    }
+
+    /// It fired a shell at game time `now`, the next one due `interval` seconds later,
+    /// its clients to be shown it whether it shoots discretely or continuously: a
+    /// discrete shot adds its share to its dispersion at once, continuous ones grow it
+    /// as they go. Its trigger let go before, it stops.
+    pub fn fired(&mut self, now: f64, interval: f32) {
 
         let Some(trigger) = &mut self.trigger else { return };
-        trigger.fired = true;
+        trigger.next = Some(now + f64::from(interval));
         let released = trigger.released;
+        self.shots += 1;
 
         if self.state == AutoShootGunState::Discrete {
             let factor = self.dispersion.at(now) + self.def.dispersion_per_shot;
@@ -194,7 +212,6 @@ impl AutoShootGun {
                 rate: 0.0,
                 max: self.def.max_dispersion,
             };
-            self.discrete_shot = true;
             self.changed = true;
         }
 
@@ -230,9 +247,11 @@ impl AutoShootGun {
         std::mem::take(&mut self.changed)
     }
 
-    /// Whether it fired a discrete shot since last asked.
-    pub fn take_discrete_shot(&mut self) -> bool {
-        std::mem::take(&mut self.discrete_shot)
+    /// The shells it fired since last asked: each one the client's `onDiscreteShot`,
+    /// which shows its flash and sound, continuous shooting only adding its own effects
+    /// around them.
+    pub fn take_shots(&mut self) -> u32 {
+        std::mem::take(&mut self.shots)
     }
 
 }
@@ -259,24 +278,24 @@ mod tests {
 
         let mut gun = ares();
         gun.activate(1.0);
-        assert!(gun.held());
+        assert!(gun.next_shell(0.0).is_some());
         assert_eq!(gun.state(), AutoShootGunState::Discrete);
         assert!(gun.take_changed());
 
-        gun.fired(1.0);
-        assert!(gun.take_discrete_shot());
+        gun.fired(1.0, 0.3);
+        assert_eq!(gun.take_shots(), 1);
         assert!((gun.dispersion().at(1.0) - 0.45).abs() < 1e-6);
 
         // Held past the threshold, growing by 1.5 a second.
         gun.settle(1.25);
         assert_eq!(gun.state(), AutoShootGunState::Continuous);
-        gun.fired(1.3);
-        assert!(!gun.take_discrete_shot());
+        gun.fired(1.3, 0.3);
+        assert_eq!(gun.take_shots(), 1);
         assert!((gun.dispersion().at(2.25) - 1.95).abs() < 1e-4);
         assert!((gun.dispersion().at(100.0) - 10.0).abs() < 1e-6);
 
         gun.release();
-        assert!(!gun.held());
+        assert!(gun.next_shell(0.0).is_none());
         assert_eq!(gun.state(), AutoShootGunState::None);
         assert_eq!(gun.dispersion().at(3.0), 0.0);
 
@@ -288,14 +307,14 @@ mod tests {
         let mut gun = ares();
         gun.activate(0.0);
         gun.release();
-        assert!(gun.held());
+        assert!(gun.next_shell(0.0).is_some());
 
         // Not continuous, however long until it is loaded.
         gun.settle(0.5);
         assert_eq!(gun.state(), AutoShootGunState::Discrete);
-        gun.fired(0.5);
-        assert!(gun.take_discrete_shot());
-        assert!(!gun.held());
+        gun.fired(0.5, 0.3);
+        assert_eq!(gun.take_shots(), 1);
+        assert!(gun.next_shell(0.0).is_none());
         assert_eq!(gun.state(), AutoShootGunState::None);
 
     }
@@ -307,10 +326,10 @@ mod tests {
         gun.activate(0.0);
         gun.activate(1.5);
         gun.settle(3.0);
-        assert!(gun.held());
+        assert!(gun.next_shell(0.0).is_some());
 
         gun.settle(3.6);
-        assert!(!gun.held());
+        assert!(gun.next_shell(0.0).is_none());
         assert_eq!(gun.state(), AutoShootGunState::None);
 
     }

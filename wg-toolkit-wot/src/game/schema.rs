@@ -22,6 +22,10 @@ pub fn register(app: &mut base::App) -> Result<(), BindError> {
     app.register_component::<GunMarkerComponent>()?;
     app.register_component::<Fire>()?;
     app.register_component::<AutoShootGunController>()?;
+    app.register_component::<TemperatureGunController>()?;
+    app.register_component::<OverheatGunComponent>()?;
+    app.register_component::<NetworkReplicationPointComponent>()?;
+    app.register_component::<NetworkVehicleHierarchy>()?;
     Ok(())
 }
 
@@ -417,7 +421,9 @@ component_schema! {
             /// Seconds between two groups of shells, `groupSize / defaultShotRate`
             /// groups a second to the client.
             defaultShotRate: f32,
+            /// Whether it shoots, discretely or continuously.
             stateStatus: Option<AutoShootGunStateStatus>,
+            /// What its shells add to its dispersion, and how fast that grows.
             dispersionStatus: Option<AutoShootGunDispersionStatus>,
             /// The trigger is held, sent again every `BURST_CONFIRMATION_DELTA` 0.5 s
             /// while it is.
@@ -433,7 +439,9 @@ script_dict! {
     /// `AutoShootGunState`, and its rate's factor, which divides its rate.
     #[derive(Debug, Clone)]
     pub struct AutoShootGunStateStatus {
+        /// An `AutoShootGunState`.
         pub state: u8,
+        /// What divides its rate.
         pub rateMultFactor: f32,
     }
 }
@@ -444,10 +452,108 @@ script_dict! {
     /// `shotDispersionPerSec` up to `maxShotDispersion`.
     #[derive(Debug, Clone)]
     pub struct AutoShootGunDispersionStatus {
+        /// What its shells add to its dispersion factor at `updateTime`.
         pub dispersionFactor: f32,
+        /// The server time `dispersionFactor` is as of.
         pub updateTime: f32,
+        /// How much it grows by a second from there.
         pub shotDispersionPerSec: f32,
+        /// The most it grows to.
         pub maxShotDispersion: f32,
+    }
+}
+
+component_schema! {
+    /// The temperature of a vehicle's gun that heats as it fires, which its clients show
+    /// on its gun and in their reticle.
+    pub TemperatureGunController {
+        cell {
+            /// Its temperature, as of a time, and how it changes from there.
+            stateStatus: Option<TemperatureGunStateStatus>,
+        }
+    }
+}
+
+script_dict! {
+    /// `TEMPERATURE_GUN_STATE_STATUS`: whether a gun cools, a `TEMPERATURE_GUN_STATE`,
+    /// its thermal state, and its temperature as of `updateTime` in server time,
+    /// changing by `directionFactor` a `SERVER_TICK_LENGTH` while it heats or cools, as
+    /// fast as `coolingPerSecFactor` has its cooling.
+    #[derive(Debug, Clone)]
+    pub struct TemperatureGunStateStatus {
+        /// A `TEMPERATURE_GUN_STATE`: idle, heating, cooling, or waiting to cool.
+        pub state: u8,
+        /// Its thermal state, an index in its gun's, coolest first.
+        pub thermalStateID: u8,
+        /// The server time `currentTemperature` is as of.
+        pub updateTime: f32,
+        /// How much its temperature changes by a `SERVER_TICK_LENGTH` from there, while
+        /// it heats or cools: negative while it cools.
+        pub directionFactor: f32,
+        /// Its temperature at `updateTime`, in degrees.
+        pub currentTemperature: f32,
+        /// What its cooling is multiplied by: less than 1 while overheated.
+        pub coolingPerSecFactor: f32,
+    }
+}
+
+component_schema! {
+    /// Whether a vehicle's heating gun is overheated, an `OVERHEAT_GUN_STATE`: its
+    /// client fires it not while it is.
+    pub OverheatGunComponent {
+        cell {
+            /// An `OVERHEAT_GUN_STATE`: idle, warned, or overheated.
+            state: u8,
+        }
+    }
+}
+
+component_schema! {
+    /// The CGF game objects an entity replicates to its clients, which create each from
+    /// its prefab, under its network id, see the client's `cgf_network`.
+    pub NetworkReplicationPointComponent {
+        cell {
+            status: Vec<GameObjectStateInfo>,
+            /// The network ids of those removed since.
+            removed: Vec<u32>,
+        }
+    }
+}
+
+script_dict! {
+    /// `GAME_OBJECT_STATE_INFO`: a replicated game object, of its prefab, created as its
+    /// `cgf_network.RecreateMethod`, under its network id, a child of its parent's, or
+    /// of none, and whether it is active.
+    #[derive(Debug, Clone)]
+    pub struct GameObjectStateInfo {
+        pub prefabPath: String,
+        pub recreateMethod: u8,
+        pub networkID: u32,
+        pub parentID: u32,
+        pub active: bool,
+    }
+}
+
+component_schema! {
+    /// Where a vehicle's replicated game objects go: each into one of its slots, as the
+    /// client's `createClientVehicleHierarchy` puts it there once its appearance is
+    /// ready.
+    pub NetworkVehicleHierarchy {
+        cell {
+            /// Its type's integer compact descriptor.
+            vehTypeCD: u32,
+            hierarchyInfo: Vec<VehicleHierarchyInfo>,
+        }
+    }
+}
+
+script_dict! {
+    /// `VEHICLE_HIERARCHY_INFO`: the slot of a vehicle that a replicated game object, by
+    /// its network id, goes into.
+    #[derive(Debug, Clone)]
+    pub struct VehicleHierarchyInfo {
+        pub slotName: String,
+        pub networkID: u32,
     }
 }
 

@@ -10,13 +10,15 @@ The client loads this script at its start, before the login screen: each part ho
 the client there, its hooks installed all or none, see `wgtk.hooks`.
 """
 
-from gui.mods.wgtk import debug_draw, login, servers, ui
+from gui.mods.wgtk import debug_draw, login, servers, ui, wheels_probe
 
 
 servers.install()
 login.install()
 ui.install()
 debug_draw.install()
+# TEMPORARY: the probe of others' wheels, see `wgtk.wheels_probe`.
+wheels_probe.install()
 
 
 def init():

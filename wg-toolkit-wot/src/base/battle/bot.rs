@@ -30,7 +30,7 @@ use std::fmt;
 
 use glam::{Vec3, Vec4};
 
-use crate::base::physics::{movement_flag, wrap_angle, GunDispersion, Vehicle, VehicleId, World};
+use crate::base::physics::{movement_flag, wrap_angle, GunAim, GunDispersion, Vehicle, VehicleId, World};
 use crate::base::debug::{self, DebugChannel, DebugPlace};
 use crate::game::collision::VehiclePart;
 use crate::base::TICK;
@@ -220,7 +220,7 @@ impl Bot {
         //     return false;
         // }
 
-        let (position, _, dispersion) = vehicle.turret.gun_marker(&vehicle.hull);
+        let GunAim { position, dispersion, .. } = vehicle.turret.gun_aim(&vehicle.hull);
         let aim = fire.aimed_at();
         Self::aimed(vehicle, dispersion, aim.distance(position))
             && !allies.iter().any(|ally| ally.in_the_way(position, aim))
@@ -379,7 +379,7 @@ impl BotFire {
         let (spot, velocity) = self.spot.motion(world);
 
         let vehicle = world.vehicle(id);
-        let (eye, _, _) = vehicle.turret.gun_marker(&vehicle.hull);
+        let eye = vehicle.turret.gun_aim(&vehicle.hull).position;
         let speed = vehicle.turret.shot_speed().max(f32::EPSILON);
         self.aim = spot;
         for _ in 0..LEAD_PASSES {

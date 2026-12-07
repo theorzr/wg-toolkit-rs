@@ -111,6 +111,19 @@ impl Ty {
         &self.inner.1
     }
 
+    /// Whether a value of it can change in part, a dict's field or a sequence's slice:
+    /// over NRL, a dynamic component's property of such a type is updated with the kind
+    /// of its change and its length first, one of any other type with its value alone.
+    pub fn is_nestable(&self) -> bool {
+        match self.kind() {
+            TyKind::Alias(inner) => inner.is_nestable(),
+            TyKind::Dict(_) |
+            TyKind::Array(_) |
+            TyKind::Tuple(_) => true,
+            _ => false,
+        }
+    }
+
     /// Check if this value is a valid instance of the given type.
     pub fn is_instance(&self, value: &Value) -> bool {
         match (value, self.kind()) {

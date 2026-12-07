@@ -33,7 +33,20 @@ const TURRET_UPRIGHT: f32 = 0.0;
 /// disc, see [`GunDispersion::focus`]. Our choice, 20 km/h.
 const UNIFORM_SPEED: f32 = 20.0 / 3.6;
 
-/// How a gun's shots stray from where it points, see [`Turret::gun_marker`].
+/// Where a gun fires from and how, as the client's `getCurShotPosition` gives it, see
+/// [`Turret::gun_aim`]: what the gun marker shows, and what its shells start with.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GunAim {
+    /// Where its shells start, at its muzzle.
+    pub position: Vec3,
+    /// Their velocity there, in m/s, before dispersion: along the gun, at its shells'
+    /// speed.
+    pub velocity: Vec3,
+    /// How they stray from it.
+    pub dispersion: GunDispersion,
+}
+
+/// How a gun's shots stray from where it points, see [`Turret::gun_aim`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GunDispersion {
     /// The angle they stay within, in radians.
@@ -323,7 +336,7 @@ impl Turret {
     /// [`UNIFORM_SPEED`], and by how far the dispersion is aimed down: at `factor` times
     /// its base one, `1 / factor²` as much (our choice), so that a gun widened by its
     /// shot, 4 times say, spreads them almost uniformly.
-    pub fn gun_marker(&self, hull: &Hull) -> (Vec3, Vec3, GunDispersion) {
+    pub fn gun_aim(&self, hull: &Hull) -> GunAim {
 
         // Turret yaw, then gun pitch (positive downward), on the hull.
         let gun = Quat::from_rotation_y(self.yaw) * Quat::from_rotation_x(self.pitch);
@@ -335,7 +348,11 @@ impl Turret {
                 / (self.dispersion_factor * self.dispersion_factor),
         };
 
-        (gun_position(hull, self), direction * self.shot_speed, dispersion)
+        GunAim {
+            position: gun_position(hull, self),
+            velocity: direction * self.shot_speed,
+            dispersion,
+        }
 
     }
 
@@ -409,7 +426,7 @@ mod tests {
             turret.step(1.0, &hull, &Space::default());
         }
         // The shell's arc goes through the point.
-        let (position, velocity, _) = turret.gun_marker(&hull);
+        let GunAim { position, velocity, .. } = turret.gun_aim(&hull);
         let to = point - position;
         let horizontal = Vec3::new(velocity.x, 0.0, velocity.z);
         let time = Vec3::new(to.x, 0.0, to.z).length() / horizontal.length();
@@ -419,7 +436,7 @@ mod tests {
         let (yaw, pitch) = (turret.yaw, turret.pitch);
         turret.hold(yaw, pitch);
         turret.step(1.0, &hull, &Space::default());
-        assert_eq!(turret.gun_marker(&hull).1, velocity);
+        assert_eq!(turret.gun_aim(&hull).velocity, velocity);
     }
 
     #[test]
@@ -439,7 +456,7 @@ mod tests {
             turret.step(1.0, &hull, &Space::default());
         }
         // It flies the loaded shell's arc onto the point.
-        let (position, velocity, _) = turret.gun_marker(&hull);
+        let GunAim { position, velocity, .. } = turret.gun_aim(&hull);
         let velocity = velocity.normalize() * shell.speed;
         let to = point - position;
         let horizontal = Vec3::new(velocity.x, 0.0, velocity.z);
@@ -463,7 +480,7 @@ mod tests {
         }
         assert!(((turret.dispersion_factor - 1.0) - (moving - 1.0) / std::f32::consts::E).abs() < 1e-3);
         // Aimed straight ahead, the shell leaves at the shot speed.
-        let (position, velocity, dispersion) = turret.gun_marker(&hull);
+        let GunAim { position, velocity, dispersion } = turret.gun_aim(&hull);
         assert_eq!(position, Vec3::new(0.0, GUN_HEIGHT, 0.0));
         assert!((velocity - Vec3::new(0.0, 0.0, 716.0)).length() < 1e-3);
         assert!((dispersion.angle - 0.0035 * turret.dispersion_factor).abs() < 1e-6);
@@ -476,7 +493,7 @@ mod tests {
         turret.fired(&hull);
         // Stopped, after-shot factor 4: √(1 + 4²).
         assert!((turret.dispersion_factor - 17.0f32.sqrt()).abs() < 1e-5);
-        assert!((turret.gun_marker(&hull).2.focus - 1.0 / 17.0).abs() < 1e-5);
+        assert!((turret.gun_aim(&hull).dispersion.focus - 1.0 / 17.0).abs() < 1e-5);
         // Firing again right away widens it no further.
         turret.fired(&hull);
         assert!((turret.dispersion_factor - 17.0f32.sqrt()).abs() < 1e-5);
@@ -484,22 +501,22 @@ mod tests {
         for _ in 0..200 {
             turret.step(0.1, &hull, &Space::default());
         }
-        assert!(turret.gun_marker(&hull).2.focus > 0.99);
+        assert!(turret.gun_aim(&hull).dispersion.focus > 0.99);
     }
 
     #[test]
     fn shots_gather_when_stopped_and_spread_when_moving() {
         let mut hull = chieftain();
         let turret = Turret::new(chieftain_aiming());
-        assert_eq!(turret.gun_marker(&hull).2.focus, 1.0);
+        assert_eq!(turret.gun_aim(&hull).dispersion.focus, 1.0);
         hull.speed = UNIFORM_SPEED / 2.0;
-        assert!((turret.gun_marker(&hull).2.focus - 0.5).abs() < 1e-6);
+        assert!((turret.gun_aim(&hull).dispersion.focus - 0.5).abs() < 1e-6);
         // Sliding counts as moving.
         hull.speed = 0.0;
         hull.slide = UNIFORM_SPEED / 2.0;
-        assert!((turret.gun_marker(&hull).2.focus - 0.5).abs() < 1e-6);
+        assert!((turret.gun_aim(&hull).dispersion.focus - 0.5).abs() < 1e-6);
         hull.speed = -2.0 * UNIFORM_SPEED;
-        assert_eq!(turret.gun_marker(&hull).2.focus, 0.0);
+        assert_eq!(turret.gun_aim(&hull).dispersion.focus, 0.0);
     }
 
     #[test]

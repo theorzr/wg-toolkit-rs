@@ -1087,7 +1087,6 @@ impl EntityComponents<'_> {
         }
         let properties = dispatch.properties.len();
         let node = self.nrl_nodes.take(1 + properties + dispatch.client_methods.len() + 1)?;
-
         let slot = self.components.insert(ComponentState {
             type_id,
             nrl_type_id,
@@ -1266,7 +1265,7 @@ impl ComponentState {
                     let value = self.values[usize::from(property)].as_ref().expect("set");
                     let mut fragment = self.record(property);
 
-                    if def.volatile {
+                    if def.volatile || !def.ty.is_nestable() {
                         value.write(&mut fragment, &def.ty)?;
                     } else {
                         // `[kind 0: the whole value][packed length][value]`.

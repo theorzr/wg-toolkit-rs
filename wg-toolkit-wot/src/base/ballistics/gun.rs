@@ -1,13 +1,29 @@
-//! A vehicle's gun as the server runs it: its ammunition, the shell loaded and the one
-//! it loads next, its magazine and bursts, and its reload, as the client expects them,
-//! see [`GunLoader`]; and where its shells go, off its aim within its dispersion, see
+//! A vehicle's gun as the server runs it, see [`Gun`]: its ammunition, the shell
+//! loaded and the one it loads next, its magazine and bursts, and its reload, as the
+//! client expects them; and where its shells go, off its aim within its dispersion, see
 //! [`disperse`]. A shell fired then flies on its own, see [`Shot`].
 //!
+//! A gun fires two ways. Its trigger pulled, by its client or its bot,
+//! [`Gun::fire`] fires its loaded shell, the first of its burst. Every tick,
+//! [`Gun::fire_due`] fires what comes on its own: the rest of a burst, a dual
+//! gun's volley once charged, an automatic gun's shells while its trigger is held.
+//!
 //! ```text
-//!   loaded           fire: a shell, the first of its burst, the reload starting then
-//!   in a burst       fire_burst: the next shell, every burst interval
+//!   loaded           fire: a shell, the first of its burst, its reload starting then
+//!   in a burst       fire_due: the next shell, every burst interval
 //!   after them       the magazine's interval, while it has shells left
 //!   magazine empty   a whole reload, of the next shell, the magazine full again
+//! ```
+//!
+//! Some guns have a part of their own, which changes how they fire:
+//!
+//! ```text
+//!   dual         two barrels: fire fires the active one, in turn, and fire_due both
+//!                at once, once its volley charged
+//!   auto_shoot   a trigger held: fire_due fires its magazine, a shell every interval,
+//!                several a tick for the fastest guns, each as it is due
+//!   heat         each shell heats it, more dispersed; overheated, it fires nothing
+//!                until cooled down
 //! ```
 
 use std::f32::consts::TAU;
@@ -16,10 +32,11 @@ use glam::Vec3;
 use rand::Rng;
 
 use crate::game::item_defs::{MagazineDef, ShotDef};
-use crate::base::physics::GunDispersion;
+use crate::base::physics::{GunAim, GunDispersion};
 
-use super::dual_gun::{DualGun, DualGunChargerAction, DualGunChargerStatus};
+use super::dual::{DualGun, DualGunChargerAction, DualGunChargerStatus};
 use super::auto_shoot::AutoShootGun;
+use super::heat::GunHeat;
 use super::shot::Shot;
 
 
@@ -27,10 +44,19 @@ use super::shot::Shot;
 /// [`dispersed_share`]. Our choice.
 const CENTERED_SIGMAS: f32 = 2.0;
 
+/// How early a reload counts as over, in seconds: a tenth of a tick, so that a shell
+/// due every 3 ticks fires on its third even when the ticks run a hair short. Our
+/// choice.
+const RELOAD_TOLERANCE: f64 = 0.01;
+
+/// The most shells an automatic gun fires in one tick, however short its interval. Our
+/// choice: the fastest, the Tesák's 1200 a minute, fire 2.
+const MAX_HELD_SHELLS: usize = 8;
+
 
 /// A vehicle's gun, see the module's documentation.
 #[derive(Debug, Clone)]
-pub struct GunLoader {
+pub struct Gun {
     /// Each shell the gun fires, and how many are left of it, those in the gun included
     /// until fired.
     pub ammo: Vec<(ShotDef, u32)>,
@@ -72,6 +98,8 @@ pub struct GunLoader {
     dual_gun: Option<DualGun>,
     /// Its trigger, for an automatic gun, which fires its magazine while held.
     auto_shoot: Option<AutoShootGun>,
+    /// Its temperature, for a gun that heats as it fires, and fires not overheated.
+    heat: Option<GunHeat>,
     /// The id the next shell fired takes.
     next_shot_id: i32,
 }
@@ -88,7 +116,16 @@ pub struct GunReload {
     pub end: f64,
 }
 
-impl GunLoader {
+impl GunReload {
+
+    /// Whether it is over by game time `now`, within [`RELOAD_TOLERANCE`].
+    pub fn over(&self, now: f64) -> bool {
+        now + RELOAD_TOLERANCE >= self.end
+    }
+
+}
+
+impl Gun {
 
     // -- Made --
 
@@ -111,6 +148,7 @@ impl GunLoader {
             reload: None,
             dual_gun: None,
             auto_shoot: None,
+            heat: None,
             next_shot_id: 1,
         };
 
@@ -134,10 +172,12 @@ impl GunLoader {
     }
 
     /// The same gun with this magazine and these bursts, its magazine full, its two
-    /// barrels for a dual gun, and its trigger for an automatic gun.
+    /// barrels for a dual gun, its trigger for an automatic gun, and its temperature
+    /// for a gun that heats, cold.
     pub fn with_magazine(mut self, magazine: MagazineDef) -> Self {
         self.dual_gun = magazine.dual_gun.clone().map(DualGun::new);
         self.auto_shoot = magazine.auto_shoot.clone().map(|def| AutoShootGun::new(def, magazine.interval));
+        self.heat = magazine.heat.clone().map(GunHeat::new);
         self.magazine = magazine;
         self.magazine_shells = self.full_magazine();
         self
@@ -145,25 +185,19 @@ impl GunLoader {
 
     // -- Firing --
 
-    /// Fire the loaded shell at game time `now` from `start` toward `direction`, off
-    /// within the `dispersion`, see [`disperse`], if the gun is loaded and has a shell
-    /// left: the first of a burst, which [`Self::fire_burst`] fires the rest of. Once
-    /// they are fired, the gun waits for its magazine's interval while it has some left,
-    /// else reloads whole with its next shell, or another one once there is none of it
-    /// left. That reload starts now, the burst's other shells in it, for the client to
-    /// know when it can fire again as soon as it fires.
+    /// Its trigger pulled at game time `now`, by its client or its bot: fire the loaded
+    /// shell, aimed so, see [`disperse`], if the gun is loaded and has a shell left, the
+    /// first of a burst, which [`Self::fire_due`] fires the rest of. Once they are
+    /// fired, the gun waits for its magazine's interval while it has some left, else
+    /// reloads whole with its next shell, or another one once there is none of it left.
+    /// That reload starts now, the burst's other shells in it, for the client to know
+    /// when it can fire again as soon as it fires.
     ///
     /// A dual gun fires its active barrel instead, see [`DualGun::fire`].
-    pub fn fire(
-        &mut self,
-        now: f64,
-        start: Vec3,
-        direction: Vec3,
-        dispersion: GunDispersion,
-    ) -> Option<Shot> {
+    pub fn fire(&mut self, now: f64, aim: &GunAim) -> Option<Shot> {
 
         if self.dual_gun.is_some() {
-            return self.fire_barrel(now, start, direction, dispersion);
+            return self.fire_barrel(now, aim);
         }
 
         self.settle(now);
@@ -172,7 +206,7 @@ impl GunLoader {
         }
 
         let burst = self.magazine.burst_size.min(self.magazine_shells);
-        let mut shot = self.shoot(start, direction, dispersion)?;
+        let mut shot = self.shoot(now, aim)?;
         shot.burst = Some(burst);
 
         // The rest of its burst to come, then the magazine's interval, or a whole reload
@@ -190,146 +224,33 @@ impl GunLoader {
 
     }
 
-    /// Fire the next shell of the burst going on, if it is due by game time `now`, as
-    /// [`Self::fire`] does, whose reload goes on. Once the burst empties the magazine,
-    /// the gun loads its next shell.
-    pub fn fire_burst(
-        &mut self,
-        now: f64,
-        start: Vec3,
-        direction: Vec3,
-        dispersion: GunDispersion,
-    ) -> Option<Shot> {
-
-        let (left, at) = self.burst_shells.filter(|&(_, at)| now >= at)?;
-        let Some(shot) = self.shoot(start, direction, dispersion) else {
-            self.burst_shells = None;
-            self.after_shots(now);
-            return None;
-        };
-
-        if left > 1 {
-            self.burst_shells = Some((left - 1, at + f64::from(self.magazine.burst_interval)));
-        } else {
-            self.burst_shells = None;
-            if self.magazine_shells == 0 {
-                self.load_next();
-            }
-        }
-
-        Some(shot)
-
-    }
-
     /// Fire a dual gun's active barrel, if it can, see [`DualGun::fire`]: the shell
     /// loaded, the next one once none of it is left.
-    fn fire_barrel(&mut self, now: f64, start: Vec3, direction: Vec3, dispersion: GunDispersion) -> Option<Shot> {
+    fn fire_barrel(&mut self, now: f64, aim: &GunAim) -> Option<Shot> {
 
         if !self.has_left(self.loaded_shell) {
             return None;
         }
         let barrel = self.dual_gun.as_mut()?.fire(now)?;
 
-        let mut shot = self.take_shell(start, direction, dispersion)?;
+        let mut shot = self.take_shell(now, aim)?;
         shot.burst = Some(1);
         shot.barrel = barrel;
         Some(shot)
 
     }
 
-    /// Fire a dual gun's volley, once charged by game time `now`, see
-    /// [`DualGun::take_volley`]: a shell from each barrel, while it has some left, the
-    /// first one showing both barrels firing. Both go the same way off the aim, within
-    /// the `dispersion`, as one shot.
-    pub fn fire_volley(&mut self, now: f64, start: Vec3, direction: Vec3, dispersion: GunDispersion) -> Vec<Shot> {
+    /// Fire the shell loaded at game time `now`, aimed so, if any is left and the gun is
+    /// not overheated: one fewer, unless its reload is forced, and the gun heats. A dual
+    /// gun loads the next shell once none of it is left.
+    fn take_shell(&mut self, now: f64, aim: &GunAim) -> Option<Shot> {
 
-        if !self.dual_gun.as_mut().is_some_and(|dual_gun| dual_gun.take_volley(now)) {
-            return Vec::new();
+        if let Some(heat) = &mut self.heat {
+            heat.settle(now);
+            if !heat.fires() {
+                return None;
+            }
         }
-
-        let direction = disperse(direction.normalize(), dispersion, &mut rand::thread_rng());
-        let mut shots = Vec::new();
-        for barrel in 0..2 {
-            let Some(mut shot) = self.take_shell(start, direction, GunDispersion::NONE) else { break };
-            shot.barrel = barrel;
-            shots.push(shot);
-        }
-
-        if let Some(first) = shots.first_mut() {
-            first.burst = Some(1);
-            first.volley = true;
-        }
-        shots
-
-    }
-
-    /// Fire an automatic gun's next shell at game time `now` while its trigger is held,
-    /// see [`AutoShootGun`], as [`Self::fire`] fires it: every magazine interval, as
-    /// soon as loaded. Its shells are no bursts: its component shows them, not
-    /// `showShooting`. Its magazine empty, it stops until its trigger is pressed again.
-    pub fn fire_held(&mut self, now: f64, start: Vec3, direction: Vec3, dispersion: GunDispersion) -> Option<Shot> {
-
-        let auto_shoot = self.auto_shoot.as_mut()?;
-        auto_shoot.settle(now);
-        if !auto_shoot.held() {
-            return None;
-        }
-
-        let mut shot = self.fire(now, start, direction, dispersion)?;
-        shot.burst = None;
-
-        let auto_shoot = self.auto_shoot.as_mut()?;
-        auto_shoot.fired(now);
-        if self.magazine_shells == 0 {
-            auto_shoot.stop();
-        }
-        Some(shot)
-
-    }
-
-    /// Its trigger, for an automatic gun.
-    pub fn auto_shoot(&self) -> Option<&AutoShootGun> {
-        self.auto_shoot.as_ref()
-    }
-
-    /// Its trigger, for an automatic gun, to be pressed, held or let go.
-    pub fn auto_shoot_mut(&mut self) -> Option<&mut AutoShootGun> {
-        self.auto_shoot.as_mut()
-    }
-
-    /// A client asks this of its dual gun's volley at game time `now`, see
-    /// [`DualGun::charge`]. What its client is told, if anything; nothing without a dual
-    /// gun.
-    pub fn charge_volley(&mut self, now: f64, action: DualGunChargerAction) -> Option<DualGunChargerStatus> {
-        self.dual_gun.as_mut()?.charge(now, action)
-    }
-
-    /// Its two barrels, for a dual gun.
-    pub fn dual_gun(&self) -> Option<&DualGun> {
-        self.dual_gun.as_ref()
-    }
-
-    /// Its two barrels, for a dual gun, to be stepped.
-    pub fn dual_gun_mut(&mut self) -> Option<&mut DualGun> {
-        self.dual_gun.as_mut()
-    }
-
-    /// Fire a shell of the magazine, without waiting or reloading: it starts flying.
-    fn shoot(&mut self, start: Vec3, direction: Vec3, dispersion: GunDispersion) -> Option<Shot> {
-
-        if self.magazine_shells == 0 {
-            return None;
-        }
-
-        let shot = self.take_shell(start, direction, dispersion)?;
-        self.magazine_shells -= 1;
-        Some(shot)
-
-    }
-
-    /// Fire the shell loaded, if any is left: one fewer, unless its reload is forced. A
-    /// dual gun loads the next shell once none of it is left.
-    fn take_shell(&mut self, start: Vec3, direction: Vec3, dispersion: GunDispersion) -> Option<Shot> {
 
         let (def, count) = self.ammo.get_mut(self.loaded_shell).filter(|(_, count)| *count > 0)?;
         if self.forced_reload.is_none() {
@@ -340,11 +261,30 @@ impl GunLoader {
             self.load_next();
         }
 
+        if let Some(heat) = &mut self.heat {
+            heat.fired(now);
+        }
+
         let id = self.next_shot_id;
         self.next_shot_id += 1;
 
-        let velocity = disperse(direction.normalize(), dispersion, &mut rand::thread_rng()) * def.speed;
-        Some(Shot::new(id, def, start, velocity))
+        let direction = disperse(aim.velocity.normalize(), aim.dispersion, &mut rand::thread_rng());
+        let velocity = direction * def.speed;
+        Some(Shot::new(id, def, aim.position, velocity))
+
+    }
+
+    /// Fire a shell of the magazine at game time `now`, aimed so, without waiting or
+    /// reloading: it starts flying.
+    fn shoot(&mut self, now: f64, aim: &GunAim) -> Option<Shot> {
+
+        if self.magazine_shells == 0 {
+            return None;
+        }
+
+        let shot = self.take_shell(now, aim)?;
+        self.magazine_shells -= 1;
+        Some(shot)
 
     }
 
@@ -357,6 +297,160 @@ impl GunLoader {
             self.load_next();
             self.start_reload(now, self.reload_time());
         }
+    }
+
+    /// Fire what comes on its own by game time `now`, aimed so: the rest of its burst,
+    /// and, unless `locked`, a dual gun's volley once charged and an automatic gun's
+    /// shells while its trigger is held. A locked gun, under water or before the battle
+    /// say, only ends its burst.
+    pub fn fire_due(&mut self, now: f64, aim: &GunAim, locked: bool) -> Vec<Shot> {
+
+        let mut shots = self.fire_burst(now, aim);
+        if !locked {
+            shots.extend(self.fire_volley(now, aim));
+            shots.extend(self.fire_held(now, aim));
+        }
+        shots
+
+    }
+
+    /// Fire the shells of the burst going on due by game time `now`, as [`Self::fire`]
+    /// does, whose reload goes on. Once the burst empties the magazine, the gun loads
+    /// its next shell.
+    fn fire_burst(&mut self, now: f64, aim: &GunAim) -> Vec<Shot> {
+
+        let mut shots = Vec::new();
+        while let Some((left, at)) = self.burst_shells.filter(|&(_, at)| now >= at) {
+
+            let Some(shot) = self.shoot(now, aim) else {
+                self.burst_shells = None;
+                self.after_shots(now);
+                break;
+            };
+            shots.push(shot);
+
+            if left > 1 {
+                self.burst_shells = Some((left - 1, at + f64::from(self.magazine.burst_interval)));
+            } else {
+                self.burst_shells = None;
+                if self.magazine_shells == 0 {
+                    self.load_next();
+                }
+            }
+
+        }
+        shots
+
+    }
+
+    /// Fire a dual gun's volley, once charged by game time `now`, see
+    /// [`DualGun::take_volley`]: a shell from each barrel, while it has some left, the
+    /// first one showing both barrels firing. Both go the same way off the aim, within
+    /// its dispersion, as one shot.
+    fn fire_volley(&mut self, now: f64, aim: &GunAim) -> Vec<Shot> {
+
+        if !self.dual_gun.as_mut().is_some_and(|dual_gun| dual_gun.take_volley(now)) {
+            return Vec::new();
+        }
+
+        let direction = disperse(aim.velocity.normalize(), aim.dispersion, &mut rand::thread_rng());
+        let dispersed = GunAim {
+            velocity: direction,
+            dispersion: GunDispersion::NONE,
+            ..*aim
+        };
+        let mut shots = Vec::new();
+        for barrel in 0..2 {
+            let Some(mut shot) = self.take_shell(now, &dispersed) else { break };
+            shot.barrel = barrel;
+            shots.push(shot);
+        }
+
+        if let Some(first) = shots.first_mut() {
+            first.burst = Some(1);
+            first.volley = true;
+        }
+        shots
+
+    }
+
+    /// Fire an automatic gun's shells due by game time `now` while its trigger is held,
+    /// see [`AutoShootGun`], as [`Self::fire`] fires them: the first as soon as loaded,
+    /// then one every magazine interval, each at the time it is due, several a tick for
+    /// the fastest guns. Its shells are no bursts: its component shows them, not
+    /// `showShooting`. Its magazine empty, or the gun overheated, it stops until its
+    /// trigger is pressed again.
+    fn fire_held(&mut self, now: f64, aim: &GunAim) -> Vec<Shot> {
+
+        let mut shots = Vec::new();
+        let Some(auto_shoot) = self.auto_shoot.as_mut() else { return shots };
+        auto_shoot.settle(now);
+
+        while shots.len() < MAX_HELD_SHELLS {
+
+            let due = self.auto_shoot.as_ref().and_then(|auto_shoot| auto_shoot.next_shell(now));
+            let Some(at) = due.filter(|&at| at <= now + RELOAD_TOLERANCE).map(|at| at.min(now)) else {
+                break;
+            };
+            let Some(mut shot) = self.fire(at, aim) else { break };
+            shot.burst = None;
+            shots.push(shot);
+
+            let interval = self.interval();
+            let stops = self.magazine_shells == 0 || self.overheated();
+            let Some(auto_shoot) = self.auto_shoot.as_mut() else { break };
+            auto_shoot.fired(at, interval);
+            if stops {
+                auto_shoot.stop();
+            }
+
+        }
+        shots
+
+    }
+
+    // -- Its parts --
+
+    /// Its two barrels, for a dual gun.
+    pub fn dual_gun(&self) -> Option<&DualGun> {
+        self.dual_gun.as_ref()
+    }
+
+    /// Its two barrels, for a dual gun, to be stepped.
+    pub fn dual_gun_mut(&mut self) -> Option<&mut DualGun> {
+        self.dual_gun.as_mut()
+    }
+
+    /// A client asks this of its dual gun's volley at game time `now`, see
+    /// [`DualGun::charge`]. What its client is told, if anything; nothing without a dual
+    /// gun.
+    pub fn charge_volley(&mut self, now: f64, action: DualGunChargerAction) -> Option<DualGunChargerStatus> {
+        self.dual_gun.as_mut()?.charge(now, action)
+    }
+
+    /// Its trigger, for an automatic gun.
+    pub fn auto_shoot(&self) -> Option<&AutoShootGun> {
+        self.auto_shoot.as_ref()
+    }
+
+    /// Its trigger, for an automatic gun, to be pressed, held or let go.
+    pub fn auto_shoot_mut(&mut self) -> Option<&mut AutoShootGun> {
+        self.auto_shoot.as_mut()
+    }
+
+    /// Its temperature, for a gun that heats as it fires.
+    pub fn heat(&self) -> Option<&GunHeat> {
+        self.heat.as_ref()
+    }
+
+    /// Its temperature, for a gun that heats as it fires, to be settled.
+    pub fn heat_mut(&mut self) -> Option<&mut GunHeat> {
+        self.heat.as_mut()
+    }
+
+    /// Whether it is overheated, for a gun that heats: it fires nothing until cooled.
+    pub fn overheated(&self) -> bool {
+        self.heat.as_ref().is_some_and(|heat| !heat.fires())
     }
 
     // -- Its shells --
@@ -488,7 +582,7 @@ impl GunLoader {
     /// filled again if it reloaded whole.
     pub fn take_loaded(&mut self, now: f64) -> bool {
         self.settle(now);
-        self.reload.take_if(|reload| now >= reload.end).is_some()
+        self.reload.take_if(|reload| reload.over(now)).is_some()
     }
 
     /// The reload going on.
@@ -546,7 +640,7 @@ impl GunLoader {
 
     /// Whether the gun is loaded by game time `now`.
     pub fn is_loaded(&self, now: f64) -> bool {
-        self.reload.is_none_or(|reload| now >= reload.end)
+        self.reload.is_none_or(|reload| reload.over(now))
     }
 
     /// Start a reload of this many seconds at game time `now`.
@@ -623,7 +717,7 @@ mod tests {
     use rand::SeedableRng;
 
     use crate::game::items::{item_type, IntCompactDescr};
-    use crate::game::item_defs::{DualGunDef, ShellKind};
+    use crate::game::item_defs::{AutoShootDef, DualGunDef, ShellKind};
 
     use super::super::fixtures::shot;
     use super::*;
@@ -650,6 +744,7 @@ mod tests {
             burst_interval: 0.5,
             auto_shoot: None,
             dual_gun: None,
+            heat: None,
         }
     }
 
@@ -661,24 +756,33 @@ mod tests {
         })
     }
 
-    /// Fire it at game time `now` from the origin along +Z.
-    fn fire(gun: &mut GunLoader, now: f64) -> Option<Shot> {
-        gun.fire(now, Vec3::ZERO, Vec3::Z, GunDispersion::NONE)
+    /// Aimed from the origin along +Z, without dispersion.
+    const AIM: GunAim = GunAim {
+        position: Vec3::ZERO,
+        velocity: Vec3::Z,
+        dispersion: GunDispersion::NONE,
+    };
+
+    /// Pull its trigger at game time `now`.
+    fn fire(gun: &mut Gun, now: f64) -> Option<Shot> {
+        gun.fire(now, &AIM)
     }
 
-    /// Fire its burst on at game time `now` from the origin along +Z.
-    fn fire_burst(gun: &mut GunLoader, now: f64) -> Option<Shot> {
-        gun.fire_burst(now, Vec3::ZERO, Vec3::Z, GunDispersion::NONE)
+    /// Fire its burst on at game time `now`: its one shell due then.
+    fn fire_burst(gun: &mut Gun, now: f64) -> Option<Shot> {
+        let mut shots = gun.fire_due(now, &AIM, false);
+        assert!(shots.len() <= 1);
+        shots.pop()
     }
 
     /// The ids of the shell loaded and of the shell it loads after.
-    fn loaded_ids(gun: &GunLoader) -> (u16, u16) {
+    fn loaded_ids(gun: &Gun) -> (u16, u16) {
         let (loaded, next) = gun.shells();
         (loaded.unwrap().compact_descr.id, next.unwrap().compact_descr.id)
     }
 
     /// How many of each shell are in the magazine.
-    fn magazine_shells(gun: &GunLoader) -> Vec<u32> {
+    fn magazine_shells(gun: &Gun) -> Vec<u32> {
         gun.ammo_state()
             .map(|(_, _, magazine_shells)| magazine_shells)
             .collect()
@@ -687,7 +791,7 @@ mod tests {
     #[test]
     fn fires_then_reloads() {
 
-        let mut gun = GunLoader::new(vec![(shell_of(1), 2)], 10.0);
+        let mut gun = Gun::new(vec![(shell_of(1), 2)], 10.0);
         let shot = fire(&mut gun, 0.0).unwrap();
         assert_eq!(shot.start_velocity, Vec3::Z * 800.0);
 
@@ -705,7 +809,7 @@ mod tests {
     #[test]
     fn loads_the_next_shell_after_firing() {
 
-        let mut gun = GunLoader::new(vec![(shell_of(1), 1), (shell_of(2), 5)], 10.0);
+        let mut gun = Gun::new(vec![(shell_of(1), 1), (shell_of(2), 5)], 10.0);
         assert!(gun.select_next(shell_of(2).compact_descr.to_int()));
         assert_eq!(loaded_ids(&gun), (1, 2));
         assert_eq!(fire(&mut gun, 0.0).unwrap().def.compact_descr.id, 1);
@@ -719,7 +823,7 @@ mod tests {
 
     #[test]
     fn next_shell_falls_back_once_out() {
-        let mut gun = GunLoader::new(vec![(shell_of(1), 1), (shell_of(2), 5)], 10.0);
+        let mut gun = Gun::new(vec![(shell_of(1), 1), (shell_of(2), 5)], 10.0);
         fire(&mut gun, 0.0).unwrap();
         assert_eq!(loaded_ids(&gun), (2, 2));
     }
@@ -728,7 +832,7 @@ mod tests {
     fn changes_the_loaded_shell_quickly_once_loaded() {
 
         let ammo = vec![(shell_of(1), 5), (shell_of(2), 5)];
-        let mut gun = GunLoader::new(ammo, 10.0).with_quick_change_factor(0.25);
+        let mut gun = Gun::new(ammo, 10.0).with_quick_change_factor(0.25);
         assert!(gun.change_loaded(0.0, shell_of(2).compact_descr.to_int()));
         assert_eq!(loaded_ids(&gun), (2, 2));
         assert_eq!(gun.reload(), reloading(2.5, 2.5));
@@ -749,7 +853,7 @@ mod tests {
     fn empties_its_magazine_then_reloads_it_whole() {
 
         let ammo = vec![(shell_of(1), 5), (shell_of(2), 5)];
-        let mut gun = GunLoader::new(ammo, 10.0).with_magazine(magazine(3, 1));
+        let mut gun = Gun::new(ammo, 10.0).with_magazine(magazine(3, 1));
         assert_eq!(magazine_shells(&gun), [3, 0]);
         assert_eq!(fire(&mut gun, 0.0).unwrap().burst, Some(1));
 
@@ -773,7 +877,7 @@ mod tests {
 
     #[test]
     fn fills_its_magazine_with_what_is_left() {
-        let mut gun = GunLoader::new(vec![(shell_of(1), 2)], 10.0).with_magazine(magazine(3, 1));
+        let mut gun = Gun::new(vec![(shell_of(1), 2)], 10.0).with_magazine(magazine(3, 1));
         assert_eq!(magazine_shells(&gun), [2]);
         fire(&mut gun, 0.0).unwrap();
         fire(&mut gun, 2.0).unwrap();
@@ -783,7 +887,7 @@ mod tests {
     #[test]
     fn fires_a_burst_then_waits_its_magazine_interval() {
 
-        let mut gun = GunLoader::new(vec![(shell_of(1), 20)], 10.0).with_magazine(magazine(6, 3));
+        let mut gun = Gun::new(vec![(shell_of(1), 20)], 10.0).with_magazine(magazine(6, 3));
         let first = fire(&mut gun, 0.0).unwrap();
         assert_eq!(first.burst, Some(3));
 
@@ -808,7 +912,7 @@ mod tests {
 
     #[test]
     fn holds_a_burst_without_a_magazine() {
-        let mut gun = GunLoader::new(vec![(shell_of(1), 20)], 10.0).with_magazine(magazine(1, 2));
+        let mut gun = Gun::new(vec![(shell_of(1), 20)], 10.0).with_magazine(magazine(1, 2));
         assert_eq!(magazine_shells(&gun), [2]);
         assert_eq!(fire(&mut gun, 0.0).unwrap().burst, Some(2));
         fire_burst(&mut gun, 0.5).unwrap();
@@ -820,7 +924,7 @@ mod tests {
 
         // Full, of the next shell.
         let ammo = vec![(shell_of(1), 10), (shell_of(2), 10)];
-        let mut gun = GunLoader::new(ammo.clone(), 10.0).with_magazine(magazine(3, 1));
+        let mut gun = Gun::new(ammo.clone(), 10.0).with_magazine(magazine(3, 1));
         assert!(!gun.reload_magazine(0.0));
         fire(&mut gun, 0.0).unwrap();
         assert!(gun.reload_magazine(1.0));
@@ -835,7 +939,7 @@ mod tests {
         assert_eq!(magazine_shells(&gun), [2, 0]);
 
         // A full magazine of another shell than the next.
-        let mut gun = GunLoader::new(ammo, 10.0).with_magazine(magazine(3, 1));
+        let mut gun = Gun::new(ammo, 10.0).with_magazine(magazine(3, 1));
         gun.select_next(shell_of(2).compact_descr.to_int());
         assert!(gun.reload_magazine(0.0));
         assert_eq!(loaded_ids(&gun), (2, 2));
@@ -846,7 +950,7 @@ mod tests {
     fn changes_shells_quickly_only_with_a_full_magazine() {
 
         let ammo = vec![(shell_of(1), 10), (shell_of(2), 10)];
-        let mut gun = GunLoader::new(ammo, 10.0)
+        let mut gun = Gun::new(ammo, 10.0)
             .with_magazine(magazine(3, 1))
             .with_quick_change_factor(0.25);
 
@@ -865,7 +969,7 @@ mod tests {
     #[test]
     fn reloads_as_forced_once_set() {
 
-        let mut gun = GunLoader::new(vec![(shell_of(1), 20)], 10.0).with_magazine(magazine(2, 1));
+        let mut gun = Gun::new(vec![(shell_of(1), 20)], 10.0).with_magazine(magazine(2, 1));
         fire(&mut gun, 0.0).unwrap();
         fire(&mut gun, 2.0).unwrap();
         assert_eq!(gun.reload(), reloading(10.0, 12.0));
@@ -893,7 +997,7 @@ mod tests {
 
     #[test]
     fn forced_reloads_keep_the_burst_interval() {
-        let mut gun = GunLoader::new(vec![(shell_of(1), 20)], 10.0).with_magazine(magazine(6, 3));
+        let mut gun = Gun::new(vec![(shell_of(1), 20)], 10.0).with_magazine(magazine(6, 3));
         gun.set_forced_reload(0.0, Some(0.5));
         fire(&mut gun, 0.0).unwrap();
         assert_eq!(gun.reload(), reloading(1.5, 1.5));
@@ -915,16 +1019,48 @@ mod tests {
             dual_gun: Some(dual_gun),
             ..magazine(1, 1)
         };
-        let mut gun = GunLoader::new(vec![(shell_of(1), 10)], 10.0).with_magazine(magazine);
+        let mut gun = Gun::new(vec![(shell_of(1), 10)], 10.0).with_magazine(magazine);
         gun.charge_volley(0.0, DualGunChargerAction::StartImmediately);
 
-        let wide = GunDispersion {
-            angle: 0.1,
-            focus: 0.0,
+        let wide = GunAim {
+            dispersion: GunDispersion {
+                angle: 0.1,
+                focus: 0.0,
+            },
+            ..AIM
         };
-        let shots = gun.fire_volley(2.0, Vec3::ZERO, Vec3::Z, wide);
+        let shots = gun.fire_due(2.0, &wide, false);
         assert_eq!(shots.len(), 2);
         assert_eq!(shots[0].start_velocity, shots[1].start_velocity);
+
+    }
+
+    #[test]
+    fn fires_each_held_shell_as_it_is_due() {
+
+        // The Tesák's: 64 shells, 20 a second.
+        let auto_shoot = AutoShootDef {
+            dispersion_per_shot: 0.0625,
+            max_dispersion: 10.0,
+            group_size: 1,
+        };
+        let magazine = MagazineDef {
+            interval: 0.05,
+            auto_shoot: Some(auto_shoot),
+            ..magazine(64, 1)
+        };
+        let mut gun = Gun::new(vec![(shell_of(1), 100)], 17.0).with_magazine(magazine);
+        gun.auto_shoot_mut().unwrap().activate(0.0);
+
+        // Its first shell as soon as pressed, then two a tick.
+        assert_eq!(gun.fire_due(0.0, &AIM, false).len(), 1);
+        assert_eq!(gun.fire_due(0.1, &AIM, false).len(), 2);
+        assert_eq!(gun.fire_due(0.2, &AIM, false).len(), 2);
+
+        // Not while locked, nor once let go.
+        assert!(gun.fire_due(0.3, &AIM, true).is_empty());
+        gun.auto_shoot_mut().unwrap().release();
+        assert!(gun.fire_due(0.4, &AIM, false).is_empty());
 
     }
 

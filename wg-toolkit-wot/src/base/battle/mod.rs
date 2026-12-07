@@ -61,12 +61,12 @@ use crate::base::{
     TICK,
 };
 use crate::base::ballistics::shot::{Shot, ShotLanding, ShotObstacles, ShotTarget, DEBUG_SHOT_SECONDS};
-use crate::base::ballistics::dual_gun::{DualGunChargerAction, DualGunChargerStatus};
 use crate::base::debug::{self, DebugChannel, DebugChannels, DebugFrame};
 use crate::base::physics::{ground_at, Vehicle, VehicleId, World};
 use crate::game::collision::{VehicleIntersection, VehiclePart};
 use crate::base::ballistics::ricochet::{self, GroundMaterial};
 use crate::base::ballistics::impact::{self, ShellOutcome};
+use crate::base::ballistics::dual::DualGunChargerAction;
 use crate::base::ballistics::history::ShotTargetHistory;
 use crate::game::item_defs::{ShellKind, VehicleDef};
 use crate::game::arena_defs::ArenaTypeDef;
@@ -74,8 +74,8 @@ use crate::base::garage::player::Player;
 
 use hit::{ShellHit, ShellHitResult, HIT_FLAG_STUN_STARTED, HIT_FLAG_VEHICLE_KILLED};
 use bot::{Bot, BotAlly, BotFire, BotFireMode, BotRoute, BotSpot, BotTravel};
-use areas::{explosion_obstacle, DestructibleAreas};
 use vehicle::{hold_gun, BattleVehicle, Driver, MobilityFactors};
+use areas::{explosion_obstacle, DestructibleAreas};
 use shells::{show_shot, show_tracer, Shells};
 use period::{ArenaPeriod, NO_WINNER};
 use participant::Participant;
@@ -578,43 +578,32 @@ impl Battle {
             return Ok(());
         }
         let Some(own) = self.own(client).filter(|&own| self.vehicles[own].alive()) else { return Ok(()) };
-        let own_id = self.vehicles[own].entity.id();
         let avatars = self.avatars();
-        let Self { vehicles, world, shells, .. } = self;
+        let Self { id, vehicles, world, shells, .. } = self;
         let own = &mut vehicles[own];
         let driven = world.vehicle(own.id);
-        let (position, velocity, dispersion) = driven.turret.gun_marker(&driven.hull);
         if !driven.turret.fires() {
             debug!(%client, "Refused a shot: its gun is locked or under water");
             return Ok(());
         }
-        let Some(mut shot) = own.gun.fire(now, position, velocity, dispersion) else {
+        let Some(shot) = own.gun.fire(now, &driven.turret.gun_aim(&driven.hull)) else {
             debug!(%client, "Refused a shot: not loaded, or out of shells");
             return Ok(());
         };
-        shot.rewind = view_delay(app, client);
-        info!(
-            %client,
-            shot = shot.id,
-            burst = shot.burst,
-            rewind = shot.rewind,
-            "Fired a shell from {:?} at {:?}",
-            shot.start,
-            shot.start_velocity,
-        );
-        own.fired(now);
-        let driven = world.vehicle_mut(own.id);
-        driven.turret.fired(&driven.hull);
-        own.show_gun(app, now)?;
-        show_shot(app, &avatars, own.entity, &shot)?;
-        shells.fly(now, own_id, shot);
+
+        let mut shots = [shot];
+        own.fired(app, *id, world.vehicle_mut(own.id), &mut shots, now, true)?;
+        for shot in shots {
+            show_shot(app, &avatars, own.entity, &shot)?;
+            shells.fly(now, own.entity.id(), shot);
+        }
         Ok(())
 
     }
 
     /// A client charges its dual gun's volley, or stops charging it, as this
     /// `DUALGUN_CHARGER_ACTION_TYPE`, see
-    /// [`DualGun::charge`](crate::base::ballistics::dual_gun::DualGun::charge): told
+    /// [`DualGun::charge`](crate::base::ballistics::dual::DualGun::charge): told
     /// where its volley is, if it changed. The volley fires once charged, see
     /// [`Self::step`].
     fn charge_volley(&mut self, app: &mut base::App, client: ClientKey, action: u8) -> io::Result<()> {
@@ -651,6 +640,7 @@ impl Battle {
         let Some(own) = self.own(client) else { return };
         let own = &mut self.vehicles[own];
         let alive = own.alive();
+        let overheated = own.gun.heat().is_some_and(|heat| !heat.fires());
         let Some(auto_shoot) = own.gun.auto_shoot_mut() else {
             warn!(%client, "Ignored an automatic gun's call without one: {call:?}");
             return;
@@ -659,10 +649,12 @@ impl Battle {
         debug!(%client, "Received an automatic gun's call: {call:?}");
         match call {
             AutoShootGunControllerCell::ActivateShooting {} => {
-                if fighting && alive {
-                    auto_shoot.activate(now);
-                } else {
+                if !fighting || !alive {
                     debug!(%client, "Refused an automatic gun's trigger: the battle is not on, or the vehicle is destroyed");
+                } else if overheated {
+                    debug!(%client, "Refused an automatic gun's trigger: the gun is overheated");
+                } else {
+                    auto_shoot.activate(now);
                 }
             }
             AutoShootGunControllerCell::DeactivateShooting {} => auto_shoot.release(),
@@ -1105,7 +1097,7 @@ impl Battle {
         let own = self.participants[from].vehicle;
         let driven = self.world.vehicle(self.vehicles[own].id);
         let marked = driven.turret.marked()?;
-        let (eye, _, _) = driven.turret.gun_marker(&driven.hull);
+        let eye = driven.turret.gun_aim(&driven.hull).position;
         let to = marked + (marked - eye).normalize_or_zero() * MARKED_DEPTH;
 
         self.vehicles.iter()
@@ -1217,7 +1209,7 @@ impl Battle {
 
     /// The `/reload` command of a participant, with the words after it, see
     /// [`Self::command`], for devs only: how long its gun reloads after it, its shells
-    /// fired not counted then, see `GunLoader::set_forced_reload`, else what is wrong.
+    /// fired not counted then, see `Gun::set_forced_reload`, else what is wrong.
     ///
     /// ```text
     ///   /reload                in FORCED_RELOAD if it didn't, else as long as it should
@@ -1574,57 +1566,32 @@ impl Battle {
             vehicle.put_out_fire(app, id, now)?;
             vehicle.show_loaded(app, now)?;
 
-            let (position, velocity, dispersion) = driven.turret.gun_marker(&driven.hull);
-            let fires = fighting && driven.turret.fires();
-            let mut shots: Vec<Shot> = vehicle.gun.fire_burst(now, position, velocity, dispersion).into_iter().collect();
-            if let (true, Driver::Bot(bot), true) = (shots.is_empty(), &mut vehicle.driver, fires) {
+            // What its gun fires on its own, else a bot's trigger pulled.
+            let aim = driven.turret.gun_aim(&driven.hull);
+            let locked = !fighting || !driven.turret.fires();
+            let mut shots = vehicle.gun.fire_due(now, &aim, locked);
+            let mut pulled = false;
+            if let (true, Driver::Bot(bot), false) = (shots.is_empty(), &mut vehicle.driver, locked) {
                 if bot.fires(driven, &allies) {
-                    shots.extend(vehicle.gun.fire(now, position, velocity, dispersion));
-                    if !shots.is_empty() {
+                    shots.extend(vehicle.gun.fire(now, &aim));
+                    pulled = !shots.is_empty();
+                    if pulled {
                         bot.fired();
                     }
                 }
             }
-            if fires {
-                shots.extend(vehicle.gun.fire_volley(now, position, velocity, dispersion));
-                shots.extend(vehicle.gun.fire_held(now, position, velocity, dispersion));
-            }
 
-            let automatic = vehicle.gun.auto_shoot().is_some();
-            if shots.first().is_some_and(|shot| shot.volley) {
-                vehicle.show_volley(app, DualGunChargerStatus::Applied, now)?;
-            }
-            for mut shot in shots {
-                shot.rewind = vehicle.client_driver().map_or(0.0, |driver| view_delay(app, driver.client()));
-                info!(
-                    battle = id,
-                    entity_id = %vehicle.entity.id(),
-                    shot = shot.id,
-                    rewind = shot.rewind,
-                    "Fired a shell from {:?} at {:?}",
-                    shot.start,
-                    shot.start_velocity,
-                );
-                vehicle.fired(now);
-                // An automatic gun's dispersion grows with its own factor instead, and
-                // its client is only told the reload once its magazine is empty.
-                if automatic {
-                    vehicle.show_auto_shot(app, now)?;
-                } else {
-                    let driven = world.vehicle_mut(vehicle.id);
-                    driven.turret.fired(&driven.hull);
-                    vehicle.show_burst(app)?;
-                }
+            vehicle.fired(app, id, world.vehicle_mut(vehicle.id), &mut shots, now, pulled)?;
+            for shot in shots {
                 show_shot(app, &avatars, vehicle.entity, &shot)?;
                 shells.fly(now, vehicle.entity.id(), shot);
             }
-            vehicle.step_dual_gun(app, now)?;
-            vehicle.step_auto_shoot(app, world.vehicle_mut(vehicle.id), now)?;
+            vehicle.step_gun(app, world.vehicle_mut(vehicle.id), now)?;
 
             // As it is after its shot, its dispersion widened.
             let driven = world.vehicle(vehicle.id);
             vehicle.show(app, driven, now)?;
-            vehicle.show_own(app, driven, driven.turret.gun_marker(&driven.hull))?;
+            vehicle.show_own(app, driven, driven.turret.gun_aim(&driven.hull))?;
 
         }
         Ok(())

@@ -17,7 +17,9 @@ use crate::game::schema::{
     self, Avatar, AvatarVehiclesInfo, BattleDogTag, DeathInfo, DogTag, DogTagComponent, Fire, GunMarker,
     DrownLevel, GunMarkerComponent, HitPoint, OwnVehicle, PerkEffects, PublicVehicleInfo, SiegeStateStatus,
     VehicleInfo, VehicleSyncAttrs, AutoShootGunController, CooldownInfo, DualGunState, DualGunStatus,
-    DualGunStatusTimes, AutoShootGunStateStatus, AutoShootGunDispersionStatus,
+    DualGunStatusTimes, AutoShootGunStateStatus, AutoShootGunDispersionStatus, GameObjectStateInfo,
+    NetworkReplicationPointComponent, NetworkVehicleHierarchy, VehicleHierarchyInfo, TemperatureGunController,
+    TemperatureGunStateStatus, OverheatGunComponent,
 };
 use crate::base::{
     ammo_list, gun_reload_time, targeting_info, vehicle_health_info, vehicle_settings, VehicleLoadout,
@@ -25,21 +27,43 @@ use crate::base::{
     SETTING_RESET_FULL_CLIP,
 };
 use crate::game::item_defs::{AimingDef, GeneralWheels, MobilityDef, SiegeDef, StunEffects, VehicleDef, VisionDef};
-use crate::base::physics::{GunDispersion, Hull, Vehicle, VehicleId, World};
+use crate::base::physics::{GunAim, Hull, Vehicle, VehicleId, World};
+use crate::base::ballistics::dual::{DualGun, DualGunChargerStatus};
 use crate::game::collision::{VehicleCollision, VehiclePart};
-use crate::base::ballistics::dual_gun::{DualGun, DualGunChargerStatus};
 use crate::base::ballistics::shot::{Shot, ShotTarget};
-use crate::base::ballistics::gun::GunLoader;
+use crate::base::ballistics::heat::GunHeat;
 use crate::base::garage::player::Player;
+use crate::game::items::IntCompactDescr;
+use crate::base::ballistics::gun::Gun;
 
 use super::efficiency::VehicleEfficiency;
 use super::spawn::TeamStart;
 use super::hit::ShellHit;
+use super::view_delay;
 use super::bot::Bot;
 
 
+/// The slot of a vehicle that its gun's prefab goes into: the client's
+/// `getPartSlotNameByIndex` of its main gun.
+const GUN_SLOT: &str = "gun";
+
+/// `cgf_network.RecreateMethod`: a replicated game object created as the root of its
+/// prefab, and one found among its parent's prefab's objects.
+const RECREATE_PREFAB_ROOT: u8 = 1;
+const RECREATE_PREFAB_CHILD: u8 = 2;
+
+/// How many network ids a vehicle's gun prefab takes: its gun slot's, its root's, and its
+/// `normal` child's, the root's next one, as the client numbers a prefab's replicable
+/// objects. Every gun prefab of the game holds these two only, its damaged and critical
+/// states none.
+const GUN_PREFAB_IDS: u32 = 3;
+
 /// The fastest a wheel rolls as `wheelsScroll` packs it, in m/s, either way.
 const WHEEL_SCROLL_MAX: f32 = 25.0;
+
+/// The client's `SERVER_TICK_LENGTH`, in seconds: a gun temperature's `directionFactor`
+/// is its change over one.
+const SERVER_TICK_LENGTH: f32 = 0.1;
 
 /// How long a vehicle's general wheels' `steeringAngles` and `wheelsScroll` go unsent
 /// while unchanged, in seconds, before the clients are given them again. Our choice: a
@@ -122,16 +146,16 @@ pub struct BattleVehicle {
     /// The vehicle the server simulates, in the battle's world.
     pub id: VehicleId,
     /// Its gun: its shells, its magazine and its reload.
-    pub gun: GunLoader,
+    pub gun: Gun,
     /// Its parts' collision models and armour, which shells hit.
     pub collision: Arc<VehicleCollision>,
     /// How far it sees and how hard it is to see, unstunned, see [`Self::view_range`].
     pub vision: VisionDef,
     /// How it moves, unstunned, in its siege mode or out of it: what its vehicle in the
-    /// world moves as, stunned or not, see [`Self::apply_stun`].
+    /// world moves as, stunned or not, see [`Self::apply_modifiers`].
     mobility: MobilityDef,
     /// How its turret and gun turn, aim and disperse, unstunned: what its vehicle in the
-    /// world aims as, stunned or not, see [`Self::apply_stun`].
+    /// world aims as, stunned or not, see [`Self::apply_modifiers`].
     aiming: AimingDef,
     /// The game time it last fired at, which makes it easier to see for a while, see
     /// [`Self::camouflage`].
@@ -183,6 +207,7 @@ pub struct BattleVehicle {
 /// `/boost`, see [`BattleVehicle::set_mobility_factors`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MobilityFactors {
+    /// Its engine power's.
     pub engine_power: f32,
     /// Its top speeds', forward and backward.
     pub top_speed: f32,
@@ -208,12 +233,16 @@ struct CrewStun {
 }
 
 /// A vehicle's siege mode, see [`SiegeDef`], how it moves out of it, and where it is in
-/// switching it: its `VEHICLE_SIEGE_STATE`, and the game time it ends switching at.
+/// switching it.
 #[derive(Debug, Clone)]
 struct Siege {
+    /// How it moves in siege mode, and how long switching takes.
     def: SiegeDef,
+    /// How it moves out of siege mode.
     default: MobilityDef,
+    /// Where it is in switching, as `VEHICLE_SIEGE_STATE`.
     state: u8,
+    /// The game time it ends switching at.
     until: f64,
 }
 
@@ -258,6 +287,12 @@ pub struct ClientDriver {
     /// The vehicle's component of its automatic gun, which the client fires it through,
     /// and every client shows it shoot from.
     auto_shoot: Option<ComponentKey<AutoShootGunController>>,
+    /// The vehicle's component of its gun's temperature, for a gun that heats as it
+    /// fires, which every client shows it hot from.
+    temperature_gun: Option<ComponentKey<TemperatureGunController>>,
+    /// The vehicle's component of whether its gun is overheated, for one that
+    /// overheats: the client fires it not while it is.
+    overheat_gun: Option<ComponentKey<OverheatGunComponent>>,
     /// The avatar's `ownVehicleGear` last sent, sent again only once it changes.
     engine_gear: Option<u8>,
     /// Since when, in game time, the enemies spot the vehicle, while they do, and whether
@@ -266,6 +301,8 @@ pub struct ClientDriver {
 }
 
 impl BattleVehicle {
+
+    // -- Made --
 
     /// The vehicle of a battle's player, created in its space at `start`, of the given
     /// configuration: it belongs to the player's avatar, and its client drives it once
@@ -299,6 +336,9 @@ impl BattleVehicle {
         let info = vehicle_info(vehicle.id(), &public, player.id);
         let mut entity = app.entity(vehicle)?;
         init_vehicle(&mut entity, avatar.id(), public, driven.turret.gun_angles_packed())?;
+        if let Some(prefab) = &loadout.gun_prefab {
+            replicate_gun_prefab(&mut entity, info_index, loadout.type_descr, prefab)?;
+        }
 
         entity.set_isMyVehicle(true)?;
         entity.set_quickShellChangerFactor(QUICK_SHELL_CHANGER_FACTOR)?;
@@ -326,11 +366,13 @@ impl BattleVehicle {
                 own_vehicle: None,
                 gun_marker: None,
                 auto_shoot: None,
+                temperature_gun: None,
+                overheat_gun: None,
                 engine_gear: None,
                 observed: None,
             }),
             id: world.add(driven),
-            gun: GunLoader::new(ammo, loadout.aiming.reload_time)
+            gun: Gun::new(ammo, loadout.aiming.reload_time)
                 .with_magazine(loadout.magazine.clone())
                 .with_quick_change_factor(QUICK_SHELL_CHANGER_FACTOR),
             collision: loadout.collision.clone(),
@@ -377,7 +419,7 @@ impl BattleVehicle {
 
         let TeamStart { position, direction } = start;
         let ammo = def.shots.iter().cloned().zip(def.default_ammo().into_iter().map(|(_, count)| count)).collect();
-        let gun = GunLoader::new(ammo, def.aiming.reload_time)
+        let gun = Gun::new(ammo, def.aiming.reload_time)
             .with_magazine(def.magazine.clone())
             .with_shot_ids_from(BOT_FIRST_SHOT_ID * (index + 1));
         let driven = Vehicle::new(position, direction, def.mobility.clone(), def.aiming.clone());
@@ -395,7 +437,11 @@ impl BattleVehicle {
         })?;
         info!(entity_id = %vehicle.id(), team, "Created a bot: {}, at {position:?}", def.name);
         let info = vehicle_info(vehicle.id(), &public, 0);
-        init_vehicle(&mut app.entity(vehicle)?, EntityId(0), public, gun_angles)?;
+        let mut entity = app.entity(vehicle)?;
+        init_vehicle(&mut entity, EntityId(0), public, gun_angles)?;
+        if let Some(prefab) = &def.gun_prefab {
+            replicate_gun_prefab(&mut entity, info_index, def.descr.int_descr(), prefab)?;
+        }
         Ok(Self {
             entity: vehicle,
             team,
@@ -429,76 +475,12 @@ impl BattleVehicle {
 
     }
 
-    pub fn alive(&self) -> bool {
-        self.health > 0
-    }
-
-    /// Its bot, if one drives it.
-    pub fn as_bot(&self) -> Option<&Bot> {
-        match &self.driver {
-            Driver::Bot(bot) => Some(bot),
-            Driver::Client(_) |
-            Driver::Nobody => None,
-        }
-    }
-
-    /// Its bot, if one drives it, to order it.
-    pub fn as_bot_mut(&mut self) -> Option<&mut Bot> {
-        match &mut self.driver {
-            Driver::Bot(bot) => Some(bot),
-            Driver::Client(_) |
-            Driver::Nobody => None,
-        }
-    }
-
-    /// How hard it is to see at game time `now`, `driven` in the world, see
-    /// [`VisionDef`], and whether it fired within [`SHOT_REVEAL_TIME`] before: its
-    /// moving camouflage once it moves faster than [`MOVING_SPEED`], else its still
-    /// one, cut to its share at a shot if it fired, when the foliage near it hides it
-    /// less too, see the `spotting` module.
-    pub fn camouflage(&self, driven: &Vehicle, now: f64) -> (f32, bool) {
-
-        let hull = &driven.hull;
-        let camouflage = if hull.speed.hypot(hull.slide) > MOVING_SPEED {
-            self.vision.camouflage_moving
-        } else {
-            self.vision.camouflage_still
-        };
-
-        let fired = self.last_shot.is_some_and(|at| now - at <= SHOT_REVEAL_TIME);
-        if fired {
-            (camouflage * self.vision.camouflage_at_shot, true)
-        } else {
-            (camouflage, false)
-        }
-
-    }
-
-    /// It fired a shell at game time `now`: it is easier to see for a while, see
-    /// [`Self::camouflage`].
-    pub fn fired(&mut self, now: f64) {
-        self.last_shot = Some(now);
-    }
-
-    /// Where its hull is in the world.
-    pub fn hull_center(&self, world: &World) -> Vec3 {
-        Vec3::from(world.vehicle(self.id).part_transforms(self.collision.hull_position)[VehiclePart::Hull as usize].translation)
-    }
-
-    /// It as shells hit it: its collision models where its parts are.
-    pub fn shot_target(&self, world: &World) -> ShotTarget {
-        let collision = self.collision.clone();
-        ShotTarget {
-            entity_id: self.entity.id(),
-            transforms: world.vehicle(self.id).part_transforms(collision.hull_position),
-            collision,
-        }
-    }
-
     /// Its client has it, of the given configuration: from there on it drives it. Then its
     /// `OwnVehicle` component: the client only turns its turret once it knows how fast it
-    /// can. Its `GunMarkerComponent` too, for the client's server reticle, and the
-    /// `AutoShootGunController` of an automatic gun, which the client fires it through.
+    /// can. Its `GunMarkerComponent` too, for the client's server reticle, the
+    /// `AutoShootGunController` of an automatic gun, which the client fires it through,
+    /// and the `TemperatureGunController` and `OverheatGunComponent` of a gun that heats
+    /// as it fires, which its clients show it hot from.
     pub fn enter(&mut self, app: &mut base::App, loadout: &VehicleLoadout) -> io::Result<()> {
 
         let Driver::Client(driver) = &mut self.driver else { return Ok(()) };
@@ -535,9 +517,105 @@ impl BattleVehicle {
             driver.auto_shoot = Some(auto_shoot.key());
         }
 
+        if let Some(heat) = self.gun.heat() {
+            let mut temperature = entity.add_component::<TemperatureGunController>(Audience::AllClients)?;
+            temperature.set_stateStatus(Some(temperature_status(heat)))?;
+            driver.temperature_gun = Some(temperature.key());
+            if heat.overheats() {
+                let mut overheat = entity.add_component::<OverheatGunComponent>(Audience::AllClients)?;
+                overheat.set_state(heat.overheat() as u8)?;
+                driver.overheat_gun = Some(overheat.key());
+            }
+        }
+
         Ok(())
 
     }
+
+    // -- What it is --
+
+    pub fn alive(&self) -> bool {
+        self.health > 0
+    }
+
+    /// Its bot, if one drives it.
+    pub fn as_bot(&self) -> Option<&Bot> {
+        match &self.driver {
+            Driver::Bot(bot) => Some(bot),
+            Driver::Client(_) |
+            Driver::Nobody => None,
+        }
+    }
+
+    /// Its bot, if one drives it, to order it.
+    pub fn as_bot_mut(&mut self) -> Option<&mut Bot> {
+        match &mut self.driver {
+            Driver::Bot(bot) => Some(bot),
+            Driver::Client(_) |
+            Driver::Nobody => None,
+        }
+    }
+
+    /// What its client has of it, if a client drives it.
+    pub fn client_driver(&self) -> Option<&ClientDriver> {
+        match &self.driver {
+            Driver::Client(driver) => Some(driver),
+            Driver::Bot(_) | 
+            Driver::Nobody => None,
+        }
+    }
+
+    /// How hard it is to see at game time `now`, `driven` in the world, see
+    /// [`VisionDef`], and whether it fired within [`SHOT_REVEAL_TIME`] before: its
+    /// moving camouflage once it moves faster than [`MOVING_SPEED`], else its still
+    /// one, cut to its share at a shot if it fired, when the foliage near it hides it
+    /// less too, see the `spotting` module.
+    pub fn camouflage(&self, driven: &Vehicle, now: f64) -> (f32, bool) {
+
+        let hull = &driven.hull;
+        let camouflage = if hull.speed.hypot(hull.slide) > MOVING_SPEED {
+            self.vision.camouflage_moving
+        } else {
+            self.vision.camouflage_still
+        };
+
+        let fired = self.last_shot.is_some_and(|at| now - at <= SHOT_REVEAL_TIME);
+        if fired {
+            (camouflage * self.vision.camouflage_at_shot, true)
+        } else {
+            (camouflage, false)
+        }
+
+    }
+
+    /// Where its hull is in the world.
+    pub fn hull_center(&self, world: &World) -> Vec3 {
+        Vec3::from(world.vehicle(self.id).part_transforms(self.collision.hull_position)[VehiclePart::Hull as usize].translation)
+    }
+
+    /// It as shells hit it: its collision models where its parts are.
+    pub fn shot_target(&self, world: &World) -> ShotTarget {
+        let collision = self.collision.clone();
+        ShotTarget {
+            entity_id: self.entity.id(),
+            transforms: world.vehicle(self.id).part_transforms(collision.hull_position),
+            collision,
+        }
+    }
+
+    /// What its engine's power, top speeds and traverse are multiplied by, see
+    /// [`Self::set_mobility_factors`].
+    pub fn mobility_factors(&self) -> MobilityFactors {
+        self.mobility_factors
+    }
+
+    /// How far it sees, in metres, its crew's stun shortening it.
+    pub fn view_range(&self) -> f32 {
+        let factor = self.stun.as_ref().map_or(1.0, |stun| stun.effects.scaled(stun.effect).view_distance);
+        self.vision.view_range * factor
+    }
+
+    // -- Shown to its clients --
 
     /// Give the clients it as it is, `driven` in the world, at game time `now`: where it
     /// is, its gun's angles, and its engine's mode, whether it slides sideways, and how
@@ -559,6 +637,19 @@ impl BattleVehicle {
         if self.strafing != strafing {
             self.strafing = strafing;
             view.set_isStrafing(strafing)?;
+        }
+
+        self.show_wheels(app, hull, now)
+
+    }
+
+    /// Show a wreck where it is, `driven` in the world, at game time `now`, once it was
+    /// shoved, and its general wheels rolling as it moves, still once it stops.
+    pub fn show_wreck(&mut self, app: &mut base::App, driven: &Vehicle, now: f64) -> io::Result<()> {
+
+        let hull = &driven.hull;
+        if app.position(self.entity) != Some((hull.position, hull.direction())) {
+            app.set_position(self.entity, hull.position, hull.direction())?;
         }
 
         self.show_wheels(app, hull, now)
@@ -590,31 +681,339 @@ impl BattleVehicle {
 
     }
 
-    /// Show a wreck where it is, `driven` in the world, at game time `now`, once it was
-    /// shoved, and its general wheels rolling as it moves, still once it stops.
-    pub fn show_wreck(&mut self, app: &mut base::App, driven: &Vehicle, now: f64) -> io::Result<()> {
+    /// Give its client, if a client drives it, what only it knows of it, `driven` in the
+    /// world, its gun aimed so, see [`ClientDriver::show`].
+    pub fn show_own(&mut self, app: &mut base::App, driven: &Vehicle, aim: GunAim) -> io::Result<()> {
+        match &mut self.driver {
+            Driver::Client(driver) => driver.show(app, driven, aim),
+            Driver::Bot(_) | 
+            Driver::Nobody => Ok(()),
+        }
+    }
 
-        let hull = &driven.hull;
-        if app.position(self.entity) != Some((hull.position, hull.direction())) {
-            app.set_position(self.entity, hull.position, hull.direction())?;
+    /// Its commander's sixth sense, the enemies spotting it or not at game time `now`, see
+    /// [`ClientDriver::sense`]: a client's, while it is alive.
+    pub fn sense(&mut self, app: &mut base::App, observed: bool, now: f64) -> io::Result<()> {
+        let alive = self.alive();
+        match &mut self.driver {
+            Driver::Client(driver) => driver.sense(app, alive && observed, now),
+            Driver::Bot(_) |
+            Driver::Nobody => Ok(()),
+        }
+    }
+
+    /// Its client, if a client drives it, is shown what it did and took since last time,
+    /// see [`VehicleEfficiency::show`].
+    pub fn show_efficiency(&mut self, app: &mut base::App) -> io::Result<()> {
+        let own_vehicle = self.client_driver().and_then(|driver| driver.own_vehicle);
+        self.efficiency.show(app, own_vehicle)
+    }
+
+    // -- Its gun --
+
+    /// Its gun fired these shells at game time `now`, `driven` in the world: the first
+    /// one by its trigger pulled if `pulled`, see [`Gun::fire`], else all of them on
+    /// their own, see [`Gun::fire_due`]. It is easier to see for a while, see
+    /// [`Self::camouflage`]; each shell meets the vehicles as late as its client shows
+    /// them; its turret's dispersion widens, but an automatic gun's, which grows on its
+    /// own; and its client is told its gun, see [`Self::show_shells`].
+    pub fn fired(
+        &mut self,
+        app: &mut base::App,
+        battle: u32,
+        driven: &mut Vehicle,
+        shots: &mut [Shot],
+        now: f64,
+        pulled: bool,
+    ) -> io::Result<()> {
+
+        let Some(volley) = shots.first().map(|shot| shot.volley) else { return Ok(()) };
+        self.last_shot = Some(now);
+
+        let rewind = self.client_driver().map_or(0.0, |driver| view_delay(app, driver.client()));
+        for shot in shots.iter_mut() {
+            shot.rewind = rewind;
+            info!(
+                battle,
+                entity_id = %self.entity.id(),
+                shot = shot.id,
+                burst = shot.burst,
+                rewind,
+                "Fired a shell from {:?} at {:?}",
+                shot.start,
+                shot.start_velocity,
+            );
         }
 
-        self.show_wheels(app, hull, now)
+        if self.gun.auto_shoot().is_none() {
+            driven.turret.fired(&driven.hull);
+        }
+        if volley {
+            self.show_volley(app, DualGunChargerStatus::Applied, now)?;
+        }
+        self.show_shells(app, now, pulled)
 
     }
 
-    /// Put out its fire at game time `now`, if it is due to go out, in this battle.
-    pub fn put_out_fire(&mut self, app: &mut base::App, battle: u32, now: f64) -> io::Result<()> {
-        if let Some((fire, _)) = self.fire.take_if(|&mut (_, until)| until <= now) {
-            app.remove_component(fire)?;
-            info!(battle, entity_id = %self.entity.id(), "Put out a vehicle's fire");
+    /// Its client, if a client drives it, is told where its dual gun's volley is at game
+    /// time `now`: charging, with how long is left of it, fired, cancelled or not
+    /// possible.
+    pub fn show_volley(&self, app: &mut base::App, status: DualGunChargerStatus, now: f64) -> io::Result<()> {
+
+        let own_vehicle = self.client_driver().and_then(|driver| driver.own_vehicle);
+        let (Some(own_vehicle), Some(dual_gun)) = (own_vehicle, self.gun.dual_gun()) else {
+            return Ok(());
+        };
+
+        // Only a charge lasts: a cancel's time would hold the client's next shot as long.
+        let times = match (status, dual_gun.fires_at()) {
+            (DualGunChargerStatus::Preparing, Some(fires_at)) => DualGunStatusTimes {
+                baseTime: dual_gun.charge_time(),
+                timeLeft: (fires_at - now).max(0.0) as f32,
+                endTime: fires_at as f32,
+            },
+            _ => DualGunStatusTimes { baseTime: 0.0, timeLeft: 0.0, endTime: 0.0 },
+        };
+        info!(entity_id = %self.entity.id(), ?status, "Gave the volley's charge: {times:?}");
+        app.component(own_vehicle)?.set_dualGunStatus(Some(DualGunStatus { status: status as u8, times }))
+
+    }
+
+    /// Its client, if a client drives it, is told its gun after it fired at game time
+    /// `now`: all of it, its reload included, when its trigger was pulled or an
+    /// automatic gun's magazine emptied; else only its shells and their settings, its
+    /// reload having started with its burst, see [`Gun::fire`]. An automatic gun's
+    /// interval between two shells is no reload to its client: it would take its gun as
+    /// reloading, and stop confirming its trigger.
+    fn show_shells(&self, app: &mut base::App, now: f64, pulled: bool) -> io::Result<()> {
+
+        let emptied = self.gun.auto_shoot().is_some() && self.gun.magazine_empty();
+        if pulled || emptied {
+            return self.show_gun(app, now);
+        }
+
+        let Some(own_vehicle) = self.client_driver().and_then(|driver| driver.own_vehicle) else {
+            return Ok(());
+        };
+        let mut own_vehicle = app.component(own_vehicle)?;
+        own_vehicle.set_vehicleAmmoList(gun_ammo_list(&self.gun))?;
+        own_vehicle.set_vehicleSettings(vehicle_settings(self.entity.id(), &self.gun))
+
+    }
+
+    /// Give its client its gun as it is at game time `now`, if a client drives it.
+    pub fn show_gun(&self, app: &mut base::App, now: f64) -> io::Result<()> {
+        match self.client_driver().and_then(|driver| driver.own_vehicle) {
+            Some(own_vehicle) => show_gun(app, own_vehicle, self.entity.id(), &self.gun, now),
+            None => Ok(()),
+        }
+    }
+
+    /// Its gun loaded at game time `now`, its magazine full again: its client is told,
+    /// the shells first, as it expects.
+    pub fn show_loaded(&mut self, app: &mut base::App, now: f64) -> io::Result<()> {
+        let loaded = self.gun.take_loaded(now);
+        if let (Some(own_vehicle), true) = (self.client_driver().and_then(|driver| driver.own_vehicle), loaded) {
+            let mut own_vehicle = app.component(own_vehicle)?;
+            if self.gun.has_magazine() {
+                own_vehicle.set_vehicleAmmoList(gun_ammo_list(&self.gun))?;
+            }
+            own_vehicle.set_vehicleGunReloadTime(reload_time(&self.gun, now))?;
         }
         Ok(())
     }
 
+    /// Step its gun's parts at game time `now`, `driven` in the world, those it has: its
+    /// dual gun's barrels, its automatic gun's trigger, its temperature.
+    pub fn step_gun(&mut self, app: &mut base::App, driven: &mut Vehicle, now: f64) -> io::Result<()> {
+        self.step_dual_gun(app, now)?;
+        self.step_auto_shoot(app, driven, now)?;
+        self.step_gun_heat(app, driven, now)
+    }
+
+    /// Step its dual gun, if it has one, at game time `now`: its client is told its volley
+    /// starts charging, its trigger held long enough, and its barrels once they change.
+    fn step_dual_gun(&mut self, app: &mut base::App, now: f64) -> io::Result<()> {
+
+        let Some(dual_gun) = self.gun.dual_gun_mut() else { return Ok(()) };
+        let charging = dual_gun.starts_charging(now);
+        let changed = dual_gun.take_changed(now);
+
+        if charging {
+            self.show_volley(app, DualGunChargerStatus::Preparing, now)?;
+        }
+        let own_vehicle = self.client_driver().and_then(|driver| driver.own_vehicle);
+        let (Some(own_vehicle), Some(dual_gun), true) = (own_vehicle, self.gun.dual_gun(), changed) else {
+            return Ok(());
+        };
+
+        let state = dual_gun_state(dual_gun, now);
+        info!(
+            entity_id = %self.entity.id(),
+            active = state.activeGun,
+            states = ?state.gunStates,
+            "Gave the dual gun's barrels",
+        );
+        app.component(own_vehicle)?.set_dualGunState(Some(state))
+
+    }
+
+    /// Step its automatic gun, if it has one, at game time `now`, `driven` in the world:
+    /// its trigger lapses or it shoots on continuously, see
+    /// [`AutoShootGun::settle`](crate::base::ballistics::auto_shoot::AutoShootGun::settle),
+    /// its turret's dispersion takes what its shells add, and every client is shown it
+    /// shoot, see [`Self::show_auto_shoot`].
+    fn step_auto_shoot(&mut self, app: &mut base::App, driven: &mut Vehicle, now: f64) -> io::Result<()> {
+
+        let Some(auto_shoot) = self.gun.auto_shoot_mut() else { return Ok(()) };
+        auto_shoot.settle(now);
+        driven.turret.set_shot_factor(auto_shoot.dispersion().at(now), &driven.hull);
+
+        let shots = auto_shoot.take_shots();
+        self.show_auto_shoot(app, shots)
+
+    }
+
+    /// Every client is shown its automatic gun, if a client drives it: whether it
+    /// shoots, and what its shells add to its dispersion, once they changed, and each of
+    /// the `shots` it fired.
+    fn show_auto_shoot(&mut self, app: &mut base::App, shots: u32) -> io::Result<()> {
+
+        let component = self.client_driver().and_then(|driver| driver.auto_shoot);
+        let entity_id = self.entity.id();
+        let (Some(component), Some(auto_shoot)) = (component, self.gun.auto_shoot_mut()) else {
+            return Ok(());
+        };
+        let changed = auto_shoot.take_changed();
+        let mut component = app.component(component)?;
+
+        if changed {
+            let state = auto_shoot.state();
+            let dispersion = auto_shoot.dispersion();
+            info!(%entity_id, ?state, "Gave the automatic gun's state: {dispersion:?}");
+            component.set_stateStatus(Some(AutoShootGunStateStatus {
+                state: state as u8,
+                rateMultFactor: 1.0,
+            }))?;
+            component.set_dispersionStatus(Some(AutoShootGunDispersionStatus {
+                dispersionFactor: dispersion.factor,
+                updateTime: dispersion.since as f32,
+                shotDispersionPerSec: dispersion.rate,
+                maxShotDispersion: dispersion.max,
+            }))?;
+        }
+        for _ in 0..shots {
+            component.onDiscreteShot()?;
+        }
+        Ok(())
+
+    }
+
+    /// Step its gun's temperature, if it heats as it fires, at game time `now`, `driven`
+    /// in the world: it cools, see [`GunHeat::settle`], its dispersion follows its
+    /// thermal state, see [`Self::apply_modifiers`], and every client is shown it once
+    /// it changed, see [`Self::show_gun_heat`].
+    fn step_gun_heat(&mut self, app: &mut base::App, driven: &mut Vehicle, now: f64) -> io::Result<()> {
+
+        let Some(heat) = self.gun.heat_mut() else { return Ok(()) };
+        heat.settle(now);
+        let changed = heat.take_changed();
+
+        if heat.take_thermal_changed() {
+            self.apply_modifiers(app, driven)?;
+        }
+        if changed {
+            self.show_gun_heat(app)?;
+        }
+        Ok(())
+
+    }
+
+    /// Every client is shown its gun's temperature, if a client drives it, and whether
+    /// it is overheated, for a gun that overheats.
+    fn show_gun_heat(&self, app: &mut base::App) -> io::Result<()> {
+
+        let (Some(driver), Some(heat)) = (self.client_driver(), self.gun.heat()) else { return Ok(()) };
+        let status = temperature_status(heat);
+        debug!(
+            entity_id = %self.entity.id(),
+            overheat = ?heat.overheat(),
+            "Gave the gun's temperature: {status:?}",
+        );
+
+        if let Some(component) = driver.temperature_gun {
+            app.component(component)?.set_stateStatus(Some(status))?;
+        }
+        if let Some(component) = driver.overheat_gun {
+            app.component(component)?.set_state(heat.overheat() as u8)?;
+        }
+        Ok(())
+
+    }
+
+    /// Tell its client, if a client drives it, once `driven`'s turret is locked, or free
+    /// again, see `Turret::locked`: the client locks its gun too.
+    pub fn show_gun_lock(&mut self, app: &mut base::App, driven: &Vehicle) -> io::Result<()> {
+
+        let locked = driven.turret.locked();
+        if locked == self.gun_locked {
+            return Ok(());
+        }
+
+        self.gun_locked = locked;
+        let Some(driver) = self.client_driver() else { return Ok(()) };
+        app.entity(driver.avatar)?.set_isGunLocked(locked)
+
+    }
+
+    /// Its client changes one of its settings, by `VEHICLE_SETTING` code, at game time
+    /// `now`: the shell its gun loads next, or the one it is loaded with, which the gun
+    /// then reloads, or it reloads its magazine. The client predicts the change, so it is
+    /// given the gun back even when it doesn't change, to undo what it predicted then.
+    pub fn change_setting(&mut self, app: &mut base::App, client: ClientKey, now: f64, code: u8, value: i32) -> io::Result<()> {
+
+        let gun = &mut self.gun;
+        let reloads = match code {
+            SETTING_NEXT_SHELLS => {
+                if !gun.select_next(value.into()) {
+                    warn!(%client, "Refused the next shell: none left of {value}");
+                }
+                false
+            }
+            SETTING_CURRENT_SHELLS => {
+                let reloads = gun.change_loaded(now, value.into());
+                info!(%client, reloads, "Changed the loaded shell: {value}");
+                reloads
+            }
+            SETTING_RELOAD_PARTIAL_CLIP => {
+                let reloads = gun.reload_magazine(now);
+                info!(%client, reloads, "Reloaded the magazine");
+                reloads
+            }
+            // Only the client turns the hull in sniper mode here, and no gun empties its
+            // full magazine on demand.
+            SETTING_AUTOROTATION |
+            SETTING_RESET_FULL_CLIP => return Ok(()),
+            _ => {
+                debug!(%client, "Ignored a setting: {code} = {value}");
+                return Ok(());
+            }
+        };
+
+        let Some(own_vehicle) = self.client_driver().and_then(|driver| driver.own_vehicle) else { return Ok(()) };
+        if reloads {
+            show_gun(app, own_vehicle, self.entity.id(), &self.gun, now)
+        } else {
+            app.component(own_vehicle)?.set_vehicleSettings(vehicle_settings(self.entity.id(), &self.gun))
+        }
+
+    }
+
+    // -- Its crew and mobility --
+
     /// Stun its crew, alive, until game time `until`, at this share of the full stun's
     /// `effects`, see `StunDef::of_damage`, a longer or stronger stun it is under kept:
-    /// `driven` in the world moves and aims as stunned, see [`Self::apply_stun`], and its
+    /// `driven` in the world moves and aims as stunned, see [`Self::apply_modifiers`], and its
     /// clients see when it ends. Whether it started a stun, its crew not stunned before.
     pub fn stun(
         &mut self,
@@ -639,16 +1038,40 @@ impl BattleVehicle {
 
         app.entity(self.entity)?.set_stunInfo(until)?;
         info!(battle, entity_id = %self.entity.id(), until, effect, "Stunned a vehicle's crew");
-        self.apply_stun(app, driven)?;
+        self.apply_modifiers(app, driven)?;
         Ok(started)
 
     }
 
+    /// End its crew's stun at game time `now`, if it is due to end: `driven` in the world
+    /// moves and aims unstunned again, see [`Self::apply_modifiers`].
+    pub fn end_stun(&mut self, app: &mut base::App, battle: u32, driven: &mut Vehicle, now: f64) -> io::Result<()> {
+
+        if self.stun.take_if(|stun| stun.until <= now).is_none() {
+            return Ok(());
+        }
+
+        app.entity(self.entity)?.set_stunInfo(0.0)?;
+        info!(battle, entity_id = %self.entity.id(), "Ended a vehicle's stun");
+        self.apply_modifiers(app, driven)
+
+    }
+
+    /// Have its engine's power, its top speeds and its traverse, how fast its hull turns,
+    /// multiplied by these factors from now on, `driven` in the world, through its stuns
+    /// and siege mode switches too.
+    pub fn set_mobility_factors(&mut self, app: &mut base::App, driven: &mut Vehicle, factors: MobilityFactors) -> io::Result<()> {
+        self.mobility_factors = factors;
+        self.apply_modifiers(app, driven)
+    }
+
     /// Have `driven` in the world move and aim as its crew's stun has it, or as it does
     /// unstunned, see [`StunEffects`], its engine's power, top speeds and traverse
-    /// multiplied as set, see [`Self::set_mobility_factors`], its gun reload as long, and
-    /// tell its client, if a client drives it, how it aims and how far it sees now.
-    fn apply_stun(&mut self, app: &mut base::App, driven: &mut Vehicle) -> io::Result<()> {
+    /// multiplied as set, see [`Self::set_mobility_factors`], its gun reload as long, its
+    /// gun as dispersed as its temperature's thermal state has it too, see
+    /// [`GunHeat::dispersion_factor`], and tell its client, if a client drives it, how
+    /// it aims and how far it sees now.
+    fn apply_modifiers(&mut self, app: &mut base::App, driven: &mut Vehicle) -> io::Result<()> {
 
         let effects = self.stun.as_ref().map(|stun| stun.effects.scaled(stun.effect));
         driven.hull.mobility = match &effects {
@@ -664,15 +1087,17 @@ impl BattleVehicle {
             *speed *= factors.traverse;
         }
 
+        let heat_dispersion = self.gun.heat().map_or(1.0, GunHeat::dispersion_factor);
         driven.turret.aiming = match &effects {
             Some(effects) => effects.aiming(&self.aiming),
             None => self.aiming.clone(),
         };
+        driven.turret.aiming.dispersion_angle *= heat_dispersion;
         self.gun.set_reload_factor(effects.as_ref().map_or(1.0, |effects| effects.reload_time));
 
         let Some(own_vehicle) = self.client_driver().and_then(|driver| driver.own_vehicle) else { return Ok(()) };
         let turret = &driven.turret;
-        let dispersion_factor = effects.as_ref().map_or(1.0, |effects| effects.min_dispersion);
+        let dispersion_factor = effects.as_ref().map_or(1.0, |effects| effects.min_dispersion) * heat_dispersion;
         let mut own_vehicle = app.component(own_vehicle)?;
         own_vehicle.set_targetingInfo(Some(targeting_info(&turret.aiming, dispersion_factor, turret.yaw, turret.pitch)))?;
         own_vehicle.set_syncVehicleAttrs(VehicleSyncAttrs {
@@ -683,54 +1108,77 @@ impl BattleVehicle {
 
     }
 
-    /// What its engine's power, top speeds and traverse are multiplied by, see
-    /// [`Self::set_mobility_factors`].
-    pub fn mobility_factors(&self) -> MobilityFactors {
-        self.mobility_factors
+    // -- Its siege mode --
+
+    /// Its client switches its siege mode on or off at game time `now`, `driven` in the
+    /// world: it takes its definition's time to, then moves as in its new mode, see
+    /// [`Self::finish_switching`]. Without one, it stays as it is.
+    pub fn switch_siege(&mut self, app: &mut base::App, driven: &mut Vehicle, client: ClientKey, now: f64, on: bool) -> io::Result<()> {
+
+        let Some(siege) = &mut self.siege else {
+            warn!(%client, on, "Ignored a siege mode switch without one");
+            return Ok(());
+        };
+
+        let (state, time) = if on {
+            (SIEGE_SWITCHING_ON, siege.def.switch_on)
+        } else {
+            (SIEGE_SWITCHING_OFF, siege.def.switch_off)
+        };
+
+        let done = if on { SIEGE_ENABLED } else { SIEGE_DISABLED };
+        if siege.state != done {
+            siege.state = state;
+            siege.until = now + f64::from(time);
+            info!(%client, on, time, "Switched the siege mode");
+        }
+
+        self.show_siege(app, now)?;
+        self.finish_switching(app, driven, now)
+
     }
 
-    /// Have its engine's power, its top speeds and its traverse, how fast its hull turns,
-    /// multiplied by these factors from now on, `driven` in the world, through its stuns
-    /// and siege mode switches too.
-    pub fn set_mobility_factors(&mut self, app: &mut base::App, driven: &mut Vehicle, factors: MobilityFactors) -> io::Result<()> {
-        self.mobility_factors = factors;
-        self.apply_stun(app, driven)
+    /// Tell the clients where it is in switching its siege mode at game time `now`, its
+    /// own client how long is left of it too.
+    fn show_siege(&self, app: &mut base::App, now: f64) -> io::Result<()> {
+
+        let Some(siege) = &self.siege else { return Ok(()) };
+        app.entity(self.entity)?.set_siegeState(siege.state)?;
+
+        let Some(own_vehicle) = self.client_driver()
+            .and_then(|driver| driver.own_vehicle) else { return Ok(()) };
+        
+        app.component(own_vehicle)?.set_siegeStateStatus(Some(SiegeStateStatus {
+            status: siege.state,
+            endTime: siege.until as f32,
+            timeLeft: (siege.until - now).max(0.0) as f32,
+        }))
+
     }
 
-    /// How far it sees, in metres, its crew's stun shortening it.
-    pub fn view_range(&self) -> f32 {
-        let factor = self.stun.as_ref().map_or(1.0, |stun| stun.effects.scaled(stun.effect).view_distance);
-        self.vision.view_range * factor
-    }
+    /// Once its siege mode's switching ends, by game time `now`, `driven` in the world
+    /// moves as in its new mode, as its crew's stun has it, see [`Self::apply_modifiers`], and
+    /// the clients are told.
+    pub fn finish_switching(&mut self, app: &mut base::App, driven: &mut Vehicle, now: f64) -> io::Result<()> {
 
-    /// End its crew's stun at game time `now`, if it is due to end: `driven` in the world
-    /// moves and aims unstunned again, see [`Self::apply_stun`].
-    pub fn end_stun(&mut self, app: &mut base::App, battle: u32, driven: &mut Vehicle, now: f64) -> io::Result<()> {
-
-        if self.stun.take_if(|stun| stun.until <= now).is_none() {
+        let Some(siege) = &mut self.siege else { return Ok(()) };
+        if now < siege.until {
             return Ok(());
         }
 
-        app.entity(self.entity)?.set_stunInfo(0.0)?;
-        info!(battle, entity_id = %self.entity.id(), "Ended a vehicle's stun");
-        self.apply_stun(app, driven)
+        let (state, mobility) = match siege.state {
+            SIEGE_SWITCHING_ON => (SIEGE_ENABLED, siege.def.mobility.clone()),
+            SIEGE_SWITCHING_OFF => (SIEGE_DISABLED, siege.default.clone()),
+            _ => return Ok(()),
+        };
+        siege.state = state;
+        self.mobility = mobility;
+        self.apply_modifiers(app, driven)?;
+        self.show_siege(app, now)
 
     }
 
-    /// Tell its client, if a client drives it, once `driven`'s turret is locked, or free
-    /// again, see `Turret::locked`: the client locks its gun too.
-    pub fn show_gun_lock(&mut self, app: &mut base::App, driven: &Vehicle) -> io::Result<()> {
-
-        let locked = driven.turret.locked();
-        if locked == self.gun_locked {
-            return Ok(());
-        }
-
-        self.gun_locked = locked;
-        let Some(driver) = self.client_driver() else { return Ok(()) };
-        app.entity(driver.avatar)?.set_isGunLocked(locked)
-
-    }
+    // -- In water --
 
     /// Whether it drowns at game time `now`, `driven` in the world: once its turret is
     /// under water, see `Turret::under_water`, it is counted down [`DROWN_TIME`], see
@@ -792,299 +1240,15 @@ impl BattleVehicle {
 
     }
 
-    /// Its gun loaded at game time `now`, its magazine full again: its client is told,
-    /// the shells first, as it expects.
-    pub fn show_loaded(&mut self, app: &mut base::App, now: f64) -> io::Result<()> {
-        let loaded = self.gun.take_loaded(now);
-        if let (Some(own_vehicle), true) = (self.client_driver().and_then(|driver| driver.own_vehicle), loaded) {
-            let mut own_vehicle = app.component(own_vehicle)?;
-            if self.gun.has_magazine() {
-                own_vehicle.set_vehicleAmmoList(gun_ammo_list(&self.gun))?;
-            }
-            own_vehicle.set_vehicleGunReloadTime(reload_time(&self.gun, now))?;
+    // -- Its damage --
+
+    /// Put out its fire at game time `now`, if it is due to go out, in this battle.
+    pub fn put_out_fire(&mut self, app: &mut base::App, battle: u32, now: f64) -> io::Result<()> {
+        if let Some((fire, _)) = self.fire.take_if(|&mut (_, until)| until <= now) {
+            app.remove_component(fire)?;
+            info!(battle, entity_id = %self.entity.id(), "Put out a vehicle's fire");
         }
         Ok(())
-    }
-
-    /// What its client has of it, if a client drives it.
-    pub fn client_driver(&self) -> Option<&ClientDriver> {
-        match &self.driver {
-            Driver::Client(driver) => Some(driver),
-            Driver::Bot(_) | 
-            Driver::Nobody => None,
-        }
-    }
-
-    /// Its commander's sixth sense, the enemies spotting it or not at game time `now`, see
-    /// [`ClientDriver::sense`]: a client's, while it is alive.
-    pub fn sense(&mut self, app: &mut base::App, observed: bool, now: f64) -> io::Result<()> {
-        let alive = self.alive();
-        match &mut self.driver {
-            Driver::Client(driver) => driver.sense(app, alive && observed, now),
-            Driver::Bot(_) |
-            Driver::Nobody => Ok(()),
-        }
-    }
-
-    /// Its client, if a client drives it, is shown what it did and took since last time,
-    /// see [`VehicleEfficiency::show`].
-    pub fn show_efficiency(&mut self, app: &mut base::App) -> io::Result<()> {
-        let own_vehicle = self.client_driver().and_then(|driver| driver.own_vehicle);
-        self.efficiency.show(app, own_vehicle)
-    }
-
-    /// Its gun fired the rest of a burst: its client is told its shells and their
-    /// settings, its reload having started with the burst, see `GunLoader::fire`.
-    pub fn show_burst(&self, app: &mut base::App) -> io::Result<()> {
-        if let Some(own_vehicle) = self.client_driver().and_then(|driver| driver.own_vehicle) {
-            let mut own_vehicle = app.component(own_vehicle)?;
-            own_vehicle.set_vehicleAmmoList(gun_ammo_list(&self.gun))?;
-            own_vehicle.set_vehicleSettings(vehicle_settings(self.entity.id(), &self.gun))?;
-        }
-        Ok(())
-    }
-
-    /// Its automatic gun fired a shell at game time `now`: its client is told its shells,
-    /// and the whole reload once its magazine is empty. The magazine's interval between
-    /// two shells is no reload to it: the client takes its gun as reloading then, and
-    /// stops confirming its trigger.
-    pub fn show_auto_shot(&self, app: &mut base::App, now: f64) -> io::Result<()> {
-        if self.gun.magazine_empty() {
-            self.show_gun(app, now)
-        } else {
-            self.show_burst(app)
-        }
-    }
-
-    /// Step its dual gun, if it has one, at game time `now`: its client is told its volley
-    /// starts charging, its trigger held long enough, and its barrels once they change.
-    pub fn step_dual_gun(&mut self, app: &mut base::App, now: f64) -> io::Result<()> {
-
-        let Some(dual_gun) = self.gun.dual_gun_mut() else { return Ok(()) };
-        let charging = dual_gun.starts_charging(now);
-        let changed = dual_gun.take_changed(now);
-
-        if charging {
-            self.show_volley(app, DualGunChargerStatus::Preparing, now)?;
-        }
-        let own_vehicle = self.client_driver().and_then(|driver| driver.own_vehicle);
-        let (Some(own_vehicle), Some(dual_gun), true) = (own_vehicle, self.gun.dual_gun(), changed) else {
-            return Ok(());
-        };
-
-        let state = dual_gun_state(dual_gun, now);
-        info!(
-            entity_id = %self.entity.id(),
-            active = state.activeGun,
-            states = ?state.gunStates,
-            "Gave the dual gun's barrels",
-        );
-        app.component(own_vehicle)?.set_dualGunState(Some(state))
-
-    }
-
-    /// Step its automatic gun, if it has one, at game time `now`, `driven` in the world:
-    /// its trigger lapses or it shoots on continuously, see
-    /// [`AutoShootGun::settle`](crate::base::ballistics::auto_shoot::AutoShootGun::settle),
-    /// its turret's dispersion takes what its shells add, and every client is shown it
-    /// shoot, see [`Self::show_auto_shoot`].
-    pub fn step_auto_shoot(&mut self, app: &mut base::App, driven: &mut Vehicle, now: f64) -> io::Result<()> {
-
-        let Some(auto_shoot) = self.gun.auto_shoot_mut() else { return Ok(()) };
-        auto_shoot.settle(now);
-        driven.turret.set_shot_factor(auto_shoot.dispersion().at(now), &driven.hull);
-
-        let discrete_shot = auto_shoot.take_discrete_shot();
-        self.show_auto_shoot(app, discrete_shot)
-
-    }
-
-    /// Every client is shown its automatic gun, if a client drives it: whether it
-    /// shoots, and what its shells add to its dispersion, once they changed, and a
-    /// discrete shot if it fired one.
-    fn show_auto_shoot(&mut self, app: &mut base::App, discrete_shot: bool) -> io::Result<()> {
-
-        let component = self.client_driver().and_then(|driver| driver.auto_shoot);
-        let entity_id = self.entity.id();
-        let (Some(component), Some(auto_shoot)) = (component, self.gun.auto_shoot_mut()) else {
-            return Ok(());
-        };
-        let changed = auto_shoot.take_changed();
-        let mut component = app.component(component)?;
-
-        if changed {
-            let state = auto_shoot.state();
-            let dispersion = auto_shoot.dispersion();
-            info!(%entity_id, ?state, "Gave the automatic gun's state: {dispersion:?}");
-            component.set_stateStatus(Some(AutoShootGunStateStatus {
-                state: state as u8,
-                rateMultFactor: 1.0,
-            }))?;
-            component.set_dispersionStatus(Some(AutoShootGunDispersionStatus {
-                dispersionFactor: dispersion.factor,
-                updateTime: dispersion.since as f32,
-                shotDispersionPerSec: dispersion.rate,
-                maxShotDispersion: dispersion.max,
-            }))?;
-        }
-        if discrete_shot {
-            component.onDiscreteShot()?;
-        }
-        Ok(())
-
-    }
-
-    /// Its client, if a client drives it, is told where its dual gun's volley is at game
-    /// time `now`: charging, with how long is left of it, fired, cancelled or not
-    /// possible.
-    pub fn show_volley(&self, app: &mut base::App, status: DualGunChargerStatus, now: f64) -> io::Result<()> {
-
-        let own_vehicle = self.client_driver().and_then(|driver| driver.own_vehicle);
-        let (Some(own_vehicle), Some(dual_gun)) = (own_vehicle, self.gun.dual_gun()) else {
-            return Ok(());
-        };
-
-        // Only a charge lasts: a cancel's time would hold the client's next shot as long.
-        let times = match (status, dual_gun.fires_at()) {
-            (DualGunChargerStatus::Preparing, Some(fires_at)) => DualGunStatusTimes {
-                baseTime: dual_gun.charge_time(),
-                timeLeft: (fires_at - now).max(0.0) as f32,
-                endTime: fires_at as f32,
-            },
-            _ => DualGunStatusTimes { baseTime: 0.0, timeLeft: 0.0, endTime: 0.0 },
-        };
-        info!(entity_id = %self.entity.id(), ?status, "Gave the volley's charge: {times:?}");
-        app.component(own_vehicle)?.set_dualGunStatus(Some(DualGunStatus { status: status as u8, times }))
-
-    }
-
-    /// Give its client its gun as it is at game time `now`, if a client drives it.
-    pub fn show_gun(&self, app: &mut base::App, now: f64) -> io::Result<()> {
-        match self.client_driver().and_then(|driver| driver.own_vehicle) {
-            Some(own_vehicle) => show_gun(app, own_vehicle, self.entity.id(), &self.gun, now),
-            None => Ok(()),
-        }
-    }
-
-    /// Give its client, if a client drives it, what only it knows of it, `driven` in the
-    /// world, its gun's marker as given, see [`ClientDriver::show`].
-    pub fn show_own(&mut self, app: &mut base::App, driven: &Vehicle, marker: (Vec3, Vec3, GunDispersion)) -> io::Result<()> {
-        match &mut self.driver {
-            Driver::Client(driver) => driver.show(app, driven, marker),
-            Driver::Bot(_) | 
-            Driver::Nobody => Ok(()),
-        }
-    }
-
-    /// Its client changes one of its settings, by `VEHICLE_SETTING` code, at game time
-    /// `now`: the shell its gun loads next, or the one it is loaded with, which the gun
-    /// then reloads, or it reloads its magazine. The client predicts the change, so it is
-    /// given the gun back even when it doesn't change, to undo what it predicted then.
-    pub fn change_setting(&mut self, app: &mut base::App, client: ClientKey, now: f64, code: u8, value: i32) -> io::Result<()> {
-
-        let gun = &mut self.gun;
-        let reloads = match code {
-            SETTING_NEXT_SHELLS => {
-                if !gun.select_next(value.into()) {
-                    warn!(%client, "Refused the next shell: none left of {value}");
-                }
-                false
-            }
-            SETTING_CURRENT_SHELLS => {
-                let reloads = gun.change_loaded(now, value.into());
-                info!(%client, reloads, "Changed the loaded shell: {value}");
-                reloads
-            }
-            SETTING_RELOAD_PARTIAL_CLIP => {
-                let reloads = gun.reload_magazine(now);
-                info!(%client, reloads, "Reloaded the magazine");
-                reloads
-            }
-            // Only the client turns the hull in sniper mode here, and no gun empties its
-            // full magazine on demand.
-            SETTING_AUTOROTATION |
-            SETTING_RESET_FULL_CLIP => return Ok(()),
-            _ => {
-                debug!(%client, "Ignored a setting: {code} = {value}");
-                return Ok(());
-            }
-        };
-
-        let Some(own_vehicle) = self.client_driver().and_then(|driver| driver.own_vehicle) else { return Ok(()) };
-        if reloads {
-            show_gun(app, own_vehicle, self.entity.id(), &self.gun, now)
-        } else {
-            app.component(own_vehicle)?.set_vehicleSettings(vehicle_settings(self.entity.id(), &self.gun))
-        }
-
-    }
-
-    /// Its client switches its siege mode on or off at game time `now`, `driven` in the
-    /// world: it takes its definition's time to, then moves as in its new mode, see
-    /// [`Self::finish_switching`]. Without one, it stays as it is.
-    pub fn switch_siege(&mut self, app: &mut base::App, driven: &mut Vehicle, client: ClientKey, now: f64, on: bool) -> io::Result<()> {
-
-        let Some(siege) = &mut self.siege else {
-            warn!(%client, on, "Ignored a siege mode switch without one");
-            return Ok(());
-        };
-
-        let (state, time) = if on {
-            (SIEGE_SWITCHING_ON, siege.def.switch_on)
-        } else {
-            (SIEGE_SWITCHING_OFF, siege.def.switch_off)
-        };
-
-        let done = if on { SIEGE_ENABLED } else { SIEGE_DISABLED };
-        if siege.state != done {
-            siege.state = state;
-            siege.until = now + f64::from(time);
-            info!(%client, on, time, "Switched the siege mode");
-        }
-
-        self.show_siege(app, now)?;
-        self.finish_switching(app, driven, now)
-
-    }
-
-    /// Tell the clients where it is in switching its siege mode at game time `now`, its
-    /// own client how long is left of it too.
-    fn show_siege(&self, app: &mut base::App, now: f64) -> io::Result<()> {
-
-        let Some(siege) = &self.siege else { return Ok(()) };
-        app.entity(self.entity)?.set_siegeState(siege.state)?;
-
-        let Some(own_vehicle) = self.client_driver()
-            .and_then(|driver| driver.own_vehicle) else { return Ok(()) };
-        
-        app.component(own_vehicle)?.set_siegeStateStatus(Some(SiegeStateStatus {
-            status: siege.state,
-            endTime: siege.until as f32,
-            timeLeft: (siege.until - now).max(0.0) as f32,
-        }))
-
-    }
-
-    /// Once its siege mode's switching ends, by game time `now`, `driven` in the world
-    /// moves as in its new mode, as its crew's stun has it, see [`Self::apply_stun`], and
-    /// the clients are told.
-    pub fn finish_switching(&mut self, app: &mut base::App, driven: &mut Vehicle, now: f64) -> io::Result<()> {
-
-        let Some(siege) = &mut self.siege else { return Ok(()) };
-        if now < siege.until {
-            return Ok(());
-        }
-
-        let (state, mobility) = match siege.state {
-            SIEGE_SWITCHING_ON => (SIEGE_ENABLED, siege.def.mobility.clone()),
-            SIEGE_SWITCHING_OFF => (SIEGE_DISABLED, siege.default.clone()),
-            _ => return Ok(()),
-        };
-        siege.state = state;
-        self.mobility = mobility;
-        self.apply_stun(app, driven)?;
-        self.show_siege(app, now)
-
     }
 
     /// It takes a shell's damage at game time `now`, in this battle, varied by up to
@@ -1202,7 +1366,7 @@ impl BattleVehicle {
         }
         if let Some(auto_shoot) = self.gun.auto_shoot_mut() {
             auto_shoot.stop();
-            self.show_auto_shoot(app, false)?;
+            self.show_auto_shoot(app, 0)?;
         }
         Ok(())
 
@@ -1248,16 +1412,17 @@ impl ClientDriver {
     }
 
     /// Give its client what only it knows of its vehicle, `driven` in the world: its
-    /// server reticle, from the gun's marker, its avatar where it is, what it aims from,
-    /// which must turn with the hull, and the engine's RPM, then its gear when it shifts.
-    fn show(&mut self, app: &mut base::App, driven: &Vehicle, (position, velocity, dispersion): (Vec3, Vec3, GunDispersion)) -> io::Result<()> {
+    /// server reticle, its gun's marker from its `aim`, its avatar where it is, what it
+    /// aims from, which must turn with the hull, and the engine's RPM, then its gear
+    /// when it shifts.
+    fn show(&mut self, app: &mut base::App, driven: &Vehicle, aim: GunAim) -> io::Result<()> {
         let (client, avatar) = (self.client, self.avatar);
         let Vehicle { hull, turret } = driven;
         if let Some(marker) = self.gun_marker {
             app.component(marker)?.set_gunMarker(Some(GunMarker {
-                gunPosition: position,
-                shotVector: velocity,
-                dispersion: dispersion.angle,
+                gunPosition: aim.position,
+                shotVector: aim.velocity,
+                dispersion: aim.dispersion.angle,
             }))?;
         }
         // Every tick, to compare with what the client simulates.
@@ -1404,6 +1569,49 @@ fn init_vehicle(entity: &mut Entity<'_, schema::Vehicle>, avatar: EntityId, publ
     entity.set_vehPostProgression(Vec::new())
 }
 
+/// Replicate the vehicle's gun prefab, of its type, to its clients, which show its
+/// shots' flashes, recoil and sounds from it, as the real server does: its gun's slot
+/// as a network object, a game object of that prefab under it, and its `normal` child
+/// active, which holds them. The real server's health observer switches the prefab to
+/// its normal state, which the clients' prefab leaves to it. Their network ids, unique
+/// in the battle, follow from the vehicle's index in `vehiclesInfo`, 0 being none.
+fn replicate_gun_prefab(
+    entity: &mut Entity<'_, schema::Vehicle>,
+    info_index: u32,
+    type_descr: IntCompactDescr,
+    prefab: &str,
+) -> io::Result<()> {
+
+    let slot_id = 1 + info_index * GUN_PREFAB_IDS;
+    let root_id = slot_id + 1;
+    let mut point = entity.add_component::<NetworkReplicationPointComponent>(Audience::AllClients)?;
+    point.set_status(vec![
+        GameObjectStateInfo {
+            prefabPath: prefab.to_string(),
+            recreateMethod: RECREATE_PREFAB_ROOT,
+            networkID: root_id,
+            parentID: slot_id,
+            active: true,
+        },
+        GameObjectStateInfo {
+            prefabPath: String::new(),
+            recreateMethod: RECREATE_PREFAB_CHILD,
+            networkID: root_id + 1,
+            parentID: root_id,
+            active: true,
+        },
+    ])?;
+    point.set_removed(Vec::new())?;
+
+    let mut hierarchy = entity.add_component::<NetworkVehicleHierarchy>(Audience::AllClients)?;
+    hierarchy.set_vehTypeCD(type_descr.to_int() as u32)?;
+    hierarchy.set_hierarchyInfo(vec![VehicleHierarchyInfo {
+        slotName: GUN_SLOT.to_string(),
+        networkID: slot_id,
+    }])
+
+}
+
 /// The default dog tag, of [`DEFAULT_DOG_TAG`]'s components.
 fn default_dog_tag() -> DogTag {
     DogTag {
@@ -1415,7 +1623,7 @@ fn default_dog_tag() -> DogTag {
 
 /// Give the client its gun as it is: its shells and how many are left, in its magazine
 /// too, the shells it loads, and its reload if any.
-fn show_gun(app: &mut base::App, own: ComponentKey<OwnVehicle>, entity_id: EntityId, gun: &GunLoader, now: f64) -> io::Result<()> {
+fn show_gun(app: &mut base::App, own: ComponentKey<OwnVehicle>, entity_id: EntityId, gun: &Gun, now: f64) -> io::Result<()> {
     let mut own = app.component(own)?;
     own.set_vehicleAmmoList(gun_ammo_list(gun))?;
     own.set_vehicleSettings(vehicle_settings(entity_id, gun))?;
@@ -1426,7 +1634,7 @@ fn show_gun(app: &mut base::App, own: ComponentKey<OwnVehicle>, entity_id: Entit
 }
 
 /// The `vehicleAmmoList` of a gun.
-fn gun_ammo_list(gun: &GunLoader) -> Vec<schema::VehicleAmmo> {
+fn gun_ammo_list(gun: &Gun) -> Vec<schema::VehicleAmmo> {
     ammo_list(gun.ammo_state().map(|(def, count, in_magazine)| (def.compact_descr.to_int(), count, in_magazine)))
 }
 
@@ -1434,7 +1642,7 @@ fn gun_ammo_list(gun: &GunLoader) -> Vec<schema::VehicleAmmo> {
 /// its whole reload's length once loaded. The real server gives a quick shell change as
 /// a whole reload first, then as its share, and back on loaded; the share alone is
 /// enough here.
-fn reload_time(gun: &GunLoader, now: f64) -> schema::GunReloadTime {
+fn reload_time(gun: &Gun, now: f64) -> schema::GunReloadTime {
     match gun.reload() {
         Some(reload) => {
             // Just started, exactly its length, as the client checks it.
@@ -1463,6 +1671,19 @@ fn dual_gun_state(dual_gun: &DualGun, now: f64) -> DualGunState {
     }
 }
 
+/// The `TEMPERATURE_GUN_STATE_STATUS` of a gun's temperature: its change over a
+/// [`SERVER_TICK_LENGTH`], and its time in server time, the battle's game time.
+fn temperature_status(heat: &GunHeat) -> TemperatureGunStateStatus {
+    TemperatureGunStateStatus {
+        state: heat.state() as u8,
+        thermalStateID: heat.thermal() as u8,
+        updateTime: heat.since() as f32,
+        directionFactor: heat.rate() * SERVER_TICK_LENGTH,
+        currentTemperature: heat.temperature(),
+        coolingPerSecFactor: heat.cooling_factor(),
+    }
+}
+
 /// A shell's damage, varied by up to [`DAMAGE_SPREAD`] either way.
 fn spread_damage(damage: f32) -> i64 {
     use rand::Rng;
@@ -1480,8 +1701,9 @@ struct Damage {
     amount: i64,
     /// The vehicle's health in full, which the client shows the damage as a share of.
     max_health: i64,
-    /// The vehicle's health before the shell and after it.
+    /// The vehicle's health before the shell.
     old_health: i64,
+    /// The vehicle's health after it.
     new_health: i64,
 }
 

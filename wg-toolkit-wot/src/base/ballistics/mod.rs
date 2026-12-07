@@ -1,10 +1,58 @@
 //! What shells do: a gun's ammunition and reloads, a shell's flight through a map,
 //! then what it does to what it meets, a vehicle's armour or the ground.
 //!
+//! # The big picture
+//!
+//! Each vehicle of a battle has a [`Gun`](gun::Gun): its shells, its magazine and
+//! bursts, its reload, and, for the guns that have one, its part: a dual gun's two
+//! barrels, an automatic gun's trigger, a gun's temperature. A shell it fires is a
+//! [`Shot`](shot::Shot), which the battle flies step by step against the vehicles as
+//! their shooters saw them, until it lands; [`impact`] then says what it did.
+//!
+//! A gun fires two ways: its trigger pulled, once, or on its own, every tick.
+//!
+//! ```text
+//!   client or bot                              battle tick, for every vehicle
+//!   │                                          │
+//!   ├─ shoot ──────────▶ Gun::fire             ├─ Gun::fire_due                  gun
+//!   │  (a click)         the loaded shell,     │  ├─ the rest of a burst
+//!   │                    the first of its      │  ├─ a dual gun's volley,         dual
+//!   │                    burst, or a dual      │  │  once charged
+//!   │                    gun's active barrel   │  └─ an automatic gun's shells,   auto_shoot
+//!   │                                          │     while its trigger is held
+//!   ├─ charge a volley ─▶ DualGun::charge      │
+//!   ├─ hold the trigger ▶ AutoShootGun         ├─ a bot's trigger pulled, Gun::fire
+//!   │                     ::activate           │
+//!   │                                          ├─ each shell heats the gun        heat
+//!   ▼                                          ▼
+//!   the vehicle fired them, BattleVehicle::fired: seen for a while, its dispersion
+//!   wider, its client told its gun; every client shown their tracers
+//!                │
+//!                ▼
+//!   Shells::fly, then every tick Shot::fly, step by step               shot, history
+//!                │
+//!                ▼
+//!   landed: on a vehicle, impact (pierced, stopped, off it, its damage)  impact, speed
+//!           off armour or the ground, a ricochet flying on                ricochet
+//! ```
+//!
+//! Then the battle steps each gun's part, `BattleVehicle::step_gun`: a dual gun's
+//! barrels reload, an automatic gun's trigger lapses or shoots on continuously, a hot
+//! gun cools; and every client is shown them as the client's components expect:
+//!
+//! ```text
+//!   dual         OwnVehicle.dualGunState and dualGunStatus
+//!   auto_shoot   AutoShootGunController: stateStatus, dispersionStatus, onDiscreteShot
+//!   heat         TemperatureGunController.stateStatus, OverheatGunComponent.state
+//! ```
+//!
+//! The modules:
+//!
 //! ```text
 //!   gun          its ammunition, magazine, bursts and reloads, and its dispersion
-//!   dual_gun     a dual gun's two barrels, fired in turn or in a volley
+//!   dual         a dual gun's two barrels, fired in turn or in a volley
 //!   auto_shoot   an automatic gun's trigger, and its dispersion growing as it fires
+//!   heat         a gun heating as it fires, more dispersed, and overheating
 //!   shot         a shell's flight, step by step as the battle goes, until it lands
 //!   history      the vehicles as they were on the last ticks, which shells fly against
 //!   speed        a shell's speed, and the armour it pierces at it
@@ -13,8 +61,9 @@
 //! ```
 
 pub mod gun;
-pub mod dual_gun;
+pub mod dual;
 pub mod auto_shoot;
+pub mod heat;
 pub mod history;
 pub mod shot;
 pub mod speed;

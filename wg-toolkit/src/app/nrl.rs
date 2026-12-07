@@ -219,8 +219,9 @@ impl NrlTree {
                 let property = component.properties.get(index)
                     .ok_or_else(|| invalid(format!("component {type_id} has no property {index}")))?;
 
-                // A volatile property's update is its whole value alone.
-                if property.volatile {
+                // A volatile property's update, or one of a type that can't change in
+                // part, is its whole value alone.
+                if property.volatile || !property.ty.is_nestable() {
                     let new = Value::read(read, &property.ty)?;
                     if let Some(NodeKind::Property { value, .. }) = self.nodes.get_mut(&key).map(|node| &mut node.kind) {
                         *value = Some(new.clone());

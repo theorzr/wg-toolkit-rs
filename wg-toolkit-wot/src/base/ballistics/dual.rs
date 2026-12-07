@@ -19,6 +19,7 @@ use crate::game::item_defs::DualGunDef;
 /// A dual gun, see the module's documentation.
 #[derive(Debug, Clone)]
 pub struct DualGun {
+    /// Its barrels' reloads, the switch between them, and its volley's charge.
     def: DualGunDef,
     /// The barrel that fires next, 0 the left one, 1 the right one.
     active: usize,
@@ -41,10 +42,12 @@ pub struct DualGun {
     changed: bool,
 }
 
-/// One of a dual gun's waits: its length, in seconds, and the game time it ends at.
+/// One of a dual gun's waits, see [`DualGun::cooldowns`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DualGunCooldown {
+    /// Its length, in seconds.
     pub base_time: f32,
+    /// The game time it ends at, 0 when not going on.
     pub end: f64,
 }
 
@@ -64,7 +67,9 @@ enum DualGunCharge {
 pub enum DualGunBarrelState {
     /// Waiting to reload: for the other barrel's reload, or the lock after a volley.
     Empty = 0,
+    /// Reloading, one barrel at a time.
     Reloading = 1,
+    /// Loaded.
     Ready = 2,
 }
 
@@ -84,6 +89,7 @@ pub enum DualGunChargerAction {
 pub enum DualGunChargerStatus {
     /// Fired.
     Applied = 0,
+    /// Let go while charging.
     Canceled = 1,
     /// Charging.
     Preparing = 2,
