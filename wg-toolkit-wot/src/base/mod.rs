@@ -257,6 +257,7 @@ impl BaseThread {
             debug_draw: DebugChannels::of(&args.debug_draw),
             enemy_distance: args.enemy_distance,
             spawn: args.spawn.map(|(x, z, yaw)| (Vec2::new(x, z), yaw.to_radians())),
+            start_loaded: args.start_loaded,
         };
 
         info!(
@@ -266,6 +267,7 @@ impl BaseThread {
             debug_draw = ?args.debug_draw,
             enemy_distance = ?args.enemy_distance,
             spawn = ?args.spawn,
+            start_loaded = args.start_loaded,
             "Set up the battles",
         );
         

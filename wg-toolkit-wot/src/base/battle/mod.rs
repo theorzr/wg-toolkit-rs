@@ -164,6 +164,9 @@ pub struct Battle {
     history: ShotTargetHistory,
     /// Whether a client has its vehicle: it runs from then on.
     running: bool,
+    /// Whether its guns are loaded as it starts fighting, instead of reloading whole from
+    /// then, see [`Self::start_fighting`].
+    start_loaded: bool,
 }
 
 /// How big a battle's teams are, and what it draws to be debugged, as the server is
@@ -184,6 +187,9 @@ pub struct BattleOptions {
     pub enemy_distance: Option<f32>,
     /// Where the first team starts, if not at its spawn, and its yaw in radians.
     pub spawn: Option<(Vec2, f32)>,
+    /// Whether its guns are loaded as it starts fighting, instead of reloading whole from
+    /// then.
+    pub start_loaded: bool,
 }
 
 /// What a battle is made of, its clients aside.
@@ -391,6 +397,7 @@ impl Battle {
             debug: Some(debug),
             history: ShotTargetHistory::default(),
             running: false,
+            start_loaded: options.start_loaded,
         })
 
     }
@@ -1424,6 +1431,9 @@ impl Battle {
                     warn!(battle = id, client = %participant.client, "Failed to tell the battle's period: {e}");
                 }
             }
+            if matches!(period, ArenaPeriod::Battle(_)) {
+                self.start_fighting(app);
+            }
         }
 
         if self.running {
@@ -1474,6 +1484,23 @@ impl Battle {
             let shown = self.debug.insert(frame).show(app, |vehicle| debug_entity_id(vehicles, vehicle));
             if let Err(e) = shown {
                 warn!(battle = id, "Failed to draw to be debugged: {e}");
+            }
+        }
+
+    }
+
+    /// It starts fighting: its guns reload whole from now, unless its options start them
+    /// loaded, see [`BattleVehicle::unload`].
+    fn start_fighting(&mut self, app: &mut base::App) {
+
+        if self.start_loaded {
+            return;
+        }
+
+        let now = self.game_time();
+        for vehicle in &mut self.vehicles {
+            if let Err(e) = vehicle.unload(app, now) {
+                warn!(battle = self.id, entity_id = %vehicle.entity.id(), "Failed to unload a vehicle's gun: {e}");
             }
         }
 

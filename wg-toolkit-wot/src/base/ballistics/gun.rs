@@ -26,6 +26,8 @@
 //!                  until cooled down
 //!   dual_accuracy  each shell leaves it more dispersed until cooled down, then
 //!                  accurate until its next one
+//!   auto_reload    its magazine loads one shell at a time, each shot starting the one
+//!                  loading again: it fires while it holds one, never reloads whole
 //! ```
 
 use std::f32::consts::TAU;
@@ -38,6 +40,7 @@ use crate::base::physics::{GunAim, GunDispersion};
 
 use super::dual::{DualGun, DualGunChargerAction, DualGunChargerStatus};
 use super::dual_accuracy::GunDualAccuracy;
+use super::auto_reload::GunAutoReload;
 use super::auto_shoot::AutoShootGun;
 use super::heat::GunHeat;
 use super::shot::Shot;
@@ -105,6 +108,9 @@ pub struct Gun {
     heat: Option<GunHeat>,
     /// Its two accuracies, for a gun more dispersed after a shot until cooled down.
     dual_accuracy: Option<GunDualAccuracy>,
+    /// Its magazine's loading, for a magazine loading one shell at a time, which never
+    /// reloads whole.
+    auto_reload: Option<GunAutoReload>,
     /// The id the next shell fired takes.
     next_shot_id: i32,
 }
@@ -155,6 +161,7 @@ impl Gun {
             auto_shoot: None,
             heat: None,
             dual_accuracy: None,
+            auto_reload: None,
             next_shot_id: 1,
         };
 
@@ -179,12 +186,14 @@ impl Gun {
 
     /// The same gun with this magazine and these bursts, its magazine full, its two
     /// barrels for a dual gun, its trigger for an automatic gun, its temperature for a
-    /// gun that heats, cold, and its two accuracies for a gun that has them, cooled.
+    /// gun that heats, cold, its two accuracies for a gun that has them, cooled, and its
+    /// loading for a magazine loading one shell at a time, loading nothing.
     pub fn with_magazine(mut self, magazine_def: MagazineDef) -> Self {
         self.dual_gun = magazine_def.dual_gun_def.clone().map(DualGun::new);
         self.auto_shoot = magazine_def.auto_shoot_def.clone().map(|def| AutoShootGun::new(def, magazine_def.interval));
         self.heat = magazine_def.heat_def.clone().map(GunHeat::new);
         self.dual_accuracy = magazine_def.dual_accuracy_def.clone().map(GunDualAccuracy::new);
+        self.auto_reload = magazine_def.auto_reload_def.clone().map(GunAutoReload::new);
         self.magazine_def = magazine_def;
         self.magazine_shells = self.full_magazine();
         self
@@ -299,10 +308,23 @@ impl Gun {
 
     }
 
-    /// After a shot or a burst: wait for the magazine's interval while it has some left,
-    /// else reload whole with the next shell.
+    /// After a shot or a burst at game time `now`: wait for the magazine's interval while
+    /// it has some left, else reload whole with the next shell. A magazine loading one
+    /// shell at a time starts its next one again, and its gun waits for it once empty.
     fn after_shots(&mut self, now: f64) {
-        if self.magazine_shells > 0 {
+        if self.auto_reload.is_some() {
+
+            if self.magazine_shells == 0 {
+                self.load_next();
+            }
+            self.load_shell(now);
+
+            match self.auto_reload.as_ref().and_then(GunAutoReload::loading) {
+                Some(loading) if self.magazine_shells == 0 => self.reload = Some(loading),
+                _ => self.start_reload(now, self.interval()),
+            }
+
+        } else if self.magazine_shells > 0 {
             self.start_reload(now, self.interval());
         } else {
             self.load_next();
@@ -523,6 +545,7 @@ impl Gun {
         self.loaded_shell = index;
         self.magazine_shells = 0;
         self.start_reload(now, time);
+        self.load_first_shell();
         true
 
     }
@@ -544,6 +567,7 @@ impl Gun {
         self.magazine_shells = 0;
         self.load_next();
         self.start_reload(now, self.reload_time());
+        self.load_first_shell();
         true
 
     }
@@ -599,6 +623,23 @@ impl Gun {
 
     // -- Its reload --
 
+    /// Empty it at game time `now`, as a battle starts: it reloads whole from then, a
+    /// magazine loading one shell at a time loading its first one. A dual gun's barrels
+    /// stay loaded. Whether it unloaded.
+    pub fn unload(&mut self, now: f64) -> bool {
+
+        if self.dual_gun.is_some() {
+            return false;
+        }
+
+        self.burst_shells = None;
+        self.magazine_shells = 0;
+        self.start_reload(now, self.reload_time());
+        self.load_first_shell();
+        true
+
+    }
+
     /// Whether the gun got loaded by game time `now` since last asked, its magazine
     /// filled again if it reloaded whole.
     pub fn take_loaded(&mut self, now: f64) -> bool {
@@ -611,10 +652,42 @@ impl Gun {
         self.reload
     }
 
+    /// Whether a shell got loaded into its magazine by game time `now` since last asked,
+    /// for a magazine loading one shell at a time.
+    pub fn take_shell_loaded(&mut self, now: f64) -> bool {
+        self.settle(now);
+        self.auto_reload.as_mut().is_some_and(GunAutoReload::take_loaded)
+    }
+
+    /// The shell its magazine loads, for a magazine loading one shell at a time: none
+    /// once full.
+    pub fn shell_loading(&self) -> Option<GunReload> {
+        self.auto_reload.as_ref()?.loading()
+    }
+
+    /// Whether it loads one shell at a time.
+    pub fn auto_reloads(&self) -> bool {
+        self.auto_reload.is_some()
+    }
+
+    /// Whether its reloads take longer than their own, its crew stunned.
+    pub fn reload_slowed(&self) -> bool {
+        self.reload_factor > 1.0
+    }
+
     /// The length of a whole reload, in seconds, as long as its factor has it, unless
-    /// forced.
+    /// forced: of its first shell, into an empty magazine, for a magazine loading one
+    /// shell at a time.
     pub fn reload_time(&self) -> f32 {
-        self.forced_reload.unwrap_or(self.reload_time * self.reload_factor)
+        self.shell_time(0)
+    }
+
+    /// How long a shell takes to load into its magazine holding this many, in seconds,
+    /// as long as its factor has it, unless forced: a whole reload, unless its magazine
+    /// loads one shell at a time.
+    fn shell_time(&self, held: u32) -> f32 {
+        let time = self.auto_reload.as_ref().map_or(self.reload_time, |auto_reload| auto_reload.reload_time(held));
+        self.forced_reload.unwrap_or(time * self.reload_factor)
     }
 
     /// The wait between two shots of its magazine, in seconds, unless forced as its
@@ -649,13 +722,52 @@ impl Gun {
         if let Some(reload) = self.reload.as_mut().filter(|_| time.is_some()) {
             reload.end = reload.end.min(now);
         }
+        if let Some(auto_reload) = self.auto_reload.as_mut().filter(|_| time.is_some()) {
+            auto_reload.hurry(now);
+        }
     }
 
     /// Fill the magazine again once its whole reload is over by game time `now`, before
-    /// [`Self::take_loaded`] tells it, for the client to fire as soon as it is.
+    /// [`Self::take_loaded`] tells it, for the client to fire as soon as it is. A
+    /// magazine loading one shell at a time takes each shell loaded by then instead,
+    /// loading the next one from the time it was.
     fn settle(&mut self, now: f64) {
+
+        if self.auto_reload.is_some() {
+            while let Some(loaded) = self.auto_reload.as_mut().and_then(|auto_reload| auto_reload.take_due(now)) {
+                self.magazine_shells += 1;
+                self.load_shell(loaded.end);
+            }
+            return;
+        }
+
         if self.magazine_shells == 0 && self.is_loaded(now) && self.reload.is_some() {
             self.magazine_shells = self.full_magazine();
+        }
+
+    }
+
+    /// Have a magazine loading one shell at a time load its next one from game time `at`,
+    /// as long as the shells it holds have it, unless full.
+    fn load_shell(&mut self, at: f64) {
+
+        let held = self.magazine_shells;
+        let time = self.shell_time(held);
+        let full = held >= self.full_magazine();
+
+        if let Some(auto_reload) = &mut self.auto_reload {
+            let loading = GunReload { base_time: time, end: at + f64::from(time) };
+            auto_reload.load(if full { None } else { Some(loading) });
+        }
+
+    }
+
+    /// Have a magazine loading one shell at a time, emptied, load its first one as long
+    /// as the gun's reload going on.
+    fn load_first_shell(&mut self) {
+        let reload = self.reload;
+        if let Some(auto_reload) = &mut self.auto_reload {
+            auto_reload.load(reload);
         }
     }
 
@@ -738,7 +850,7 @@ mod tests {
     use rand::SeedableRng;
 
     use crate::game::items::{item_type, IntCompactDescr};
-    use crate::game::item_defs::{AutoShootDef, DualGunDef, ShellKind};
+    use crate::game::item_defs::{AutoReloadDef, AutoShootDef, DualGunDef, ShellKind};
 
     use super::super::fixtures::shot;
     use super::*;
@@ -767,6 +879,7 @@ mod tests {
             dual_gun_def: None,
             heat_def: None,
             dual_accuracy_def: None,
+            auto_reload_def: None,
         }
     }
 
@@ -894,6 +1007,78 @@ mod tests {
         assert_eq!(gun.reload(), reloading(10.0, 14.0));
         assert!(gun.take_loaded(14.0));
         assert_eq!(magazine_shells(&gun), [0, 3]);
+
+    }
+
+    #[test]
+    fn loads_its_magazine_one_shell_at_a_time() {
+
+        // A Progetto 65's: its first shell in 16 s, its last in 10 s.
+        let def = MagazineDef {
+            auto_reload_def: Some(AutoReloadDef { reload_times: vec![10.0, 12.0, 14.0, 16.0] }),
+            ..magazine(4, 1)
+        };
+        let mut gun = Gun::new(vec![(shell_of(1), 20)], 15.4).with_magazine(def);
+        assert_eq!(magazine_shells(&gun), [4]);
+        assert_eq!(gun.reload_time(), 16.0);
+        assert_eq!(gun.shell_loading(), None);
+
+        // A shot, its last shell loading, the next shot the magazine's interval later.
+        fire(&mut gun, 0.0).unwrap();
+        assert_eq!(gun.reload(), reloading(2.0, 2.0));
+        assert_eq!(gun.shell_loading(), reloading(10.0, 10.0));
+
+        // Another one before it is loaded starts the next one loading again.
+        assert!(gun.take_loaded(5.0));
+        fire(&mut gun, 5.0).unwrap();
+        assert_eq!(magazine_shells(&gun), [2]);
+        assert_eq!(gun.shell_loading(), reloading(12.0, 17.0));
+
+        // Loaded, the next one loads from then.
+        assert!(!gun.take_shell_loaded(16.0));
+        assert!(gun.take_shell_loaded(17.0));
+        assert!(!gun.take_shell_loaded(17.0));
+        assert_eq!(magazine_shells(&gun), [3]);
+        assert_eq!(gun.shell_loading(), reloading(10.0, 27.0));
+
+        // Emptied, the gun waits for its first shell.
+        for now in [18.0, 20.0, 22.0] {
+            assert!(gun.take_loaded(now));
+            fire(&mut gun, now).unwrap();
+        }
+        assert_eq!(magazine_shells(&gun), [0]);
+        assert_eq!(gun.reload(), reloading(16.0, 38.0));
+        assert!(fire(&mut gun, 30.0).is_none());
+        assert!(gun.take_loaded(38.0));
+        assert_eq!(magazine_shells(&gun), [1]);
+        assert_eq!(gun.shell_loading(), reloading(14.0, 52.0));
+        assert!(fire(&mut gun, 38.0).is_some());
+
+    }
+
+    #[test]
+    fn unloaded_reloads_whole() {
+
+        // A magazine, empty until its whole reload is over.
+        let mut gun = Gun::new(vec![(shell_of(1), 20)], 10.0).with_magazine(magazine(3, 1));
+        assert!(gun.unload(5.0));
+        assert_eq!(magazine_shells(&gun), [0]);
+        assert!(fire(&mut gun, 10.0).is_none());
+        assert!(gun.take_loaded(15.0));
+        assert_eq!(magazine_shells(&gun), [3]);
+
+        // A Progetto 65's, its first shell loading in 16 s.
+        let def = MagazineDef {
+            auto_reload_def: Some(AutoReloadDef { reload_times: vec![10.0, 12.0, 14.0, 16.0] }),
+            ..magazine(4, 1)
+        };
+        let mut gun = Gun::new(vec![(shell_of(1), 20)], 15.4).with_magazine(def);
+        assert!(gun.unload(0.0));
+        assert_eq!(gun.reload(), reloading(16.0, 16.0));
+        assert_eq!(gun.shell_loading(), reloading(16.0, 16.0));
+        assert!(gun.take_shell_loaded(16.0) && gun.take_loaded(16.0));
+        assert_eq!(magazine_shells(&gun), [1]);
+        assert_eq!(gun.shell_loading(), reloading(14.0, 30.0));
 
     }
 

@@ -349,6 +349,9 @@ component_schema! {
             /// The shell loaded, then the next one.
             vehicleSettings: Vec<VehicleSetting>,
             vehicleGunReloadTime: GunReloadTime,
+            /// Its magazine's next shell loading, for a magazine loading one shell at a
+            /// time.
+            vehicleClipReloadTime: ClipReloadTime,
             vehicleHealthInfo: VehicleHealthInfo,
             siegeStateStatus: Option<SiegeStateStatus>,
             /// Its dual gun's volley, while it charges.
@@ -893,6 +896,30 @@ script_dict! {
         pub baseTime: f32,
         pub clipTime: f32,
         pub endTime: f32,
+        pub timeLeft: f32,
+    }
+}
+
+script_dict! {
+    /// How long a magazine loading one shell at a time takes to load its next one, and
+    /// when it is loaded: both 0 once full.
+    #[derive(Debug, Clone)]
+    pub struct ClipReloadTime {
+        /// How long the shell takes to load, in seconds.
+        pub baseTime: f32,
+        /// The wait between two shots of the magazine instead of its own, in seconds, 0
+        /// for its own.
+        pub clipTime: f32,
+        /// The game time it is loaded at, 0 once full.
+        pub endTime: f32,
+        /// How long its first shell takes to load into it empty, in seconds, which the
+        /// client changes its shells in a share of.
+        pub firstTime: f32,
+        /// Whether its loading speeds up, which no magazine without a boost does.
+        pub isBoostApplicable: bool,
+        /// Whether its crew is stunned, loading it slower: the client's timer turns red.
+        pub stunned: bool,
+        /// How long the shell has left to load, in seconds, 0 once full.
         pub timeLeft: f32,
     }
 }

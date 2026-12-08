@@ -821,6 +821,20 @@ pub struct MagazineDef {
     /// How much more it disperses after a shot, until it cools down, for a gun tagged
     /// `dualAccuracy`: a Type 71's.
     pub dual_accuracy_def: Option<DualAccuracyDef>,
+    /// How its magazine loads one shell at a time, for a gun with an `autoreload`
+    /// section: a Progetto 65's.
+    pub auto_reload_def: Option<AutoReloadDef>,
+}
+
+/// How a magazine loads one shell at a time, its gun's `autoreload` section, as
+/// `_readGunClipAutoreload` reads it: a shell after each, from the gun's first shot on,
+/// each loading longer the fewer shells it holds, a shot starting it again.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AutoReloadDef {
+    /// How long each shell takes to load, in seconds, `reloadTime`: the last one, into
+    /// a magazine of one shell short, first, the first one, into an empty magazine,
+    /// last, as `getFirstReloadTime` takes it.
+    pub reload_times: Vec<f32>,
 }
 
 /// How a gun of two accuracies disperses after a shot, its `dualAccuracy` section, as
@@ -928,6 +942,7 @@ impl Default for MagazineDef {
             dual_gun_def: None,
             heat_def: None,
             dual_accuracy_def: None,
+            auto_reload_def: None,
         }
     }
 }
@@ -1086,6 +1101,33 @@ impl DualAccuracyDef {
 
         Ok(Self { dispersion_angle: (radius / 100.0).atan(), cooling_delay })
 
+    }
+
+}
+
+impl AutoReloadDef {
+
+    /// Read a gun's `autoreload` section, of the gun of the given name: a single time
+    /// is a number, several a string of them.
+    fn read(section: &Element, gun_name: &str) -> io::Result<Self> {
+
+        let reload_times = match section.get_child_string("reloadTime") {
+            Some(times) => times.split_whitespace().map(|time| time.parse::<f32>().ok()).collect(),
+            None => section.get_child_float("reloadTime").map(|time| vec![time]),
+        };
+
+        let reload_times = reload_times
+            .filter(|times| !times.is_empty() && times.iter().all(|&time| time > 0.0))
+            .ok_or_else(|| invalid(format!("gun {gun_name} has no valid autoreload/reloadTime")))?;
+        Ok(Self { reload_times })
+
+    }
+
+    /// How long a shell takes to load into a magazine already holding this many, in
+    /// seconds: the first shell's time, into an empty one, its last.
+    pub fn reload_time(&self, held: u32) -> f32 {
+        let last = self.reload_times.len() - 1;
+        self.reload_times[last.saturating_sub(held as usize)]
     }
 
 }
@@ -1439,6 +1481,10 @@ impl VehicleDef {
             .find_map(|gun| gun.get_child_element("dualAccuracy"))
             .map(|section| DualAccuracyDef::read(section, &gun_name))
             .transpose()?;
+        let auto_reload_def = [guns.get_child_element(&gun_name), Some(gun_def)].into_iter().flatten()
+            .find_map(|gun| gun.get_child_element("autoreload"))
+            .map(|section| AutoReloadDef::read(section, &gun_name))
+            .transpose()?;
         let magazine_def = MagazineDef {
             size,
             interval,
@@ -1448,6 +1494,7 @@ impl VehicleDef {
             dual_gun_def,
             heat_def,
             dual_accuracy_def,
+            auto_reload_def,
         };
 
         let gun_prefab = [guns.get_child_element(&gun_name), Some(gun_def)].into_iter().flatten()
@@ -2121,6 +2168,22 @@ mod tests {
         assert_eq!(dual.cooling_delay, 12.0);
         let chieftain = VehicleDef::load(&fs, "uk", "GB98_T95_FV4201_Chieftain").unwrap();
         assert!(chieftain.magazine_def.dual_accuracy_def.is_none());
+    }
+
+    /// With the game's `res` directory in `WGT_RES_PATH`: the Progetto 65's magazine of
+    /// four, loading its first shell in 16 s, then 14 s, 12 s and its last in 10 s; none
+    /// on a Chieftain.
+    #[test]
+    fn real_auto_reload() {
+        let Ok(res) = std::env::var("WGT_RES_PATH") else { return };
+        let fs = ResFilesystem::new(res).unwrap();
+        let def = VehicleDef::load(&fs, "italy", "It08_Progetto_M40_mod_65").unwrap();
+        let auto_reload = def.magazine_def.auto_reload_def.unwrap();
+        assert_eq!(def.magazine_def.size, 4);
+        assert_eq!(auto_reload.reload_times, [10.0, 12.0, 14.0, 16.0]);
+        assert_eq!([0, 1, 2, 3].map(|held| auto_reload.reload_time(held)), [16.0, 14.0, 12.0, 10.0]);
+        let chieftain = VehicleDef::load(&fs, "uk", "GB98_T95_FV4201_Chieftain").unwrap();
+        assert!(chieftain.magazine_def.auto_reload_def.is_none());
     }
 
     /// With the game's `res` directory in `WGT_RES_PATH`: the BZ-75's rocket boosters,

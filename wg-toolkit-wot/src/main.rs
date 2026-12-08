@@ -261,6 +261,10 @@ pub struct BaseArgs {
     /// behind.
     #[arg(long, allow_hyphen_values = true, value_parser = parse_spawn)]
     pub spawn: Option<(f32, f32, f32)>,
+    /// Start battles with every gun loaded, instead of reloading whole as the battle
+    /// starts.
+    #[arg(long)]
+    pub start_loaded: bool,
     /// Tell the clients of a network to reach the base app at this address, as
     /// `<network>/<prefix>=<host>[:<port>]` (`192.168.1.0/24=192.168.1.10:20017`), the port
     /// the base app's if none, and a host name resolved as the server starts. The most

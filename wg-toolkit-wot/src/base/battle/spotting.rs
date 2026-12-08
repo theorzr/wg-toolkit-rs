@@ -36,10 +36,10 @@
 //!     the map in the way, World::sees      not spotted                       (Blocked)
 //!     else the foliage on the line hides it (Clear):
 //!       hidden = camouflage + min(VEGETATION_CAP, Σ density of each plant crossed),
-//!         at most 1, but the plants it enters within FOLIAGE_RADIUS of the port,
-//!         which the observer sees through; and, the target fired within
-//!         SHOT_REVEAL_TIME, of those it leaves within FOLIAGE_RADIUS of the
-//!         checkpoint, only the densest counts, by FIRED_FOLIAGE;
+//!         at most 1, but the plants standing within FOLIAGE_RADIUS of the observer,
+//!         which it sees through; and, the target fired within SHOT_REVEAL_TIME, of
+//!         those standing within FOLIAGE_RADIUS of it, only the densest counts, by
+//!         FIRED_FOLIAGE;
 //!       spotted if d ≤ range(hidden)
 //!
 //!   range(c) = MIN_RADIUS + (view range − MIN_RADIUS) · (1 − c), at most VIEW_RANGE
@@ -49,7 +49,10 @@
 //! `camouflage_at_shot` for SHOT_REVEAL_TIME after it fired, see
 //! `BattleVehicle::camouflage`: the wiki's
 //! `baseCamo · camoAtShot + environmentCamo`, its crew's skill and camouflage pattern
-//! and net aside. A plant's density is 0.5 in leaf, 0.25 bare.
+//! and net aside. A plant's density is 0.5 in leaf, 0.25 bare. How near a vehicle a
+//! plant stands is measured on the ground plane, from the middle of its hull's box to
+//! the nearest of the plant's box, see `FoliageCrossing::ground_distance`, as the client
+//! fades the plants around its vehicle, its camera's `speedTreeTarget`.
 //! The foliage is as it stands or lies now, the trees knocked down where they fell,
 //! see `World::foliage`.
 //!
@@ -79,8 +82,9 @@ const MIN_RADIUS: f32 = 50.0;
 const LINGER: f64 = 10.0;
 
 /// How near an observer the foliage doesn't hide from it, and how near a vehicle that
-/// just fired it hides it less, in metres along the line of sight: the game's 15 m
-/// rule, see the module's documentation.
+/// just fired it hides it less, in metres on the ground plane from the middle of the
+/// vehicle's hull to the nearest of a plant's box: the game's 15 m rule, see the
+/// module's documentation.
 const FOLIAGE_RADIUS: f32 = 15.0;
 
 /// How much the foliage adds to a vehicle's camouflage at most, all its plants
@@ -202,6 +206,18 @@ struct Viewed {
     points: [Vec3; 6],
 }
 
+/// Where an observer looks from, see [`look_at`].
+#[derive(Debug, Clone, Copy)]
+struct SpottingEye {
+    /// Its port this tick, see [`Viewed::ports`].
+    port: Vec3,
+    /// The middle of its hull's box, see [`Viewed::center`]: the foliage near it it
+    /// sees through.
+    center: Vec3,
+    /// How far it sees, in metres.
+    view_range: f32,
+}
+
 /// The checkpoints of a vehicle, in the order they are looked at.
 const POINTS: [Point; 6] = [Point::Top, Point::Gun, Point::Front, Point::Rear, Point::Left, Point::Right];
 
@@ -283,9 +299,13 @@ impl Spotting {
             let mut best = near;
             let looks = observers.clone()
                 .filter(|_| near.is_none())
-                .map(|((observer, seen), &port)| (observer.view_range(), seen.ports[port]));
-            for (view_range, port) in looks {
-                let look = look_at(world, port, view_range, &viewed[index], camouflage, revealed);
+                .map(|((observer, seen), &port)| SpottingEye {
+                    port: seen.ports[port],
+                    center: seen.center,
+                    view_range: observer.view_range(),
+                });
+            for from in looks {
+                let look = look_at(world, from, &viewed[index], camouflage, revealed);
                 if best.is_none_or(|best| better(&look, &best) == Ordering::Less) {
                     best = Some(look);
                 }
@@ -458,13 +478,14 @@ fn near(view_range: f32, observer: &Viewed, target: &Viewed, camouflage: f32) ->
     })
 }
 
-/// How an observer at `eye`, its port, seeing as far as `view_range`, looks at a
-/// target's checkpoints, of the given camouflage, `revealed` if it just fired: the
-/// first that it spots, else the nearest to, see [`better`].
-fn look_at(world: &World, eye: Vec3, view_range: f32, target: &Viewed, camouflage: f32, revealed: bool) -> Look {
+/// How an observer looking from `from` looks at a target's checkpoints, of the given
+/// camouflage, `revealed` if it just fired: the first that it spots, else the nearest
+/// to, see [`better`].
+fn look_at(world: &World, from: SpottingEye, target: &Viewed, camouflage: f32, revealed: bool) -> Look {
     let mut best: Option<Look> = None;
+    let revealed = revealed.then_some(target.center);
     for (&point, &at) in POINTS.iter().zip(&target.points) {
-        let look = look(world, eye, view_range, point, at, camouflage, revealed);
+        let look = look(world, from, point, at, camouflage, revealed);
         if look.spots() {
             return look;
         }
@@ -475,12 +496,13 @@ fn look_at(world: &World, eye: Vec3, view_range: f32, target: &Viewed, camouflag
     best.expect("a vehicle has checkpoints")
 }
 
-/// How an observer at `eye`, its port, seeing as far as `view_range`, looks at a
-/// target's checkpoint `point` at `at`, of the given camouflage, `revealed` if it just
-/// fired, see the module's documentation, beyond [`near`]. The foliage is looked at
-/// last, as it only hides more.
-fn look(world: &World, eye: Vec3, view_range: f32, point: Point, at: Vec3, camouflage: f32, revealed: bool) -> Look {
+/// How an observer looking from `from` looks at a target's checkpoint `point` at `at`,
+/// of the given camouflage, `revealed` the middle of its hull's box if it just fired,
+/// see the module's documentation, beyond [`near`]. The foliage is looked at last, as
+/// it only hides more.
+fn look(world: &World, from: SpottingEye, point: Point, at: Vec3, camouflage: f32, revealed: Option<Vec3>) -> Look {
 
+    let SpottingEye { port: eye, view_range, .. } = from;
     let distance = (at - eye).with_y(0.0).length();
     let mut look = Look {
         point: Some(point),
@@ -501,7 +523,7 @@ fn look(world: &World, eye: Vec3, view_range: f32, point: Point, at: Vec3, camou
         return look;
     }
 
-    let (foliage, plants) = foliage_camouflage(world, eye, at, revealed);
+    let (foliage, plants) = foliage_camouflage(world, from, at, revealed);
     look.sight = Sight::Clear;
     look.hidden = (camouflage + foliage).min(1.0);
     look.plants = plants;
@@ -552,21 +574,21 @@ fn debug_spotting_text(vehicle: &BattleVehicle, look: Option<&Look>) -> (String,
 
 }
 
-/// How much the foliage between an observer's port at `eye` and a checkpoint at `at`,
-/// of a target `revealed` if it just fired, adds to the target's camouflage, and how
-/// many plants hide it, see the module's documentation.
-fn foliage_camouflage(world: &World, eye: Vec3, at: Vec3, revealed: bool) -> (f32, usize) {
+/// How much the foliage between an observer looking from `from` and a checkpoint at
+/// `at`, of a target `revealed` the middle of its hull's box if it just fired, adds to
+/// the target's camouflage, and how many plants hide it, see the module's
+/// documentation.
+fn foliage_camouflage(world: &World, from: SpottingEye, at: Vec3, revealed: Option<Vec3>) -> (f32, usize) {
 
-    let length = (at - eye).length();
     let mut far = 0.0;
     let mut near: f32 = 0.0;
     let mut plants = 0;
-    for crossing in world.foliage(eye, at) {
-        if crossing.enter <= FOLIAGE_RADIUS {
+    for crossing in world.foliage(from.port, at) {
+        if crossing.ground_distance(from.center) <= FOLIAGE_RADIUS {
             continue;
         }
         plants += 1;
-        if revealed && length - crossing.leave <= FOLIAGE_RADIUS {
+        if revealed.is_some_and(|center| crossing.ground_distance(center) <= FOLIAGE_RADIUS) {
             near = near.max(crossing.density * FIRED_FOLIAGE);
         } else {
             far += crossing.density;
@@ -620,15 +642,15 @@ mod tests {
 
         // Along the wall, in the open: seeing 400 m, a camouflage of 0.5 is seen within
         // 225 m, none within 400 m, and nothing beyond 445 m.
-        assert!(look(&world, eye, 400.0, Point::Top, Vec3::new(220.0, 1.5, -100.0), 0.5, false).spots());
-        assert!(!look(&world, eye, 400.0, Point::Top, Vec3::new(240.0, 1.5, -100.0), 0.5, false).spots());
-        assert!(look(&world, eye, 400.0, Point::Top, Vec3::new(390.0, 1.5, -100.0), 0.0, false).spots());
-        assert!(!look(&world, eye, 500.0, Point::Top, Vec3::new(450.0, 1.5, -100.0), 0.0, false).spots());
+        assert!(look(&world, eye_at(eye, 400.0), Point::Top, Vec3::new(220.0, 1.5, -100.0), 0.5, None).spots());
+        assert!(!look(&world, eye_at(eye, 400.0), Point::Top, Vec3::new(240.0, 1.5, -100.0), 0.5, None).spots());
+        assert!(look(&world, eye_at(eye, 400.0), Point::Top, Vec3::new(390.0, 1.5, -100.0), 0.0, None).spots());
+        assert!(!look(&world, eye_at(eye, 500.0), Point::Top, Vec3::new(450.0, 1.5, -100.0), 0.0, None).spots());
 
         // Behind the wall, never: within 50 m too, which is left to `near`.
-        let behind = look(&world, eye, 400.0, Point::Top, Vec3::new(0.0, 1.5, -55.0), 0.0, false);
+        let behind = look(&world, eye_at(eye, 400.0), Point::Top, Vec3::new(0.0, 1.5, -55.0), 0.0, None);
         assert!(!behind.spots() && behind.sight == Sight::Blocked, "{behind:?}");
-        assert!(!look(&world, eye, 400.0, Point::Top, Vec3::new(0.0, 1.5, -40.0), 0.0, false).spots());
+        assert!(!look(&world, eye_at(eye, 400.0), Point::Top, Vec3::new(0.0, 1.5, -40.0), 0.0, None).spots());
 
     }
 
@@ -649,20 +671,54 @@ mod tests {
         // Seeing 400 m, of no camouflage: the bush 100 m out adds 0.5 to it, it is seen
         // within 225 m, at 150 m; the one near the observer it sees through, else both
         // would hide it, seen within 120 m only, their 0.8 at most.
-        let open = look(&world, eye, 400.0, Point::Top, Vec3::new(150.0, 1.5, -100.0), 0.0, false);
+        let open = look(&world, eye_at(eye, 400.0), Point::Top, Vec3::new(150.0, 1.5, -100.0), 0.0, None);
         assert!(open.spots() && open.plants == 1 && (open.hidden - 0.5).abs() < 1e-4, "{open:?}");
 
         // In the bush 200 m out too, both hide it, at most 0.8, seen within 120 m.
-        let still = look(&world, eye, 400.0, Point::Top, Vec3::new(200.0, 1.5, -100.0), 0.0, false);
+        let still = look(&world, eye_at(eye, 400.0), Point::Top, Vec3::new(200.0, 1.5, -100.0), 0.0, None);
         assert!(!still.spots() && (still.hidden - 0.8).abs() < 1e-4, "{still:?}");
 
         // Having just fired, its own bush hides it by 30 % of its 0.5 only, the one
         // further out by all of it: 0.65.
-        let fired = look(&world, eye, 400.0, Point::Top, Vec3::new(200.0, 1.5, -100.0), 0.0, true);
+        let target = Vec3::new(200.0, 1.5, -100.0);
+        let fired = look(&world, eye_at(eye, 400.0), Point::Top, target, 0.0, Some(target));
         assert!((fired.hidden - 0.65).abs() < 1e-4, "{fired:?}");
 
         // Over the bushes, nothing hides it.
-        assert!(look(&world, Vec3::new(0.0, 6.0, -100.0), 400.0, Point::Top, Vec3::new(390.0, 6.0, -100.0), 0.0, false).spots());
+        let over = look(
+            &world,
+            eye_at(Vec3::new(0.0, 6.0, -100.0), 400.0),
+            Point::Top,
+            Vec3::new(390.0, 6.0, -100.0),
+            0.0,
+            None,
+        );
+        assert!(over.spots(), "{over:?}");
+
+    }
+
+    #[test]
+    fn sees_through_the_plants_standing_near_it() {
+
+        // A bush 6 m wide standing 19 m from the observer, its near side 16 m from it: it
+        // hides what is behind it.
+        let mut space = blocks(&[]);
+        space.foliage = Foliage::new(vec![bush(1, Vec3::new(19.0, 0.0, -100.0))]);
+        let world = World::new(Arc::new(space), None);
+        let eye = Vec3::new(0.0, 2.0, -100.0);
+        let target = Vec3::new(150.0, 1.5, -100.0);
+        let hidden = look(&world, eye_at(eye, 400.0), Point::Top, target, 0.0, None);
+        assert!(hidden.plants == 1 && (hidden.hidden - 0.5).abs() < 1e-4, "{hidden:?}");
+
+        // Its hull's middle 2 m ahead of its port, the bush's near side 14 m from it:
+        // seen through.
+        let from = SpottingEye {
+            port: eye,
+            center: Vec3::new(2.0, 1.0, -100.0),
+            view_range: 400.0,
+        };
+        let seen = look(&world, from, Point::Top, target, 0.0, None);
+        assert!(seen.plants == 0 && seen.hidden == 0.0, "{seen:?}");
 
     }
 
@@ -689,14 +745,20 @@ mod tests {
         };
 
         // Its top is spotted, the first checkpoint looked at.
-        let look = look_at(&world, eye, 400.0, &target, 0.0, false);
+        let look = look_at(&world, eye_at(eye, 400.0), &target, 0.0, false);
         assert!(look.spots() && look.point == Some(Point::Top), "{look:?}");
 
         // Its top down behind the wall too, nothing of it is.
         target.points[0] = Vec3::new(0.0, 1.2, 4.0);
-        let look = look_at(&world, eye, 400.0, &target, 0.0, false);
+        let look = look_at(&world, eye_at(eye, 400.0), &target, 0.0, false);
         assert!(!look.spots() && look.sight == Sight::Blocked, "{look:?}");
 
+    }
+
+    /// An observer whose port and hull's middle are both at `at`, seeing as far as
+    /// `view_range`.
+    fn eye_at(at: Vec3, view_range: f32) -> SpottingEye {
+        SpottingEye { port: at, center: at, view_range }
     }
 
     /// A vehicle whose hull's middle, ports and checkpoints are all at `at`.

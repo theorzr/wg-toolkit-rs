@@ -531,6 +531,9 @@ impl BattleVehicle {
         own_vehicle.set_vehicleAmmoList(gun_ammo_list(&self.gun))?;
         own_vehicle.set_vehicleSettings(vehicle_settings(entity_id, &self.gun))?;
         own_vehicle.set_vehicleGunReloadTime(gun_reload_time(loadout.aiming_def.reload_time, 0.0, 0.0))?;
+        if self.gun.auto_reloads() {
+            own_vehicle.set_vehicleClipReloadTime(clip_reload_time(&self.gun, 0.0))?;
+        }
         own_vehicle.set_vehicleHealthInfo(vehicle_health_info(entity_id, self.health))?;
         if let Some(dual_gun) = self.gun.dual_gun() {
             own_vehicle.set_dualGunState(Some(dual_gun_state(dual_gun, 0.0)))?;
@@ -756,6 +759,12 @@ impl BattleVehicle {
 
     // -- Its gun --
 
+    /// Its gun emptied at game time `now`, as the battle starts fighting, reloading whole
+    /// from then, see [`Gun::unload`]: its client is told.
+    pub fn unload(&mut self, app: &mut base::App, now: f64) -> io::Result<()> {
+        if self.gun.unload(now) { self.show_gun(app, now) } else { Ok(()) }
+    }
+
     /// Its gun fired these shells at game time `now`, `driven` in the world: the first
     /// one by its trigger pulled if `pulled`, see [`Gun::fire`], else all of them on
     /// their own, see [`Gun::fire_due`]. It is easier to see for a while, see
@@ -854,18 +863,29 @@ impl BattleVehicle {
         }
     }
 
-    /// Its gun loaded at game time `now`, its magazine full again: its client is told,
-    /// the shells first, as it expects.
+    /// Its gun loaded at game time `now`, its magazine full again, or a shell loaded
+    /// into a magazine loading one at a time: its client is told, the shells first, as
+    /// it expects.
     pub fn show_loaded(&mut self, app: &mut base::App, now: f64) -> io::Result<()> {
+
+        let shell_loaded = self.gun.take_shell_loaded(now);
         let loaded = self.gun.take_loaded(now);
-        if let (Some(own_vehicle), true) = (self.client_driver().and_then(|driver| driver.own_vehicle), loaded) {
-            let mut own_vehicle = app.component(own_vehicle)?;
-            if self.gun.has_magazine() {
-                own_vehicle.set_vehicleAmmoList(gun_ammo_list(&self.gun))?;
-            }
+        let Some(own_vehicle) = self.client_driver().and_then(|driver| driver.own_vehicle) else {
+            return Ok(());
+        };
+
+        let mut own_vehicle = app.component(own_vehicle)?;
+        if shell_loaded || (loaded && self.gun.has_magazine()) {
+            own_vehicle.set_vehicleAmmoList(gun_ammo_list(&self.gun))?;
+        }
+        if shell_loaded {
+            own_vehicle.set_vehicleClipReloadTime(clip_reload_time(&self.gun, now))?;
+        }
+        if loaded {
             own_vehicle.set_vehicleGunReloadTime(reload_time(&self.gun, now))?;
         }
         Ok(())
+
     }
 
     /// Step its gun's parts at game time `now`, `driven` in the world, those it has: its
@@ -1847,15 +1867,22 @@ fn default_dog_tag() -> schema::DogTag {
 }
 
 /// Give the client its gun as it is: its shells and how many are left, in its magazine
-/// too, the shells it loads, and its reload if any.
+/// too, the shells it loads, its reload if any, and its magazine's next shell loading
+/// for one loading a shell at a time.
 fn show_gun(app: &mut base::App, own: ComponentKey<schema::OwnVehicle>, entity_id: EntityId, gun: &Gun, now: f64) -> io::Result<()> {
+
     let mut own = app.component(own)?;
     own.set_vehicleAmmoList(gun_ammo_list(gun))?;
     own.set_vehicleSettings(vehicle_settings(entity_id, gun))?;
+
     if gun.reload().is_some() {
         own.set_vehicleGunReloadTime(reload_time(gun, now))?;
     }
+    if gun.auto_reloads() {
+        own.set_vehicleClipReloadTime(clip_reload_time(gun, now))?;
+    }
     Ok(())
+
 }
 
 /// The `vehicleAmmoList` of a gun.
@@ -1877,6 +1904,31 @@ fn reload_time(gun: &Gun, now: f64) -> schema::GunReloadTime {
         }
         None => gun_reload_time(gun.reload_time(), 0.0, 0.0),
     }
+}
+
+/// The `vehicleClipReloadTime` of a magazine loading one shell at a time at game time
+/// `now`: its next shell loading, as [`reload_time`] gives a reload, else both 0, full.
+fn clip_reload_time(gun: &Gun, now: f64) -> schema::ClipReloadTime {
+
+    let (base_time, end_time, time_left) = match gun.shell_loading() {
+        Some(loading) => {
+            let left = (loading.end - now).max(0.0) as f32;
+            let left = if (loading.base_time - left).abs() < 1e-3 { loading.base_time } else { left };
+            (loading.base_time, loading.end as f32, left)
+        }
+        None => (0.0, 0.0, 0.0),
+    };
+
+    schema::ClipReloadTime {
+        baseTime: base_time,
+        clipTime: 0.0,
+        endTime: end_time,
+        firstTime: gun.reload_time(),
+        isBoostApplicable: false,
+        stunned: gun.reload_slowed(),
+        timeLeft: time_left,
+    }
+
 }
 
 /// The `dualGunState` of a dual gun at game time `now`.

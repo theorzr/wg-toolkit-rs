@@ -82,9 +82,15 @@ pub struct FoliageCrossing {
     pub tree: SpeedTreeId,
     /// Its [`FoliagePlant::density`].
     pub density: f32,
-    /// How far along the line it enters the plant's box, and leaves it, in metres from
-    /// its start: 0 for a line starting in it, its length for one ending in it.
+    /// How the plant is placed: its own, or as it lies once felled.
+    pub transform: Affine3A,
+    /// Its hull's box, in its own frame: its [`FoliageHull::bounds`].
+    pub bounds: [Vec3; 2],
+    /// How far along the line it enters the plant's hull, in metres from its start: 0
+    /// for a line starting in it.
     pub enter: f32,
+    /// How far along the line it leaves the plant's hull, in metres from its start: its
+    /// length for a line ending in it.
     pub leave: f32,
 }
 
@@ -212,6 +218,8 @@ impl FoliagePlant {
         Some(FoliageCrossing {
             tree: self.tree,
             density: self.density,
+            transform: *transform,
+            bounds: self.hull.bounds,
             enter: enter * length,
             leave: leave * length,
         })
@@ -231,6 +239,19 @@ impl FoliagePlant {
             high = high.max(at);
         }
         [low, high]
+    }
+
+}
+
+impl FoliageCrossing {
+
+    /// How far its plant's hull's box, as placed, is from `point` on the ground plane, in
+    /// metres: 0 over it.
+    pub fn ground_distance(&self, point: Vec3) -> f32 {
+        let [min, max] = self.bounds;
+        let local = self.transform.inverse().transform_point3(point);
+        let nearest = self.transform.transform_point3(local.clamp(min, max));
+        (nearest - point).xz().length()
     }
 
 }
@@ -275,6 +296,20 @@ mod tests {
         let crossings = foliage.crossings(Vec3::new(0.0, 2.0, 25.0), Vec3::new(25.0, 1.0, 25.0));
         assert_eq!(crossings.len(), 1);
         assert!((crossings[0].leave - crossings[0].enter - 3.0).abs() < 0.01);
+
+    }
+
+    #[test]
+    fn measures_from_the_nearest_of_its_box() {
+
+        // A bush 6 m wide at 20 m: its near side 17 m away, its corner 5 m from a point
+        // 4 m before it and 3 m beside it.
+        let crossing = bush(1, Vec3::new(20.0, 0.0, 0.0))
+            .crossing(Vec3::new(0.0, 2.0, 0.0), Vec3::new(40.0, 2.0, 0.0))
+            .unwrap();
+        assert!((crossing.ground_distance(Vec3::new(0.0, 1.0, 0.0)) - 17.0).abs() < 1e-4);
+        assert!((crossing.ground_distance(Vec3::new(13.0, 1.0, 6.0)) - 5.0).abs() < 1e-4);
+        assert_eq!(crossing.ground_distance(Vec3::new(21.0, 9.0, 1.0)), 0.0);
 
     }
 
