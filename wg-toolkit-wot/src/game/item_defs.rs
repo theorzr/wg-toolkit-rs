@@ -998,6 +998,30 @@ pub struct MagazineDef {
     /// How its magazine loads one shell at a time, for a gun with an `autoreload`
     /// section: a Progetto 65's.
     pub auto_reload_def: Option<AutoReloadDef>,
+    /// How it fires its bursts only once charged, for a gun with the `chargeableBurst`
+    /// mechanic: a Black Rock's.
+    pub chargeable_burst_def: Option<ChargeableBurstDef>,
+}
+
+/// How a gun fires its bursts only once charged, its `mechanics/chargeableBurst` section,
+/// as `ChargeableBurstParams` reads it: single shells until they pierced enemies so many
+/// times, then a burst, aiming as its modifiers have it until the burst is fired.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChargeableBurstDef {
+    /// The enemies its shells pierce before its burst is charged: `penetrationCount`.
+    pub penetration_count: u32,
+    /// What its aiming time is multiplied by while charged, its
+    /// `dynAttrs/gun/aimingTime` modifiers.
+    pub aiming_time: f32,
+    /// What its dispersion while moving is multiplied by while charged, its
+    /// `dynAttrs/chassis/shotDispersionFactors/movement` modifiers.
+    pub dispersion_movement: f32,
+    /// What its dispersion while its hull turns is multiplied by while charged, its
+    /// `dynAttrs/chassis/shotDispersionFactors/rotation` modifiers.
+    pub dispersion_rotation: f32,
+    /// What its dispersion while its turret turns is multiplied by while charged, its
+    /// `dynAttrs/gun/shotDispersionFactors/turretRotation` modifiers.
+    pub dispersion_turret_rotation: f32,
 }
 
 /// How a magazine loads one shell at a time, its gun's `autoreload` section, as
@@ -1117,6 +1141,7 @@ impl Default for MagazineDef {
             heat_def: None,
             dual_accuracy_def: None,
             auto_reload_def: None,
+            chargeable_burst_def: None,
         }
     }
 }
@@ -1275,6 +1300,49 @@ impl DualAccuracyDef {
 
         Ok(Self { dispersion_angle: (radius / 100.0).atan(), cooling_delay })
 
+    }
+
+}
+
+impl ChargeableBurstDef {
+
+    /// Read a gun's `chargeableBurst` section, of the gun of the given name.
+    fn read(section: &Element, gun_name: &str) -> io::Result<Self> {
+
+        let penetration_count = section.get_child_integer("penetrationCount")
+            .and_then(|count| u32::try_from(count).ok())
+            .ok_or_else(|| invalid(format!("gun {gun_name} has no valid chargeableBurst/penetrationCount")))?;
+
+        let modifiers = section.get_child_element("modifiers");
+        Ok(Self {
+            penetration_count,
+            aiming_time: Self::read_factor(modifiers, "dynAttrs/gun/aimingTime"),
+            dispersion_movement: Self::read_factor(modifiers, "dynAttrs/chassis/shotDispersionFactors/movement"),
+            dispersion_rotation: Self::read_factor(modifiers, "dynAttrs/chassis/shotDispersionFactors/rotation"),
+            dispersion_turret_rotation: Self::read_factor(modifiers, "dynAttrs/gun/shotDispersionFactors/turretRotation"),
+        })
+
+    }
+
+    /// The product of the `mul` modifiers of this name, 1 without any.
+    fn read_factor(modifiers: Option<&Element>, name: &str) -> f32 {
+        modifiers.into_iter()
+            .flat_map(|modifiers| modifiers.iter_children("mul"))
+            .filter_map(pxml::Value::as_element)
+            .filter(|modifier| modifier.get_child_string("name") == Some(name))
+            .filter_map(|modifier| modifier.get_child_float("value"))
+            .product()
+    }
+
+    /// This aiming as its charged burst has it.
+    pub fn aiming(&self, aiming_def: &AimingDef) -> AimingDef {
+        AimingDef {
+            aiming_time: aiming_def.aiming_time * self.aiming_time,
+            dispersion_movement: aiming_def.dispersion_movement * self.dispersion_movement,
+            dispersion_rotation: aiming_def.dispersion_rotation * self.dispersion_rotation,
+            dispersion_turret_rotation: aiming_def.dispersion_turret_rotation * self.dispersion_turret_rotation,
+            ..aiming_def.clone()
+        }
     }
 
 }
@@ -1567,6 +1635,10 @@ impl VehicleDef {
                 .transpose()?,
             auto_reload_def: gun.child("autoreload")
                 .map(|section| AutoReloadDef::read(section, gun.name))
+                .transpose()?,
+            chargeable_burst_def: gun.child("mechanics")
+                .and_then(|section| section.get_child_element("chargeableBurst"))
+                .map(|section| ChargeableBurstDef::read(section, gun.name))
                 .transpose()?,
         };
 
@@ -2583,6 +2655,25 @@ mod tests {
         assert!((siege_apcr.ricochet_angle_cos.unwrap() - 75.0f32.to_radians().cos()).abs() < 1e-6);
         assert!((heat.jet_pen_loss - 0.5).abs() < 1e-6 && (siege_heat.jet_pen_loss - 0.2).abs() < 1e-6);
         assert_eq!(apcr.pen_near, siege_apcr.pen_near);
+    }
+
+    /// The Black Rock's real gun: bursts of 2, 1.5 s apart, fired once 2 enemies were
+    /// pierced, aiming faster and not dispersed by moving while charged.
+    #[test]
+    fn real_chargeable_burst() {
+        let Ok(res) = std::env::var("WGT_RES_PATH") else { return };
+        let fs = ResFilesystem::new(res).unwrap();
+        let def = VehicleDef::load(&fs, "usa", "A179_Black_Rock").unwrap();
+        let magazine_def = &def.magazine_def;
+        assert_eq!((magazine_def.size, magazine_def.burst_size), (1, 2));
+        assert!((magazine_def.burst_interval - 1.5).abs() < 1e-6);
+        let burst = magazine_def.chargeable_burst_def.clone().unwrap();
+        assert_eq!(burst.penetration_count, 2);
+        assert!((burst.aiming_time - 0.3).abs() < 1e-6);
+        assert_eq!(
+            [burst.dispersion_movement, burst.dispersion_rotation, burst.dispersion_turret_rotation],
+            [0.0; 3],
+        );
     }
 
     /// Its gun's pitch limits forward, `minPitch` then `maxPitch`, in degrees, rounded.

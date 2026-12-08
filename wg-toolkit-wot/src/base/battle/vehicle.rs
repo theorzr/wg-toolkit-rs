@@ -362,6 +362,9 @@ pub struct ClientDriver {
     /// The vehicle's component of its gun's two accuracies, for a gun that has them,
     /// which every client draws its reticles from.
     dual_accuracy: Option<ComponentKey<schema::DualAccuracy>>,
+    /// The vehicle's component of its burst, for a gun firing it only once charged,
+    /// which every client shows its charges from, and its client fires it from.
+    chargeable_burst: Option<ComponentKey<schema::ChargeableBurstComponent>>,
     /// The vehicle's component of its shell switcher, for one whose siege mode
     /// calibrates its shells, which every client shows it from.
     shell_switcher: Option<ComponentKey<schema::ShellParamsSwitcherController>>,
@@ -450,6 +453,7 @@ impl BattleVehicle {
                 temperature_gun: None,
                 overheat_gun: None,
                 dual_accuracy: None,
+                chargeable_burst: None,
                 shell_switcher: None,
                 rocket_acceleration: None,
                 battle_fury: None,
@@ -643,6 +647,14 @@ impl BattleVehicle {
             let mut component = entity.add_component::<schema::DualAccuracy>(Audience::AllClients)?;
             component.set_state(dual_accuracy.state() as u8)?;
             driver.dual_accuracy = Some(component.key());
+        }
+
+        if let Some(chargeable_burst) = self.gun.chargeable_burst() {
+            let mut component = entity.add_component::<schema::ChargeableBurstComponent>(Audience::AllClients)?;
+            component.set_charges(chargeable_burst.charges())?;
+            component.set_shots(chargeable_burst.shots())?;
+            component.set_isBurstActive(chargeable_burst.charged())?;
+            driver.chargeable_burst = Some(component.key());
         }
 
         if let Some(siege) = self.siege.as_ref().filter(|siege| siege.def.shell_switcher) {
@@ -999,12 +1011,13 @@ impl BattleVehicle {
 
     /// Step its gun's parts at game time `now`, `driven` in the world, those it has: its
     /// dual gun's barrels, its automatic gun's trigger, its temperature, its two
-    /// accuracies.
+    /// accuracies, its burst charged.
     pub fn step_gun(&mut self, app: &mut base::App, driven: &mut Vehicle, now: f64) -> io::Result<()> {
         self.step_dual_gun(app, now)?;
         self.step_auto_shoot(app, driven, now)?;
         self.step_gun_heat(app, driven, now)?;
-        self.step_dual_accuracy(app, driven, now)
+        self.step_dual_accuracy(app, driven, now)?;
+        self.step_chargeable_burst(app, driven, now)
     }
 
     /// Step its dual gun, if it has one, at game time `now`: its client is told its volley
@@ -1148,6 +1161,32 @@ impl BattleVehicle {
 
     }
 
+    /// Step its gun's burst, if it fires it only once charged, at game time `now`,
+    /// `driven` in the world: once charged or fired, it aims as its charge has it, see
+    /// [`Self::apply_modifiers`], every client is told its charges, and its client its
+    /// shells, its magazine holding its whole burst once charged.
+    fn step_chargeable_burst(&mut self, app: &mut base::App, driven: &mut Vehicle, now: f64) -> io::Result<()> {
+
+        let Some(chargeable_burst) = self.gun.chargeable_burst_mut() else { return Ok(()) };
+        if !chargeable_burst.take_changed() {
+            return Ok(());
+        }
+
+        let charges = chargeable_burst.charges();
+        let shots = chargeable_burst.shots();
+        let charged = chargeable_burst.charged();
+        debug!(entity_id = %self.entity.id(), charges, shots, "Changed the gun's burst");
+        self.apply_modifiers(app, driven)?;
+
+        let Some(component) = self.client_driver().and_then(|driver| driver.chargeable_burst) else { return Ok(()) };
+        let mut component = app.component(component)?;
+        component.set_charges(charges)?;
+        component.set_shots(shots)?;
+        component.set_isBurstActive(charged)?;
+        self.show_shells(app, now, false)
+
+    }
+
     /// Tell its client, if a client drives it, once `driven`'s turret is locked, or free
     /// again, see `Turret::locked`: the client locks its gun too.
     pub fn show_gun_lock(&mut self, app: &mut base::App, driven: &Vehicle) -> io::Result<()> {
@@ -1266,10 +1305,12 @@ impl BattleVehicle {
     /// have them while they burn, see [`RocketBoosters`], its gun reload as long, its
     /// gun as dispersed as its temperature's thermal state has it too, see
     /// [`GunHeat::dispersion_factor`], and as its two accuracies have it, see
-    /// [`GunDualAccuracy::dispersion_factor`], and tell its client, if a client drives
+    /// [`GunDualAccuracy::dispersion_factor`], its gun aiming as its burst charged has
+    /// it, see [`ChargeableBurstDef::aiming`], and tell its client, if a client drives
     /// it, how it aims and how far it sees now.
     ///
     /// [`GunDualAccuracy::dispersion_factor`]: crate::base::ballistics::dual_accuracy::GunDualAccuracy::dispersion_factor
+    /// [`ChargeableBurstDef::aiming`]: crate::game::item_defs::ChargeableBurstDef::aiming
     fn apply_modifiers(&mut self, app: &mut base::App, driven: &mut Vehicle) -> io::Result<()> {
 
         let effects = self.stun.as_ref().map(|stun| stun.effects.scaled(stun.effect));
@@ -1306,6 +1347,9 @@ impl BattleVehicle {
             Some(effects) => effects.aiming(&self.aiming_def),
             None => self.aiming_def.clone(),
         };
+        if let Some(chargeable_burst) = self.gun.chargeable_burst().filter(|burst| burst.charged()) {
+            driven.turret.aiming_def = chargeable_burst.def().aiming(&driven.turret.aiming_def);
+        }
         driven.turret.aiming_def.dispersion_angle *= heat_dispersion * dual_dispersion;
         self.apply_reload_factor();
 

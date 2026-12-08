@@ -1854,6 +1854,11 @@ impl Battle {
             if shown || enemy.client_driver().is_none() {
                 enemy.fury_hit(app, now, killed)?;
             }
+
+            // A gun firing its bursts only once charged counts the enemies it pierces.
+            if shell_hit.pierced() {
+                enemy.gun.pierced(now);
+            }
             
         }
 

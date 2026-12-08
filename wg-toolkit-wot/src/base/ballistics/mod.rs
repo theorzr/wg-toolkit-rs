@@ -40,8 +40,8 @@
 //!
 //! Then the battle steps each gun's part, `BattleVehicle::step_gun`: a dual gun's
 //! barrels reload, an automatic gun's trigger lapses or shoots on continuously, a hot
-//! gun cools, a gun of two accuracies cools down to its own; and every client is shown
-//! them, and its magazine's shells loading one at a time, `BattleVehicle::show_loaded`,
+//! gun cools, a gun of two accuracies cools down to its own, a burst charged by enemies
+//! pierced aims as it has it; and every client is shown them, and its magazine's shells loading one at a time, `BattleVehicle::show_loaded`,
 //! as the client's components expect:
 //!
 //! ```text
@@ -50,6 +50,7 @@
 //!   heat           TemperatureGunController.stateStatus, OverheatGunComponent.state
 //!   dual_accuracy  DualAccuracy.state
 //!   auto_reload    OwnVehicle.vehicleClipReloadTime, vehicleAmmoList
+//!   chargeable_burst  ChargeableBurstComponent: charges, shots, isBurstActive
 //! ```
 //!
 //! The modules:
@@ -61,6 +62,7 @@
 //!   heat           a gun heating as it fires, more dispersed, and overheating
 //!   dual_accuracy  a gun more dispersed after a shot, until cooled down
 //!   auto_reload    a magazine loading one shell at a time, each shot starting it again
+//!   chargeable_burst  bursts fired only once charged by enemies pierced
 //!   shot           a shell's flight, step by step as the battle goes, until it lands
 //!   history        the vehicles as they were on the last ticks, which shells fly against
 //!   speed          a shell's speed, and the armour it pierces at it
@@ -74,6 +76,7 @@ pub mod auto_shoot;
 pub mod heat;
 pub mod dual_accuracy;
 pub mod auto_reload;
+pub mod chargeable_burst;
 pub mod history;
 pub mod shot;
 pub mod speed;

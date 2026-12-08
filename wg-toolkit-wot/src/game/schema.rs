@@ -27,6 +27,7 @@ pub fn register(app: &mut base::App) -> Result<(), BindError> {
     app.register_component::<DualAccuracy>()?;
     app.register_component::<ShellParamsSwitcherController>()?;
     app.register_component::<BattleFuryController>()?;
+    app.register_component::<ChargeableBurstComponent>()?;
     app.register_component::<RocketAccelerationController>()?;
     app.register_component::<NetworkReplicationPointComponent>()?;
     app.register_component::<NetworkVehicleHierarchy>()?;
@@ -536,6 +537,22 @@ component_schema! {
         cell {
             /// Its level and how long it lasts, see [`BattleFuryState`].
             abilityState: BattleFuryState,
+        }
+    }
+}
+
+component_schema! {
+    /// The burst of a vehicle firing it only once charged, its gun's
+    /// `mechanics/chargeableBurst`: its clients show its charges and its burst, and fire
+    /// single shells until it is charged.
+    pub ChargeableBurstComponent {
+        cell {
+            /// The enemies its shells pierced since its last burst.
+            charges: u32,
+            /// The shells of its burst it has yet to fire, while charged.
+            shots: u32,
+            /// Whether it is charged: its next shot fires its burst.
+            isBurstActive: bool,
         }
     }
 }

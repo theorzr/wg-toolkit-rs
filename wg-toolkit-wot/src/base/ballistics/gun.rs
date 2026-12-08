@@ -28,6 +28,8 @@
 //!                  accurate until its next one
 //!   auto_reload    its magazine loads one shell at a time, each shot starting the one
 //!                  loading again: it fires while it holds one, never reloads whole
+//!   chargeable_burst  single shells until they pierced enemies enough: then its
+//!                  magazine holds its whole burst, which its next shot fires
 //! ```
 
 use std::f32::consts::TAU;
@@ -39,6 +41,7 @@ use crate::game::item_defs::{MagazineDef, ShotDef};
 use crate::base::physics::{GunAim, GunDispersion};
 
 use super::dual::{DualGun, DualGunChargerAction, DualGunChargerStatus};
+use super::chargeable_burst::GunChargeableBurst;
 use super::dual_accuracy::GunDualAccuracy;
 use super::auto_reload::GunAutoReload;
 use super::auto_shoot::AutoShootGun;
@@ -111,6 +114,8 @@ pub struct Gun {
     /// Its magazine's loading, for a magazine loading one shell at a time, which never
     /// reloads whole.
     auto_reload: Option<GunAutoReload>,
+    /// Its charges, for a gun firing its bursts only once charged.
+    chargeable_burst: Option<GunChargeableBurst>,
     /// The id the next shell fired takes.
     next_shot_id: i32,
 }
@@ -162,6 +167,7 @@ impl Gun {
             heat: None,
             dual_accuracy: None,
             auto_reload: None,
+            chargeable_burst: None,
             next_shot_id: 1,
         }
 
@@ -183,14 +189,16 @@ impl Gun {
 
     /// The same gun with this magazine and these bursts, empty, its two barrels for a
     /// dual gun, empty too, its trigger for an automatic gun, its temperature for a
-    /// gun that heats, cold, its two accuracies for a gun that has them, cooled, and its
-    /// loading for a magazine loading one shell at a time, loading nothing.
+    /// gun that heats, cold, its two accuracies for a gun that has them, cooled, its
+    /// loading for a magazine loading one shell at a time, loading nothing, and its
+    /// charges for a gun firing its bursts once charged, none.
     pub fn with_magazine(mut self, magazine_def: MagazineDef) -> Self {
         self.dual_gun = magazine_def.dual_gun_def.clone().map(DualGun::new);
         self.auto_shoot = magazine_def.auto_shoot_def.clone().map(|def| AutoShootGun::new(def, magazine_def.interval));
         self.heat = magazine_def.heat_def.clone().map(GunHeat::new);
         self.dual_accuracy = magazine_def.dual_accuracy_def.clone().map(GunDualAccuracy::new);
         self.auto_reload = magazine_def.auto_reload_def.clone().map(GunAutoReload::new);
+        self.chargeable_burst = magazine_def.chargeable_burst_def.clone().map(GunChargeableBurst::new);
         self.magazine_def = magazine_def;
         self
     }
@@ -217,7 +225,7 @@ impl Gun {
             return None;
         }
 
-        let burst = self.magazine_def.burst_size.min(self.magazine_shells);
+        let burst = self.burst_size().min(self.magazine_shells);
         let mut shot = self.shoot(now, aim)?;
         shot.burst = Some(burst);
 
@@ -291,7 +299,7 @@ impl Gun {
     }
 
     /// Fire a shell of the magazine at game time `now`, aimed so, without waiting or
-    /// reloading: it starts flying.
+    /// reloading: it starts flying, one fewer of a charged burst.
     fn shoot(&mut self, now: f64, aim: &GunAim) -> Option<Shot> {
 
         if self.magazine_shells == 0 {
@@ -300,6 +308,9 @@ impl Gun {
 
         let shot = self.take_shell(now, aim)?;
         self.magazine_shells -= 1;
+        if let Some(chargeable_burst) = &mut self.chargeable_burst {
+            chargeable_burst.fired();
+        }
         Some(shot)
 
     }
@@ -487,6 +498,34 @@ impl Gun {
         self.dual_accuracy.as_mut()
     }
 
+    /// Its charges, for a gun firing its bursts only once charged.
+    pub fn chargeable_burst(&self) -> Option<&GunChargeableBurst> {
+        self.chargeable_burst.as_ref()
+    }
+
+    /// Its charges, for a gun firing its bursts only once charged, to be told.
+    pub fn chargeable_burst_mut(&mut self) -> Option<&mut GunChargeableBurst> {
+        self.chargeable_burst.as_mut()
+    }
+
+    /// One of its shells pierced an enemy at game time `now`: a gun firing its bursts
+    /// only once charged charges, see [`GunChargeableBurst::pierced`], and its magazine,
+    /// if loaded, holds its whole burst at once.
+    pub fn pierced(&mut self, now: f64) {
+
+        let burst_size = self.magazine_def.burst_size;
+        let Some(chargeable_burst) = &mut self.chargeable_burst else { return };
+        if !chargeable_burst.pierced(burst_size) {
+            return;
+        }
+
+        self.settle(now);
+        if self.burst_shells.is_none() && self.magazine_shells > 0 {
+            self.magazine_shells = self.full_magazine();
+        }
+
+    }
+
     /// Whether it is overheated, for a gun that heats: it fires nothing until cooled.
     pub fn overheated(&self) -> bool {
         self.heat.as_ref().is_some_and(|heat| !heat.fires())
@@ -597,7 +636,7 @@ impl Gun {
     /// Each shell, how many are left of it, and how many of them are in the magazine:
     /// none without one, as captured, and only the loaded shell's with one.
     pub fn ammo_state(&self) -> impl Iterator<Item = (&ShotDef, u32, u32)> {
-        let magazine_shells = if self.magazine_size() > 1 { self.magazine_shells } else { 0 };
+        let magazine_shells = if self.has_magazine() { self.magazine_shells } else { 0 };
         self.ammo.iter()
             .enumerate()
             .map(move |(index, (def, count))| {
@@ -611,10 +650,11 @@ impl Gun {
         self.magazine_shells == 0
     }
 
-    /// Whether the gun has a magazine, or fires bursts: shells come more than one per
-    /// reload then.
+    /// Whether the gun has a magazine, or fires bursts, as its client counts them from
+    /// its gun's descriptor: shells come more than one per reload then, a burst fired
+    /// only once charged counting too.
     pub fn has_magazine(&self) -> bool {
-        self.magazine_size() > 1
+        self.magazine_def.size.max(self.magazine_def.burst_size) > 1
     }
 
     /// The index of the shell of this integer descriptor, if the gun has some left.
@@ -808,7 +848,16 @@ impl Gun {
     /// The shells the gun holds once reloaded: its magazine's, or its burst's when it
     /// fires bursts without a magazine, as the client counts them; 1 without either.
     fn magazine_size(&self) -> u32 {
-        self.magazine_def.size.max(self.magazine_def.burst_size).max(1)
+        self.magazine_def.size.max(self.burst_size()).max(1)
+    }
+
+    /// The shells it fires each time it is fired: its bursts', a single one for a gun
+    /// firing them only once charged, until it is.
+    fn burst_size(&self) -> u32 {
+        match &self.chargeable_burst {
+            Some(chargeable_burst) if !chargeable_burst.charged() => 1,
+            _ => self.magazine_def.burst_size,
+        }
     }
 
 }
@@ -865,7 +914,7 @@ mod tests {
     use rand::SeedableRng;
 
     use crate::game::items::{item_type, IntCompactDescr};
-    use crate::game::item_defs::{AutoReloadDef, AutoShootDef, DualGunDef, ShellKind};
+    use crate::game::item_defs::{AutoReloadDef, AutoShootDef, ChargeableBurstDef, DualGunDef, ShellKind};
 
     use super::super::fixtures::shot;
     use super::*;
@@ -895,6 +944,7 @@ mod tests {
             heat_def: None,
             dual_accuracy_def: None,
             auto_reload_def: None,
+            chargeable_burst_def: None,
         }
     }
 
@@ -1149,6 +1199,46 @@ mod tests {
         assert_eq!(fire(&mut gun, 0.0).unwrap().burst, Some(2));
         fire_burst(&mut gun, 0.5).unwrap();
         assert_eq!(gun.reload(), reloading(10.5, 10.5));
+    }
+
+    #[test]
+    fn fires_its_burst_once_charged() {
+
+        // A Black Rock's: bursts of 2 once 2 enemies were pierced.
+        let def = MagazineDef {
+            chargeable_burst_def: Some(ChargeableBurstDef {
+                penetration_count: 2,
+                aiming_time: 0.3,
+                dispersion_movement: 0.0,
+                dispersion_rotation: 0.0,
+                dispersion_turret_rotation: 0.0,
+            }),
+            ..magazine(1, 2)
+        };
+        let mut gun = filled(Gun::new(vec![(shell_of(1), 20)], 10.0).with_magazine(def));
+        assert_eq!(magazine_shells(&gun), [1]);
+
+        // Single shells while not charged.
+        assert_eq!(fire(&mut gun, 0.0).unwrap().burst, Some(1));
+        assert_eq!(gun.reload(), reloading(10.0, 10.0));
+        gun.pierced(1.0);
+        gun.pierced(2.0);
+        assert!(gun.chargeable_burst().unwrap().charged());
+
+        // Charged while reloading, its magazine fills with its whole burst.
+        assert!(gun.take_loaded(10.0));
+        assert_eq!(magazine_shells(&gun), [2]);
+        assert_eq!(fire(&mut gun, 10.0).unwrap().burst, Some(2));
+        fire_burst(&mut gun, 10.5).unwrap();
+        assert_eq!(gun.reload(), reloading(10.5, 20.5));
+        assert!(!gun.chargeable_burst().unwrap().charged());
+
+        // Charged loaded, its magazine takes its burst's other shell at once.
+        assert!(gun.take_loaded(20.5));
+        gun.pierced(21.0);
+        gun.pierced(21.0);
+        assert_eq!(magazine_shells(&gun), [2]);
+
     }
 
     #[test]
