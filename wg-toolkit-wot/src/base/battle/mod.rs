@@ -692,6 +692,26 @@ impl Battle {
 
     }
 
+    /// A cell method of its vehicle's charge shot a client called: its shot starts
+    /// heating up, see [`BattleVehicle::charge_shot`].
+    pub fn charge_shot_call(&mut self, app: &mut base::App, client: ClientKey, call: schema::ChargeShotComponentCell) {
+
+        let now = self.game_time();
+        let fighting = self.period.fighting();
+        let Some(own) = self.own(client) else { return };
+        let vehicle = &mut self.vehicles[own];
+
+        debug!(%client, "Received a charge shot's call: {call:?}");
+        let result = match call {
+            schema::ChargeShotComponentCell::TryCharge {} => vehicle.charge_shot(app, now, fighting),
+        };
+
+        if let Err(e) = result {
+            warn!(%client, "Failed to charge the shot: {e}");
+        }
+
+    }
+
     /// A client changes one of its vehicle's settings, see
     /// [`BattleVehicle::change_setting`], switches its siege mode, see
     /// [`BattleVehicle::switch_siege`], or its hull auto-rotation, see

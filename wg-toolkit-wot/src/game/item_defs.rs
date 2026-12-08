@@ -1001,6 +1001,25 @@ pub struct MagazineDef {
     /// How it fires its bursts only once charged, for a gun with the `chargeableBurst`
     /// mechanic: a Black Rock's.
     pub chargeable_burst_def: Option<ChargeableBurstDef>,
+    /// How its shot heats up before it is fired, for a vehicle with the `chargeShot`
+    /// mechanic: an Object 432U's.
+    pub charge_shot_def: Option<ChargeShotDef>,
+}
+
+/// How a vehicle's shot heats up before it is fired, its `mechanics/chargeShot` section,
+/// as `ChargeShotParams` reads it: started on a loaded gun, it climbs a level after
+/// each level's time, each dealing more damage; at its top level it waits its last
+/// time for the shot, then blocks the gun.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChargeShotDef {
+    /// How long each level lasts, in seconds, `timePerLevel`: its first ones before the
+    /// next level, its top one's before the gun is blocked.
+    pub level_times: Vec<f32>,
+    /// What each level multiplies its shot's damage by, `damageFactorsPerLevel`.
+    pub damage_factors: Vec<f32>,
+    /// How long the gun is blocked, in seconds, its top level held too long:
+    /// `shotBlockTime`.
+    pub block_time: f32,
 }
 
 /// How a gun fires its bursts only once charged, its `mechanics/chargeableBurst` section,
@@ -1142,6 +1161,7 @@ impl Default for MagazineDef {
             dual_accuracy_def: None,
             auto_reload_def: None,
             chargeable_burst_def: None,
+            charge_shot_def: None,
         }
     }
 }
@@ -1343,6 +1363,39 @@ impl ChargeableBurstDef {
             dispersion_turret_rotation: aiming_def.dispersion_turret_rotation * self.dispersion_turret_rotation,
             ..aiming_def.clone()
         }
+    }
+
+}
+
+impl ChargeShotDef {
+
+    /// Read a vehicle's `chargeShot` section, of the vehicle of the given name.
+    fn read(section: &Element, name: &str) -> io::Result<Self> {
+
+        let level_times = Self::read_floats(section, "timePerLevel", name)?;
+        let damage_factors = Self::read_floats(section, "damageFactorsPerLevel", name)?;
+        if damage_factors.len() != level_times.len() {
+            return Err(invalid(format!("{name} has as many chargeShot levels as damage factors")));
+        }
+
+        let block_time = section.get_child_float("shotBlockTime")
+            .ok_or_else(|| invalid(format!("{name} has no chargeShot/shotBlockTime")))?;
+        Ok(Self { level_times, damage_factors, block_time })
+
+    }
+
+    /// Read a list of floats of a vehicle's `chargeShot` section, a string of them, of
+    /// the vehicle of the given name.
+    fn read_floats(section: &Element, key: &str, name: &str) -> io::Result<Vec<f32>> {
+        section.get_child_string(key)
+            .and_then(|floats| floats.split_whitespace().map(|float| float.parse().ok()).collect::<Option<Vec<f32>>>())
+            .filter(|floats| !floats.is_empty())
+            .ok_or_else(|| invalid(format!("{name} has no valid chargeShot/{key}")))
+    }
+
+    /// Its top level.
+    pub fn max_level(&self) -> u8 {
+        (self.level_times.len() - 1) as u8
     }
 
 }
@@ -1639,6 +1692,10 @@ impl VehicleDef {
             chargeable_burst_def: gun.child("mechanics")
                 .and_then(|section| section.get_child_element("chargeableBurst"))
                 .map(|section| ChargeableBurstDef::read(section, gun.name))
+                .transpose()?,
+            charge_shot_def: vehicle.get_child_element("mechanics")
+                .and_then(|mechanics| mechanics.get_child_element("chargeShot"))
+                .map(|section| ChargeShotDef::read(section, name))
                 .transpose()?,
         };
 
@@ -2674,6 +2731,19 @@ mod tests {
             [burst.dispersion_movement, burst.dispersion_rotation, burst.dispersion_turret_rotation],
             [0.0; 3],
         );
+    }
+
+    /// The Object 432U's real charge shot: 3 levels after 1, 2.5 and 3.5 s, the top one
+    /// held 6 s, then its gun blocked 4 s.
+    #[test]
+    fn real_charge_shot() {
+        let Ok(res) = std::env::var("WGT_RES_PATH") else { return };
+        let fs = ResFilesystem::new(res).unwrap();
+        let def = VehicleDef::load(&fs, "ussr", "R230_Object_432U").unwrap();
+        let charge_shot = def.magazine_def.charge_shot_def.clone().unwrap();
+        assert_eq!(charge_shot.level_times, [1.0, 2.5, 3.5, 6.0]);
+        assert_eq!(charge_shot.damage_factors, [1.0, 1.045, 1.177, 1.244]);
+        assert_eq!((charge_shot.max_level(), charge_shot.block_time), (3, 4.0));
     }
 
     /// Its gun's pitch limits forward, `minPitch` then `maxPitch`, in degrees, rounded.

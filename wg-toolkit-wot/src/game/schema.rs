@@ -28,6 +28,7 @@ pub fn register(app: &mut base::App) -> Result<(), BindError> {
     app.register_component::<ShellParamsSwitcherController>()?;
     app.register_component::<BattleFuryController>()?;
     app.register_component::<ChargeableBurstComponent>()?;
+    app.register_component::<ChargeShotComponent>()?;
     app.register_component::<RocketAccelerationController>()?;
     app.register_component::<NetworkReplicationPointComponent>()?;
     app.register_component::<NetworkVehicleHierarchy>()?;
@@ -554,6 +555,46 @@ component_schema! {
             /// Whether it is charged: its next shot fires its burst.
             isBurstActive: bool,
         }
+    }
+}
+
+component_schema! {
+    /// The shot of a vehicle heating up before it is fired, its `mechanics/chargeShot`:
+    /// its client starts it through it, and every client shows it from it.
+    pub ChargeShotComponent {
+        cell {
+            /// Its flags and level, for every client, see [`ChargeShotPublicState`].
+            publicState: Option<ChargeShotPublicState>,
+            /// Its flags, level and when its phase ends, for its own client, see
+            /// [`ChargeShotPrivateState`].
+            privateState: Option<ChargeShotPrivateState>,
+            /// Its shot is to start heating up, sent while its gun is loaded.
+            fn tryCharge();
+        }
+    }
+}
+
+script_dict! {
+    /// `CHARGE_SHOT_PUBLIC_STATE`: a charge shot as every client sees it.
+    #[derive(Debug, Clone)]
+    pub struct ChargeShotPublicState {
+        /// Its `CHARGE_SHOT_FLAGS` within `PUBLIC_MASK`.
+        pub flags: u8,
+        /// Its level.
+        pub level: u8,
+    }
+}
+
+script_dict! {
+    /// `CHARGE_SHOT_PRIVATE_STATE`: a charge shot as its own client sees it.
+    #[derive(Debug, Clone)]
+    pub struct ChargeShotPrivateState {
+        /// Its `CHARGE_SHOT_FLAGS`.
+        pub flags: u16,
+        /// Its level.
+        pub level: u8,
+        /// The game time its level, or its gun's block, ends at, 0 idle.
+        pub endTime: f32,
     }
 }
 

@@ -991,6 +991,8 @@ impl BaseThread {
             battle.auto_shoot_call(client, call);
         } else if let Some((_, call)) = app.decode_component::<schema::RocketAccelerationControllerCell>(component, call) {
             battle.rocket_call(app, client, call);
+        } else if let Some((_, call)) = app.decode_component::<schema::ChargeShotComponentCell>(component, call) {
+            battle.charge_shot_call(app, client, call);
         } else {
             debug!(%client, ?component, "Ignored a component's cell method call: {call:?}");
         }

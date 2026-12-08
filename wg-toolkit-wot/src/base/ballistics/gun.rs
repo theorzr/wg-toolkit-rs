@@ -30,6 +30,8 @@
 //!                  loading again: it fires while it holds one, never reloads whole
 //!   chargeable_burst  single shells until they pierced enemies enough: then its
 //!                  magazine holds its whole burst, which its next shot fires
+//!   charge_shot    its loaded shot heats up, dealing more fired; held too long, it
+//!                  fires nothing for a while
 //! ```
 
 use std::f32::consts::TAU;
@@ -42,6 +44,7 @@ use crate::base::physics::{GunAim, GunDispersion};
 
 use super::dual::{DualGun, DualGunChargerAction, DualGunChargerStatus};
 use super::chargeable_burst::GunChargeableBurst;
+use super::charge_shot::GunChargeShot;
 use super::dual_accuracy::GunDualAccuracy;
 use super::auto_reload::GunAutoReload;
 use super::auto_shoot::AutoShootGun;
@@ -116,6 +119,8 @@ pub struct Gun {
     auto_reload: Option<GunAutoReload>,
     /// Its charges, for a gun firing its bursts only once charged.
     chargeable_burst: Option<GunChargeableBurst>,
+    /// Its shot heating up, for a gun whose shot does.
+    charge_shot: Option<GunChargeShot>,
     /// The id the next shell fired takes.
     next_shot_id: i32,
 }
@@ -168,6 +173,7 @@ impl Gun {
             dual_accuracy: None,
             auto_reload: None,
             chargeable_burst: None,
+            charge_shot: None,
             next_shot_id: 1,
         }
 
@@ -190,8 +196,9 @@ impl Gun {
     /// The same gun with this magazine and these bursts, empty, its two barrels for a
     /// dual gun, empty too, its trigger for an automatic gun, its temperature for a
     /// gun that heats, cold, its two accuracies for a gun that has them, cooled, its
-    /// loading for a magazine loading one shell at a time, loading nothing, and its
-    /// charges for a gun firing its bursts once charged, none.
+    /// loading for a magazine loading one shell at a time, loading nothing, its
+    /// charges for a gun firing its bursts once charged, none, and its shot heating up
+    /// for a gun whose shot does, idle.
     pub fn with_magazine(mut self, magazine_def: MagazineDef) -> Self {
         self.dual_gun = magazine_def.dual_gun_def.clone().map(DualGun::new);
         self.auto_shoot = magazine_def.auto_shoot_def.clone().map(|def| AutoShootGun::new(def, magazine_def.interval));
@@ -199,6 +206,7 @@ impl Gun {
         self.dual_accuracy = magazine_def.dual_accuracy_def.clone().map(GunDualAccuracy::new);
         self.auto_reload = magazine_def.auto_reload_def.clone().map(GunAutoReload::new);
         self.chargeable_burst = magazine_def.chargeable_burst_def.clone().map(GunChargeableBurst::new);
+        self.charge_shot = magazine_def.charge_shot_def.clone().map(GunChargeShot::new);
         self.magazine_def = magazine_def;
         self
     }
@@ -211,7 +219,8 @@ impl Gun {
     /// fired, the gun waits for its magazine's interval while it has some left, else
     /// reloads whole with its next shell, or another one once there is none of it left.
     /// That reload starts now, the burst's other shells in it, for the client to know
-    /// when it can fire again as soon as it fires.
+    /// when it can fire again as soon as it fires. A gun whose shot heats up fires it
+    /// with its level's damage, and nothing while blocked, see [`GunChargeShot`].
     ///
     /// A dual gun fires its active barrel instead, see [`DualGun::fire`].
     pub fn fire(&mut self, now: f64, aim: &GunAim) -> Option<Shot> {
@@ -224,10 +233,21 @@ impl Gun {
         if self.burst_shells.is_some() || !self.is_loaded(now) || self.magazine_shells == 0 {
             return None;
         }
+        if let Some(charge_shot) = &mut self.charge_shot {
+            charge_shot.settle(now);
+            if !charge_shot.fires() {
+                return None;
+            }
+        }
 
         let burst = self.burst_size().min(self.magazine_shells);
         let mut shot = self.shoot(now, aim)?;
         shot.burst = Some(burst);
+        if let Some(charge_shot) = &mut self.charge_shot {
+            let factor = charge_shot.fired();
+            shot.def.damage_near *= factor;
+            shot.def.damage_far *= factor;
+        }
 
         // The rest of its burst to come, then the magazine's interval, or a whole reload
         // once the burst empties it.
@@ -506,6 +526,28 @@ impl Gun {
     /// Its charges, for a gun firing its bursts only once charged, to be told.
     pub fn chargeable_burst_mut(&mut self) -> Option<&mut GunChargeableBurst> {
         self.chargeable_burst.as_mut()
+    }
+
+    /// Its shot heating up, for a gun whose shot does.
+    pub fn charge_shot(&self) -> Option<&GunChargeShot> {
+        self.charge_shot.as_ref()
+    }
+
+    /// Its shot heating up, for a gun whose shot does, to be settled.
+    pub fn charge_shot_mut(&mut self) -> Option<&mut GunChargeShot> {
+        self.charge_shot.as_mut()
+    }
+
+    /// Start heating up its shot at game time `now`, for a gun whose shot does, if it is
+    /// loaded and idle, see [`GunChargeShot::start`]. Whether it started.
+    pub fn charge(&mut self, now: f64) -> bool {
+
+        self.settle(now);
+        let loaded = self.is_loaded(now) && self.magazine_shells > 0 && self.burst_shells.is_none();
+        let Some(charge_shot) = &mut self.charge_shot else { return false };
+        charge_shot.settle(now);
+        loaded && charge_shot.start(now)
+
     }
 
     /// One of its shells pierced an enemy at game time `now`: a gun firing its bursts
@@ -945,6 +987,7 @@ mod tests {
             dual_accuracy_def: None,
             auto_reload_def: None,
             chargeable_burst_def: None,
+            charge_shot_def: None,
         }
     }
 

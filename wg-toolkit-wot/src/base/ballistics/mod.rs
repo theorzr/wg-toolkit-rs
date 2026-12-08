@@ -51,6 +51,7 @@
 //!   dual_accuracy  DualAccuracy.state
 //!   auto_reload    OwnVehicle.vehicleClipReloadTime, vehicleAmmoList
 //!   chargeable_burst  ChargeableBurstComponent: charges, shots, isBurstActive
+//!   charge_shot    ChargeShotComponent: publicState, privateState, tryCharge
 //! ```
 //!
 //! The modules:
@@ -63,6 +64,8 @@
 //!   dual_accuracy  a gun more dispersed after a shot, until cooled down
 //!   auto_reload    a magazine loading one shell at a time, each shot starting it again
 //!   chargeable_burst  bursts fired only once charged by enemies pierced
+//!   charge_shot    a shot heating up before it is fired, dealing more, blocking the gun
+//!                  once held too long
 //!   shot           a shell's flight, step by step as the battle goes, until it lands
 //!   history        the vehicles as they were on the last ticks, which shells fly against
 //!   speed          a shell's speed, and the armour it pierces at it
@@ -77,6 +80,7 @@ pub mod heat;
 pub mod dual_accuracy;
 pub mod auto_reload;
 pub mod chargeable_burst;
+pub mod charge_shot;
 pub mod history;
 pub mod shot;
 pub mod speed;

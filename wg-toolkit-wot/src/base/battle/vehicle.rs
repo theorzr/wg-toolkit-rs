@@ -21,6 +21,7 @@ use crate::base::{
 use crate::game::item_defs::{AimingDef, GeneralWheels, MobilityDef, ShotDef, SiegeDef, StunEffects, VehicleDef, VisionDef};
 use crate::base::physics::{GunAim, Hull, HullThrust, Vehicle, VehicleId, World};
 use crate::base::ballistics::dual::{DualGun, DualGunChargerStatus};
+use crate::base::ballistics::charge_shot::CHARGE_SHOT_PUBLIC_MASK;
 use crate::game::collision::{VehicleCollision, VehiclePart};
 use crate::base::ballistics::shot::{Shot, ShotTarget};
 use crate::base::ballistics::heat::GunHeat;
@@ -365,6 +366,11 @@ pub struct ClientDriver {
     /// The vehicle's component of its burst, for a gun firing it only once charged,
     /// which every client shows its charges from, and its client fires it from.
     chargeable_burst: Option<ComponentKey<schema::ChargeableBurstComponent>>,
+    /// The vehicle's component of its shot heating up, for one whose shot does, which
+    /// the client starts it through, and every client shows it from.
+    charge_shot: Option<ComponentKey<schema::ChargeShotComponent>>,
+    /// Its charge shot's private state last sent, sent again only once it changes.
+    charge_shot_state: Option<(u16, u8)>,
     /// The vehicle's component of its shell switcher, for one whose siege mode
     /// calibrates its shells, which every client shows it from.
     shell_switcher: Option<ComponentKey<schema::ShellParamsSwitcherController>>,
@@ -454,6 +460,8 @@ impl BattleVehicle {
                 overheat_gun: None,
                 dual_accuracy: None,
                 chargeable_burst: None,
+                charge_shot: None,
+                charge_shot_state: None,
                 shell_switcher: None,
                 rocket_acceleration: None,
                 battle_fury: None,
@@ -655,6 +663,12 @@ impl BattleVehicle {
             component.set_shots(chargeable_burst.shots())?;
             component.set_isBurstActive(chargeable_burst.charged())?;
             driver.chargeable_burst = Some(component.key());
+        }
+
+        if self.gun.charge_shot().is_some() {
+            let component = entity.add_component::<schema::ChargeShotComponent>(Audience::AllClients)?;
+            driver.charge_shot = Some(component.key());
+            driver.charge_shot_state = None;
         }
 
         if let Some(siege) = self.siege.as_ref().filter(|siege| siege.def.shell_switcher) {
@@ -1011,13 +1025,14 @@ impl BattleVehicle {
 
     /// Step its gun's parts at game time `now`, `driven` in the world, those it has: its
     /// dual gun's barrels, its automatic gun's trigger, its temperature, its two
-    /// accuracies, its burst charged.
+    /// accuracies, its burst charged, its shot heating up.
     pub fn step_gun(&mut self, app: &mut base::App, driven: &mut Vehicle, now: f64) -> io::Result<()> {
         self.step_dual_gun(app, now)?;
         self.step_auto_shoot(app, driven, now)?;
         self.step_gun_heat(app, driven, now)?;
         self.step_dual_accuracy(app, driven, now)?;
-        self.step_chargeable_burst(app, driven, now)
+        self.step_chargeable_burst(app, driven, now)?;
+        self.step_charge_shot(app, now)
     }
 
     /// Step its dual gun, if it has one, at game time `now`: its client is told its volley
@@ -1184,6 +1199,55 @@ impl BattleVehicle {
         component.set_shots(shots)?;
         component.set_isBurstActive(charged)?;
         self.show_shells(app, now, false)
+
+    }
+
+    /// Its client started heating up its shot at game time `now`, the battle `fighting`
+    /// or not: it starts, if its gun is loaded, see [`Gun::charge`], and every client is
+    /// told, its own client told it didn't otherwise.
+    pub fn charge_shot(&mut self, app: &mut base::App, now: f64, fighting: bool) -> io::Result<()> {
+
+        let started = fighting && self.alive() && self.gun.charge(now);
+        if !started {
+            debug!(entity_id = %self.entity.id(), "Refused a charge shot: the gun is not ready");
+            // Its client shows it charging as soon as it asks: it is told it is not.
+            if let Driver::Client(driver) = &mut self.driver {
+                driver.charge_shot_state = None;
+            }
+        }
+        self.step_charge_shot(app, now)
+
+    }
+
+    /// Step its gun's shot heating up, if it does, at game time `now`: it climbs its
+    /// levels, its gun blocked once held too long, see
+    /// [`GunChargeShot::settle`](crate::base::ballistics::charge_shot::GunChargeShot::settle), and
+    /// every client is told it once it changed, its own client its gun reloading too.
+    fn step_charge_shot(&mut self, app: &mut base::App, now: f64) -> io::Result<()> {
+
+        let loaded = self.gun.is_loaded(now);
+        let left = self.gun.shells().0.is_some();
+        let Some(charge_shot) = self.gun.charge_shot_mut() else { return Ok(()) };
+        charge_shot.settle(now);
+
+        let flags = charge_shot.flags(loaded, left);
+        let level = charge_shot.level();
+        let end = charge_shot.end();
+        let entity_id = self.entity.id();
+        let Driver::Client(driver) = &mut self.driver else { return Ok(()) };
+        let Some(component) = driver.charge_shot else { return Ok(()) };
+        if driver.charge_shot_state == Some((flags, level)) {
+            return Ok(());
+        }
+        driver.charge_shot_state = Some((flags, level));
+
+        debug!(%entity_id, flags, level, end, "Gave the charge shot's state");
+        let mut component = app.component(component)?;
+        component.set_publicState(Some(schema::ChargeShotPublicState {
+            flags: (flags & CHARGE_SHOT_PUBLIC_MASK) as u8,
+            level,
+        }))?;
+        component.set_privateState(Some(schema::ChargeShotPrivateState { flags, level, endTime: end as f32 }))
 
     }
 
