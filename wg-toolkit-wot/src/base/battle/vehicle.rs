@@ -32,6 +32,7 @@ use crate::game::schema;
 use super::efficiency::VehicleEfficiency;
 use super::rockets::RocketBoosters;
 use super::spawn::TeamStart;
+use super::fury::BattleFury;
 use super::hit::ShellHit;
 use super::view_delay;
 use super::team::Team;
@@ -211,6 +212,8 @@ pub struct BattleVehicle {
     siege: Option<Siege>,
     /// Its rocket boosters, if it has some.
     boosters: Option<RocketBoosters>,
+    /// Its semi-automatic loading, if it has one: a T803's.
+    fury: Option<BattleFury>,
     /// The game time it went under water at, its turret's ring under the surface, see
     /// [`Self::drowns`]: it drowns [`DROWN_TIME`] later.
     under_water: Option<f64>,
@@ -365,6 +368,9 @@ pub struct ClientDriver {
     /// The vehicle's component of its rocket boosters, for one that has some, which the
     /// client lights them through, and every client shows them from.
     rocket_acceleration: Option<ComponentKey<schema::RocketAccelerationController>>,
+    /// The vehicle's component of its semi-automatic loading, for one that has it,
+    /// which every client shows its level from.
+    battle_fury: Option<ComponentKey<schema::BattleFuryController>>,
     /// The avatar's `ownVehicleGear` last sent, sent again only once it changes.
     engine_gear: Option<u8>,
     /// The avatar's `ownVehicleHullAimingPitchPacked` last sent, its hull's tilt, sent
@@ -446,6 +452,7 @@ impl BattleVehicle {
                 dual_accuracy: None,
                 shell_switcher: None,
                 rocket_acceleration: None,
+                battle_fury: None,
                 engine_gear: None,
                 hull_tilt: None,
                 observed: None,
@@ -481,6 +488,7 @@ impl BattleVehicle {
                 )
             }),
             boosters: loadout.rocket_acceleration_def.clone().map(RocketBoosters::new),
+            fury: loadout.battle_fury_def.clone().map(BattleFury::new),
             under_water: None,
             gun_locked: false,
             efficiency: VehicleEfficiency::default(),
@@ -560,6 +568,7 @@ impl BattleVehicle {
                 Siege::new(siege_def, def.mobility_def.clone(), def.aiming_def.clone(), def.shot_defs.clone())
             }),
             boosters: def.rocket_acceleration_def.clone().map(RocketBoosters::new),
+            fury: def.battle_fury_def.clone().map(BattleFury::new),
             under_water: None,
             gun_locked: false,
             efficiency: VehicleEfficiency::default(),
@@ -577,7 +586,9 @@ impl BattleVehicle {
     /// clients draw its reticles from, the `schema::ShellParamsSwitcherController` of a
     /// shell switcher, which its clients show it from, and the
     /// `schema::RocketAccelerationController` of rocket boosters, which the client lights
-    /// them through, and its clients show them from.
+    /// them through, and its clients show them from, and the
+    /// `schema::BattleFuryController` of a semi-automatic loading, which its clients show
+    /// its level from.
     pub fn enter(&mut self, app: &mut base::App, loadout: &VehicleLoadout) -> io::Result<()> {
 
         let Driver::Client(driver) = &mut self.driver else { return Ok(()) };
@@ -646,6 +657,12 @@ impl BattleVehicle {
             rockets.set_vehTypeCD(loadout.type_descr.to_int() as u32)?;
             rockets.set_stateStatus(Some(boosters.status()))?;
             driver.rocket_acceleration = Some(rockets.key());
+        }
+
+        if let Some(fury) = &self.fury {
+            let mut component = entity.add_component::<schema::BattleFuryController>(Audience::AllClients)?;
+            component.set_abilityState(fury.status())?;
+            driver.battle_fury = Some(component.key());
         }
 
         Ok(())
@@ -1290,7 +1307,7 @@ impl BattleVehicle {
             None => self.aiming_def.clone(),
         };
         driven.turret.aiming_def.dispersion_angle *= heat_dispersion * dual_dispersion;
-        self.gun.set_reload_factor(effects.as_ref().map_or(1.0, |effects| effects.reload_time));
+        self.apply_reload_factor();
 
         let Some(own_vehicle) = self.client_driver().and_then(|driver| driver.own_vehicle) else { return Ok(()) };
         let turret = &driven.turret;
@@ -1423,6 +1440,51 @@ impl BattleVehicle {
         self.apply_modifiers(app, driven)?;
         self.show_siege(app, now)
 
+    }
+
+    // -- Its semi-automatic loading --
+
+    /// Step its semi-automatic loading, if it has one, at game time `now`: once it loses
+    /// a level, see [`BattleFury::step`], its gun reloads slower, and its clients are
+    /// told.
+    pub fn step_fury(&mut self, app: &mut base::App, now: f64) -> io::Result<()> {
+
+        let Some(fury) = &mut self.fury else { return Ok(()) };
+        if !fury.step(now) {
+            return Ok(());
+        }
+
+        self.apply_reload_factor();
+        self.show_fury(app)
+
+    }
+
+    /// It hit an enemy at game time `now`, destroying it if `killed`: its semi-automatic
+    /// loading, if it has one, gains levels, see [`BattleFury::hit`], its gun reloading
+    /// faster, and its clients are told.
+    pub fn fury_hit(&mut self, app: &mut base::App, now: f64, killed: bool) -> io::Result<()> {
+
+        let Some(fury) = &mut self.fury else { return Ok(()) };
+        fury.hit(now, killed);
+
+        self.apply_reload_factor();
+        self.show_fury(app)
+
+    }
+
+    /// Its gun reloads as its crew's stun and its semi-automatic loading's level have
+    /// it.
+    fn apply_reload_factor(&mut self) {
+        let stun_reload = self.stun.as_ref().map_or(1.0, |stun| stun.effects.scaled(stun.effect).reload_time);
+        let fury_reload = self.fury.as_ref().map_or(1.0, BattleFury::reload_factor);
+        self.gun.set_reload_factor(stun_reload * fury_reload);
+    }
+
+    /// Tell the clients its semi-automatic loading's level, if a client drives it.
+    fn show_fury(&self, app: &mut base::App) -> io::Result<()> {
+        let Some(fury) = &self.fury else { return Ok(()) };
+        let Some(component) = self.client_driver().and_then(|driver| driver.battle_fury) else { return Ok(()) };
+        app.component(component)?.set_abilityState(fury.status())
     }
 
     // -- Its rocket boosters --

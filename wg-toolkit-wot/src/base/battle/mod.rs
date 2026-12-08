@@ -34,6 +34,7 @@ mod spotting;
 mod period;
 mod vehicle;
 mod rockets;
+mod fury;
 mod bot;
 mod shells;
 mod hit;
@@ -1526,13 +1527,17 @@ impl Battle {
         let vehicles_infos: Vec<_> = participants.iter().map(|participant| participant.vehicles_info).collect();
 
         for vehicle in vehicles.iter_mut() {
+
             let driven = world.vehicle_mut(vehicle.id);
             vehicle.step_siege(app, driven, now)?;
             vehicle.step_boosters(app, driven, now, fighting)?;
+            vehicle.step_fury(app, now)?;
             if let (Some(loaded), _) = vehicle.gun.shells() {
                 driven.turret.load(loaded);
             }
+            
         }
+
         for index in 0..vehicles.len() {
 
             if !vehicles[index].alive() {
@@ -1835,13 +1840,21 @@ impl Battle {
         let team = vehicle.team;
         let enemy = self.vehicles.iter()
             .position(|vehicle| vehicle.entity.id() == shooter && vehicle.team != team);
+
         if let Some(enemy) = enemy {
+
             let shown = self.sees(enemy, index);
             let enemy = &mut self.vehicles[enemy];
             enemy.efficiency.dealt(entity_id, dealt, &shot.def, shown);
             if killed {
                 enemy.count_kill(app, &vehicles_infos, entity_id)?;
             }
+
+            // Its semi-automatic loading counts the enemies it sees, a bot's all of them.
+            if shown || enemy.client_driver().is_none() {
+                enemy.fury_hit(app, now, killed)?;
+            }
+            
         }
 
         Ok(Some(ShellHitResult { entity_id, dealt, flags }))

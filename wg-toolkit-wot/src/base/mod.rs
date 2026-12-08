@@ -49,7 +49,8 @@ use crate::game::account_commands::{
     CMD_SYNC_SHOP, REQUEST_ID_NO_RESPONSE, RES_CACHE, RES_STREAM, RES_SUCCESS,
 };
 use crate::game::item_defs::{
-    self, AimingDef, MagazineDef, MobilityDef, RocketAccelerationDef, ShotDef, SiegeDef, VehicleDef, VisionDef,
+    self, AimingDef, BattleFuryDef, MagazineDef, MobilityDef, RocketAccelerationDef, ShotDef, SiegeDef, VehicleDef,
+    VisionDef,
 };
 use crate::{init_tracing, load_script, AppBaseArgs, BaseArgs, CliResult};
 use crate::game::items::{IntCompactDescr, TankmanDescr, VehicleDescr};
@@ -591,6 +592,7 @@ impl BaseThread {
             collision: def.collision,
             siege_def: def.siege_def,
             rocket_acceleration_def: def.rocket_acceleration_def,
+            battle_fury_def: def.battle_fury_def,
         })
     }
 
@@ -1069,6 +1071,8 @@ pub struct VehicleLoadout {
     siege_def: Option<SiegeDef>,
     /// Its rocket boosters, if it has some.
     rocket_acceleration_def: Option<RocketAccelerationDef>,
+    /// Its semi-automatic loading, if it has one.
+    battle_fury_def: Option<BattleFuryDef>,
 }
 
 /// The client version the server requires, which the client checks against the

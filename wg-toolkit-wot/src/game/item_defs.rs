@@ -101,6 +101,26 @@ pub struct VehicleDef {
     pub siege_def: Option<SiegeDef>,
     /// Its rocket boosters, if it has some, tagged `rocketAcceleration`: a BZ-75's.
     pub rocket_acceleration_def: Option<RocketAccelerationDef>,
+    /// Its semi-automatic loading, if it has one, `mechanics/battleFury`: a T803's.
+    pub battle_fury_def: Option<BattleFuryDef>,
+}
+
+/// A vehicle's semi-automatic loading, its `mechanics/battleFury`, as
+/// `BattleFuryParams` reads it: each enemy it hits raises its level, each it destroys
+/// more, each level reloading its gun faster, until it loses one each time its duration
+/// passes without a hit.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BattleFuryDef {
+    /// Its highest level: `maxLevel`.
+    pub max_level: u8,
+    /// How long a level lasts without a hit, in seconds: `duration`.
+    pub duration: f32,
+    /// The share of its gun's reload time each level takes off: `reloadSpdBonus`.
+    pub reload_bonus: f32,
+    /// The levels a hit gains: `gainPerHit`.
+    pub gain_per_hit: u8,
+    /// The levels a kill gains: `gainPerKill`.
+    pub gain_per_kill: u8,
 }
 
 /// A vehicle's rocket boosters, as `_readRocketAccelerationParams` reads its
@@ -1500,6 +1520,11 @@ impl VehicleDef {
                 .and_then(|section| RocketAccelerationDef::read(section, name)))
             .transpose()?;
 
+        let battle_fury_def = vehicle.get_child_element("mechanics")
+            .and_then(|mechanics| mechanics.get_child_element("battleFury"))
+            .map(|section| BattleFuryDef::read(section, name))
+            .transpose()?;
+
         let crew_roles = vehicle.get_child_element("crew")
             .into_iter()
             .flat_map(|crew| crew.iter_children_all())
@@ -1577,6 +1602,7 @@ impl VehicleDef {
             collision,
             siege_def,
             rocket_acceleration_def,
+            battle_fury_def,
         })
 
     }
@@ -1592,6 +1618,34 @@ impl VehicleDef {
             *first = (*first + self.max_ammo).saturating_sub(total);
         }
         ammo
+    }
+
+}
+
+impl BattleFuryDef {
+
+    /// A vehicle `name`'s, from its `mechanics/battleFury` section.
+    fn read(section: &Element, name: &str) -> io::Result<Self> {
+        Ok(Self {
+            max_level: Self::read_level(section, "maxLevel", name)?,
+            duration: Self::read_float(section, "duration", name)?,
+            reload_bonus: Self::read_float(section, "reloadSpdBonus", name)?,
+            gain_per_hit: Self::read_level(section, "gainPerHit", name)?,
+            gain_per_kill: Self::read_level(section, "gainPerKill", name)?,
+        })
+    }
+
+    /// A count of levels of the vehicle `name`'s section, at `key`.
+    fn read_level(section: &Element, key: &str, name: &str) -> io::Result<u8> {
+        section.get_child_integer(key)
+            .map(|value| value as u8)
+            .ok_or_else(|| invalid(format!("{name} has no battleFury/{key}")))
+    }
+
+    /// A float of the vehicle `name`'s section, at `key`.
+    fn read_float(section: &Element, key: &str, name: &str) -> io::Result<f32> {
+        section.get_child_float(key)
+            .ok_or_else(|| invalid(format!("{name} has no battleFury/{key}")))
     }
 
 }

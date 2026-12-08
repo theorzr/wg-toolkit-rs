@@ -26,6 +26,7 @@ pub fn register(app: &mut base::App) -> Result<(), BindError> {
     app.register_component::<OverheatGunComponent>()?;
     app.register_component::<DualAccuracy>()?;
     app.register_component::<ShellParamsSwitcherController>()?;
+    app.register_component::<BattleFuryController>()?;
     app.register_component::<RocketAccelerationController>()?;
     app.register_component::<NetworkReplicationPointComponent>()?;
     app.register_component::<NetworkVehicleHierarchy>()?;
@@ -525,6 +526,41 @@ component_schema! {
             /// A `DUAL_ACCURACY_STATE`: hot after a shot, `ACTIVE`, or cooled.
             state: u8,
         }
+    }
+}
+
+component_schema! {
+    /// The semi-automatic loading of a vehicle, its `mechanics/battleFury`: its clients
+    /// show its level and how long it lasts from it.
+    pub BattleFuryController {
+        cell {
+            /// Its level and how long it lasts, see [`BattleFuryState`].
+            abilityState: BattleFuryState,
+        }
+    }
+}
+
+script_dict! {
+    /// `BATTLE_FURY_STATE`: a semi-automatic loading's level, and how long it lasts.
+    #[derive(Debug, Clone)]
+    pub struct BattleFuryState {
+        /// Its level.
+        pub currentLevel: u8,
+        /// Its highest level.
+        pub maxLevel: u8,
+        /// When its level started and ends, see [`TimeInterval`].
+        pub timeInterval: TimeInterval,
+    }
+}
+
+script_dict! {
+    /// `TIME_INTERVAL`: a span of game time.
+    #[derive(Debug, Clone)]
+    pub struct TimeInterval {
+        /// The game time it starts at.
+        pub startTime: f32,
+        /// The game time it ends at.
+        pub endTime: f32,
     }
 }
 
