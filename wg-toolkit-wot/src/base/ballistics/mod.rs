@@ -5,8 +5,8 @@
 //!
 //! Each vehicle of a battle has a [`Gun`](gun::Gun): its shells, its magazine and
 //! bursts, its reload, and, for the guns that have one, its part: a dual gun's two
-//! barrels, an automatic gun's trigger, a gun's temperature. A shell it fires is a
-//! [`Shot`](shot::Shot), which the battle flies step by step against the vehicles as
+//! barrels, an automatic gun's trigger, a gun's temperature or its two accuracies. A
+//! shell it fires is a [`Shot`](shot::Shot), which the battle flies step by step against the vehicles as
 //! their shooters saw them, until it lands; [`impact`] then says what it did.
 //!
 //! A gun fires two ways: its trigger pulled, once, or on its own, every tick.
@@ -24,6 +24,7 @@
 //!   ├─ hold the trigger ▶ AutoShootGun         ├─ a bot's trigger pulled, Gun::fire
 //!   │                     ::activate           │
 //!   │                                          ├─ each shell heats the gun        heat
+//!   │                                          ├─ and disperses it more a while   dual_accuracy
 //!   ▼                                          ▼
 //!   the vehicle fired them, BattleVehicle::fired: seen for a while, its dispersion
 //!   wider, its client told its gun; every client shown their tracers
@@ -38,32 +39,36 @@
 //!
 //! Then the battle steps each gun's part, `BattleVehicle::step_gun`: a dual gun's
 //! barrels reload, an automatic gun's trigger lapses or shoots on continuously, a hot
-//! gun cools; and every client is shown them as the client's components expect:
+//! gun cools, a gun of two accuracies cools down to its own; and every client is shown
+//! them as the client's components expect:
 //!
 //! ```text
-//!   dual         OwnVehicle.dualGunState and dualGunStatus
-//!   auto_shoot   AutoShootGunController: stateStatus, dispersionStatus, onDiscreteShot
-//!   heat         TemperatureGunController.stateStatus, OverheatGunComponent.state
+//!   dual           OwnVehicle.dualGunState and dualGunStatus
+//!   auto_shoot     AutoShootGunController: stateStatus, dispersionStatus, onDiscreteShot
+//!   heat           TemperatureGunController.stateStatus, OverheatGunComponent.state
+//!   dual_accuracy  DualAccuracy.state
 //! ```
 //!
 //! The modules:
 //!
 //! ```text
-//!   gun          its ammunition, magazine, bursts and reloads, and its dispersion
-//!   dual         a dual gun's two barrels, fired in turn or in a volley
-//!   auto_shoot   an automatic gun's trigger, and its dispersion growing as it fires
-//!   heat         a gun heating as it fires, more dispersed, and overheating
-//!   shot         a shell's flight, step by step as the battle goes, until it lands
-//!   history      the vehicles as they were on the last ticks, which shells fly against
-//!   speed        a shell's speed, and the armour it pierces at it
-//!   impact       what a shell does to a vehicle: pierced, stopped, off it, its damage
-//!   ricochet     the way and the speed a shell goes off armour or the ground at
+//!   gun            its ammunition, magazine, bursts and reloads, and its dispersion
+//!   dual           a dual gun's two barrels, fired in turn or in a volley
+//!   auto_shoot     an automatic gun's trigger, and its dispersion growing as it fires
+//!   heat           a gun heating as it fires, more dispersed, and overheating
+//!   dual_accuracy  a gun more dispersed after a shot, until cooled down
+//!   shot           a shell's flight, step by step as the battle goes, until it lands
+//!   history        the vehicles as they were on the last ticks, which shells fly against
+//!   speed          a shell's speed, and the armour it pierces at it
+//!   impact         what a shell does to a vehicle: pierced, stopped, off it, its damage
+//!   ricochet       the way and the speed a shell goes off armour or the ground at
 //! ```
 
 pub mod gun;
 pub mod dual;
 pub mod auto_shoot;
 pub mod heat;
+pub mod dual_accuracy;
 pub mod history;
 pub mod shot;
 pub mod speed;

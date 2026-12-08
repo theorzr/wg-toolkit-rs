@@ -18,12 +18,14 @@
 //! Some guns have a part of their own, which changes how they fire:
 //!
 //! ```text
-//!   dual         two barrels: fire fires the active one, in turn, and fire_due both
-//!                at once, once its volley charged
-//!   auto_shoot   a trigger held: fire_due fires its magazine, a shell every interval,
-//!                several a tick for the fastest guns, each as it is due
-//!   heat         each shell heats it, more dispersed; overheated, it fires nothing
-//!                until cooled down
+//!   dual           two barrels: fire fires the active one, in turn, and fire_due both
+//!                  at once, once its volley charged
+//!   auto_shoot     a trigger held: fire_due fires its magazine, a shell every interval,
+//!                  several a tick for the fastest guns, each as it is due
+//!   heat           each shell heats it, more dispersed; overheated, it fires nothing
+//!                  until cooled down
+//!   dual_accuracy  each shell leaves it more dispersed until cooled down, then
+//!                  accurate until its next one
 //! ```
 
 use std::f32::consts::TAU;
@@ -35,6 +37,7 @@ use crate::game::item_defs::{MagazineDef, ShotDef};
 use crate::base::physics::{GunAim, GunDispersion};
 
 use super::dual::{DualGun, DualGunChargerAction, DualGunChargerStatus};
+use super::dual_accuracy::GunDualAccuracy;
 use super::auto_shoot::AutoShootGun;
 use super::heat::GunHeat;
 use super::shot::Shot;
@@ -100,6 +103,8 @@ pub struct Gun {
     auto_shoot: Option<AutoShootGun>,
     /// Its temperature, for a gun that heats as it fires, and fires not overheated.
     heat: Option<GunHeat>,
+    /// Its two accuracies, for a gun more dispersed after a shot until cooled down.
+    dual_accuracy: Option<GunDualAccuracy>,
     /// The id the next shell fired takes.
     next_shot_id: i32,
 }
@@ -149,6 +154,7 @@ impl Gun {
             dual_gun: None,
             auto_shoot: None,
             heat: None,
+            dual_accuracy: None,
             next_shot_id: 1,
         };
 
@@ -172,12 +178,13 @@ impl Gun {
     }
 
     /// The same gun with this magazine and these bursts, its magazine full, its two
-    /// barrels for a dual gun, its trigger for an automatic gun, and its temperature
-    /// for a gun that heats, cold.
+    /// barrels for a dual gun, its trigger for an automatic gun, its temperature for a
+    /// gun that heats, cold, and its two accuracies for a gun that has them, cooled.
     pub fn with_magazine(mut self, magazine_def: MagazineDef) -> Self {
         self.dual_gun = magazine_def.dual_gun_def.clone().map(DualGun::new);
         self.auto_shoot = magazine_def.auto_shoot_def.clone().map(|def| AutoShootGun::new(def, magazine_def.interval));
         self.heat = magazine_def.heat_def.clone().map(GunHeat::new);
+        self.dual_accuracy = magazine_def.dual_accuracy_def.clone().map(GunDualAccuracy::new);
         self.magazine_def = magazine_def;
         self.magazine_shells = self.full_magazine();
         self
@@ -241,8 +248,9 @@ impl Gun {
     }
 
     /// Fire the shell loaded at game time `now`, aimed so, if any is left and the gun is
-    /// not overheated: one fewer, unless its reload is forced, and the gun heats. A dual
-    /// gun loads the next shell once none of it is left.
+    /// not overheated: one fewer, unless its reload is forced, the gun heats, and a gun of
+    /// two accuracies disperses more for a while, after this shell. A dual gun loads the
+    /// next shell once none of it is left.
     fn take_shell(&mut self, now: f64, aim: &GunAim) -> Option<Shot> {
 
         if let Some(heat) = &mut self.heat {
@@ -263,6 +271,9 @@ impl Gun {
 
         if let Some(heat) = &mut self.heat {
             heat.fired(now);
+        }
+        if let Some(dual_accuracy) = &mut self.dual_accuracy {
+            dual_accuracy.fired(now);
         }
 
         let id = self.next_shot_id;
@@ -446,6 +457,16 @@ impl Gun {
     /// Its temperature, for a gun that heats as it fires, to be settled.
     pub fn heat_mut(&mut self) -> Option<&mut GunHeat> {
         self.heat.as_mut()
+    }
+
+    /// Its two accuracies, for a gun that has them.
+    pub fn dual_accuracy(&self) -> Option<&GunDualAccuracy> {
+        self.dual_accuracy.as_ref()
+    }
+
+    /// Its two accuracies, for a gun that has them, to be settled.
+    pub fn dual_accuracy_mut(&mut self) -> Option<&mut GunDualAccuracy> {
+        self.dual_accuracy.as_mut()
     }
 
     /// Whether it is overheated, for a gun that heats: it fires nothing until cooled.
@@ -745,6 +766,7 @@ mod tests {
             auto_shoot_def: None,
             dual_gun_def: None,
             heat_def: None,
+            dual_accuracy_def: None,
         }
     }
 

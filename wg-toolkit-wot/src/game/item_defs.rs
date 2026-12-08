@@ -818,6 +818,21 @@ pub struct MagazineDef {
     pub dual_gun_def: Option<DualGunDef>,
     /// How it heats as it fires, for a gun with the `temperatureGun` mechanic.
     pub heat_def: Option<GunHeatDef>,
+    /// How much more it disperses after a shot, until it cools down, for a gun tagged
+    /// `dualAccuracy`: a Type 71's.
+    pub dual_accuracy_def: Option<DualAccuracyDef>,
+}
+
+/// How a gun of two accuracies disperses after a shot, its `dualAccuracy` section, as
+/// `_readGunDualAccuracyParams` reads it: more, until it fired no shell for its cooling
+/// delay, then as its own dispersion has it, until its next shell.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DualAccuracyDef {
+    /// Its dispersion after a shot, in radians, its spread at 100 m:
+    /// `atan(afterShotDispersionRadius / 100)`.
+    pub dispersion_angle: f32,
+    /// How long it disperses so after its last shell, in seconds: `coolingDelay`.
+    pub cooling_delay: f32,
 }
 
 /// How an automatic gun fires its magazine while its trigger is held, its `autoShoot`
@@ -912,6 +927,7 @@ impl Default for MagazineDef {
             auto_shoot_def: None,
             dual_gun_def: None,
             heat_def: None,
+            dual_accuracy_def: None,
         }
     }
 }
@@ -1054,6 +1070,22 @@ impl GunOverheatDef {
     fn read_float(section: &Element, name: &str, gun_name: &str) -> io::Result<f32> {
         section.get_child_float(name)
             .ok_or_else(|| invalid(format!("gun {gun_name} has no overheatGun/{name}")))
+    }
+
+}
+
+impl DualAccuracyDef {
+
+    /// Read a gun's `dualAccuracy` section, of the gun of the given name.
+    fn read(section: &Element, gun_name: &str) -> io::Result<Self> {
+
+        let radius = section.get_child_float("afterShotDispersionRadius")
+            .ok_or_else(|| invalid(format!("gun {gun_name} has no dualAccuracy/afterShotDispersionRadius")))?;
+        let cooling_delay = section.get_child_float("coolingDelay")
+            .ok_or_else(|| invalid(format!("gun {gun_name} has no dualAccuracy/coolingDelay")))?;
+
+        Ok(Self { dispersion_angle: (radius / 100.0).atan(), cooling_delay })
+
     }
 
 }
@@ -1403,6 +1435,10 @@ impl VehicleDef {
             .map(|section| GunHeatDef::read(section, &gun_name))
             .transpose()?
             .flatten();
+        let dual_accuracy_def = [guns.get_child_element(&gun_name), Some(gun_def)].into_iter().flatten()
+            .find_map(|gun| gun.get_child_element("dualAccuracy"))
+            .map(|section| DualAccuracyDef::read(section, &gun_name))
+            .transpose()?;
         let magazine_def = MagazineDef {
             size,
             interval,
@@ -1411,6 +1447,7 @@ impl VehicleDef {
             auto_shoot_def,
             dual_gun_def,
             heat_def,
+            dual_accuracy_def,
         };
 
         let gun_prefab = [guns.get_child_element(&gun_name), Some(gun_def)].into_iter().flatten()
@@ -2068,6 +2105,22 @@ mod tests {
         assert!(!hull_aiming.yaw);
         assert_eq!([pitch.min, pitch.max].map(|angle| angle.to_degrees().round()), [-6.0, 6.0]);
         assert!(def.aiming_def.hull_aiming.unwrap().pitch.is_none());
+    }
+
+    /// With the game's `res` directory in `WGT_RES_PATH`: the Type 71's gun of two
+    /// accuracies, its own dispersion 0.22 m at 100 m, 0.38 m after a shot, until it
+    /// fired none for 12 s; none on a Chieftain.
+    #[test]
+    fn real_dual_accuracy() {
+        let Ok(res) = std::env::var("WGT_RES_PATH") else { return };
+        let fs = ResFilesystem::new(res).unwrap();
+        let def = VehicleDef::load(&fs, "japan", "J40_Type_71").unwrap();
+        let dual = def.magazine_def.dual_accuracy_def.unwrap();
+        assert!((def.aiming_def.dispersion_angle - (0.22f32 / 100.0).atan()).abs() < 1e-6, "{}", def.aiming_def.dispersion_angle);
+        assert!((dual.dispersion_angle - (0.38f32 / 100.0).atan()).abs() < 1e-6, "{}", dual.dispersion_angle);
+        assert_eq!(dual.cooling_delay, 12.0);
+        let chieftain = VehicleDef::load(&fs, "uk", "GB98_T95_FV4201_Chieftain").unwrap();
+        assert!(chieftain.magazine_def.dual_accuracy_def.is_none());
     }
 
     /// With the game's `res` directory in `WGT_RES_PATH`: the BZ-75's rocket boosters,

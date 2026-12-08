@@ -24,6 +24,7 @@ pub fn register(app: &mut base::App) -> Result<(), BindError> {
     app.register_component::<AutoShootGunController>()?;
     app.register_component::<TemperatureGunController>()?;
     app.register_component::<OverheatGunComponent>()?;
+    app.register_component::<DualAccuracy>()?;
     app.register_component::<RocketAccelerationController>()?;
     app.register_component::<NetworkReplicationPointComponent>()?;
     app.register_component::<NetworkVehicleHierarchy>()?;
@@ -507,6 +508,17 @@ component_schema! {
     pub OverheatGunComponent {
         cell {
             /// An `OVERHEAT_GUN_STATE`: idle, warned, or overheated.
+            state: u8,
+        }
+    }
+}
+
+component_schema! {
+    /// The gun of two accuracies of a vehicle, tagged `dualAccuracy`: its clients draw
+    /// its two reticles from its state, its dispersion after a shot or its own.
+    pub DualAccuracy {
+        cell {
+            /// A `DUAL_ACCURACY_STATE`: hot after a shot, `ACTIVE`, or cooled.
             state: u8,
         }
     }

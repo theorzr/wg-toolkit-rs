@@ -302,6 +302,9 @@ pub struct ClientDriver {
     /// The vehicle's component of whether its gun is overheated, for one that
     /// overheats: the client fires it not while it is.
     overheat_gun: Option<ComponentKey<schema::OverheatGunComponent>>,
+    /// The vehicle's component of its gun's two accuracies, for a gun that has them,
+    /// which every client draws its reticles from.
+    dual_accuracy: Option<ComponentKey<schema::DualAccuracy>>,
     /// The vehicle's component of its rocket boosters, for one that has some, which the
     /// client lights them through, and every client shows them from.
     rocket_acceleration: Option<ComponentKey<schema::RocketAccelerationController>>,
@@ -383,6 +386,7 @@ impl BattleVehicle {
                 auto_shoot: None,
                 temperature_gun: None,
                 overheat_gun: None,
+                dual_accuracy: None,
                 rocket_acceleration: None,
                 engine_gear: None,
                 hull_tilt: None,
@@ -506,7 +510,8 @@ impl BattleVehicle {
     /// server reticle, the `schema::AutoShootGunController` of an automatic gun, which
     /// the client fires it through, and the `schema::TemperatureGunController` and
     /// `schema::OverheatGunComponent` of a gun that heats as it fires, which its clients
-    /// show it hot from, and the `schema::RocketAccelerationController` of rocket
+    /// show it hot from, the `schema::DualAccuracy` of a gun of two accuracies, which its
+    /// clients draw its reticles from, and the `schema::RocketAccelerationController` of rocket
     /// boosters, which the client lights them through, and its clients show them from.
     pub fn enter(&mut self, app: &mut base::App, loadout: &VehicleLoadout) -> io::Result<()> {
 
@@ -553,6 +558,12 @@ impl BattleVehicle {
                 overheat.set_state(heat.overheat() as u8)?;
                 driver.overheat_gun = Some(overheat.key());
             }
+        }
+
+        if let Some(dual_accuracy) = self.gun.dual_accuracy() {
+            let mut component = entity.add_component::<schema::DualAccuracy>(Audience::AllClients)?;
+            component.set_state(dual_accuracy.state() as u8)?;
+            driver.dual_accuracy = Some(component.key());
         }
 
         if let Some(boosters) = &self.boosters {
@@ -858,11 +869,13 @@ impl BattleVehicle {
     }
 
     /// Step its gun's parts at game time `now`, `driven` in the world, those it has: its
-    /// dual gun's barrels, its automatic gun's trigger, its temperature.
+    /// dual gun's barrels, its automatic gun's trigger, its temperature, its two
+    /// accuracies.
     pub fn step_gun(&mut self, app: &mut base::App, driven: &mut Vehicle, now: f64) -> io::Result<()> {
         self.step_dual_gun(app, now)?;
         self.step_auto_shoot(app, driven, now)?;
-        self.step_gun_heat(app, driven, now)
+        self.step_gun_heat(app, driven, now)?;
+        self.step_dual_accuracy(app, driven, now)
     }
 
     /// Step its dual gun, if it has one, at game time `now`: its client is told its volley
@@ -987,6 +1000,25 @@ impl BattleVehicle {
 
     }
 
+    /// Step its gun's two accuracies, if it has them, at game time `now`, `driven` in the
+    /// world: hot after a shot, cooled once its cooling delay is over, it disperses as
+    /// its state has it, see [`Self::apply_modifiers`], and every client is told it.
+    fn step_dual_accuracy(&mut self, app: &mut base::App, driven: &mut Vehicle, now: f64) -> io::Result<()> {
+
+        let Some(dual_accuracy) = self.gun.dual_accuracy_mut() else { return Ok(()) };
+        dual_accuracy.settle(now);
+        if !dual_accuracy.take_changed() {
+            return Ok(());
+        }
+
+        let state = dual_accuracy.state();
+        debug!(entity_id = %self.entity.id(), ?state, "Changed the gun's accuracy");
+        self.apply_modifiers(app, driven)?;
+        let Some(component) = self.client_driver().and_then(|driver| driver.dual_accuracy) else { return Ok(()) };
+        app.component(component)?.set_state(state as u8)
+
+    }
+
     /// Tell its client, if a client drives it, once `driven`'s turret is locked, or free
     /// again, see `Turret::locked`: the client locks its gun too.
     pub fn show_gun_lock(&mut self, app: &mut base::App, driven: &Vehicle) -> io::Result<()> {
@@ -1104,8 +1136,11 @@ impl BattleVehicle {
     /// multiplied as set, see [`Self::set_mobility_factors`], and as its rocket boosters
     /// have them while they burn, see [`RocketBoosters`], its gun reload as long, its
     /// gun as dispersed as its temperature's thermal state has it too, see
-    /// [`GunHeat::dispersion_factor`], and tell its client, if a client drives it, how
-    /// it aims and how far it sees now.
+    /// [`GunHeat::dispersion_factor`], and as its two accuracies have it, see
+    /// [`GunDualAccuracy::dispersion_factor`], and tell its client, if a client drives
+    /// it, how it aims and how far it sees now.
+    ///
+    /// [`GunDualAccuracy::dispersion_factor`]: crate::base::ballistics::dual_accuracy::GunDualAccuracy::dispersion_factor
     fn apply_modifiers(&mut self, app: &mut base::App, driven: &mut Vehicle) -> io::Result<()> {
 
         let effects = self.stun.as_ref().map(|stun| stun.effects.scaled(stun.effect));
@@ -1135,11 +1170,14 @@ impl BattleVehicle {
         }
 
         let heat_dispersion = self.gun.heat().map_or(1.0, GunHeat::dispersion_factor);
+        // Its clients apply the dual accuracy themselves, from its state.
+        let dual_dispersion = self.gun.dual_accuracy()
+            .map_or(1.0, |dual_accuracy| dual_accuracy.dispersion_factor(self.aiming_def.dispersion_angle));
         driven.turret.aiming_def = match &effects {
             Some(effects) => effects.aiming(&self.aiming_def),
             None => self.aiming_def.clone(),
         };
-        driven.turret.aiming_def.dispersion_angle *= heat_dispersion;
+        driven.turret.aiming_def.dispersion_angle *= heat_dispersion * dual_dispersion;
         self.gun.set_reload_factor(effects.as_ref().map_or(1.0, |effects| effects.reload_time));
 
         let Some(own_vehicle) = self.client_driver().and_then(|driver| driver.own_vehicle) else { return Ok(()) };
