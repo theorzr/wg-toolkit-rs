@@ -170,6 +170,13 @@ pub struct SiegeDef {
     /// When it switches on its own, if it does, tagged `autoSiege`: an STB-1's, whose
     /// siege mode is its hull tilting to aim.
     pub auto_siege_def: Option<AutoSiegeDef>,
+    /// Its gun's shells in siege mode, as [`VehicleDef::shot_defs`] are out of it: its
+    /// gun's own `shots` there override what they set of them, see [`ShotDef::local`].
+    pub shot_defs: Vec<ShotDef>,
+    /// Whether its siege mode is its gun's shell switcher, its gun's
+    /// `mechanics/shellParamsSwitcher`: the German heavies' calibrated shells, which its
+    /// clients show through its `ShellParamsSwitcherController`.
+    pub shell_switcher: bool,
 }
 
 /// When a vehicle tagged `autoSiege` switches its siege mode on its own, as
@@ -183,6 +190,20 @@ pub struct AutoSiegeDef {
     /// The speed it switches off above, in m/s: `autoSwitchOffRequiredVehicleSpeed`, 1
     /// km/h unless it says otherwise.
     pub off_above: f32,
+}
+
+impl AutoSiegeDef {
+
+    /// A vehicle's, from its `siege_mode` section, `params`, if it has one.
+    fn read(params: Option<&Element>) -> Self {
+        let on_below = params.and_then(|params| params.get_child_float("autoSwitchOnRequiredVehicleSpeed"));
+        let off_above = params.and_then(|params| params.get_child_float("autoSwitchOffRequiredVehicleSpeed"));
+        Self {
+            on_below: on_below.unwrap_or(0.1) / 3.6,
+            off_above: off_above.unwrap_or(1.0) / 3.6,
+        }
+    }
+
 }
 
 /// How a vehicle moves with its default modules: the values the game derives its
@@ -433,7 +454,7 @@ impl GeneralWheels {
 }
 
 /// A shell as the default gun fires it: what the client needs to show its tracer.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ShotDef {
     pub compact_descr: IntCompactDescr,
     /// Its kind's index in `SHELL_TYPES_LIST`.
@@ -544,6 +565,89 @@ pub enum ShellKind {
 
 impl ShotDef {
 
+    /// The shot of the shell `shell_name` as its gun's `shot` has it, as `_readShell`
+    /// and `gun_readers.readShot` read them, with the game's common definitions in
+    /// `files`.
+    fn read(files: &ShotFiles, shell_name: &str, shot: &Element) -> io::Result<Self> {
+
+        let shell = files.shells.get_child_element(shell_name)
+            .ok_or_else(|| invalid(format!("no definition for shell {shell_name}")))?;
+        let shell_id = shell.get_child_integer("id")
+            .ok_or_else(|| invalid(format!("no id for shell {shell_name}")))?;
+        let compact_descr = IntCompactDescr {
+            item_type: item_type::SHELL,
+            nation: files.nation_id,
+            id: shell_id as u16,
+        };
+
+        let kind_name = shell.get_child_string("kind")
+            .ok_or_else(|| invalid(format!("shell {shell_name} has no kind")))?;
+        let kind = SHELL_KINDS.iter().position(|&kind| kind == kind_name)
+            .ok_or_else(|| invalid(format!("shell {shell_name} has no known kind")))? as u8;
+        let caliber = shell.get_child_float("caliber")
+            .ok_or_else(|| invalid(format!("shell {shell_name} has no caliber")))?;
+        let damage = shell.get_child_value_at(&["damage", "armor"])
+            .and_then(float_pair)
+            .ok_or_else(|| invalid(format!("shell {shell_name} has no damage")))?;
+        let pen = shot.get_child_value("piercingPower")
+            .and_then(float_pair)
+            .ok_or_else(|| invalid(format!("shell {shell_name} has no penetration")))?;
+        let [speed, gravity, max_distance] = ["speed", "gravity", "maxDistance"]
+            .map(|key| shot.get_child_float(key)
+                .ok_or_else(|| invalid(format!("shell {shell_name} has no {key}"))));
+        let speed_factor = files.projectile_speed_factor;
+
+        // As `_readShell` reads each kind's own parameters, `_SHELL_EXTRA_DATA` the
+        // ones the kind uses.
+        let ricochet_angle_cos = shell.get_child_float("ricochetAngle")
+            .filter(|_| matches!(kind_name, "ARMOR_PIERCING" | "ARMOR_PIERCING_CR" | "HOLLOW_CHARGE"))
+            .map(|angle| angle.to_radians().cos());
+        let normalization_angle = shell.get_child_float("normalizationAngle")
+            .filter(|_| kind_name.starts_with("ARMOR_PIERCING"))
+            .unwrap_or(0.0)
+            .to_radians();
+
+        let explosion_radius = shot.get_child_float("explosionRadius")
+            .or_else(|| shell.get_child_float("explosionRadius"))
+            .filter(|&radius| radius > 0.0)
+            .unwrap_or(caliber * caliber / 5555.0);
+        let effects = shell.get_child_string("effects")
+            .ok_or_else(|| invalid(format!("shell {shell_name} has no effects")))?;
+        let splash_radius = files.shot_effects.get_child_element(effects)
+            .and_then(|effects| effects.get_child_value_at(&["physicsParams", "splashRadius"]))
+            .and_then(pxml::Value::as_float)
+            .unwrap_or(0.0)
+            .max(explosion_radius);
+        let high_explosive = kind_name == "HIGH_EXPLOSIVE";
+
+        Ok(Self {
+            compact_descr,
+            kind_index: kind,
+            caliber,
+            effects_index: files.effects_index(effects)
+                .ok_or_else(|| invalid(format!("shell {shell_name} has no known effects")))?,
+            pierced_sticker: files.sticker(effects, "armorPierced"),
+            resisted_sticker: files.sticker(effects, "armorResisted"),
+            prefab_effects_index: files.prefab_effects_index(shell, kind_name),
+            speed: speed? * speed_factor,
+            gravity: gravity? * speed_factor * speed_factor,
+            max_distance: max_distance?,
+            damage_near: damage[0],
+            damage_far: damage[1],
+            pen_near: pen[0],
+            pen_far: pen[1],
+            pen_randomization: shell.get_child_float("piercingPowerRandomization")
+                .unwrap_or(DEFAULT_PEN_RANDOMIZATION),
+            normalization_angle,
+            ricochet_angle_cos,
+            jet_pen_loss: 10.0 * shell.get_child_float("piercingPowerLossFactorByDistance").unwrap_or(0.0),
+            explosion_radius,
+            splash_radius,
+            stun_def: StunDef::read(shell, shot, &files.stun_defaults, high_explosive, explosion_radius),
+        })
+
+    }
+
     pub fn kind(&self) -> ShellKind {
         match self.kind_index {
             0 => ShellKind::HollowCharge,
@@ -579,6 +683,56 @@ impl ShotDef {
     /// interpolates it.
     pub fn damage_at(&self, distance: f32) -> f32 {
         interpolate_by_distance([self.damage_near, self.damage_far], distance)
+    }
+
+    /// This shell as its gun's own entry for it in a vehicle's `shots` overrides it,
+    /// `local`, as `_readShotLocal` and `_readShellLocal` read it, scaled by
+    /// `projectile_speed_factor`: its damage, an AP kind's normalization and ricochet
+    /// angle, a HEAT shell's ricochet angle and loss behind a screen, its penetration,
+    /// speed, gravity and range.
+    pub fn local(&self, local: &Element, projectile_speed_factor: f32) -> Self {
+
+        let mut shot_def = self.clone();
+        let kind = self.kind();
+
+        if let Some([near, far]) = local.get_child_value_at(&["damage", "armor"]).and_then(float_pair) {
+            shot_def.damage_near = near;
+            shot_def.damage_far = far;
+        }
+
+        let ricochets = matches!(
+            kind,
+            ShellKind::ArmorPiercing |
+            ShellKind::ArmorPiercingHe |
+            ShellKind::ArmorPiercingCr |
+            ShellKind::HollowCharge
+        );
+        if let Some(angle) = local.get_child_float("ricochetAngle").filter(|_| ricochets) {
+            shot_def.ricochet_angle_cos = Some(angle.to_radians().cos());
+        }
+        if let Some(angle) = local.get_child_float("normalizationAngle").filter(|_| kind != ShellKind::HollowCharge && ricochets) {
+            shot_def.normalization_angle = angle.to_radians();
+        }
+        if let Some(loss) = local.get_child_float("piercingPowerLossFactorByDistance").filter(|_| kind == ShellKind::HollowCharge) {
+            shot_def.jet_pen_loss = 10.0 * loss;
+        }
+
+        if let Some([near, far]) = local.get_child_value("piercingPower").and_then(float_pair) {
+            shot_def.pen_near = near;
+            shot_def.pen_far = far;
+        }
+        if let Some(speed) = local.get_child_float("speed") {
+            shot_def.speed = speed * projectile_speed_factor;
+        }
+        if let Some(gravity) = local.get_child_float("gravity") {
+            shot_def.gravity = gravity * projectile_speed_factor * projectile_speed_factor;
+        }
+        if let Some(max_distance) = local.get_child_float("maxDistance") {
+            shot_def.max_distance = max_distance;
+        }
+
+        shot_def
+
     }
 
 }
@@ -1216,180 +1370,60 @@ impl VehicleDef {
                 Some((dir, entry.get_child_integer("id")?, tags))
             })
             .ok_or_else(|| invalid(format!("no vehicle {name} in {nation}")))?;
-        let siege_mode = tags.split_whitespace().any(|tag| tag == "siegeMode");
+        let tags = tags.split_whitespace().collect::<Vec<_>>();
 
         let vehicle = read_xml(fs, &format!("{dir}/{name}.xml"))?;
-        let component_ids = |kind: &str| -> io::Result<Box<Element>> {
-            read_xml(fs, &format!("{dir}/components/{kind}.xml"))
-        };
-
-        // The first module of a section, and its id from the components' ids.
-        let first = |section: &Element, what: &str| -> io::Result<String> {
-            section.iter_children_all().next()
-                .map(|(module, _)| module.clone())
-                .ok_or_else(|| invalid(format!("{name} has no {what}")))
-        };
-        let module_id = |components: &Element, module: &str| -> io::Result<u16> {
-            components.get_child_element("ids")
-                .and_then(|ids| ids.get_child_integer(module))
-                .map(|id| id as u16)
-                .ok_or_else(|| invalid(format!("no id for {module}")))
-        };
-        let default_module = |section: &str, kind: &str| -> io::Result<u16> {
-            let section = vehicle.get_child_element(section)
-                .ok_or_else(|| invalid(format!("{name} has no {section}")))?;
-            module_id(&*component_ids(kind)?, &first(section, kind)?)
-        };
-
         let turrets = vehicle.get_child_element("turrets0")
             .ok_or_else(|| invalid(format!("{name} has no turret")))?;
-        let turret_name = first(turrets, "turret")?;
+        let turret_name = first_module(turrets, name, "turret")?;
         let turret = turrets.get_child_element(&turret_name).unwrap();
         let guns = turret.get_child_element("guns")
             .ok_or_else(|| invalid(format!("{name} has no guns")))?;
-        let gun_name = first(guns, "gun")?;
+        let gun_name = first_module(guns, name, "gun")?;
 
-        let guns_components = component_ids("guns")?;
-        let gun_def = guns_components.get_child_element("shared")
-            .and_then(|shared| shared.get_child_element(&gun_name))
-            .ok_or_else(|| invalid(format!("no definition for gun {gun_name}")))?;
-        // The vehicle may set its own capacity for a shared gun.
-        let max_ammo = guns.get_child_element(&gun_name).and_then(|gun| gun.get_child_integer("maxAmmo"))
-            .or_else(|| gun_def.get_child_integer("maxAmmo"))
+        let guns_components = read_components(fs, &dir, "guns")?;
+        let gun = GunSections {
+            name: &gun_name,
+            local: guns.get_child_element(&gun_name),
+            shared: guns_components.get_child_element("shared")
+                .and_then(|shared| shared.get_child_element(&gun_name))
+                .ok_or_else(|| invalid(format!("no definition for gun {gun_name}")))?,
+        };
+        let max_ammo = gun.value(&["maxAmmo"])
+            .and_then(pxml::Value::as_integer)
             .ok_or_else(|| invalid(format!("no ammunition capacity for {gun_name}")))? as u32;
 
-        let shells_components = component_ids("shells")?;
         // Shells are scaled as `gun_readers.readShot` does.
         let common = read_xml(fs, "scripts/item_defs/vehicles/common/vehicle.xml")?;
-        let materials = common.get_child_element("materials")
-            .ok_or_else(|| invalid("no common materials".to_string()))?;
         let projectile_speed_factor = common
-            .get_child_value_at(&["miscParams", "projectileSpeedFactor"]).and_then(pxml::Value::as_float)
+            .get_child_value_at(&["miscParams", "projectileSpeedFactor"])
+            .and_then(pxml::Value::as_float)
             .ok_or_else(|| invalid("no projectile speed factor".to_string()))?;
-        let stun_defaults = read_xml(fs, "scripts/item_defs/vehicles/common/stun.xml")?;
-        let shot_effects = read_xml(fs, "scripts/item_defs/vehicles/common/shot_effects.xml")?;
-        let effects_index = |effects: &str| shot_effects.iter_children_all()
-            .map(|(name, _)| name)
-            .filter(|name| !name.starts_with("xmlns:"))
-            .position(|name| name == effects);
-        let damage_stickers = read_xml(fs, "scripts/item_defs/vehicles/common/damage_stickers.xml")?;
-        let prefab_shot_effects = read_xml(fs, "scripts/item_defs/vehicles/common/prefab_effects/shot_effects.xml")?;
-        let default_prefab_effects = common.get_child_element("defaultPrefabEffects").and_then(|defaults| defaults.get_child_element("shot"));
-        let prefab_effects_index = |shell: &Element, kind: &str| shell.get_child_string("prefabEffects")
-            .or_else(|| default_prefab_effects?.get_child_string(kind))
-            .and_then(|effects| prefab_shot_effects.iter_children_all().position(|(name, _)| name == effects))
-            .map(|index| index as u8);
+        let shot_files = ShotFiles::load(fs, &dir, nation_id, &common, projectile_speed_factor)?;
+
         let mut shells = Vec::new();
+        let mut shell_names = Vec::new();
         let mut shot_defs = Vec::new();
-        for (shell_name, shot) in gun_def.get_child_element("shots").into_iter().flat_map(|shots| shots.iter_children_all()) {
-            let shell = shells_components.get_child_element(shell_name)
-                .ok_or_else(|| invalid(format!("no definition for shell {shell_name}")))?;
-            let shell_id = shell.get_child_integer("id")
-                .ok_or_else(|| invalid(format!("no id for shell {shell_name}")))?;
-            let shot = shot.as_element().ok_or_else(|| invalid(format!("no shot for shell {shell_name}")))?;
-            let portion = shot.get_child_float("defaultPortion").unwrap_or(0.0);
-            let cd = IntCompactDescr {
-                item_type: item_type::SHELL,
-                nation: nation_id,
-                id: shell_id as u16,
-            };
-            shells.push((cd, portion));
-            let shot_float = |name: &str| shot.get_child_float(name)
-                .ok_or_else(|| invalid(format!("shell {shell_name} has no {name}")));
-            let kind = shell.get_child_string("kind").and_then(|kind| SHELL_KINDS.iter().position(|&k| k == kind))
-                .ok_or_else(|| invalid(format!("shell {shell_name} has no known kind")))? as u8;
-            let caliber = shell.get_child_float("caliber")
-                .ok_or_else(|| invalid(format!("shell {shell_name} has no caliber")))?;
-            let damage = shell.get_child_value_at(&["damage", "armor"]).and_then(float_pair)
-                .ok_or_else(|| invalid(format!("shell {shell_name} has no damage")))?;
-            let pen = shot.get_child_value("piercingPower").and_then(float_pair)
-                .ok_or_else(|| invalid(format!("shell {shell_name} has no penetration")))?;
-            // As `_readShell` reads each kind's own parameters, `_SHELL_EXTRA_DATA` the
-            // ones the kind uses.
-            let ricochet_angle_cos = shell.get_child_float("ricochetAngle")
-                .filter(|_| matches!(SHELL_KINDS[kind as usize], "ARMOR_PIERCING" | "ARMOR_PIERCING_CR" | "HOLLOW_CHARGE"))
-                .map(|angle| angle.to_radians().cos());
-            let normalization_angle = shell.get_child_float("normalizationAngle")
-                .filter(|_| SHELL_KINDS[kind as usize].starts_with("ARMOR_PIERCING"))
-                .unwrap_or(0.0)
-                .to_radians();
-            let high_explosive = SHELL_KINDS[kind as usize] == "HIGH_EXPLOSIVE";
-            let explosion_radius = shot.get_child_float("explosionRadius")
-                .or_else(|| shell.get_child_float("explosionRadius"))
-                .filter(|&radius| radius > 0.0)
-                .unwrap_or(caliber * caliber / 5555.0);
-            let splash_radius = shell.get_child_string("effects")
-                .and_then(|effects| shot_effects.get_child_element(effects))
-                .and_then(|effects| effects.get_child_value_at(&["physicsParams", "splashRadius"]))
-                .and_then(pxml::Value::as_float)
-                .unwrap_or(0.0)
-                .max(explosion_radius);
-            shot_defs.push(ShotDef {
-                compact_descr: cd,
-                kind_index: kind,
-                caliber,
-                effects_index: shell.get_child_string("effects").and_then(|effects| effects_index(&effects))
-                    .ok_or_else(|| invalid(format!("shell {shell_name} has no known effects")))? as u8,
-                pierced_sticker: shell.get_child_string("effects")
-                    .and_then(|effects| target_sticker(&shot_effects, &damage_stickers, effects, "armorPierced")),
-                resisted_sticker: shell.get_child_string("effects")
-                    .and_then(|effects| target_sticker(&shot_effects, &damage_stickers, effects, "armorResisted")),
-                prefab_effects_index: shell.get_child_string("kind").and_then(|kind| prefab_effects_index(shell, kind)),
-                speed: shot_float("speed")? * projectile_speed_factor,
-                gravity: shot_float("gravity")? * projectile_speed_factor * projectile_speed_factor,
-                max_distance: shot_float("maxDistance")?,
-                damage_near: damage[0],
-                damage_far: damage[1],
-                pen_near: pen[0],
-                pen_far: pen[1],
-                pen_randomization: shell.get_child_float("piercingPowerRandomization")
-                    .unwrap_or(DEFAULT_PEN_RANDOMIZATION),
-                normalization_angle,
-                ricochet_angle_cos,
-                jet_pen_loss: 10.0 * shell.get_child_float("piercingPowerLossFactorByDistance").unwrap_or(0.0),
-                explosion_radius,
-                splash_radius,
-                stun_def: StunDef::read(shell, shot, &stun_defaults, high_explosive, explosion_radius),
-            });
+        let shots = gun.shared.get_child_element("shots")
+            .into_iter()
+            .flat_map(|shots| shots.iter_children_all());
+        for (shell_name, shot) in shots {
+            let shot = shot.as_element()
+                .ok_or_else(|| invalid(format!("no shot for shell {shell_name}")))?;
+            let shot_def = ShotDef::read(&shot_files, shell_name, shot)?;
+            shells.push((shot_def.compact_descr, shot.get_child_float("defaultPortion").unwrap_or(0.0)));
+            shell_names.push(shell_name.to_string());
+            shot_defs.push(shot_def);
         }
 
-        let max_health = vehicle.get_child_element("hull").and_then(|hull| hull.get_child_integer("maxHealth"))
+        let max_health = vehicle.get_child_element("hull")
+            .and_then(|hull| hull.get_child_integer("maxHealth"))
             .zip(turret.get_child_integer("maxHealth"))
             .map(|(hull, turret)| (hull + turret) as u32)
             .ok_or_else(|| invalid(format!("{name} has no health")))?;
 
-        let aiming_def = aiming(&vehicle, name, gun_def, projectile_speed_factor)?;
-
-        // The gun's hit tester is the vehicle's own for it, or the shared gun's.
-        let chassis = vehicle.get_child_element("chassis")
-            .and_then(|chassis| chassis.iter_children_all().next())
-            .and_then(|(_, chassis)| chassis.as_element());
-        let gun = [guns.get_child_element(&gun_name), Some(gun_def)].into_iter().flatten()
-            .find(|gun| gun.get_child_element("hitTester").is_some());
-        let parts = [("chassis", chassis), ("hull", vehicle.get_child_element("hull")), ("turret", Some(turret)), ("gun", gun)];
-        // Each part's armour: the gun's is the vehicle's own for it, or the shared gun's.
-        let gun_armor = [guns.get_child_element(&gun_name), Some(gun_def)].into_iter().flatten()
-            .find_map(|gun| gun.get_child_element("armor"));
-        let armors = [chassis.and_then(|chassis| chassis.get_child_element("armor")), vehicle.get_child_element("hull")
-            .and_then(|hull| hull.get_child_element("armor")), turret.get_child_element("armor"), gun_armor];
-        let mut models = Vec::new();
-        for ((part, module), armor) in parts.into_iter().zip(armors) {
-            let path = module.and_then(|module| module.get_child_element("hitTester")?.get_child_string("collisionModelClient"))
-                .ok_or_else(|| invalid(format!("{name} has no {part} collision model")))?;
-            // The definitions name a `.model`, the game ships it as a `.havok`.
-            let path = path.strip_suffix(".model").map_or_else(|| path.to_string(), |stem| format!("{stem}.havok"));
-            let mut model = CollisionModel::load(fs, &path)?;
-            let armor = armor.map(|armor| read_armor(materials, armor)).unwrap_or_default();
-            for group in &mut model.groups {
-                group.material = armor.get(&group.name).copied();
-            }
-            models.push(model);
-        }
-        let collision = Arc::new(VehicleCollision {
-            parts: models.try_into().unwrap(),
-            hull_position: chassis.and_then(|chassis| chassis.get_child_vec3("hullPosition"))
-                .ok_or_else(|| invalid(format!("{name} has no hull position")))?,
-        });
+        let aiming_def = aiming(&vehicle, name, gun.shared, projectile_speed_factor)?;
+        let collision = read_collision(fs, &common, name, &vehicle, turret, &gun)?;
 
         // What collides of it: its chassis and its hull, in the vehicle's frame.
         let [chassis_bounds, hull_bounds] = [collision.parts[0].bounds, collision.parts[1].bounds];
@@ -1398,39 +1432,73 @@ impl VehicleDef {
             chassis_bounds[1].max(hull_bounds[1] + collision.hull_position),
         ];
         let turret_bounds = collision.parts[2].bounds.map(|corner| corner + aiming_def.turret_position);
+
+        let mobility_def = mobility(
+            fs,
+            &dir,
+            name,
+            &vehicle,
+            turret,
+            gun.local,
+            gun.shared,
+            speed_limit(&vehicle, name, "forward")?,
+            speed_limit(&vehicle, name, "backward")?,
+            [bounds, turret_bounds],
+        )?;
+
         // Its siege mode's definition differs in how it moves and aims, its modules the
         // same. As `_readSiegeModeParams` reads it, and `Avatar.updateSiegeStateStatus`
         // stops a vehicle switching it unless it switches on its own.
-        let siege_def = if siege_mode {
+        let siege_def = if tags.contains(&"siegeMode") {
+
             let siege_vehicle = read_xml(fs, &format!("{dir}/{name}_siege_mode.xml"))?;
             let params = vehicle.get_child_element("siege_mode");
-            let auto_siege = tags.split_whitespace().any(|tag| tag == "autoSiege");
-            let stop_engine = params.and_then(|params| params.get_child_boolean("stopEngineOnSwitch")).unwrap_or(true);
+            let auto_siege = tags.contains(&"autoSiege");
+            let stop_engine = params
+                .and_then(|params| params.get_child_boolean("stopEngineOnSwitch"))
+                .unwrap_or(true);
+
+            let siege_shots = siege_vehicle.get_child_element("turrets0")
+                .and_then(|turrets| turrets.get_child_element(&turret_name))
+                .and_then(|turret| turret.get_child_element("guns"))
+                .and_then(|guns| guns.get_child_element(&gun_name))
+                .and_then(|gun| gun.get_child_element("shots"));
+            let siege_shot_defs = local_shot_defs(&shot_defs, &shell_names, siege_shots, projectile_speed_factor);
+
+            let mobility_def = mobility(
+                fs,
+                &dir,
+                name,
+                &siege_vehicle,
+                turret,
+                gun.local,
+                gun.shared,
+                speed_limit(&siege_vehicle, name, "forward")?,
+                speed_limit(&siege_vehicle, name, "backward")?,
+                [bounds, turret_bounds],
+            )?;
+
             Some(SiegeDef {
-                mobility_def: mobility(fs, &dir, name, &siege_vehicle, turret, guns.get_child_element(&gun_name), gun_def,
-                    speed_limit(&siege_vehicle, name, "forward")?, speed_limit(&siege_vehicle, name, "backward")?, [bounds, turret_bounds])?,
-                aiming_def: aiming(&siege_vehicle, name, gun_def, projectile_speed_factor)?,
+                mobility_def,
+                aiming_def: aiming(&siege_vehicle, name, gun.shared, projectile_speed_factor)?,
                 switch_on: siege_switch_time(params, "switchOnTime"),
                 switch_off: siege_switch_time(params, "switchOffTime"),
                 stop_engine: stop_engine && !auto_siege,
-                auto_siege_def: auto_siege.then(|| AutoSiegeDef {
-                    on_below: params.and_then(|params| params.get_child_float("autoSwitchOnRequiredVehicleSpeed")).unwrap_or(0.1) / 3.6,
-                    off_above: params.and_then(|params| params.get_child_float("autoSwitchOffRequiredVehicleSpeed")).unwrap_or(1.0) / 3.6,
-                }),
+                auto_siege_def: auto_siege.then(|| AutoSiegeDef::read(params)),
+                shot_defs: siege_shot_defs,
+                shell_switcher: gun.child("mechanics")
+                    .is_some_and(|mechanics| mechanics.get_child_element("shellParamsSwitcher").is_some()),
             })
+
         } else {
             None
         };
 
-        let rocket_acceleration_def = tags.split_whitespace()
-            .any(|tag| tag == "rocketAcceleration")
+        let rocket_acceleration_def = tags.contains(&"rocketAcceleration")
             .then(|| vehicle.get_child_element("rocketAcceleration")
                 .ok_or_else(|| invalid(format!("{name} has no rocketAcceleration section")))
                 .and_then(|section| RocketAccelerationDef::read(section, name)))
             .transpose()?;
-
-        let mobility_def = mobility(fs, &dir, name, &vehicle, turret, guns.get_child_element(&gun_name), gun_def,
-            speed_limit(&vehicle, name, "forward")?, speed_limit(&vehicle, name, "backward")?, [bounds, turret_bounds])?;
 
         let crew_roles = vehicle.get_child_element("crew")
             .into_iter()
@@ -1441,64 +1509,43 @@ impl VehicleDef {
         let descr = VehicleDescr {
             nation: nation_id,
             type_id: type_id as u16,
-            chassis: default_module("chassis", "chassis")?,
-            engine: default_module("engines", "engines")?,
-            fuel_tank: default_module("fuelTanks", "fuelTanks")?,
-            radio: default_module("radios", "radios")?,
-            turret: module_id(&*component_ids("turrets")?, &turret_name)?,
+            chassis: default_module(fs, &dir, &vehicle, name, "chassis")?,
+            engine: default_module(fs, &dir, &vehicle, name, "engines")?,
+            fuel_tank: default_module(fs, &dir, &vehicle, name, "fuelTanks")?,
+            radio: default_module(fs, &dir, &vehicle, name, "radios")?,
+            turret: module_id(&*read_components(fs, &dir, "turrets")?, &turret_name)?,
             gun: module_id(&guns_components, &gun_name)?,
             optional_devices: Vec::new(),
             extra_flags: 0,
             extra: Vec::new(),
         };
 
-        // A count of 1, the default, has no interval.
-        let section = |name: &str| [guns.get_child_element(&gun_name), Some(gun_def)].into_iter().flatten()
-            .find_map(|gun| gun.get_child_element(name))
-            .map(|section| -> io::Result<(u32, f32)> {
-                let count = section.get_child_integer("count").unwrap_or(1).max(1) as u32;
-                let rate = section.get_child_float("rate").filter(|&rate| rate > 0.0)
-                    .ok_or_else(|| invalid(format!("gun {gun_name} has no positive {name}/rate")))?;
-                Ok((count, if count > 1 { 60.0 / rate } else { 0.0 }))
-            })
-            .transpose();
-        let (size, interval) = section("clip")?.unwrap_or((1, 0.0));
-        let (burst_size, burst_interval) = section("burst")?.unwrap_or((1, 0.0));
-        let auto_shoot_def = [guns.get_child_element(&gun_name), Some(gun_def)].into_iter().flatten()
-            .find_map(|gun| gun.get_child_element("autoShoot"))
-            .map(|section| AutoShootDef::read(section, &gun_name))
-            .transpose()?;
-        let dual_gun_def = [guns.get_child_element(&gun_name), Some(gun_def)].into_iter().flatten()
-            .find_map(|gun| gun.get_child_element("dualGun"))
-            .map(|section| DualGunDef::read(section, &gun_name))
-            .transpose()?;
-        let heat_def = [guns.get_child_element(&gun_name), Some(gun_def)].into_iter().flatten()
-            .find_map(|gun| gun.get_child_element("mechanics"))
-            .map(|section| GunHeatDef::read(section, &gun_name))
-            .transpose()?
-            .flatten();
-        let dual_accuracy_def = [guns.get_child_element(&gun_name), Some(gun_def)].into_iter().flatten()
-            .find_map(|gun| gun.get_child_element("dualAccuracy"))
-            .map(|section| DualAccuracyDef::read(section, &gun_name))
-            .transpose()?;
-        let auto_reload_def = [guns.get_child_element(&gun_name), Some(gun_def)].into_iter().flatten()
-            .find_map(|gun| gun.get_child_element("autoreload"))
-            .map(|section| AutoReloadDef::read(section, &gun_name))
-            .transpose()?;
+        let (size, interval) = gun.rate("clip")?.unwrap_or((1, 0.0));
+        let (burst_size, burst_interval) = gun.rate("burst")?.unwrap_or((1, 0.0));
         let magazine_def = MagazineDef {
             size,
             interval,
             burst_size,
             burst_interval,
-            auto_shoot_def,
-            dual_gun_def,
-            heat_def,
-            dual_accuracy_def,
-            auto_reload_def,
+            auto_shoot_def: gun.child("autoShoot")
+                .map(|section| AutoShootDef::read(section, gun.name))
+                .transpose()?,
+            dual_gun_def: gun.child("dualGun")
+                .map(|section| DualGunDef::read(section, gun.name))
+                .transpose()?,
+            heat_def: gun.child("mechanics")
+                .map(|section| GunHeatDef::read(section, gun.name))
+                .transpose()?
+                .flatten(),
+            dual_accuracy_def: gun.child("dualAccuracy")
+                .map(|section| DualAccuracyDef::read(section, gun.name))
+                .transpose()?,
+            auto_reload_def: gun.child("autoreload")
+                .map(|section| AutoReloadDef::read(section, gun.name))
+                .transpose()?,
         };
 
-        let gun_prefab = [guns.get_child_element(&gun_name), Some(gun_def)].into_iter().flatten()
-            .find_map(|gun| gun.get_child_value_at(&["prefabs", "main"]))
+        let gun_prefab = gun.value(&["prefabs", "main"])
             .and_then(pxml::Value::as_string)
             .map(str::to_string);
 
@@ -1511,7 +1558,7 @@ impl VehicleDef {
             camouflage_moving: vehicle.get_child_value_at(&["invisibility", "moving"])
                 .and_then(pxml::Value::as_float)
                 .ok_or_else(|| invalid(format!("{name} has no invisibility/moving")))?,
-            camouflage_at_shot: gun_float(guns.get_child_element(&gun_name), gun_def, &gun_name, &["invisibilityFactorAtShot"])?,
+            camouflage_at_shot: gun_float(gun.local, gun.shared, gun.name, &["invisibilityFactorAtShot"])?,
         };
 
         Ok(Self {
@@ -1598,6 +1645,239 @@ impl RocketAccelerationDef {
             .product()
     }
 
+}
+
+// -- A vehicle's definition's parts --
+
+/// A vehicle's gun, as its definitions give it: the vehicle's own section for it, which
+/// may set some of its values, over the shared gun's, which sets all of them.
+struct GunSections<'a> {
+    /// The gun's name, its module's.
+    name: &'a str,
+    /// The vehicle's own section for it, in its turret's `guns`, if it has one.
+    local: Option<&'a Element>,
+    /// The shared gun's, in the nation's `components/guns.xml`.
+    shared: &'a Element,
+}
+
+impl<'a> GunSections<'a> {
+
+    /// Its section of this name: the vehicle's own, else the shared gun's.
+    fn child(&self, name: &str) -> Option<&'a Element> {
+        [self.local, Some(self.shared)].into_iter()
+            .flatten()
+            .find_map(|gun| gun.get_child_element(name))
+    }
+
+    /// Its value at this path: the vehicle's own, else the shared gun's.
+    fn value(&self, path: &[&str]) -> Option<&'a pxml::Value> {
+        [self.local, Some(self.shared)].into_iter()
+            .flatten()
+            .find_map(|gun| gun.get_child_value_at(path))
+    }
+
+    /// The shells it fires in a row, as its section of this name, `clip` or `burst`,
+    /// gives them, and the interval between them in seconds, from their `rate` per
+    /// minute: a count of 1, the default, has none.
+    fn rate(&self, name: &str) -> io::Result<Option<(u32, f32)>> {
+
+        let Some(section) = self.child(name) else { return Ok(None) };
+
+        let count = section.get_child_integer("count").unwrap_or(1).max(1) as u32;
+        let rate = section.get_child_float("rate")
+            .filter(|&rate| rate > 0.0)
+            .ok_or_else(|| invalid(format!("gun {} has no positive {name}/rate", self.name)))?;
+
+        Ok(Some((count, if count > 1 { 60.0 / rate } else { 0.0 })))
+
+    }
+
+}
+
+/// The definitions a vehicle's shots read beside its gun's: its nation's shells, and
+/// the game's common definitions of their effects and stuns.
+struct ShotFiles<'a> {
+    /// The nation's id, its shells' compact descriptors'.
+    nation_id: u8,
+    /// The nation's `components/shells.xml`.
+    shells: Box<Element>,
+    /// `common/vehicle.xml`, its kinds' default prefab effects.
+    common: &'a Element,
+    /// `common/stun.xml`, the stun parameters a shell doesn't set.
+    stun_defaults: Box<Element>,
+    /// `common/shot_effects.xml`, the shells' effects.
+    shot_effects: Box<Element>,
+    /// `common/damage_stickers.xml`, the stickers the effects leave.
+    damage_stickers: Box<Element>,
+    /// `common/prefab_effects/shot_effects.xml`, the shells' prefab effects.
+    prefab_shot_effects: Box<Element>,
+    /// `miscParams/projectileSpeedFactor`, which scales their speed and gravity.
+    projectile_speed_factor: f32,
+}
+
+impl<'a> ShotFiles<'a> {
+
+    /// The ones of the nation `nation_id` in `dir`, `common/vehicle.xml` read already.
+    fn load(
+        fs: &ResFilesystem,
+        dir: &str,
+        nation_id: u8,
+        common: &'a Element,
+        projectile_speed_factor: f32,
+    ) -> io::Result<Self> {
+        Ok(Self {
+            nation_id,
+            shells: read_components(fs, dir, "shells")?,
+            common,
+            stun_defaults: read_xml(fs, "scripts/item_defs/vehicles/common/stun.xml")?,
+            shot_effects: read_xml(fs, "scripts/item_defs/vehicles/common/shot_effects.xml")?,
+            damage_stickers: read_xml(fs, "scripts/item_defs/vehicles/common/damage_stickers.xml")?,
+            prefab_shot_effects: read_xml(fs, "scripts/item_defs/vehicles/common/prefab_effects/shot_effects.xml")?,
+            projectile_speed_factor,
+        })
+    }
+
+    /// The index of these effects in `common/shot_effects.xml`.
+    fn effects_index(&self, effects: &str) -> Option<u8> {
+        self.shot_effects.iter_children_all()
+            .map(|(name, _)| name)
+            .filter(|name| !name.starts_with("xmlns:"))
+            .position(|name| name == effects)
+            .map(|index| index as u8)
+    }
+
+    /// The damage sticker these effects leave on this outcome, see [`target_sticker`].
+    fn sticker(&self, effects: &str, outcome: &str) -> Option<u8> {
+        target_sticker(&self.shot_effects, &self.damage_stickers, effects, outcome)
+    }
+
+    /// The index of a shell's prefab effects in `common/prefab_effects/shot_effects.xml`:
+    /// its own `prefabEffects`, else its kind's default in `common/vehicle.xml`.
+    fn prefab_effects_index(&self, shell: &Element, kind: &str) -> Option<u8> {
+        shell.get_child_string("prefabEffects")
+            .or_else(|| {
+                self.common.get_child_element("defaultPrefabEffects")?
+                    .get_child_element("shot")?
+                    .get_child_string(kind)
+            })
+            .and_then(|effects| self.prefab_shot_effects.iter_children_all().position(|(name, _)| name == effects))
+            .map(|index| index as u8)
+    }
+
+}
+
+/// The name of the first module of a vehicle's section, its default one: `what` in the
+/// error the vehicle `name` has none.
+fn first_module(section: &Element, name: &str, what: &str) -> io::Result<String> {
+    section.iter_children_all()
+        .next()
+        .map(|(module, _)| module.clone())
+        .ok_or_else(|| invalid(format!("{name} has no {what}")))
+}
+
+/// The nation's components of this kind, `components/<kind>.xml` in its `dir`.
+fn read_components(fs: &ResFilesystem, dir: &str, kind: &str) -> io::Result<Box<Element>> {
+    read_xml(fs, &format!("{dir}/components/{kind}.xml"))
+}
+
+/// The id of this module in its kind's `components`.
+fn module_id(components: &Element, module: &str) -> io::Result<u16> {
+    components.get_child_element("ids")
+        .and_then(|ids| ids.get_child_integer(module))
+        .map(|id| id as u16)
+        .ok_or_else(|| invalid(format!("no id for {module}")))
+}
+
+/// The id of the default module of a vehicle `name`, the first of its section `kind`,
+/// from its nation's components of that kind, in `dir`.
+fn default_module(fs: &ResFilesystem, dir: &str, vehicle: &Element, name: &str, kind: &str) -> io::Result<u16> {
+
+    let section = vehicle.get_child_element(kind)
+        .ok_or_else(|| invalid(format!("{name} has no {kind}")))?;
+    let module = first_module(section, name, kind)?;
+
+    module_id(&*read_components(fs, dir, kind)?, &module)
+
+}
+
+/// The collision models of a vehicle `name`'s default chassis, hull, turret and gun,
+/// each group of them of its armour's material, from `common`'s materials. The gun's
+/// hit tester and armour are the vehicle's own for it, or the shared gun's.
+fn read_collision(
+    fs: &ResFilesystem,
+    common: &Element,
+    name: &str,
+    vehicle: &Element,
+    turret: &Element,
+    gun: &GunSections,
+) -> io::Result<Arc<VehicleCollision>> {
+
+    let materials = common.get_child_element("materials")
+        .ok_or_else(|| invalid("no common materials".to_string()))?;
+    let chassis = vehicle.get_child_element("chassis")
+        .and_then(|chassis| chassis.iter_children_all().next())
+        .and_then(|(_, chassis)| chassis.as_element());
+    let hull = vehicle.get_child_element("hull");
+    let gun_module = [gun.local, Some(gun.shared)].into_iter()
+        .flatten()
+        .find(|gun| gun.get_child_element("hitTester").is_some());
+
+    let parts = [
+        ("chassis", chassis),
+        ("hull", hull),
+        ("turret", Some(turret)),
+        ("gun", gun_module),
+    ];
+    let armors = [
+        chassis.and_then(|chassis| chassis.get_child_element("armor")),
+        hull.and_then(|hull| hull.get_child_element("armor")),
+        turret.get_child_element("armor"),
+        gun.child("armor"),
+    ];
+
+    let mut models = Vec::new();
+    for ((part, module), armor) in parts.into_iter().zip(armors) {
+
+        let path = module
+            .and_then(|module| module.get_child_element("hitTester")?.get_child_string("collisionModelClient"))
+            .ok_or_else(|| invalid(format!("{name} has no {part} collision model")))?;
+        // The definitions name a `.model`, the game ships it as a `.havok`.
+        let path = path.strip_suffix(".model")
+            .map_or_else(|| path.to_string(), |stem| format!("{stem}.havok"));
+        let mut model = CollisionModel::load(fs, &path)?;
+
+        let armor = armor.map(|armor| read_armor(materials, armor)).unwrap_or_default();
+        for group in &mut model.groups {
+            group.material = armor.get(&group.name).copied();
+        }
+        models.push(model);
+
+    }
+
+    Ok(Arc::new(VehicleCollision {
+        parts: models.try_into().unwrap(),
+        hull_position: chassis.and_then(|chassis| chassis.get_child_vec3("hullPosition"))
+            .ok_or_else(|| invalid(format!("{name} has no hull position")))?,
+    }))
+
+}
+
+/// A vehicle's shots, `shot_defs` of the shells `shell_names`, as another definition of
+/// it, its siege mode's, overrides them with its gun's own `shots` there, `local`, see
+/// [`ShotDef::local`], as `_readGun` reads them over the shared gun's.
+fn local_shot_defs(
+    shot_defs: &[ShotDef],
+    shell_names: &[String],
+    local: Option<&Element>,
+    projectile_speed_factor: f32,
+) -> Vec<ShotDef> {
+    shot_defs.iter()
+        .zip(shell_names)
+        .map(|(shot_def, shell_name)| match local.and_then(|shots| shots.get_child_element(shell_name)) {
+            Some(local) => shot_def.local(local, projectile_speed_factor),
+            None => shot_def.clone(),
+        })
+        .collect()
 }
 
 /// A part's armour section, by material name, each over the game's default for it, as
@@ -2227,6 +2507,28 @@ mod tests {
         let pitch = siege_aiming.pitch.unwrap();
         assert_eq!([pitch.min, pitch.max].map(|angle| angle.to_degrees().round()), [-11.0, 11.0]);
         assert!((pitch.speed.to_degrees() - 7.5).abs() < 1e-4);
+    }
+
+    /// With the game's `res` directory in `WGT_RES_PATH`: the Kampfpanzer 67's siege
+    /// mode, its shell switcher, its APCR shell turning more and ricocheting later, its
+    /// HEAT shell losing less behind a screen, both dealing less damage.
+    #[test]
+    fn real_shell_switcher() {
+        let Ok(res) = std::env::var("WGT_RES_PATH") else { return };
+        let fs = ResFilesystem::new(res).unwrap();
+        let def = VehicleDef::load(&fs, "germany", "G198_Kampfpanzer_67").unwrap();
+        let siege = def.siege_def.clone().unwrap();
+        assert!(siege.shell_switcher && !siege.stop_engine);
+        assert_eq!([siege.switch_on, siege.switch_off], [1.0, 1.0]);
+        let [apcr, heat] = [570, 571].map(|id| shot_of(&def, id));
+        let [siege_apcr, siege_heat] = [570, 571]
+            .map(|id| siege.shot_defs.iter().find(|shot| shot.compact_descr.id == id).unwrap());
+        assert_eq!([apcr.damage_near, siege_apcr.damage_near], [420.0, 380.0]);
+        assert_eq!([heat.damage_near, siege_heat.damage_near], [420.0, 380.0]);
+        assert!((siege_apcr.normalization_angle - 7.0f32.to_radians()).abs() < 1e-6);
+        assert!((siege_apcr.ricochet_angle_cos.unwrap() - 75.0f32.to_radians().cos()).abs() < 1e-6);
+        assert!((heat.jet_pen_loss - 0.5).abs() < 1e-6 && (siege_heat.jet_pen_loss - 0.2).abs() < 1e-6);
+        assert_eq!(apcr.pen_near, siege_apcr.pen_near);
     }
 
     /// Its gun's pitch limits forward, `minPitch` then `maxPitch`, in degrees, rounded.

@@ -18,7 +18,7 @@ use crate::base::{
     NO_PREFAB_EFFECTS, SETTING_CURRENT_SHELLS, SETTING_NEXT_SHELLS, SETTING_RELOAD_PARTIAL_CLIP,
     SETTING_RESET_FULL_CLIP,
 };
-use crate::game::item_defs::{AimingDef, GeneralWheels, MobilityDef, SiegeDef, StunEffects, VehicleDef, VisionDef};
+use crate::game::item_defs::{AimingDef, GeneralWheels, MobilityDef, ShotDef, SiegeDef, StunEffects, VehicleDef, VisionDef};
 use crate::base::physics::{GunAim, Hull, HullThrust, Vehicle, VehicleId, World};
 use crate::base::ballistics::dual::{DualGun, DualGunChargerStatus};
 use crate::game::collision::{VehicleCollision, VehiclePart};
@@ -127,6 +127,20 @@ const SIEGE_DISABLED: u8 = 0;
 const SIEGE_SWITCHING_ON: u8 = 1;
 const SIEGE_ENABLED: u8 = 2;
 const SIEGE_SWITCHING_OFF: u8 = 3;
+
+/// `SHELL_PARAMS_SWITCHER_STATE`: where a shell switcher is, its shells as its siege
+/// mode has them, whose state it follows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShellSwitcherState {
+    /// Its shells are their own, out of siege mode.
+    NotCharged = 0,
+    /// Its shells are calibrated, in siege mode.
+    Charged = 1,
+    /// It switches back to their own, switching out of siege mode.
+    SwitchingOff = 2,
+    /// It calibrates them, switching to siege mode.
+    SwitchingOn = 3,
+}
 
 
 /// A vehicle of a battle, whoever drives it, with its entry in `vehiclesInfo`.
@@ -251,19 +265,59 @@ struct Siege {
     state: u8,
     /// The game time it ends switching at.
     until: f64,
+    /// Its gun's shells out of siege mode.
+    default_shot_defs: Vec<ShotDef>,
+    /// The game time its gun last fired in siege mode at, 0 before it does: a shell
+    /// switcher's last calibrated shell.
+    last_siege_shot: f64,
 }
 
 impl Siege {
 
-    /// The siege mode of this definition, out of it, moving as `default_mobility_def`
-    /// and aiming as `default_aiming_def` out of it.
-    fn new(def: SiegeDef, default_mobility_def: MobilityDef, default_aiming_def: AimingDef) -> Self {
+    /// The siege mode of this definition, out of it, moving as `default_mobility_def`,
+    /// aiming as `default_aiming_def` and firing `default_shot_defs` out of it.
+    fn new(
+        def: SiegeDef,
+        default_mobility_def: MobilityDef,
+        default_aiming_def: AimingDef,
+        default_shot_defs: Vec<ShotDef>,
+    ) -> Self {
         Self {
             def,
             default_mobility_def,
             default_aiming_def,
             state: SIEGE_DISABLED,
             until: 0.0,
+            default_shot_defs,
+            last_siege_shot: 0.0,
+        }
+    }
+
+    /// Where its shell switcher is, as its clients show it: its state follows its
+    /// siege mode's, ending at the game time its switching does, 0 while it doesn't
+    /// switch.
+    fn switcher_status(&self) -> schema::ShellParamsSwitcherStatus {
+
+        let (state, switching) = match self.state {
+            SIEGE_SWITCHING_ON => (ShellSwitcherState::SwitchingOn, true),
+            SIEGE_ENABLED => (ShellSwitcherState::Charged, false),
+            SIEGE_SWITCHING_OFF => (ShellSwitcherState::SwitchingOff, true),
+            _ => (ShellSwitcherState::NotCharged, false),
+        };
+
+        schema::ShellParamsSwitcherStatus {
+            state: state as u8,
+            endTime: if switching { self.until as f32 } else { 0.0 },
+        }
+
+    }
+
+    /// Whether its shells are calibrated, in siege mode, and when it last fired one, as
+    /// all clients show its gun.
+    fn switcher_public_status(&self) -> schema::ShellParamsSwitcherPublicStatus {
+        schema::ShellParamsSwitcherPublicStatus {
+            isActive: self.state == SIEGE_ENABLED,
+            lastActiveShotTimestamp: self.last_siege_shot as f32,
         }
     }
 
@@ -305,6 +359,9 @@ pub struct ClientDriver {
     /// The vehicle's component of its gun's two accuracies, for a gun that has them,
     /// which every client draws its reticles from.
     dual_accuracy: Option<ComponentKey<schema::DualAccuracy>>,
+    /// The vehicle's component of its shell switcher, for one whose siege mode
+    /// calibrates its shells, which every client shows it from.
+    shell_switcher: Option<ComponentKey<schema::ShellParamsSwitcherController>>,
     /// The vehicle's component of its rocket boosters, for one that has some, which the
     /// client lights them through, and every client shows them from.
     rocket_acceleration: Option<ComponentKey<schema::RocketAccelerationController>>,
@@ -387,6 +444,7 @@ impl BattleVehicle {
                 temperature_gun: None,
                 overheat_gun: None,
                 dual_accuracy: None,
+                shell_switcher: None,
                 rocket_acceleration: None,
                 engine_gear: None,
                 hull_tilt: None,
@@ -415,7 +473,12 @@ impl BattleVehicle {
             mobility_factors: MobilityFactors::default(),
             stun: None,
             siege: loadout.siege_def.clone().map(|siege_def| {
-                Siege::new(siege_def, loadout.mobility_def.clone(), loadout.aiming_def.clone())
+                Siege::new(
+                    siege_def,
+                    loadout.mobility_def.clone(),
+                    loadout.aiming_def.clone(),
+                    loadout.shot_defs.clone(),
+                )
             }),
             boosters: loadout.rocket_acceleration_def.clone().map(RocketBoosters::new),
             under_water: None,
@@ -494,7 +557,7 @@ impl BattleVehicle {
             mobility_factors: MobilityFactors::default(),
             stun: None,
             siege: def.siege_def.clone().map(|siege_def| {
-                Siege::new(siege_def, def.mobility_def.clone(), def.aiming_def.clone())
+                Siege::new(siege_def, def.mobility_def.clone(), def.aiming_def.clone(), def.shot_defs.clone())
             }),
             boosters: def.rocket_acceleration_def.clone().map(RocketBoosters::new),
             under_water: None,
@@ -511,8 +574,10 @@ impl BattleVehicle {
     /// the client fires it through, and the `schema::TemperatureGunController` and
     /// `schema::OverheatGunComponent` of a gun that heats as it fires, which its clients
     /// show it hot from, the `schema::DualAccuracy` of a gun of two accuracies, which its
-    /// clients draw its reticles from, and the `schema::RocketAccelerationController` of rocket
-    /// boosters, which the client lights them through, and its clients show them from.
+    /// clients draw its reticles from, the `schema::ShellParamsSwitcherController` of a
+    /// shell switcher, which its clients show it from, and the
+    /// `schema::RocketAccelerationController` of rocket boosters, which the client lights
+    /// them through, and its clients show them from.
     pub fn enter(&mut self, app: &mut base::App, loadout: &VehicleLoadout) -> io::Result<()> {
 
         let Driver::Client(driver) = &mut self.driver else { return Ok(()) };
@@ -567,6 +632,13 @@ impl BattleVehicle {
             let mut component = entity.add_component::<schema::DualAccuracy>(Audience::AllClients)?;
             component.set_state(dual_accuracy.state() as u8)?;
             driver.dual_accuracy = Some(component.key());
+        }
+
+        if let Some(siege) = self.siege.as_ref().filter(|siege| siege.def.shell_switcher) {
+            let mut switcher = entity.add_component::<schema::ShellParamsSwitcherController>(Audience::AllClients)?;
+            switcher.set_status(siege.switcher_status())?;
+            switcher.set_publicStatus(siege.switcher_public_status())?;
+            driver.shell_switcher = Some(switcher.key());
         }
 
         if let Some(boosters) = &self.boosters {
@@ -785,6 +857,7 @@ impl BattleVehicle {
 
         let Some(volley) = shots.first().map(|shot| shot.volley) else { return Ok(()) };
         self.last_shot = Some(now);
+        self.fired_in_siege(app, now)?;
 
         let rewind = self.client_driver().map_or(0.0, |driver| view_delay(app, driver.client()));
         for shot in shots.iter_mut() {
@@ -808,6 +881,23 @@ impl BattleVehicle {
             self.show_volley(app, DualGunChargerStatus::Applied, now)?;
         }
         self.show_shells(app, now, pulled)
+
+    }
+
+    /// Its gun fired at game time `now`: in siege mode, its shell switcher's clients are
+    /// told it fired a calibrated shell.
+    fn fired_in_siege(&mut self, app: &mut base::App, now: f64) -> io::Result<()> {
+
+        let Some(siege) = self.siege.as_mut().filter(|siege| siege.state == SIEGE_ENABLED) else {
+            return Ok(());
+        };
+        siege.last_siege_shot = now;
+
+        let Some(switcher) = self.client_driver().and_then(|driver| driver.shell_switcher) else {
+            return Ok(());
+        };
+        let Some(siege) = &self.siege else { return Ok(()) };
+        app.component(switcher)?.set_publicStatus(siege.switcher_public_status())
 
     }
 
@@ -1269,6 +1359,9 @@ impl BattleVehicle {
         if siege.state != done {
             siege.state = state;
             siege.until = now + f64::from(time);
+            if !on {
+                self.gun.set_shot_defs(&siege.default_shot_defs);
+            }
             driven.hull.engine_stopped = siege.def.stop_engine;
             driven.turret.switching = true;
             info!(%entity_id, on, time, "Switched the siege mode");
@@ -1285,6 +1378,12 @@ impl BattleVehicle {
 
         let Some(siege) = &self.siege else { return Ok(()) };
         app.entity(self.entity)?.set_siegeState(siege.state)?;
+
+        if let Some(switcher) = self.client_driver().and_then(|driver| driver.shell_switcher) {
+            let mut switcher = app.component(switcher)?;
+            switcher.set_status(siege.switcher_status())?;
+            switcher.set_publicStatus(siege.switcher_public_status())?;
+        }
 
         let Some(own_vehicle) = self.client_driver()
             .and_then(|driver| driver.own_vehicle) else { return Ok(()) };
@@ -1314,6 +1413,9 @@ impl BattleVehicle {
             _ => return Ok(()),
         };
         siege.state = state;
+        if state == SIEGE_ENABLED {
+            self.gun.set_shot_defs(&siege.def.shot_defs);
+        }
         self.mobility_def = mobility_def.clone();
         self.aiming_def = aiming_def.clone();
         driven.hull.engine_stopped = false;

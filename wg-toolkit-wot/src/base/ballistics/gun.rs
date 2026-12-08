@@ -583,6 +583,17 @@ impl Gun {
         (loaded, next)
     }
 
+    /// It fires its shells as these definitions have them from now on, each its own of
+    /// the same compact descriptor, as a shell switcher switches them: how many are left
+    /// of each, and which is loaded, stay.
+    pub fn set_shot_defs(&mut self, shot_defs: &[ShotDef]) {
+        for (def, _) in &mut self.ammo {
+            if let Some(shot_def) = shot_defs.iter().find(|shot_def| shot_def.compact_descr == def.compact_descr) {
+                *def = shot_def.clone();
+            }
+        }
+    }
+
     /// Each shell, how many are left of it, and how many of them are in the magazine:
     /// none without one, as captured, and only the loaded shell's with one.
     pub fn ammo_state(&self) -> impl Iterator<Item = (&ShotDef, u32, u32)> {

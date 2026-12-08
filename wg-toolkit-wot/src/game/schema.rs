@@ -25,6 +25,7 @@ pub fn register(app: &mut base::App) -> Result<(), BindError> {
     app.register_component::<TemperatureGunController>()?;
     app.register_component::<OverheatGunComponent>()?;
     app.register_component::<DualAccuracy>()?;
+    app.register_component::<ShellParamsSwitcherController>()?;
     app.register_component::<RocketAccelerationController>()?;
     app.register_component::<NetworkReplicationPointComponent>()?;
     app.register_component::<NetworkVehicleHierarchy>()?;
@@ -524,6 +525,44 @@ component_schema! {
             /// A `DUAL_ACCURACY_STATE`: hot after a shot, `ACTIVE`, or cooled.
             state: u8,
         }
+    }
+}
+
+component_schema! {
+    /// The shell switcher of a vehicle whose siege mode calibrates its shells, its gun's
+    /// `mechanics/shellParamsSwitcher`: its clients show where it is from it.
+    pub ShellParamsSwitcherController {
+        cell {
+            /// Where it is, switching or not, see [`ShellParamsSwitcherStatus`].
+            status: ShellParamsSwitcherStatus,
+            /// Whether its shells are calibrated, see
+            /// [`ShellParamsSwitcherPublicStatus`].
+            publicStatus: ShellParamsSwitcherPublicStatus,
+        }
+    }
+}
+
+script_dict! {
+    /// `SHELL_PARAMS_SWITCHER_STATUS`: where a shell switcher is.
+    #[derive(Debug, Clone)]
+    pub struct ShellParamsSwitcherStatus {
+        /// A `SHELL_PARAMS_SWITCHER_STATE`, its `SHELL_PARAMS_SWITCHER_MASK` shifted
+        /// left by 2 over it.
+        pub state: u8,
+        /// The game time its switching ends at, 0 while it doesn't switch.
+        pub endTime: f32,
+    }
+}
+
+script_dict! {
+    /// `SHELL_PARAMS_SWITCHER_PUBLIC_STATUS`: whether a shell switcher's shells are
+    /// calibrated, as every client shows its gun.
+    #[derive(Debug, Clone)]
+    pub struct ShellParamsSwitcherPublicStatus {
+        /// Its shells are calibrated.
+        pub isActive: bool,
+        /// The game time it last fired a calibrated shell at, 0 before it does.
+        pub lastActiveShotTimestamp: f32,
     }
 }
 
