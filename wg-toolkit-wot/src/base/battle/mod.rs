@@ -766,7 +766,7 @@ impl Battle {
         match call {
             schema::VehicleCell::TrackRelativePointWithGun { point } => {
                 let delay = view_delay(app, client);
-                let seen = self.history.position_at(entity_id, now - f64::from(delay));
+                let seen = self.history.position_at(entity_id, VehiclePart::Chassis, now - f64::from(delay));
                 let Vehicle { hull, turret } = self.world.vehicle_mut(id);
                 let seen = seen.unwrap_or(hull.position);
                 debug!(%client, delay, "Tracked a point with the gun: {point:?}, from {seen:?}, now at {:?}", hull.position);
@@ -1577,7 +1577,7 @@ impl Battle {
             .collect::<Vec<_>>();
         world.debug_draw_foliage(&around);
 
-        spotting.update(now, vehicles, world);
+        spotting.update(now, vehicles, world, history);
         for participant in participants.iter_mut() {
             participant.spot(app, vehicles, spotting, now)?;
             participant.keep_lock(app, vehicles)?;

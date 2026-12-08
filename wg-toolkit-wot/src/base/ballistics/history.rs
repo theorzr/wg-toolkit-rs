@@ -12,6 +12,8 @@
 //!   a shell      at: each step, the vehicles as they were its rewind before, between
 //!                the two ticks around then
 //!   an aim       position_at: where the client's vehicle was, as it shows it
+//!   a sight      position_at: where its gun pitched, as its client shows it, the
+//!                foliage near it faded
 //! ```
 
 use std::time::Duration;
@@ -124,17 +126,16 @@ impl ShotTargetHistory {
         Some((slot, slot.time?))
     }
 
-    /// Where the vehicle of this entity id stood at game time `time`, its origin, as
-    /// [`Self::at`] has it, if kept.
-    pub fn position_at(&self, entity_id: EntityId, time: f64) -> Option<Vec3> {
+    /// Where this part of the vehicle of this entity id stood at game time `time`, its
+    /// origin, as [`Self::at`] has it, if kept.
+    pub fn position_at(&self, entity_id: EntityId, part: VehiclePart, time: f64) -> Option<Vec3> {
 
         let (older, newer, share) = self.around(time)?;
         let newer = newer.targets.iter().find(|target| target.entity_id == entity_id)?;
         let older = older.targets.iter().find(|target| target.entity_id == entity_id).unwrap_or(newer);
 
-        let chassis = VehiclePart::Chassis as usize;
-        let start = Vec3::from(older.transforms[chassis].translation);
-        let end = Vec3::from(newer.transforms[chassis].translation);
+        let start = Vec3::from(older.transforms[part as usize].translation);
+        let end = Vec3::from(newer.transforms[part as usize].translation);
         Some(start.lerp(end, share))
 
     }
@@ -179,14 +180,14 @@ mod tests {
         assert!(translation.distance(Vec3::X * 17.5) < 1e-3, "{translation}");
         assert!(rotation.angle_between(Quat::from_rotation_y(1.75)) < 1e-3, "{rotation}");
 
-        let position = history.position_at(EntityId(7), 1.75).unwrap();
+        let position = history.position_at(EntityId(7), VehiclePart::Chassis, 1.75).unwrap();
         assert!(position.distance(Vec3::X * 17.5) < 1e-3, "{position}");
 
         // As the newest after it, the oldest kept before it: HISTORY_LENGTH back.
-        assert_eq!(history.position_at(EntityId(7), 3.0), Some(Vec3::X * 20.0));
+        assert_eq!(history.position_at(EntityId(7), VehiclePart::Chassis, 3.0), Some(Vec3::X * 20.0));
         let oldest = (20 + 1 - HISTORY_SLOTS) as f32;
-        assert_eq!(history.position_at(EntityId(7), 0.0), Some(Vec3::X * oldest));
-        assert_eq!(history.position_at(EntityId(8), 1.75), None);
+        assert_eq!(history.position_at(EntityId(7), VehiclePart::Chassis, 0.0), Some(Vec3::X * oldest));
+        assert_eq!(history.position_at(EntityId(8), VehiclePart::Chassis, 1.75), None);
 
     }
 
@@ -197,7 +198,7 @@ mod tests {
         let mut targets = vec![target_at(0.0, 0.0)];
         history.at(1.0, &mut targets);
         assert!(targets.is_empty());
-        assert_eq!(history.position_at(EntityId(7), 1.0), None);
+        assert_eq!(history.position_at(EntityId(7), VehiclePart::Chassis, 1.0), None);
 
     }
 
