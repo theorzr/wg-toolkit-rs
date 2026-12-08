@@ -135,12 +135,13 @@ impl DualGunCooldown {
 
 impl DualGun {
 
-    /// The dual gun of this definition, both barrels loaded, the left one active.
+    /// The dual gun of this definition, both barrels empty, loading nothing until its
+    /// battle starts fighting, see [`Self::start_loading`], the left one active.
     pub fn new(def: DualGunDef) -> Self {
         Self {
             def,
             active: 0,
-            states: [DualGunBarrelState::Ready; 2],
+            states: [DualGunBarrelState::Empty; 2],
             reload: None,
             switch: None,
             lock: None,
@@ -149,6 +150,20 @@ impl DualGun {
             forced_reload: None,
             changed: false,
         }
+    }
+
+    /// Start loading its empty barrels at game time `now`, as its battle starts fighting:
+    /// the active one, then the other one.
+    pub fn start_loading(&mut self, now: f64) {
+        self.reload_next(now);
+        self.changed = true;
+    }
+
+    /// Load both its barrels at once: as its battle starts fighting with its guns loaded.
+    pub fn fill(&mut self) {
+        self.states = [DualGunBarrelState::Ready; 2];
+        self.reload = None;
+        self.changed = true;
     }
 
     /// Have its barrels' reloads take this factor of their own, and its reloads,
@@ -351,8 +366,15 @@ mod tests {
 
     use super::*;
 
-    /// The ST-II's dual gun.
+    /// The ST-II's dual gun, both barrels loaded.
     fn st_ii() -> DualGun {
+        let mut gun = st_ii_empty();
+        gun.fill();
+        gun
+    }
+
+    /// The ST-II's dual gun, as made: both barrels empty, loading nothing.
+    fn st_ii_empty() -> DualGun {
         DualGun::new(DualGunDef {
             reload_times: [11.2, 11.2],
             rate_time: 4.0,
@@ -360,6 +382,26 @@ mod tests {
             charge_time: 2.5,
             reload_lock_time: 3.0,
         })
+    }
+
+    #[test]
+    fn starts_loading_its_barrels_in_turn() {
+
+        // Empty, loading nothing until it starts.
+        let mut gun = st_ii_empty();
+        assert_eq!(gun.fire(100.0), None);
+        assert_eq!(gun.barrel_states(), [DualGunBarrelState::Empty; 2]);
+
+        // The active barrel, then the other one.
+        gun.start_loading(100.0);
+        assert_eq!(gun.barrel_states(), [DualGunBarrelState::Reloading, DualGunBarrelState::Empty]);
+        assert_eq!(gun.fire(111.1), None);
+        let status = gun.charge(111.2, DualGunChargerAction::StartImmediately);
+        assert_eq!(status, Some(DualGunChargerStatus::Unavailable));
+        assert_eq!(gun.barrel_states(), [DualGunBarrelState::Ready, DualGunBarrelState::Reloading]);
+        assert!(gun.take_changed(122.4));
+        assert_eq!(gun.barrel_states(), [DualGunBarrelState::Ready; 2]);
+
     }
 
     #[test]

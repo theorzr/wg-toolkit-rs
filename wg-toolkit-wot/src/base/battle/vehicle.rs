@@ -759,10 +759,12 @@ impl BattleVehicle {
 
     // -- Its gun --
 
-    /// Its gun emptied at game time `now`, as the battle starts fighting, reloading whole
-    /// from then, see [`Gun::unload`]: its client is told.
-    pub fn unload(&mut self, app: &mut base::App, now: f64) -> io::Result<()> {
-        if self.gun.unload(now) { self.show_gun(app, now) } else { Ok(()) }
+    /// Its gun, empty until then, starts loading at game time `now`, as the battle starts
+    /// fighting, see [`Gun::start_loading`], or is loaded at once if `at_once`, see
+    /// [`Gun::fill`]: its client is told.
+    pub fn load_gun(&mut self, app: &mut base::App, now: f64, at_once: bool) -> io::Result<()> {
+        if at_once { self.gun.fill() } else { self.gun.start_loading(now) }
+        self.show_gun(app, now)
     }
 
     /// Its gun fired these shells at game time `now`, `driven` in the world: the first

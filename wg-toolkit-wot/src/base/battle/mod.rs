@@ -1489,18 +1489,15 @@ impl Battle {
 
     }
 
-    /// It starts fighting: its guns reload whole from now, unless its options start them
-    /// loaded, see [`BattleVehicle::unload`].
+    /// It starts fighting: its guns, empty until now, reload whole from now, or are
+    /// loaded at once if its options start them loaded, see [`BattleVehicle::load_gun`].
     fn start_fighting(&mut self, app: &mut base::App) {
-
-        if self.start_loaded {
-            return;
-        }
 
         let now = self.game_time();
         for vehicle in &mut self.vehicles {
-            if let Err(e) = vehicle.unload(app, now) {
-                warn!(battle = self.id, entity_id = %vehicle.entity.id(), "Failed to unload a vehicle's gun: {e}");
+            if let Err(e) = vehicle.load_gun(app, now, self.start_loaded) {
+                let entity_id = vehicle.entity.id();
+                warn!(battle = self.id, %entity_id, "Failed to load a vehicle's gun: {e}");
             }
         }
 

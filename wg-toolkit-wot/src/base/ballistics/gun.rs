@@ -140,12 +140,12 @@ impl Gun {
 
     // -- Made --
 
-    /// A gun with these shells and no magazine, loaded with the first one there is, then
-    /// loading it again, ready to fire.
+    /// A gun with these shells and no magazine, empty, loading nothing until its battle
+    /// starts fighting, see [`Self::start_loading`], the first shell there is in it then.
     pub fn new(ammo: Vec<(ShotDef, u32)>, reload_time: f32) -> Self {
 
         let loaded = first_left(&ammo).unwrap_or(0);
-        let mut gun = Self {
+        Self {
             ammo,
             loaded_shell: loaded,
             next_shell: loaded,
@@ -163,10 +163,7 @@ impl Gun {
             dual_accuracy: None,
             auto_reload: None,
             next_shot_id: 1,
-        };
-
-        gun.magazine_shells = gun.full_magazine();
-        gun
+        }
 
     }
 
@@ -184,8 +181,8 @@ impl Gun {
         self
     }
 
-    /// The same gun with this magazine and these bursts, its magazine full, its two
-    /// barrels for a dual gun, its trigger for an automatic gun, its temperature for a
+    /// The same gun with this magazine and these bursts, empty, its two barrels for a
+    /// dual gun, empty too, its trigger for an automatic gun, its temperature for a
     /// gun that heats, cold, its two accuracies for a gun that has them, cooled, and its
     /// loading for a magazine loading one shell at a time, loading nothing.
     pub fn with_magazine(mut self, magazine_def: MagazineDef) -> Self {
@@ -195,7 +192,6 @@ impl Gun {
         self.dual_accuracy = magazine_def.dual_accuracy_def.clone().map(GunDualAccuracy::new);
         self.auto_reload = magazine_def.auto_reload_def.clone().map(GunAutoReload::new);
         self.magazine_def = magazine_def;
-        self.magazine_shells = self.full_magazine();
         self
     }
 
@@ -623,21 +619,29 @@ impl Gun {
 
     // -- Its reload --
 
-    /// Empty it at game time `now`, as a battle starts: it reloads whole from then, a
-    /// magazine loading one shell at a time loading its first one. A dual gun's barrels
-    /// stay loaded. Whether it unloaded.
-    pub fn unload(&mut self, now: f64) -> bool {
+    /// Start loading it, empty, at game time `now`, as its battle starts fighting: it
+    /// reloads whole from then, a magazine loading one shell at a time loading its first
+    /// one, a dual gun its active barrel, then its other one, see
+    /// [`DualGun::start_loading`].
+    pub fn start_loading(&mut self, now: f64) {
 
-        if self.dual_gun.is_some() {
-            return false;
+        if let Some(dual_gun) = &mut self.dual_gun {
+            dual_gun.start_loading(now);
+            return;
         }
 
-        self.burst_shells = None;
-        self.magazine_shells = 0;
         self.start_reload(now, self.reload_time());
         self.load_first_shell();
-        true
 
+    }
+
+    /// Load it whole at once, its magazine full, a dual gun both its barrels, see
+    /// [`DualGun::fill`]: as its battle starts fighting with its guns loaded.
+    pub fn fill(&mut self) {
+        self.magazine_shells = self.full_magazine();
+        if let Some(dual_gun) = &mut self.dual_gun {
+            dual_gun.fill();
+        }
     }
 
     /// Whether the gun got loaded by game time `now` since last asked, its magazine
@@ -923,10 +927,16 @@ mod tests {
             .collect()
     }
 
+    /// The gun loaded whole, as its battle starts fighting with its guns loaded.
+    fn filled(mut gun: Gun) -> Gun {
+        gun.fill();
+        gun
+    }
+
     #[test]
     fn fires_then_reloads() {
 
-        let mut gun = Gun::new(vec![(shell_of(1), 2)], 10.0);
+        let mut gun = filled(Gun::new(vec![(shell_of(1), 2)], 10.0));
         let shot = fire(&mut gun, 0.0).unwrap();
         assert_eq!(shot.start_velocity, Vec3::Z * 800.0);
 
@@ -944,7 +954,7 @@ mod tests {
     #[test]
     fn loads_the_next_shell_after_firing() {
 
-        let mut gun = Gun::new(vec![(shell_of(1), 1), (shell_of(2), 5)], 10.0);
+        let mut gun = filled(Gun::new(vec![(shell_of(1), 1), (shell_of(2), 5)], 10.0));
         assert!(gun.select_next(shell_of(2).compact_descr.to_int()));
         assert_eq!(loaded_ids(&gun), (1, 2));
         assert_eq!(fire(&mut gun, 0.0).unwrap().def.compact_descr.id, 1);
@@ -958,7 +968,7 @@ mod tests {
 
     #[test]
     fn next_shell_falls_back_once_out() {
-        let mut gun = Gun::new(vec![(shell_of(1), 1), (shell_of(2), 5)], 10.0);
+        let mut gun = filled(Gun::new(vec![(shell_of(1), 1), (shell_of(2), 5)], 10.0));
         fire(&mut gun, 0.0).unwrap();
         assert_eq!(loaded_ids(&gun), (2, 2));
     }
@@ -967,7 +977,7 @@ mod tests {
     fn changes_the_loaded_shell_quickly_once_loaded() {
 
         let ammo = vec![(shell_of(1), 5), (shell_of(2), 5)];
-        let mut gun = Gun::new(ammo, 10.0).with_quick_change_factor(0.25);
+        let mut gun = filled(Gun::new(ammo, 10.0).with_quick_change_factor(0.25));
         assert!(gun.change_loaded(0.0, shell_of(2).compact_descr.to_int()));
         assert_eq!(loaded_ids(&gun), (2, 2));
         assert_eq!(gun.reload(), reloading(2.5, 2.5));
@@ -988,7 +998,7 @@ mod tests {
     fn empties_its_magazine_then_reloads_it_whole() {
 
         let ammo = vec![(shell_of(1), 5), (shell_of(2), 5)];
-        let mut gun = Gun::new(ammo, 10.0).with_magazine(magazine(3, 1));
+        let mut gun = filled(Gun::new(ammo, 10.0).with_magazine(magazine(3, 1)));
         assert_eq!(magazine_shells(&gun), [3, 0]);
         assert_eq!(fire(&mut gun, 0.0).unwrap().burst, Some(1));
 
@@ -1018,7 +1028,7 @@ mod tests {
             auto_reload_def: Some(AutoReloadDef { reload_times: vec![10.0, 12.0, 14.0, 16.0] }),
             ..magazine(4, 1)
         };
-        let mut gun = Gun::new(vec![(shell_of(1), 20)], 15.4).with_magazine(def);
+        let mut gun = filled(Gun::new(vec![(shell_of(1), 20)], 15.4).with_magazine(def));
         assert_eq!(magazine_shells(&gun), [4]);
         assert_eq!(gun.reload_time(), 16.0);
         assert_eq!(gun.shell_loading(), None);
@@ -1057,14 +1067,18 @@ mod tests {
     }
 
     #[test]
-    fn unloaded_reloads_whole() {
+    fn starts_loading_empty() {
+
+        // Empty, loading nothing until it starts.
+        let mut gun = Gun::new(vec![(shell_of(1), 20)], 10.0).with_magazine(magazine(3, 1));
+        assert_eq!(magazine_shells(&gun), [0]);
+        assert!(fire(&mut gun, 100.0).is_none());
+        assert!(!gun.take_loaded(100.0));
 
         // A magazine, empty until its whole reload is over.
-        let mut gun = Gun::new(vec![(shell_of(1), 20)], 10.0).with_magazine(magazine(3, 1));
-        assert!(gun.unload(5.0));
-        assert_eq!(magazine_shells(&gun), [0]);
-        assert!(fire(&mut gun, 10.0).is_none());
-        assert!(gun.take_loaded(15.0));
+        gun.start_loading(105.0);
+        assert!(fire(&mut gun, 110.0).is_none());
+        assert!(gun.take_loaded(115.0));
         assert_eq!(magazine_shells(&gun), [3]);
 
         // A Progetto 65's, its first shell loading in 16 s.
@@ -1073,7 +1087,7 @@ mod tests {
             ..magazine(4, 1)
         };
         let mut gun = Gun::new(vec![(shell_of(1), 20)], 15.4).with_magazine(def);
-        assert!(gun.unload(0.0));
+        gun.start_loading(0.0);
         assert_eq!(gun.reload(), reloading(16.0, 16.0));
         assert_eq!(gun.shell_loading(), reloading(16.0, 16.0));
         assert!(gun.take_shell_loaded(16.0) && gun.take_loaded(16.0));
@@ -1084,7 +1098,7 @@ mod tests {
 
     #[test]
     fn fills_its_magazine_with_what_is_left() {
-        let mut gun = Gun::new(vec![(shell_of(1), 2)], 10.0).with_magazine(magazine(3, 1));
+        let mut gun = filled(Gun::new(vec![(shell_of(1), 2)], 10.0).with_magazine(magazine(3, 1)));
         assert_eq!(magazine_shells(&gun), [2]);
         fire(&mut gun, 0.0).unwrap();
         fire(&mut gun, 2.0).unwrap();
@@ -1094,7 +1108,7 @@ mod tests {
     #[test]
     fn fires_a_burst_then_waits_its_magazine_interval() {
 
-        let mut gun = Gun::new(vec![(shell_of(1), 20)], 10.0).with_magazine(magazine(6, 3));
+        let mut gun = filled(Gun::new(vec![(shell_of(1), 20)], 10.0).with_magazine(magazine(6, 3)));
         let first = fire(&mut gun, 0.0).unwrap();
         assert_eq!(first.burst, Some(3));
 
@@ -1119,7 +1133,7 @@ mod tests {
 
     #[test]
     fn holds_a_burst_without_a_magazine() {
-        let mut gun = Gun::new(vec![(shell_of(1), 20)], 10.0).with_magazine(magazine(1, 2));
+        let mut gun = filled(Gun::new(vec![(shell_of(1), 20)], 10.0).with_magazine(magazine(1, 2)));
         assert_eq!(magazine_shells(&gun), [2]);
         assert_eq!(fire(&mut gun, 0.0).unwrap().burst, Some(2));
         fire_burst(&mut gun, 0.5).unwrap();
@@ -1131,7 +1145,7 @@ mod tests {
 
         // Full, of the next shell.
         let ammo = vec![(shell_of(1), 10), (shell_of(2), 10)];
-        let mut gun = Gun::new(ammo.clone(), 10.0).with_magazine(magazine(3, 1));
+        let mut gun = filled(Gun::new(ammo.clone(), 10.0).with_magazine(magazine(3, 1)));
         assert!(!gun.reload_magazine(0.0));
         fire(&mut gun, 0.0).unwrap();
         assert!(gun.reload_magazine(1.0));
@@ -1146,7 +1160,7 @@ mod tests {
         assert_eq!(magazine_shells(&gun), [2, 0]);
 
         // A full magazine of another shell than the next.
-        let mut gun = Gun::new(ammo, 10.0).with_magazine(magazine(3, 1));
+        let mut gun = filled(Gun::new(ammo, 10.0).with_magazine(magazine(3, 1)));
         gun.select_next(shell_of(2).compact_descr.to_int());
         assert!(gun.reload_magazine(0.0));
         assert_eq!(loaded_ids(&gun), (2, 2));
@@ -1157,9 +1171,10 @@ mod tests {
     fn changes_shells_quickly_only_with_a_full_magazine() {
 
         let ammo = vec![(shell_of(1), 10), (shell_of(2), 10)];
-        let mut gun = Gun::new(ammo, 10.0)
+        let gun = Gun::new(ammo, 10.0)
             .with_magazine(magazine(3, 1))
             .with_quick_change_factor(0.25);
+        let mut gun = filled(gun);
 
         fire(&mut gun, 0.0).unwrap();
         assert!(gun.take_loaded(2.0));
@@ -1176,7 +1191,7 @@ mod tests {
     #[test]
     fn reloads_as_forced_once_set() {
 
-        let mut gun = Gun::new(vec![(shell_of(1), 20)], 10.0).with_magazine(magazine(2, 1));
+        let mut gun = filled(Gun::new(vec![(shell_of(1), 20)], 10.0).with_magazine(magazine(2, 1)));
         fire(&mut gun, 0.0).unwrap();
         fire(&mut gun, 2.0).unwrap();
         assert_eq!(gun.reload(), reloading(10.0, 12.0));
@@ -1204,7 +1219,7 @@ mod tests {
 
     #[test]
     fn forced_reloads_keep_the_burst_interval() {
-        let mut gun = Gun::new(vec![(shell_of(1), 20)], 10.0).with_magazine(magazine(6, 3));
+        let mut gun = filled(Gun::new(vec![(shell_of(1), 20)], 10.0).with_magazine(magazine(6, 3)));
         gun.set_forced_reload(0.0, Some(0.5));
         fire(&mut gun, 0.0).unwrap();
         assert_eq!(gun.reload(), reloading(1.5, 1.5));
@@ -1226,7 +1241,7 @@ mod tests {
             dual_gun_def: Some(dual_gun),
             ..magazine(1, 1)
         };
-        let mut gun = Gun::new(vec![(shell_of(1), 10)], 10.0).with_magazine(magazine);
+        let mut gun = filled(Gun::new(vec![(shell_of(1), 10)], 10.0).with_magazine(magazine));
         gun.charge_volley(0.0, DualGunChargerAction::StartImmediately);
 
         let wide = GunAim {
@@ -1257,7 +1272,7 @@ mod tests {
             auto_shoot_def: Some(auto_shoot),
             ..magazine(64, 1)
         };
-        let mut gun = Gun::new(vec![(shell_of(1), 100)], 17.0).with_magazine(magazine);
+        let mut gun = filled(Gun::new(vec![(shell_of(1), 100)], 17.0).with_magazine(magazine));
         gun.auto_shoot_mut().unwrap().activate(0.0);
 
         // Its first shell as soon as pressed, then two a tick.
