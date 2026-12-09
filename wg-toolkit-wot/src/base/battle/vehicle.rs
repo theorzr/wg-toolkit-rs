@@ -37,6 +37,7 @@ use crate::game::schema;
 
 use super::efficiency::VehicleEfficiency;
 use super::rockets::RocketBoosters;
+use super::nitro::LiquidBoosters;
 use super::spawn::TeamStart;
 use super::fury::BattleFury;
 use super::hit::ShellHit;
@@ -226,6 +227,8 @@ pub struct BattleVehicle {
     siege: Option<Siege>,
     /// Its rocket boosters, if it has some.
     boosters: Option<RocketBoosters>,
+    /// Its liquid fuel boosters, if it has some: a BZ-79's.
+    liquid_boosters: Option<LiquidBoosters>,
     /// Its semi-automatic loading, if it has one: a T803's.
     fury: Option<BattleFury>,
     /// The game time it went under water at, its turret's ring under the surface, see
@@ -424,6 +427,10 @@ pub struct ClientDriver {
     /// The vehicle's component of its rocket boosters, for one that has some, which the
     /// client lights them through, and every client shows them from.
     rocket_acceleration: Option<ComponentKey<schema::RocketAccelerationController>>,
+    /// The vehicle's component of its liquid fuel boosters, for one that has some,
+    /// which the client lights them and puts them out through, and every client shows
+    /// them from.
+    rechargeable_nitro: Option<ComponentKey<schema::RechargeableNitroController>>,
     /// The vehicle's component of its semi-automatic loading, for one that has it,
     /// which every client shows its level from.
     battle_fury: Option<ComponentKey<schema::BattleFuryController>>,
@@ -525,6 +532,7 @@ impl BattleVehicle {
                 low_charge_shot_public: None,
                 shell_switcher: None,
                 rocket_acceleration: None,
+                rechargeable_nitro: None,
                 battle_fury: None,
                 engine_gear: None,
                 hull_tilt: None,
@@ -562,6 +570,7 @@ impl BattleVehicle {
                 )
             }),
             boosters: loadout.rocket_acceleration_def.clone().map(RocketBoosters::new),
+            liquid_boosters: loadout.rechargeable_nitro_def.clone().map(LiquidBoosters::new),
             fury: loadout.battle_fury_def.clone().map(BattleFury::new),
             under_water: None,
             gun_locked: false,
@@ -648,6 +657,7 @@ impl BattleVehicle {
                 Siege::new(siege_def, def.mobility_def.clone(), def.aiming_def.clone(), def.shot_defs.clone())
             }),
             boosters: def.rocket_acceleration_def.clone().map(RocketBoosters::new),
+            liquid_boosters: def.rechargeable_nitro_def.clone().map(LiquidBoosters::new),
             fury: def.battle_fury_def.clone().map(BattleFury::new),
             under_water: None,
             gun_locked: false,
@@ -666,7 +676,9 @@ impl BattleVehicle {
     /// clients draw its reticles from, the `schema::ShellParamsSwitcherController` of a
     /// shell switcher, which its clients show it from, and the
     /// `schema::RocketAccelerationController` of rocket boosters, which the client lights
-    /// them through, and its clients show them from, and the
+    /// them through, and its clients show them from, the
+    /// `schema::RechargeableNitroController` of liquid fuel boosters, which the client
+    /// lights them and puts them out through, and its clients show them from, and the
     /// `schema::BattleFuryController` of a semi-automatic loading, which its clients show
     /// its level from, the `schema::StationaryReloadController` of a stationary reload,
     /// which its clients show it from, the `schema::ExtraShotClipComponent` of a
@@ -818,6 +830,12 @@ impl BattleVehicle {
             rockets.set_vehTypeCD(loadout.type_descr.to_int() as u32)?;
             rockets.set_stateStatus(Some(boosters.status()))?;
             driver.rocket_acceleration = Some(rockets.key());
+        }
+
+        if let Some(liquid_boosters) = &self.liquid_boosters {
+            let mut nitro = entity.add_component::<schema::RechargeableNitroController>(Audience::AllClients)?;
+            nitro.set_stateStatus(Some(liquid_boosters.status()))?;
+            driver.rechargeable_nitro = Some(nitro.key());
         }
 
         if let Some(fury) = &self.fury {
@@ -1773,7 +1791,8 @@ impl BattleVehicle {
     /// Have `driven` in the world move and aim as its crew's stun has it, or as it does
     /// unstunned, see [`StunEffects`], its engine's power, top speeds and traverse
     /// multiplied as set, see [`Self::set_mobility_factors`], and as its rocket boosters
-    /// have them while they burn, see [`RocketBoosters`], its gun reload as long, its
+    /// or its liquid fuel boosters have them while they burn, see [`RocketBoosters`] and
+    /// [`LiquidBoosters`], its gun reload as long, its
     /// gun as dispersed as its temperature's thermal state has it too, see
     /// [`GunHeat::dispersion_factor`], and as its two accuracies have it, see
     /// [`GunDualAccuracy::dispersion_factor`], its gun aiming as its burst charged has
@@ -1805,13 +1824,11 @@ impl BattleVehicle {
         }
 
         if let Some(boosters) = self.boosters.as_ref().filter(|boosters| boosters.burning()) {
-            let def = &boosters.def;
-            mobility.engine_power *= def.engine_power;
-            mobility.speed_forward *= def.speed_forward;
-            mobility.speed_backward *= def.speed_backward;
-            for speed in &mut mobility.rotation_speed {
-                *speed *= def.rotation_speed;
-            }
+            *mobility = boosters.def.boost_def.boosted(mobility);
+        }
+
+        if let Some(liquid_boosters) = self.liquid_boosters.as_ref().filter(|boosters| boosters.burning()) {
+            *mobility = liquid_boosters.def.boost_def.boosted(mobility);
         }
 
         let heat_dispersion = self.gun.heat().map_or(1.0, GunHeat::dispersion_factor);
@@ -2105,6 +2122,87 @@ impl BattleVehicle {
         info!(%client, %entity_id, uses = boosters.status().reuseCount, "Lit the rocket boosters");
         self.apply_modifiers(app, driven)?;
         self.show_boosters(app)
+
+    }
+
+    // -- Its liquid fuel boosters --
+
+    /// Step its liquid fuel boosters, if it has some, at game time `now`, while the
+    /// battle is `fighting` or not, `driven` in the world, see [`LiquidBoosters::step`]:
+    /// out of use once it is destroyed, they push it as they light, and its clients are
+    /// told where they are as that changes, it moving as they have it, see
+    /// [`Self::apply_modifiers`].
+    pub fn step_liquid_boosters(&mut self, app: &mut base::App, driven: &mut Vehicle, now: f64, fighting: bool) -> io::Result<()> {
+
+        let entity_id = self.entity.id();
+        let alive = self.alive();
+        let Some(liquid_boosters) = &mut self.liquid_boosters else { return Ok(()) };
+
+        let changed = if alive {
+            liquid_boosters.step(now, fighting)
+        } else {
+            liquid_boosters.disable(now)
+        };
+
+        driven.hull.thrust = liquid_boosters.pushing(now).then(|| HullThrust {
+            force: Vec3::Z * liquid_boosters.def.push_def.force,
+            point: liquid_boosters.def.push_def.point,
+        });
+
+        if !changed {
+            return Ok(());
+        }
+
+        debug!(%entity_id, state = ?liquid_boosters.state(), "Changed the liquid fuel boosters' state");
+        self.apply_modifiers(app, driven)?;
+        self.show_liquid_boosters(app)
+
+    }
+
+    /// Tell the clients where its liquid fuel boosters are, if a client drives it.
+    fn show_liquid_boosters(&self, app: &mut base::App) -> io::Result<()> {
+        let Some(liquid_boosters) = &self.liquid_boosters else { return Ok(()) };
+        let Some(nitro) = self.client_driver().and_then(|driver| driver.rechargeable_nitro) else { return Ok(()) };
+        app.component(nitro)?.set_stateStatus(Some(liquid_boosters.status()))
+    }
+
+    /// Its client lights its liquid fuel boosters at game time `now`, or puts them out
+    /// as `lit` says, `driven` in the world, while the battle is `fighting` and it is
+    /// alive, see [`LiquidBoosters::light`] and [`LiquidBoosters::put_out`]: it moves as
+    /// they have it, see [`Self::apply_modifiers`], they push it from its next step as
+    /// they light, see [`Self::step_liquid_boosters`], and its clients are told.
+    pub fn switch_liquid_boosters(
+        &mut self,
+        app: &mut base::App,
+        driven: &mut Vehicle,
+        client: ClientKey,
+        lit: bool,
+        now: f64,
+        fighting: bool,
+    ) -> io::Result<()> {
+
+        let entity_id = self.entity.id();
+        let alive = self.alive();
+
+        let Some(liquid_boosters) = &mut self.liquid_boosters else {
+            warn!(%client, "Ignored liquid fuel boosters without any");
+            return Ok(());
+        };
+
+        if !fighting || !alive {
+            debug!(%client, lit, "Refused liquid fuel boosters: the battle is not on, or the vehicle is destroyed");
+            return Ok(());
+        }
+
+        let switched = if lit { liquid_boosters.light(now) } else { liquid_boosters.put_out(now) };
+        if !switched {
+            debug!(%client, lit, state = ?liquid_boosters.state(), "Refused liquid fuel boosters: not in a state to switch");
+            return Ok(());
+        }
+
+        info!(%client, %entity_id, lit, status = ?liquid_boosters.status(), "Switched the liquid fuel boosters");
+        self.apply_modifiers(app, driven)?;
+        self.show_liquid_boosters(app)
 
     }
 

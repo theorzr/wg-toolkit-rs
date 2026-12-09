@@ -49,8 +49,8 @@ use crate::game::account_commands::{
     CMD_SYNC_SHOP, REQUEST_ID_NO_RESPONSE, RES_CACHE, RES_STREAM, RES_SUCCESS,
 };
 use crate::game::item_defs::{
-    self, AimingDef, BattleFuryDef, MagazineDef, MobilityDef, RocketAccelerationDef, RocketLauncherDef, ShotDef,
-    SiegeDef, VehicleDef, VisionDef,
+    self, AimingDef, BattleFuryDef, MagazineDef, MobilityDef, RechargeableNitroDef, RocketAccelerationDef,
+    RocketLauncherDef, ShotDef, SiegeDef, VehicleDef, VisionDef,
 };
 use crate::{init_tracing, load_script, AppBaseArgs, BaseArgs, CliResult};
 use crate::game::items::{IntCompactDescr, TankmanDescr, VehicleDescr};
@@ -592,6 +592,7 @@ impl BaseThread {
             collision: def.collision,
             siege_def: def.siege_def,
             rocket_acceleration_def: def.rocket_acceleration_def,
+            rechargeable_nitro_def: def.rechargeable_nitro_def,
             battle_fury_def: def.battle_fury_def,
             rocket_launcher_def: def.rocket_launcher_def,
         })
@@ -992,6 +993,8 @@ impl BaseThread {
             battle.auto_shoot_call(client, call);
         } else if let Some((_, call)) = app.decode_component::<schema::RocketAccelerationControllerCell>(component, call) {
             battle.rocket_call(app, client, call);
+        } else if let Some((_, call)) = app.decode_component::<schema::RechargeableNitroControllerCell>(component, call) {
+            battle.nitro_call(app, client, call);
         } else if let Some((_, call)) = app.decode_component::<schema::ChargeShotComponentCell>(component, call) {
             battle.charge_shot_call(app, client, call);
         } else if let Some((_, call)) = app.decode_component::<schema::AutoreloaderSurgeControllerCell>(component, call) {
@@ -1080,6 +1083,8 @@ pub struct VehicleLoadout {
     siege_def: Option<SiegeDef>,
     /// Its rocket boosters, if it has some.
     rocket_acceleration_def: Option<RocketAccelerationDef>,
+    /// Its liquid fuel boosters, if it has some.
+    rechargeable_nitro_def: Option<RechargeableNitroDef>,
     /// Its semi-automatic loading, if it has one.
     battle_fury_def: Option<BattleFuryDef>,
     /// Its gun's coaxial rocket launcher, if it has one.

@@ -39,6 +39,7 @@ pub fn register(app: &mut base::App) -> Result<(), BindError> {
     app.register_component::<LowChargeShotController>()?;
     app.register_component::<LowChargeShotPublicController>()?;
     app.register_component::<RocketAccelerationController>()?;
+    app.register_component::<RechargeableNitroController>()?;
     app.register_component::<NetworkReplicationPointComponent>()?;
     app.register_component::<NetworkVehicleHierarchy>()?;
     Ok(())
@@ -973,6 +974,44 @@ script_dict! {
         pub timeLeft: u16,
         /// How many times they light still, -1 for no end.
         pub reuseCount: i8,
+    }
+}
+
+component_schema! {
+    /// The liquid fuel boosters of a vehicle of `mechanics/rechargeableNitro`: the
+    /// client lights them and puts them out through it, and shows them, their fuel and
+    /// their flames from it.
+    pub RechargeableNitroController {
+        cell {
+            /// Where the boosters are: deploying, ready, burning, cooling down or
+            /// refilling.
+            stateStatus: Option<RechargeableNitroStateStatus>,
+            /// The boosters are to light, sent while they are ready or primed.
+            fn tryActivate();
+            /// The boosters are to go out, sent while they burn.
+            fn tryDeactivate();
+        }
+    }
+}
+
+script_dict! {
+    /// `RECHARGEABLE_NITRO_STATE_STATUS`: where a vehicle's liquid fuel boosters are.
+    #[derive(Debug, Clone)]
+    pub struct RechargeableNitroStateStatus {
+        /// A `RECHARGEABLE_NITRO_STATE`.
+        pub status: u8,
+        /// The game time its state ends at: their fuel burnt out while they burn, their
+        /// cooldown over while preparing, their fuel full while primed; 0 for a state
+        /// that doesn't end.
+        pub endTime: f32,
+        /// How long their fuel burns still as the state starts, in seconds.
+        pub remainingTime: f32,
+        /// Their fuel is full.
+        pub isCharged: bool,
+        /// Their fuel is burnt out: they overheated.
+        pub isEmpty: bool,
+        /// Their fuel is under the share they need to light again.
+        pub isBelowThreshold: bool,
     }
 }
 

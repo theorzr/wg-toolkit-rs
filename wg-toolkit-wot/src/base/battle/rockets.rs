@@ -153,7 +153,7 @@ mod tests {
 
     use glam::Vec3;
 
-    use crate::game::item_defs::RocketPushDef;
+    use crate::game::item_defs::{BoosterMobilityDef, RocketPushDef};
 
     use super::*;
 
@@ -169,10 +169,12 @@ mod tests {
                 point: Vec3::new(0.0, -1.7, -2.1),
                 duration: 0.5,
             },
-            engine_power: 2.5,
-            speed_forward: 1.5,
-            speed_backward: 0.1,
-            rotation_speed: 0.15,
+            boost_def: BoosterMobilityDef {
+                engine_power: 2.5,
+                speed_forward: 1.5,
+                speed_backward: 0.1,
+                rotation_speed: 0.15,
+            },
         })
     }
 

@@ -21,6 +21,7 @@
 //!   period       waiting, counting down, fighting
 //!   vehicle      a vehicle of it, a player's or a bot's: shown, its gun, damaged
 //!   rockets      a vehicle's rocket boosters: deployed, lit, burning, reloading
+//!   nitro        a vehicle's liquid fuel boosters: lit, put out, refilling
 //!   bot          the server driving a vehicle as a dev orders it: where, at what
 //!   shells       its shells in flight, and their tracers
 //!   hit          what a shell does to a vehicle, as the clients are told
@@ -34,6 +35,7 @@ mod spotting;
 mod period;
 mod vehicle;
 mod rockets;
+mod nitro;
 mod fury;
 mod bot;
 mod shells;
@@ -688,6 +690,29 @@ impl Battle {
         
         if let Err(e) = result {
             warn!(%client, "Failed to light the rocket boosters: {e}");
+        }
+
+    }
+
+    /// A cell method of its vehicle's liquid fuel boosters a client called: they light
+    /// or go out, see [`BattleVehicle::switch_liquid_boosters`].
+    pub fn nitro_call(&mut self, app: &mut base::App, client: ClientKey, call: schema::RechargeableNitroControllerCell) {
+
+        let now = self.game_time();
+        let fighting = self.period.fighting();
+        let Some(own) = self.own(client) else { return };
+        let Self { vehicles, world, .. } = self;
+        let vehicle = &mut vehicles[own];
+        let driven = world.vehicle_mut(vehicle.id);
+
+        debug!(%client, "Received a liquid fuel boosters' call: {call:?}");
+        let lit = match call {
+            schema::RechargeableNitroControllerCell::TryActivate {} => true,
+            schema::RechargeableNitroControllerCell::TryDeactivate {} => false,
+        };
+
+        if let Err(e) = vehicle.switch_liquid_boosters(app, driven, client, lit, now, fighting) {
+            warn!(%client, "Failed to switch the liquid fuel boosters: {e}");
         }
 
     }
@@ -1606,8 +1631,9 @@ impl Battle {
 
     }
 
-    /// Step it by a tick: every vehicle's siege mode and rocket boosters step, see
-    /// [`BattleVehicle::step_siege`] and [`BattleVehicle::step_boosters`], its gun aims
+    /// Step it by a tick: every vehicle's siege mode, rocket boosters and liquid fuel
+    /// boosters step, see [`BattleVehicle::step_siege`], [`BattleVehicle::step_boosters`]
+    /// and [`BattleVehicle::step_liquid_boosters`], its gun aims
     /// with the shell it has loaded, see
     /// [`Turret::load`](crate::base::physics::Turret::load), and every vehicle moves as
     /// its driver drives it, a bot as it is ordered, see [`Bot::drive`], its fire order
@@ -1633,6 +1659,7 @@ impl Battle {
             let driven = world.vehicle_mut(vehicle.id);
             vehicle.step_siege(app, driven, now)?;
             vehicle.step_boosters(app, driven, now, fighting)?;
+            vehicle.step_liquid_boosters(app, driven, now, fighting)?;
             vehicle.step_fury(app, now)?;
             if let (Some(loaded), _) = vehicle.gun.shells() {
                 driven.turret.load(loaded);

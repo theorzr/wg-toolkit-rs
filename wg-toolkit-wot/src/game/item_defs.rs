@@ -101,6 +101,9 @@ pub struct VehicleDef {
     pub siege_def: Option<SiegeDef>,
     /// Its rocket boosters, if it has some, tagged `rocketAcceleration`: a BZ-75's.
     pub rocket_acceleration_def: Option<RocketAccelerationDef>,
+    /// Its liquid fuel boosters, if it has some, `mechanics/rechargeableNitro`: a
+    /// BZ-79's.
+    pub rechargeable_nitro_def: Option<RechargeableNitroDef>,
     /// Its semi-automatic loading, if it has one, `mechanics/battleFury`: a T803's.
     pub battle_fury_def: Option<BattleFuryDef>,
     /// Its default gun's coaxial rocket launcher, if it has one: a Ho-Ri Shugo's.
@@ -157,16 +160,46 @@ pub struct RocketAccelerationDef {
     pub duration: f32,
     /// How they push it as they light.
     pub push_def: RocketPushDef,
-    /// What its engine's power is multiplied by while they burn:
-    /// `dynAttrs/engine/power`.
+    /// How it moves while they burn.
+    pub boost_def: BoosterMobilityDef,
+}
+
+/// A vehicle's liquid fuel boosters, as `RechargeableNitroParams` reads its
+/// `mechanics/rechargeableNitro` section: lit and put out at will, they burn their fuel,
+/// as `RocketAccelerationDef`'s boosters move it and push it as they light, and refill
+/// it once put out. They light again only after a cooldown and with enough fuel.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RechargeableNitroDef {
+    /// How long they take to deploy as the battle starts, in seconds: `deployTime`.
+    pub deploy_time: f32,
+    /// How long they take to refill their whole fuel, in seconds: `reloadTime`.
+    pub reload_time: f32,
+    /// How long their whole fuel burns, in seconds: `duration`.
+    pub duration: f32,
+    /// The share of their whole fuel they need to light again once put out:
+    /// `threshold`.
+    pub threshold: f32,
+    /// How long they wait at least to light again once put out, in seconds: `cooldown`.
+    pub cooldown: f32,
+    /// How they push it as they light: `impulse`.
+    pub push_def: RocketPushDef,
+    /// How it moves while they burn: `modifiers`, its top speed forward and how fast it
+    /// turns from `addMaxSpeedForwardBonus` and `addRotationSpeedBonus`.
+    pub boost_def: BoosterMobilityDef,
+}
+
+/// How a vehicle's boosters have it move while they burn: what they multiply its
+/// engine's power, its top speeds and how fast it turns by.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BoosterMobilityDef {
+    /// What its engine's power is multiplied by: `dynAttrs/engine/power`.
     pub engine_power: f32,
-    /// What its top speed forward is multiplied by while they burn:
-    /// `dynAttrs/vehicle/maxSpeed/forward`.
+    /// What its top speed forward is multiplied by: `dynAttrs/vehicle/maxSpeed/forward`.
     pub speed_forward: f32,
-    /// What its top speed backward is multiplied by while they burn:
+    /// What its top speed backward is multiplied by:
     /// `dynAttrs/vehicle/maxSpeed/backward`.
     pub speed_backward: f32,
-    /// What how fast its hull turns is multiplied by while they burn, on every ground:
+    /// What how fast its hull turns is multiplied by, on every ground:
     /// `dynAttrs/vehicle/rotationSpeed`.
     pub rotation_speed: f32,
 }
@@ -2094,6 +2127,11 @@ impl VehicleDef {
                 .and_then(|section| RocketAccelerationDef::read(section, name)))
             .transpose()?;
 
+        let rechargeable_nitro_def = vehicle.get_child_element("mechanics")
+            .and_then(|mechanics| mechanics.get_child_element("rechargeableNitro"))
+            .map(|section| RechargeableNitroDef::read(section, name))
+            .transpose()?;
+
         let battle_fury_def = vehicle.get_child_element("mechanics")
             .and_then(|mechanics| mechanics.get_child_element("battleFury"))
             .map(|section| BattleFuryDef::read(section, name))
@@ -2210,6 +2248,7 @@ impl VehicleDef {
             collision,
             siege_def,
             rocket_acceleration_def,
+            rechargeable_nitro_def,
             battle_fury_def,
             rocket_launcher_def,
         })
@@ -2272,6 +2311,13 @@ impl RocketAccelerationDef {
             duration: Self::read_float(push, "duration", name)?,
         };
 
+        let boost_def = BoosterMobilityDef {
+            engine_power: BoosterMobilityDef::read_factor(section, "dynAttrs/engine/power"),
+            speed_forward: BoosterMobilityDef::read_factor(section, "dynAttrs/vehicle/maxSpeed/forward"),
+            speed_backward: BoosterMobilityDef::read_factor(section, "dynAttrs/vehicle/maxSpeed/backward"),
+            rotation_speed: BoosterMobilityDef::read_factor(section, "dynAttrs/vehicle/rotationSpeed"),
+        };
+
         let uses = section.get_child_integer("reuseCount")
             .ok_or_else(|| invalid(format!("{name} has no rocketAcceleration/reuseCount")))?;
 
@@ -2281,10 +2327,7 @@ impl RocketAccelerationDef {
             uses: u8::try_from(uses).ok(),
             duration: Self::read_float(section, "duration", name)?,
             push_def,
-            engine_power: Self::read_factor(section, "dynAttrs/engine/power"),
-            speed_forward: Self::read_factor(section, "dynAttrs/vehicle/maxSpeed/forward"),
-            speed_backward: Self::read_factor(section, "dynAttrs/vehicle/maxSpeed/backward"),
-            rotation_speed: Self::read_factor(section, "dynAttrs/vehicle/rotationSpeed"),
+            boost_def,
         })
 
     }
@@ -2296,8 +2339,65 @@ impl RocketAccelerationDef {
             .ok_or_else(|| invalid(format!("{name} has no rocketAcceleration {key}")))
     }
 
-    /// The product of a `rocketAcceleration` section's `modifiers/mul` of the given
-    /// attribute, 1 without any.
+}
+
+impl RechargeableNitroDef {
+
+    /// Read a vehicle's `mechanics/rechargeableNitro` section, of the vehicle of the
+    /// given name. Its top speed forward and turning bonuses replace the modifiers of
+    /// theirs, as `RechargeableNitroParams._applyMechanicsAttrs` has them, unless 0.
+    fn read(section: &Element, name: &str) -> io::Result<Self> {
+
+        let push = section.get_child_element("impulse")
+            .ok_or_else(|| invalid(format!("{name} has no rechargeableNitro/impulse")))?;
+        let push_def = RocketPushDef {
+            force: Self::read_float(push, "magnitude", name)? * 1000.0,
+            point: push.get_child_vec3("applyPoint").unwrap_or(Vec3::ZERO),
+            duration: Self::read_float(push, "duration", name)?,
+        };
+
+        let speed_forward_bonus = section.get_child_float("addMaxSpeedForwardBonus").unwrap_or(0.0);
+        let rotation_speed_bonus = section.get_child_float("addRotationSpeedBonus").unwrap_or(0.0);
+        let boost_def = BoosterMobilityDef {
+            engine_power: BoosterMobilityDef::read_factor(section, "dynAttrs/engine/power"),
+            speed_forward: if speed_forward_bonus != 0.0 {
+                (1.0 + speed_forward_bonus).max(0.0)
+            } else {
+                BoosterMobilityDef::read_factor(section, "dynAttrs/vehicle/maxSpeed/forward")
+            },
+            speed_backward: BoosterMobilityDef::read_factor(section, "dynAttrs/vehicle/maxSpeed/backward"),
+            rotation_speed: if rotation_speed_bonus != 0.0 {
+                (1.0 + rotation_speed_bonus).max(0.0)
+            } else {
+                BoosterMobilityDef::read_factor(section, "dynAttrs/vehicle/rotationSpeed")
+            },
+        };
+
+        Ok(Self {
+            deploy_time: Self::read_float(section, "deployTime", name)?,
+            reload_time: Self::read_float(section, "reloadTime", name)?,
+            duration: Self::read_float(section, "duration", name)?,
+            threshold: Self::read_float(section, "threshold", name)?,
+            cooldown: Self::read_float(section, "cooldown", name)?,
+            push_def,
+            boost_def,
+        })
+
+    }
+
+    /// Read a float of a vehicle's `mechanics/rechargeableNitro` section, or of its
+    /// `impulse`, of the vehicle of the given name.
+    fn read_float(section: &Element, key: &str, name: &str) -> io::Result<f32> {
+        section.get_child_float(key)
+            .ok_or_else(|| invalid(format!("{name} has no rechargeableNitro {key}")))
+    }
+
+}
+
+impl BoosterMobilityDef {
+
+    /// The product of a boosters' section's `modifiers/mul` of the given attribute, 1
+    /// without any.
     fn read_factor(section: &Element, attribute: &str) -> f32 {
         section.get_child_element("modifiers")
             .into_iter()
@@ -2306,6 +2406,18 @@ impl RocketAccelerationDef {
             .filter(|modifier| modifier.get_child_string("name") == Some(attribute))
             .filter_map(|modifier| modifier.get_child_float("value"))
             .product()
+    }
+
+    /// How a vehicle moving as `mobility_def` has it moves while its boosters burn: its
+    /// engine stronger, faster forward, slower backward and turning.
+    pub fn boosted(&self, mobility_def: &MobilityDef) -> MobilityDef {
+        MobilityDef {
+            engine_power: mobility_def.engine_power * self.engine_power,
+            speed_forward: mobility_def.speed_forward * self.speed_forward,
+            speed_backward: mobility_def.speed_backward * self.speed_backward,
+            rotation_speed: mobility_def.rotation_speed.map(|speed| speed * self.rotation_speed),
+            ..mobility_def.clone()
+        }
     }
 
 }
@@ -3203,10 +3315,30 @@ mod tests {
         let rockets = def.rocket_acceleration_def.unwrap();
         assert_eq!([rockets.deploy_time, rockets.reload_time, rockets.duration], [5.0, 4.0, 10.0]);
         assert_eq!(rockets.uses, Some(6));
-        assert_eq!([rockets.engine_power, rockets.speed_forward, rockets.speed_backward, rockets.rotation_speed], [2.5, 1.5, 0.1, 0.15]);
+        let boost_def = &rockets.boost_def;
+        assert_eq!([boost_def.engine_power, boost_def.speed_forward, boost_def.speed_backward, boost_def.rotation_speed], [2.5, 1.5, 0.1, 0.15]);
         assert_eq!([rockets.push_def.force, rockets.push_def.duration], [70_000.0, 0.5]);
         assert_eq!(rockets.push_def.point, Vec3::new(-0.062, -1.743, -2.12));
         assert!(VehicleDef::load(&fs, "japan", "J16_ST_B1").unwrap().rocket_acceleration_def.is_none());
+    }
+
+    /// With the game's `res` directory in `WGT_RES_PATH`: the BZ-79's liquid fuel
+    /// boosters, deployed at once, 10 s of fuel refilled in 45 s, lit again from 30 %
+    /// after 5 s, its engine 2.5 times as strong, 1.4 times as fast forward, a tenth
+    /// backward, turning 0.2 times as fast, pushed 50 kN for 0.5 s as they light.
+    #[test]
+    fn real_rechargeable_nitro() {
+        let Ok(res) = std::env::var("WGT_RES_PATH") else { return };
+        let fs = ResFilesystem::new(res).unwrap();
+        let def = VehicleDef::load(&fs, "china", "Ch67_BZ_79").unwrap();
+        assert!(def.rocket_acceleration_def.is_none());
+        let nitro = def.rechargeable_nitro_def.unwrap();
+        assert_eq!([nitro.deploy_time, nitro.reload_time, nitro.duration, nitro.threshold, nitro.cooldown], [0.0, 45.0, 10.0, 0.3, 5.0]);
+        let boost_def = &nitro.boost_def;
+        assert_eq!([boost_def.engine_power, boost_def.speed_backward], [2.5, 0.1]);
+        assert!((boost_def.speed_forward - 1.4).abs() < 1e-6);
+        assert!((boost_def.rotation_speed - 0.2).abs() < 1e-6);
+        assert_eq!([nitro.push_def.force, nitro.push_def.duration], [50_000.0, 0.5]);
     }
 
     /// With the game's `res` directory in `WGT_RES_PATH`: the Strv 103B's siege mode,
