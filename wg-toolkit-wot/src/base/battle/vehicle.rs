@@ -26,6 +26,7 @@ use crate::base::ballistics::stationary_reload::{GunStationaryReload, Stationary
 use crate::base::ballistics::shot::{GunInstallation, Shot, ShotTarget};
 use crate::base::ballistics::rocket_launcher::GunRocketLauncher;
 use crate::base::ballistics::accuracy_stacks::GunAccuracyStacks;
+use crate::base::ballistics::low_charge_shot::GunLowChargeShot;
 use crate::base::ballistics::propellant_gun::GunPropellant;
 use crate::game::collision::{VehicleCollision, VehiclePart};
 use crate::base::ballistics::heat::GunHeat;
@@ -411,6 +412,12 @@ pub struct ClientDriver {
     /// The vehicle's component of its secondary gun, its rocket launcher's, which every
     /// client shows it firing from.
     secondary_gun: Option<ComponentKey<schema::SecondaryGunComponent>>,
+    /// The vehicle's component of its low-charge shot, for one whose gun fires early
+    /// during its reload, which the client fires it from.
+    low_charge_shot: Option<ComponentKey<schema::LowChargeShotController>>,
+    /// The vehicle's component of how its gun firing early shows, which every client
+    /// shows it from.
+    low_charge_shot_public: Option<ComponentKey<schema::LowChargeShotPublicController>>,
     /// The vehicle's component of its shell switcher, for one whose siege mode
     /// calibrates its shells, which every client shows it from.
     shell_switcher: Option<ComponentKey<schema::ShellParamsSwitcherController>>,
@@ -514,6 +521,8 @@ impl BattleVehicle {
                 propellant_gun_status: None,
                 rocket_launcher: None,
                 secondary_gun: None,
+                low_charge_shot: None,
+                low_charge_shot_public: None,
                 shell_switcher: None,
                 rocket_acceleration: None,
                 battle_fury: None,
@@ -666,7 +675,9 @@ impl BattleVehicle {
     /// switches its limit through, and its clients show it from, and the
     /// `schema::AuxiliaryRocketLauncherComponent` and `schema::SecondaryGunComponent` of
     /// a rocket launcher, which the client launches its rocket through, and its clients
-    /// show it from.
+    /// show it from, and the `schema::LowChargeShotController` and
+    /// `schema::LowChargeShotPublicController` of a gun firing early during its reload,
+    /// which the client fires it from, and its clients show it from.
     pub fn enter(&mut self, app: &mut base::App, loadout: &VehicleLoadout) -> io::Result<()> {
 
         let Driver::Client(driver) = &mut self.driver else { return Ok(()) };
@@ -674,11 +685,21 @@ impl BattleVehicle {
         let mut entity = app.entity(self.entity)?;
 
         // A component's changes of a tick go out after those of the components added
-        // before it: the client reads its last shell's state as its reload's time comes.
+        // before it: the client reads its last shell's state, or its low-charge shot's,
+        // as its reload's time comes.
         if let Some(extra_shot_clip) = self.gun.extra_shot_clip() {
             let mut component = entity.add_component::<schema::ExtraShotClipComponent>(Audience::AllClients)?;
             component.set_reloadState(extra_shot_clip.state() as u8)?;
             driver.extra_shot_clip = Some(component.key());
+        }
+        if let Some(low_charge_shot) = self.gun.low_charge_shot() {
+            let state = low_charge_shot_state(low_charge_shot, self.gun.reload_time(), 0.0);
+            let mut component = entity.add_component::<schema::LowChargeShotController>(Audience::AllClients)?;
+            component.set_stateStatus(Some(state))?;
+            driver.low_charge_shot = Some(component.key());
+            let mut component = entity.add_component::<schema::LowChargeShotPublicController>(Audience::AllClients)?;
+            component.set_stateStatus(Some(low_charge_shot_public_state(low_charge_shot)))?;
+            driver.low_charge_shot_public = Some(component.key());
         }
 
         let mut own_vehicle = entity.add_component::<schema::OwnVehicle>(Audience::OwnClient)?;
@@ -1162,7 +1183,8 @@ impl BattleVehicle {
     /// Step its gun's parts at game time `now`, `driven` in the world, those it has: its
     /// dual gun's barrels, its automatic gun's trigger, its temperature, its two
     /// accuracies, its burst charged, its shot heating up, its surge's charges, its
-    /// accuracy levels, its stationary reload, its charge, its rocket launcher.
+    /// accuracy levels, its stationary reload, its charge, its rocket launcher, its
+    /// low-charge shot.
     pub fn step_gun(&mut self, app: &mut base::App, driven: &mut Vehicle, now: f64) -> io::Result<()> {
         self.step_dual_gun(app, now)?;
         self.step_auto_shoot(app, driven, now)?;
@@ -1174,7 +1196,8 @@ impl BattleVehicle {
         self.step_accuracy_stacks(app, driven, now)?;
         self.step_stationary_reload(app, driven, now)?;
         self.step_propellant_gun(app, driven, now)?;
-        self.step_rocket_launcher(app, now)
+        self.step_rocket_launcher(app, now)?;
+        self.step_low_charge_shot(app, driven, now)
     }
 
     /// Step its dual gun, if it has one, at game time `now`: its client is told its volley
@@ -1553,6 +1576,46 @@ impl BattleVehicle {
 
     }
 
+    /// Step its gun's low-charge shot, if it has one, at game time `now`, `driven` in the
+    /// world: settled, see [`Gun::settle_low_charge_shot`], once it changed, its siege
+    /// mode, its low-charge shells and dispersion, is on while its next shot is a
+    /// low-charge one, see [`GunLowChargeShot::low_charged`], and its clients are told.
+    fn step_low_charge_shot(&mut self, app: &mut base::App, driven: &mut Vehicle, now: f64) -> io::Result<()> {
+
+        self.gun.settle_low_charge_shot(now);
+        let Some(low_charge_shot) = self.gun.low_charge_shot_mut() else { return Ok(()) };
+        if !low_charge_shot.take_changed() {
+            return Ok(());
+        }
+
+        let low_charged = low_charge_shot.low_charged();
+        let in_siege = self.siege.as_ref().is_some_and(|siege| siege.state == SIEGE_ENABLED);
+        if low_charged != in_siege {
+            self.start_switching(app, driven, now, low_charged)?;
+        }
+        self.show_low_charge_shot(app, now)
+
+    }
+
+    /// Tell its clients its gun's low-charge shot as it is at game time `now`, if it has
+    /// one and a client drives it: where it is in its reload, and how its gun shows it.
+    fn show_low_charge_shot(&self, app: &mut base::App, now: f64) -> io::Result<()> {
+
+        let Some(low_charge_shot) = self.gun.low_charge_shot() else { return Ok(()) };
+        let Some(driver) = self.client_driver() else { return Ok(()) };
+
+        let state = low_charge_shot_state(low_charge_shot, self.gun.reload_time(), now);
+        debug!(entity_id = %self.entity.id(), "Gave the low-charge shot: {state:?}");
+        if let Some(component) = driver.low_charge_shot {
+            app.component(component)?.set_stateStatus(Some(state))?;
+        }
+        if let Some(component) = driver.low_charge_shot_public {
+            app.component(component)?.set_stateStatus(Some(low_charge_shot_public_state(low_charge_shot)))?;
+        }
+        Ok(())
+
+    }
+
     /// Its client lifts or sets again its gun's charge's limit at game time `now`, the
     /// battle `fighting` or not: switched unless its switch cools down, see
     /// [`GunPropellant::switch_overcharge`], its clients told as the gun steps next.
@@ -1716,7 +1779,9 @@ impl BattleVehicle {
     /// [`GunDualAccuracy::dispersion_factor`], its gun aiming as its burst charged has
     /// it, see [`ChargeableBurstDef::aiming`], and as its accuracy level has it, see
     /// [`GunAccuracyStacks::dispersion_factor`] and [`AccuracyStacksDef::stabilized`],
-    /// and tell its client, if a client drives it, how it aims and how far it sees now.
+    /// and as its next shot being a low-charge one has it, see
+    /// [`GunLowChargeShot::dispersion_factor`], and tell its client, if a client drives
+    /// it, how it aims and how far it sees now.
     ///
     /// [`GunDualAccuracy::dispersion_factor`]: crate::base::ballistics::dual_accuracy::GunDualAccuracy::dispersion_factor
     /// [`ChargeableBurstDef::aiming`]: crate::game::item_defs::ChargeableBurstDef::aiming
@@ -1766,14 +1831,23 @@ impl BattleVehicle {
         }
         let propellant_stage_def = self.gun.propellant_gun().map(GunPropellant::stage_def);
         let propellant_dispersion = propellant_stage_def.map_or(1.0, |stage_def| stage_def.dispersion_factor);
+        let low_charge_dispersion = self.gun.low_charge_shot().map_or(1.0, GunLowChargeShot::dispersion_factor);
         driven.turret.aiming_def.aiming_time *= propellant_stage_def.map_or(1.0, |stage_def| stage_def.aiming_time_factor);
-        driven.turret.aiming_def.dispersion_angle *= heat_dispersion * dual_dispersion * stacks_dispersion * propellant_dispersion;
+        driven.turret.aiming_def.dispersion_angle *= heat_dispersion
+            * dual_dispersion
+            * stacks_dispersion
+            * propellant_dispersion
+            * low_charge_dispersion;
         self.apply_reload_factor();
 
         let Some(own_vehicle) = self.client_driver().and_then(|driver| driver.own_vehicle) else { return Ok(()) };
         let turret = &driven.turret;
         let stun_dispersion = effects.as_ref().map_or(1.0, |effects| effects.min_dispersion);
-        let dispersion_factor = stun_dispersion * heat_dispersion * stacks_dispersion * propellant_dispersion;
+        let dispersion_factor = stun_dispersion
+            * heat_dispersion
+            * stacks_dispersion
+            * propellant_dispersion
+            * low_charge_dispersion;
         
         let mut own_vehicle = app.component(own_vehicle)?;
         own_vehicle.set_targetingInfo(Some(targeting_info(&turret.aiming_def, dispersion_factor, turret.yaw, turret.pitch)))?;
@@ -1810,10 +1884,16 @@ impl BattleVehicle {
     }
 
     /// Its client switches its siege mode on or off at game time `now`, `driven` in the
-    /// world, see [`Self::start_switching`]. Without one, it stays as it is.
+    /// world, see [`Self::start_switching`]. Without one, it stays as it is, as it does
+    /// for a gun firing early, whose low charge switches it, see
+    /// [`Self::step_low_charge_shot`].
     pub fn switch_siege(&mut self, app: &mut base::App, driven: &mut Vehicle, client: ClientKey, now: f64, on: bool) -> io::Result<()> {
         if self.siege.is_none() {
             warn!(%client, on, "Ignored a siege mode switch without one");
+            return Ok(());
+        }
+        if self.gun.low_charge_shot().is_some() {
+            debug!(%client, on, "Refused a siege mode switch: its low charge switches it");
             return Ok(());
         }
         self.start_switching(app, driven, now, on)
@@ -2629,6 +2709,30 @@ fn rocket_launcher_status(
     };
     (status, visual_status)
 
+}
+
+/// The `stateStatus` of a gun's low-charge shot at game time `now`, its gun's whole
+/// reload taking `reload_time` seconds once loaded.
+fn low_charge_shot_state(low_charge_shot: &GunLowChargeShot, reload_time: f32, now: f64) -> schema::LowChargeShotState {
+
+    let reload = low_charge_shot.reload();
+    let base_time = reload.map_or(reload_time, |reload| reload.base_time);
+    schema::LowChargeShotState {
+        reloadingState: low_charge_shot.stage() as u8,
+        baseTime: base_time,
+        timeLeft: reload.map_or(0.0, |reload| (reload.end - now).max(0.0) as f32),
+        endTime: reload.map_or(0.0, |reload| reload.end as f32),
+        lowChargeTime: low_charge_shot.low_charge_time(base_time),
+    }
+
+}
+
+/// The `stateStatus` every client shows a gun's low-charge shot from.
+fn low_charge_shot_public_state(low_charge_shot: &GunLowChargeShot) -> schema::LowChargeShotPublicState {
+    schema::LowChargeShotPublicState {
+        visualState: low_charge_shot.visual() as u8,
+        fullShotChangeTime: low_charge_shot.full_shot_change() as f32,
+    }
 }
 
 /// The `abilityState` of a gun's accuracy levels.

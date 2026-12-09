@@ -36,6 +36,8 @@ pub fn register(app: &mut base::App) -> Result<(), BindError> {
     app.register_component::<PropellantGunController>()?;
     app.register_component::<SecondaryGunComponent>()?;
     app.register_component::<AuxiliaryRocketLauncherComponent>()?;
+    app.register_component::<LowChargeShotController>()?;
+    app.register_component::<LowChargeShotPublicController>()?;
     app.register_component::<RocketAccelerationController>()?;
     app.register_component::<NetworkReplicationPointComponent>()?;
     app.register_component::<NetworkVehicleHierarchy>()?;
@@ -792,6 +794,59 @@ script_dict! {
         pub isReloaded: bool,
         /// The server time its reload started at, while it reloads, else 0.
         pub reloadStartTime: f32,
+    }
+}
+
+component_schema! {
+    /// The low-charge shot of a vehicle whose gun fires early during its reload, its
+    /// gun's `mechanics/lowChargeShot`: its own client fires it from it, and takes its
+    /// gun's reload time from it.
+    pub LowChargeShotController {
+        cell {
+            /// Where it is in its reload, see [`LowChargeShotState`].
+            stateStatus: Option<LowChargeShotState>,
+        }
+    }
+}
+
+script_dict! {
+    /// `LOW_CHARGE_SHOT_STATE`: where a gun firing early is in its reload, its progress
+    /// run on by its client from its end.
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct LowChargeShotState {
+        /// Its `LowChargeShotReloadingState`.
+        pub reloadingState: u8,
+        /// The length of its reload, in seconds.
+        pub baseTime: f32,
+        /// How long is left of its reload, in seconds, 0 once loaded.
+        pub timeLeft: f32,
+        /// The server time its reload ends at, 0 once loaded.
+        pub endTime: f32,
+        /// How long into its reload it fires early from, in seconds.
+        pub lowChargeTime: f32,
+    }
+}
+
+component_schema! {
+    /// How every client shows the gun of a vehicle firing early during its reload, its
+    /// `lowChargeShot` variables.
+    pub LowChargeShotPublicController {
+        cell {
+            /// What it shows, see [`LowChargeShotPublicState`].
+            stateStatus: Option<LowChargeShotPublicState>,
+        }
+    }
+}
+
+script_dict! {
+    /// `LOW_CHARGE_SHOT_PUBLIC_STATE`: whether a gun firing early shows its low-charge
+    /// shot ready or its full shot.
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct LowChargeShotPublicState {
+        /// Its `LowChargeShotVisualState`.
+        pub visualState: u8,
+        /// The server time it last started or stopped showing its full shot at.
+        pub fullShotChangeTime: f32,
     }
 }
 

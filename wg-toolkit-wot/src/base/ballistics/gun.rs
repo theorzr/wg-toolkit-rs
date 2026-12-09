@@ -42,6 +42,8 @@
 //!                  it is, and spends some
 //!   rocket_launcher  a second gun, coaxial: its rocket launched on demand, see
 //!                  Gun::launch_rocket, then reloaded
+//!   low_charge_shot  fire fires a low-charge shot during its reload, past its first
+//!                  share and before its last seconds
 //! ```
 
 use std::f32::consts::TAU;
@@ -57,6 +59,7 @@ use super::chargeable_burst::GunChargeableBurst;
 use super::auto_reload_surge::{self, GunAutoReloadSurge};
 use super::stationary_reload::GunStationaryReload;
 use super::rocket_launcher::GunRocketLauncher;
+use super::low_charge_shot::GunLowChargeShot;
 use super::extra_shot_clip::GunExtraShotClip;
 use super::shot::{GunInstallation, Shot};
 use super::propellant_gun::GunPropellant;
@@ -152,6 +155,8 @@ pub struct Gun {
     propellant_gun: Option<GunPropellant>,
     /// Its coaxial rocket launcher, for a gun that has one.
     rocket_launcher: Option<GunRocketLauncher>,
+    /// Its low-charge shot, for a gun firing early during its reload.
+    low_charge_shot: Option<GunLowChargeShot>,
     /// The id the next shell fired takes.
     next_shot_id: i32,
 }
@@ -211,6 +216,7 @@ impl Gun {
             extra_shot_clip: None,
             propellant_gun: None,
             rocket_launcher: None,
+            low_charge_shot: None,
             next_shot_id: 1,
         }
 
@@ -237,8 +243,9 @@ impl Gun {
     /// charges for a gun firing its bursts once charged, none, its shot heating up for
     /// a gun whose shot does, idle, its surge's charges for a magazine whose loading is
     /// hurried on demand, its first ones, its accuracy levels for a gun more accurate
-    /// the longer its vehicle stays slow, its initial one, and its stationary reload for
-    /// a magazine reloading only with its turret locked, idle.
+    /// the longer its vehicle stays slow, its initial one, its stationary reload for a
+    /// magazine reloading only with its turret locked, idle, and its low-charge shot for
+    /// a gun firing early during its reload, empty.
     pub fn with_magazine(mut self, magazine_def: MagazineDef) -> Self {
         self.dual_gun = magazine_def.dual_gun_def.clone().map(DualGun::new);
         self.auto_shoot = magazine_def.auto_shoot_def.clone().map(|def| AutoShootGun::new(def, magazine_def.interval));
@@ -252,6 +259,7 @@ impl Gun {
         self.stationary_reload = magazine_def.stationary_reload_def.clone().map(GunStationaryReload::new);
         self.extra_shot_clip = magazine_def.extra_shot_clip_def.clone().map(GunExtraShotClip::new);
         self.propellant_gun = magazine_def.propellant_gun_def.clone().map(GunPropellant::new);
+        self.low_charge_shot = magazine_def.low_charge_shot_def.clone().map(GunLowChargeShot::new);
         self.magazine_def = magazine_def;
         self
     }
@@ -276,7 +284,8 @@ impl Gun {
     /// of a stationary reload nothing unless idle, see [`GunStationaryReload`]; a
     /// magazine reloading while it holds its last shell fires it meanwhile, see
     /// [`GunExtraShotClip`]; a gun of a charge fires its shell boosted by it, unless
-    /// one it boosts none of, and spends some, see [`GunPropellant`].
+    /// one it boosts none of, and spends some, see [`GunPropellant`]; a gun firing early
+    /// fires its shell during its reload, loaded at once, see [`GunLowChargeShot`].
     ///
     /// A dual gun fires its active barrel instead, see [`DualGun::fire`].
     pub fn fire(&mut self, now: f64, aim: &GunAim) -> Option<Shot> {
@@ -285,7 +294,12 @@ impl Gun {
             return self.fire_barrel(now, aim);
         }
 
-        self.settle(now);
+        self.settle_low_charge_shot(now);
+        let fires_early = self.low_charge_shot.as_ref().is_some_and(GunLowChargeShot::fires_early);
+        if fires_early && self.full_magazine() > 0 {
+            self.magazine_shells = self.full_magazine();
+            self.reload = None;
+        }
         let fires_last = self.extra_shot_clip.as_ref().is_some_and(|extra_shot_clip| extra_shot_clip.fires_last(now));
         if self.burst_shells.is_some() || !(self.is_loaded(now) || fires_last) || self.magazine_shells == 0 {
             return None;
@@ -775,6 +789,27 @@ impl Gun {
     /// Its coaxial rocket launcher, if it has one, to step.
     pub fn rocket_launcher_mut(&mut self) -> Option<&mut GunRocketLauncher> {
         self.rocket_launcher.as_mut()
+    }
+
+    /// Its low-charge shot, for a gun firing early during its reload.
+    pub fn low_charge_shot(&self) -> Option<&GunLowChargeShot> {
+        self.low_charge_shot.as_ref()
+    }
+
+    /// Its low-charge shot, for a gun firing early during its reload, to tell its
+    /// clients once it changed.
+    pub fn low_charge_shot_mut(&mut self) -> Option<&mut GunLowChargeShot> {
+        self.low_charge_shot.as_mut()
+    }
+
+    /// Bring it to game time `now`, see [`Self::settle`], then its low-charge shot, if
+    /// it has one, to where its reload is, see [`GunLowChargeShot::settle`].
+    pub fn settle_low_charge_shot(&mut self, now: f64) {
+        self.settle(now);
+        let loaded = self.magazine_shells > 0;
+        if let Some(low_charge_shot) = &mut self.low_charge_shot {
+            low_charge_shot.settle(now, self.reload, loaded);
+        }
     }
 
     /// Its surge's charges, for a magazine whose loading is hurried on demand.
@@ -1346,7 +1381,7 @@ mod tests {
     use crate::game::items::{item_type, IntCompactDescr};
     use crate::game::item_defs::{
         AutoReloadDef, AutoShootDef, ChargeableBurstDef, DualGunDef, ExtraShotClipDef, ShellKind,
-        StationaryReloadDef,
+        LowChargeShotDef, StationaryReloadDef,
     };
 
     use super::super::stationary_reload::StationaryReloadState;
@@ -1374,18 +1409,7 @@ mod tests {
             interval: 2.0,
             burst_size,
             burst_interval: 0.5,
-            auto_shoot_def: None,
-            dual_gun_def: None,
-            heat_def: None,
-            dual_accuracy_def: None,
-            auto_reload_def: None,
-            chargeable_burst_def: None,
-            charge_shot_def: None,
-            auto_reload_surge_def: None,
-            accuracy_stacks_def: None,
-            stationary_reload_def: None,
-            extra_shot_clip_def: None,
-            propellant_gun_def: None,
+            ..MagazineDef::default()
         }
     }
 
@@ -1450,6 +1474,29 @@ mod tests {
 
         // Out of shells.
         assert!(fire(&mut gun, 20.0).is_none());
+
+    }
+
+    #[test]
+    fn fires_early_during_its_reload() {
+
+        let mut magazine_def = magazine(1, 1);
+        magazine_def.low_charge_shot_def = Some(LowChargeShotDef {
+            reload_time_factor: 0.5,
+            almost_finished_time: 2.0,
+            dispersion_factor: 1.3,
+        });
+        let mut gun = filled(Gun::new(vec![(shell_of(1), 10)], 20.0).with_magazine(magazine_def));
+        assert!(fire(&mut gun, 0.0).is_some());
+
+        // Its reload's first half, then a low-charge shot starting it again.
+        assert!(fire(&mut gun, 9.0).is_none());
+        assert!(fire(&mut gun, 10.5).is_some());
+        assert_eq!(gun.reload(), reloading(20.0, 30.5));
+
+        // Its reload's last seconds, then loaded.
+        assert!(fire(&mut gun, 29.0).is_none());
+        assert!(fire(&mut gun, 30.5).is_some());
 
     }
 

@@ -651,11 +651,7 @@ impl ShotDef {
             .unwrap_or(caliber * caliber / 5555.0);
         let effects = shell.get_child_string("effects")
             .ok_or_else(|| invalid(format!("shell {shell_name} has no effects")))?;
-        let splash_radius = files.shot_effects.get_child_element(effects)
-            .and_then(|effects| effects.get_child_value_at(&["physicsParams", "splashRadius"]))
-            .and_then(pxml::Value::as_float)
-            .unwrap_or(0.0)
-            .max(explosion_radius);
+        let splash_radius = files.splash_radius(effects, explosion_radius);
         let high_explosive = kind_name == "HIGH_EXPLOSIVE";
 
         Ok(Self {
@@ -724,14 +720,15 @@ impl ShotDef {
     }
 
     /// This shell as its gun's own entry for it in a vehicle's `shots` overrides it,
-    /// `local`, as `_readShotLocal` and `_readShellLocal` read it, scaled by
-    /// `projectile_speed_factor`: its damage, an AP kind's normalization and ricochet
-    /// angle, a HEAT shell's ricochet angle and loss behind a screen, its penetration,
-    /// speed, gravity and range.
-    pub fn local(&self, local: &Element, projectile_speed_factor: f32) -> Self {
+    /// `local`, as `_readShotLocal` and `_readShellLocal` read it, with the game's common
+    /// definitions in `files`: its damage, an AP kind's normalization and ricochet
+    /// angle, a HEAT shell's ricochet angle and loss behind a screen, its effects, its
+    /// penetration, speed, gravity and range.
+    fn local(&self, local: &Element, files: &ShotFiles) -> Self {
 
         let mut shot_def = self.clone();
         let kind = self.kind();
+        let projectile_speed_factor = files.projectile_speed_factor;
 
         if let Some([near, far]) = local.get_child_value_at(&["damage", "armor"]).and_then(float_pair) {
             shot_def.damage_near = near;
@@ -753,6 +750,15 @@ impl ShotDef {
         }
         if let Some(loss) = local.get_child_float("piercingPowerLossFactorByDistance").filter(|_| kind == ShellKind::HollowCharge) {
             shot_def.jet_pen_loss = 10.0 * loss;
+        }
+
+        if let Some(effects) = local.get_child_string("effects") {
+            if let Some(effects_index) = files.effects_index(effects) {
+                shot_def.effects_index = effects_index;
+                shot_def.pierced_sticker = files.sticker(effects, "armorPierced");
+                shot_def.resisted_sticker = files.sticker(effects, "armorResisted");
+                shot_def.splash_radius = files.splash_radius(effects, shot_def.explosion_radius);
+            }
         }
 
         if let Some([near, far]) = local.get_child_value("piercingPower").and_then(float_pair) {
@@ -1037,6 +1043,9 @@ pub struct MagazineDef {
     /// How its gun's charge builds up and boosts its shells' damage, for a gun with the
     /// `propellantAfterburnerGun` mechanic: a Fauteur's.
     pub propellant_gun_def: Option<PropellantGunDef>,
+    /// How its gun fires early during its reload, for a gun with the `lowChargeShot`
+    /// mechanic: a Gorilla's.
+    pub low_charge_shot_def: Option<LowChargeShotDef>,
 }
 
 /// How a vehicle's next shot gets more accurate while it stays slow, its
@@ -1162,6 +1171,24 @@ pub struct ExtraShotClipDef {
     /// How much longer its reload takes once its last shell is fired during it, in
     /// seconds: `extraReloadTime`.
     pub extra_reload_time: f32,
+}
+
+/// How a gun fires early during its reload, its `mechanics/lowChargeShot` section, as
+/// `LowChargeShotParams` reads it: from this share of its reload on, a low-charge shot,
+/// its siege mode's shells, more dispersed; not in its last seconds, then a full one
+/// once loaded. Its siege mode is its low charge, which the server switches.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LowChargeShotDef {
+    /// The share of its reload after which it fires a low-charge shot:
+    /// `reloadTimeCoefficient`, which `getLowChargeReloadTime` takes as its rate of
+    /// fire with them.
+    pub reload_time_factor: f32,
+    /// How long before its reload ends it fires nothing, in seconds:
+    /// `almostFinishedTime`.
+    pub almost_finished_time: f32,
+    /// What its dispersion is multiplied by for a low-charge shot: its
+    /// `dynAttrs/multShotDispersionFactor` modifiers.
+    pub dispersion_factor: f32,
 }
 
 /// How a vehicle's shot heats up before it is fired, its `mechanics/chargeShot` section,
@@ -1325,6 +1352,7 @@ impl Default for MagazineDef {
             stationary_reload_def: None,
             extra_shot_clip_def: None,
             propellant_gun_def: None,
+            low_charge_shot_def: None,
         }
     }
 }
@@ -1802,6 +1830,29 @@ impl ExtraShotClipDef {
 
 }
 
+impl LowChargeShotDef {
+
+    /// Read a gun's `lowChargeShot` section, of the gun of the given name.
+    fn read(section: &Element, gun_name: &str) -> io::Result<Self> {
+        Ok(Self {
+            reload_time_factor: Self::read_float(section, "reloadTimeCoefficient", gun_name)?,
+            almost_finished_time: Self::read_float(section, "almostFinishedTime", gun_name)?,
+            dispersion_factor: ChargeableBurstDef::read_factor(
+                section.get_child_element("modifiers"),
+                "dynAttrs/multShotDispersionFactor",
+            ),
+        })
+    }
+
+    /// A non-negative float of the gun `gun_name`'s section, at `key`.
+    fn read_float(section: &Element, key: &str, gun_name: &str) -> io::Result<f32> {
+        section.get_child_float(key)
+            .filter(|&value| value >= 0.0)
+            .ok_or_else(|| invalid(format!("gun {gun_name} has no valid lowChargeShot/{key}")))
+    }
+
+}
+
 impl AutoReloadDef {
 
     /// Read a gun's `autoreload` section, of the gun of the given name: a single time
@@ -2006,7 +2057,7 @@ impl VehicleDef {
                 .and_then(|turret| turret.get_child_element("guns"))
                 .and_then(|guns| guns.get_child_element(&gun_name))
                 .and_then(|gun| gun.get_child_element("shots"));
-            let siege_shot_defs = local_shot_defs(&shot_defs, &shell_names, siege_shots, projectile_speed_factor);
+            let siege_shot_defs = local_shot_defs(&shot_defs, &shell_names, siege_shots, &shot_files);
 
             let mobility_def = mobility(
                 fs,
@@ -2120,6 +2171,10 @@ impl VehicleDef {
             propellant_gun_def: gun.child("mechanics")
                 .and_then(|mechanics| mechanics.get_child_element("propellantAfterburnerGun"))
                 .map(|section| PropellantGunDef::read(section, &shot_files, nation, gun.name))
+                .transpose()?,
+            low_charge_shot_def: gun.child("mechanics")
+                .and_then(|mechanics| mechanics.get_child_element("lowChargeShot"))
+                .map(|section| LowChargeShotDef::read(section, gun.name))
                 .transpose()?,
         };
 
@@ -2404,6 +2459,17 @@ impl<'a> ShotFiles<'a> {
             .map(|index| index as u8)
     }
 
+    /// How far the explosion of these effects reaches the destructibles around it, in
+    /// metres, for a shell exploding this far: their `physicsParams/splashRadius`, and no
+    /// less than `explosion_radius`.
+    fn splash_radius(&self, effects: &str, explosion_radius: f32) -> f32 {
+        self.shot_effects.get_child_element(effects)
+            .and_then(|effects| effects.get_child_value_at(&["physicsParams", "splashRadius"]))
+            .and_then(pxml::Value::as_float)
+            .unwrap_or(0.0)
+            .max(explosion_radius)
+    }
+
     /// The damage sticker these effects leave on this outcome, see [`target_sticker`].
     fn sticker(&self, effects: &str, outcome: &str) -> Option<u8> {
         target_sticker(&self.shot_effects, &self.damage_stickers, effects, outcome)
@@ -2522,17 +2588,18 @@ fn read_collision(
 
 /// A vehicle's shots, `shot_defs` of the shells `shell_names`, as another definition of
 /// it, its siege mode's, overrides them with its gun's own `shots` there, `local`, see
-/// [`ShotDef::local`], as `_readGun` reads them over the shared gun's.
+/// [`ShotDef::local`], with the game's common definitions in `files`, as `_readGun`
+/// reads them over the shared gun's.
 fn local_shot_defs(
     shot_defs: &[ShotDef],
     shell_names: &[String],
     local: Option<&Element>,
-    projectile_speed_factor: f32,
+    files: &ShotFiles,
 ) -> Vec<ShotDef> {
     shot_defs.iter()
         .zip(shell_names)
         .map(|(shot_def, shell_name)| match local.and_then(|shots| shots.get_child_element(shell_name)) {
-            Some(local) => shot_def.local(local, projectile_speed_factor),
+            Some(local) => shot_def.local(local, files),
             None => shot_def.clone(),
         })
         .collect()
@@ -3303,6 +3370,28 @@ mod tests {
         assert_eq!(rocket_launcher.shot_def.caliber, 120.0);
         assert!(rocket_launcher.prefab.unwrap().ends_with("gun_12_cm_Shisei_Funshinhou.prefab"));
         assert!(VehicleDef::load(&fs, "france", "F143_Fauteur").unwrap().rocket_launcher_def.is_none());
+    }
+
+    /// With the game's `res` directory in `WGT_RES_PATH`: the Gorilla's low-charge shot,
+    /// its siege mode's AP shell less damaging, with its own effects.
+    #[test]
+    fn real_low_charge_shot() {
+
+        let Ok(res) = std::env::var("WGT_RES_PATH") else { return };
+        let fs = ResFilesystem::new(res).unwrap();
+        let def = VehicleDef::load(&fs, "usa", "A195_Gorilla").unwrap();
+
+        let low_charge_shot = def.magazine_def.low_charge_shot_def.clone().unwrap();
+        assert_eq!(low_charge_shot.reload_time_factor, 0.5);
+        assert_eq!(low_charge_shot.almost_finished_time, 2.0);
+        assert_eq!(low_charge_shot.dispersion_factor, 1.3);
+
+        let siege_def = def.siege_def.unwrap();
+        let [full, low] = [&def.shot_defs[0], &siege_def.shot_defs[0]];
+        assert_eq!([full.damage_near, low.damage_near], [800.0, 390.0]);
+        assert_eq!([full.pen_near, low.pen_near], [305.0, 255.0]);
+        assert_ne!(full.effects_index, low.effects_index);
+
     }
 
     /// Its gun's pitch limits forward, `minPitch` then `maxPitch`, in degrees, rounded.
