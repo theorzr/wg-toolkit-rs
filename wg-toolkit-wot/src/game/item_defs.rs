@@ -99,7 +99,8 @@ pub struct VehicleDef {
     pub collision: Arc<VehicleCollision>,
     /// Its siege mode, if it has one: a wheeled vehicle's fast one.
     pub siege_def: Option<SiegeDef>,
-    /// Its rocket boosters, if it has some, tagged `rocketAcceleration`: a BZ-75's.
+    /// Its rocket boosters, if it has some: a BZ-75's, tagged `rocketAcceleration`, or a
+    /// PTZ-78's staged ones, `mechanics/stagedJetBoosters`.
     pub rocket_acceleration_def: Option<RocketAccelerationDef>,
     /// Its liquid fuel boosters, if it has some, `mechanics/rechargeableNitro`: a
     /// BZ-79's.
@@ -145,11 +146,15 @@ pub struct BattleFuryDef {
 }
 
 /// A vehicle's rocket boosters, as `_readRocketAccelerationParams` reads its
-/// `rocketAcceleration` section: lit, they burn a while, its engine stronger and its
-/// top speed forward higher, but backing and turning slower, and push it as they light;
-/// then they reload, so many times. They light once deployed, a while into the battle.
+/// `rocketAcceleration` section, or `StagedJetBoostersParams` its
+/// `mechanics/stagedJetBoosters`: lit, they burn a while, its engine stronger and its
+/// top speed forward higher, and push it as they light; then they reload, so many
+/// times. They light once deployed, a while into the battle.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RocketAccelerationDef {
+    /// Whether they are staged jet boosters, `mechanics/stagedJetBoosters`: their left
+    /// and right rockets burn apart, as its driver turns it.
+    pub staged: bool,
     /// How long they take to deploy as the battle starts, in seconds: `deployTime`.
     pub deploy_time: f32,
     /// How long they take to reload once burnt out, in seconds: `reloadTime`.
@@ -162,6 +167,9 @@ pub struct RocketAccelerationDef {
     pub push_def: RocketPushDef,
     /// How it moves while they burn.
     pub boost_def: BoosterMobilityDef,
+    /// Their CGF prefab, if they have one: staged ones' hull `slotPrefabs/rocket_joint`,
+    /// which shows each side's rockets burning, once the server replicates it.
+    pub prefab: Option<String>,
 }
 
 /// A vehicle's liquid fuel boosters, as `RechargeableNitroParams` reads its
@@ -216,6 +224,9 @@ pub struct RocketPushDef {
     pub point: Vec3,
     /// How long they push, in seconds: `duration`.
     pub duration: f32,
+    /// The signed speeds along its heading it must be within for them to push, in m/s:
+    /// `impulseSpeedLimits`, in km/h, none for any.
+    pub speed_limits: Option<[f32; 2]>,
 }
 
 /// A vehicle's siege mode, which vehicles tagged `siegeMode` switch to and back: how it
@@ -2121,11 +2132,21 @@ impl VehicleDef {
             None
         };
 
-        let rocket_acceleration_def = tags.contains(&"rocketAcceleration")
-            .then(|| vehicle.get_child_element("rocketAcceleration")
-                .ok_or_else(|| invalid(format!("{name} has no rocketAcceleration section")))
-                .and_then(|section| RocketAccelerationDef::read(section, name)))
-            .transpose()?;
+        let staged_jet_boosters = vehicle.get_child_element("mechanics")
+            .and_then(|mechanics| mechanics.get_child_element("stagedJetBoosters"));
+        let rocket_acceleration_def = if let Some(section) = staged_jet_boosters {
+            let prefab = vehicle.get_child_element("hull")
+                .and_then(|hull| hull.get_child_element("slotPrefabs"))
+                .and_then(|prefabs| prefabs.get_child_string("rocket_joint"))
+                .map(str::to_string);
+            Some(RocketAccelerationDef { prefab, ..RocketAccelerationDef::read(section, true, name)? })
+        } else {
+            tags.contains(&"rocketAcceleration")
+                .then(|| vehicle.get_child_element("rocketAcceleration")
+                    .ok_or_else(|| invalid(format!("{name} has no rocketAcceleration section")))
+                    .and_then(|section| RocketAccelerationDef::read(section, false, name)))
+                .transpose()?
+        };
 
         let rechargeable_nitro_def = vehicle.get_child_element("mechanics")
             .and_then(|mechanics| mechanics.get_child_element("rechargeableNitro"))
@@ -2300,15 +2321,20 @@ impl BattleFuryDef {
 
 impl RocketAccelerationDef {
 
-    /// Read a vehicle's `rocketAcceleration` section, of the vehicle of the given name.
-    fn read(section: &Element, name: &str) -> io::Result<Self> {
+    /// Read a vehicle's `rocketAcceleration` section, or its `mechanics/stagedJetBoosters`
+    /// for `staged` ones, of the vehicle of the given name.
+    fn read(section: &Element, staged: bool, name: &str) -> io::Result<Self> {
 
         let push = section.get_child_element("impulse")
-            .ok_or_else(|| invalid(format!("{name} has no rocketAcceleration/impulse")))?;
+            .ok_or_else(|| invalid(format!("{name} has no rocket boosters' impulse")))?;
+        let speed_limits = section.get_child_value("impulseSpeedLimits")
+            .and_then(pxml::Value::as_vec2)
+            .map(|limits| (limits / 3.6).to_array());
         let push_def = RocketPushDef {
             force: Self::read_float(push, "magnitude", name)? * 1000.0,
             point: push.get_child_vec3("applyPoint").unwrap_or(Vec3::ZERO),
             duration: Self::read_float(push, "duration", name)?,
+            speed_limits,
         };
 
         let boost_def = BoosterMobilityDef {
@@ -2319,24 +2345,36 @@ impl RocketAccelerationDef {
         };
 
         let uses = section.get_child_integer("reuseCount")
-            .ok_or_else(|| invalid(format!("{name} has no rocketAcceleration/reuseCount")))?;
+            .ok_or_else(|| invalid(format!("{name} has no rocket boosters' reuseCount")))?;
 
         Ok(Self {
+            staged,
             deploy_time: Self::read_float(section, "deployTime", name)?,
             reload_time: Self::read_float(section, "reloadTime", name)?,
             uses: u8::try_from(uses).ok(),
             duration: Self::read_float(section, "duration", name)?,
             push_def,
             boost_def,
+            prefab: None,
         })
 
     }
 
-    /// Read a float of a vehicle's `rocketAcceleration` section, or of its `impulse`,
-    /// of the vehicle of the given name.
+    /// Read a float of a vehicle's rocket boosters' section, or of its `impulse`, of
+    /// the vehicle of the given name.
     fn read_float(section: &Element, key: &str, name: &str) -> io::Result<f32> {
         section.get_child_float(key)
-            .ok_or_else(|| invalid(format!("{name} has no rocketAcceleration {key}")))
+            .ok_or_else(|| invalid(format!("{name} has no rocket boosters' {key}")))
+    }
+
+}
+
+impl RocketPushDef {
+
+    /// Whether boosters push a vehicle going at this signed speed along its heading,
+    /// in m/s: within their speed limits, if any.
+    pub fn pushes_at(&self, speed: f32) -> bool {
+        self.speed_limits.is_none_or(|[backward, forward]| (backward..=forward).contains(&speed))
     }
 
 }
@@ -2354,6 +2392,7 @@ impl RechargeableNitroDef {
             force: Self::read_float(push, "magnitude", name)? * 1000.0,
             point: push.get_child_vec3("applyPoint").unwrap_or(Vec3::ZERO),
             duration: Self::read_float(push, "duration", name)?,
+            speed_limits: None,
         };
 
         let speed_forward_bonus = section.get_child_float("addMaxSpeedForwardBonus").unwrap_or(0.0);
@@ -3319,7 +3358,29 @@ mod tests {
         assert_eq!([boost_def.engine_power, boost_def.speed_forward, boost_def.speed_backward, boost_def.rotation_speed], [2.5, 1.5, 0.1, 0.15]);
         assert_eq!([rockets.push_def.force, rockets.push_def.duration], [70_000.0, 0.5]);
         assert_eq!(rockets.push_def.point, Vec3::new(-0.062, -1.743, -2.12));
+        assert!(!rockets.staged && rockets.push_def.speed_limits.is_none());
         assert!(VehicleDef::load(&fs, "japan", "J16_ST_B1").unwrap().rocket_acceleration_def.is_none());
+    }
+
+    /// With the game's `res` directory in `WGT_RES_PATH`: the PTZ-78's staged jet
+    /// boosters, deployed in 5 s, burning 10 s eight times, 15 s apart, its engine 1.1
+    /// times as strong, 1.125 times as fast forward, turning 1.3 times as fast, pushed
+    /// 50 kN for 0.3 s as they light, within 20 km/h.
+    #[test]
+    fn real_staged_jet_boosters() {
+        let Ok(res) = std::env::var("WGT_RES_PATH") else { return };
+        let fs = ResFilesystem::new(res).unwrap();
+        let def = VehicleDef::load(&fs, "china", "Ch70_PTZ_78").unwrap();
+        let rockets = def.rocket_acceleration_def.unwrap();
+        assert!(rockets.staged);
+        assert_eq!([rockets.deploy_time, rockets.reload_time, rockets.duration], [5.0, 15.0, 10.0]);
+        assert_eq!(rockets.uses, Some(8));
+        let boost_def = &rockets.boost_def;
+        assert_eq!([boost_def.engine_power, boost_def.speed_forward, boost_def.speed_backward, boost_def.rotation_speed], [1.1, 1.125, 1.0, 1.3]);
+        assert_eq!([rockets.push_def.force, rockets.push_def.duration], [50_000.0, 0.3]);
+        assert!(rockets.prefab.unwrap().ends_with("Ch70_PTZ_78_staged_boosters.prefab"));
+        let [backward, forward] = rockets.push_def.speed_limits.unwrap();
+        assert!((backward + 20.0 / 3.6).abs() < 1e-5 && (forward - 20.0 / 3.6).abs() < 1e-5);
     }
 
     /// With the game's `res` directory in `WGT_RES_PATH`: the BZ-79's liquid fuel

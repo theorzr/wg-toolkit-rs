@@ -257,6 +257,7 @@ mod tests {
                 force: 50_000.0,
                 point: Vec3::new(0.0, -1.7, -2.1),
                 duration: 0.5,
+                speed_limits: None,
             },
             boost_def: BoosterMobilityDef {
                 engine_power: 2.5,

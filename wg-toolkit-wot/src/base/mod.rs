@@ -993,6 +993,8 @@ impl BaseThread {
             battle.auto_shoot_call(client, call);
         } else if let Some((_, call)) = app.decode_component::<schema::RocketAccelerationControllerCell>(component, call) {
             battle.rocket_call(app, client, call);
+        } else if let Some((_, call)) = app.decode_component::<schema::StagedJetBoostersControllerCell>(component, call) {
+            battle.staged_rocket_call(app, client, call);
         } else if let Some((_, call)) = app.decode_component::<schema::RechargeableNitroControllerCell>(component, call) {
             battle.nitro_call(app, client, call);
         } else if let Some((_, call)) = app.decode_component::<schema::ChargeShotComponentCell>(component, call) {

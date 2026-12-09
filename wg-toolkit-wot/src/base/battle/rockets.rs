@@ -1,6 +1,7 @@
 //! A vehicle's rocket boosters, see [`RocketBoosters`].
 
 use crate::game::item_defs::RocketAccelerationDef;
+use crate::base::physics::movement_flag;
 use crate::game::schema;
 
 
@@ -24,6 +25,20 @@ pub enum RocketBoostersState {
     Empty = 6,
 }
 
+/// Which rockets of a vehicle's staged jet boosters burn, numbered as the clients know
+/// them, `AcceleratorStatus`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JetBoostersSides {
+    /// None: they don't burn, or its driver backs or leaves it.
+    None = 0,
+    /// The left one, which turns it right.
+    Left = 1,
+    /// The right one, which turns it left.
+    Right = 2,
+    /// Both, which drive it forward.
+    Both = 3,
+}
+
 /// A vehicle's rocket boosters, see [`RocketAccelerationDef`]: deployed as the battle
 /// starts, then lit, burning a while, reloading, until spent. They can't be put out.
 #[derive(Debug, Clone)]
@@ -38,6 +53,8 @@ pub struct RocketBoosters {
     until: Option<f64>,
     /// How many times they light still, none for no end.
     uses: Option<u8>,
+    /// Which of their rockets burn, staged ones', see [`Self::steer`].
+    sides: JetBoostersSides,
 }
 
 impl RocketBoosters {
@@ -51,6 +68,7 @@ impl RocketBoosters {
             since: 0.0,
             until: None,
             uses,
+            sides: JetBoostersSides::None,
         }
     }
 
@@ -120,6 +138,35 @@ impl RocketBoosters {
 
     }
 
+    /// Which of their rockets burn.
+    pub fn sides(&self) -> JetBoostersSides {
+        self.sides
+    }
+
+    /// Have staged ones' rockets burn as its driver drives it, by its movement flags:
+    /// the right one as it turns left, the left one as it turns right, both as it goes
+    /// forward, none as it backs or stands, nor while they don't burn. Whether that
+    /// changed.
+    pub fn steer(&mut self, flags: u8) -> bool {
+
+        let sides = if !self.def.staged || !self.burning() || flags & movement_flag::BACKWARD != 0 {
+            JetBoostersSides::None
+        } else if flags & movement_flag::ROTATE_LEFT != 0 {
+            JetBoostersSides::Right
+        } else if flags & movement_flag::ROTATE_RIGHT != 0 {
+            JetBoostersSides::Left
+        } else if flags & movement_flag::FORWARD != 0 {
+            JetBoostersSides::Both
+        } else {
+            JetBoostersSides::None
+        };
+
+        let changed = sides != self.sides;
+        self.sides = sides;
+        changed
+
+    }
+
     /// Put them out of use at game time `now`, their vehicle destroyed. Whether they
     /// changed state.
     pub fn disable(&mut self, now: f64) -> bool {
@@ -160,6 +207,7 @@ mod tests {
     /// A BZ-75's boosters: deployed in 5 s, burning 10 s twice, 4 s apart.
     fn boosters() -> RocketBoosters {
         RocketBoosters::new(RocketAccelerationDef {
+            staged: false,
             deploy_time: 5.0,
             reload_time: 4.0,
             uses: Some(2),
@@ -168,6 +216,7 @@ mod tests {
                 force: 70_000.0,
                 point: Vec3::new(0.0, -1.7, -2.1),
                 duration: 0.5,
+                speed_limits: None,
             },
             boost_def: BoosterMobilityDef {
                 engine_power: 2.5,
@@ -175,6 +224,7 @@ mod tests {
                 speed_backward: 0.1,
                 rotation_speed: 0.15,
             },
+            prefab: None,
         })
     }
 
@@ -208,6 +258,33 @@ mod tests {
         assert!(boosters.step(50.0, true));
         assert_eq!(boosters.state(), RocketBoostersState::Empty);
         assert!(!boosters.step(100.0, true) && !boosters.light(100.0));
+
+    }
+
+    #[test]
+    fn staged_ones_burn_as_driven() {
+
+        let mut boosters = boosters();
+        boosters.def.staged = true;
+        assert!(boosters.step(10.0, true) && boosters.step(15.0, true));
+        assert!(!boosters.steer(movement_flag::FORWARD));
+
+        // Burning: forward both, turning the other side, backing none.
+        assert!(boosters.light(20.0));
+        assert!(boosters.steer(movement_flag::FORWARD));
+        assert_eq!(boosters.sides(), JetBoostersSides::Both);
+        assert!(boosters.steer(movement_flag::FORWARD | movement_flag::ROTATE_LEFT));
+        assert_eq!(boosters.sides(), JetBoostersSides::Right);
+        assert!(boosters.steer(movement_flag::ROTATE_RIGHT));
+        assert_eq!(boosters.sides(), JetBoostersSides::Left);
+        assert!(boosters.steer(movement_flag::BACKWARD | movement_flag::ROTATE_RIGHT));
+        assert_eq!(boosters.sides(), JetBoostersSides::None);
+
+        // Burnt out, none.
+        assert!(boosters.steer(movement_flag::FORWARD));
+        assert!(boosters.step(30.0, true));
+        assert!(boosters.steer(movement_flag::FORWARD));
+        assert_eq!(boosters.sides(), JetBoostersSides::None);
 
     }
 

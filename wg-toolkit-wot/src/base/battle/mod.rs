@@ -671,8 +671,25 @@ impl Battle {
     }
 
     /// A cell method of its vehicle's rocket boosters a client called: they light, see
-    /// [`BattleVehicle::light_boosters`].
+    /// [`Self::light_boosters`].
     pub fn rocket_call(&mut self, app: &mut base::App, client: ClientKey, call: schema::RocketAccelerationControllerCell) {
+        debug!(%client, "Received a rocket boosters' call: {call:?}");
+        match call {
+            schema::RocketAccelerationControllerCell::TryActivate {} => self.light_boosters(app, client),
+        }
+    }
+
+    /// A cell method of its vehicle's staged jet boosters a client called: they light,
+    /// see [`Self::light_boosters`].
+    pub fn staged_rocket_call(&mut self, app: &mut base::App, client: ClientKey, call: schema::StagedJetBoostersControllerCell) {
+        debug!(%client, "Received a staged jet boosters' call: {call:?}");
+        match call {
+            schema::StagedJetBoostersControllerCell::TryActivate {} => self.light_boosters(app, client),
+        }
+    }
+
+    /// Light a client's vehicle's rocket boosters, see [`BattleVehicle::light_boosters`].
+    fn light_boosters(&mut self, app: &mut base::App, client: ClientKey) {
 
         let now = self.game_time();
         let fighting = self.period.fighting();
@@ -681,14 +698,7 @@ impl Battle {
         let vehicle = &mut vehicles[own];
         let driven = world.vehicle_mut(vehicle.id);
 
-        debug!(%client, "Received a rocket boosters' call: {call:?}");
-        let result = match call {
-            schema::RocketAccelerationControllerCell::TryActivate {} => {
-                vehicle.light_boosters(app, driven, client, now, fighting)
-            }
-        };
-        
-        if let Err(e) = result {
+        if let Err(e) = vehicle.light_boosters(app, driven, client, now, fighting) {
             warn!(%client, "Failed to light the rocket boosters: {e}");
         }
 

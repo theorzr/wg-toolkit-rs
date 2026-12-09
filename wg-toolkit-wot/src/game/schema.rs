@@ -40,6 +40,7 @@ pub fn register(app: &mut base::App) -> Result<(), BindError> {
     app.register_component::<LowChargeShotPublicController>()?;
     app.register_component::<RocketAccelerationController>()?;
     app.register_component::<RechargeableNitroController>()?;
+    app.register_component::<StagedJetBoostersController>()?;
     app.register_component::<NetworkReplicationPointComponent>()?;
     app.register_component::<NetworkVehicleHierarchy>()?;
     Ok(())
@@ -955,6 +956,27 @@ component_schema! {
             vehTypeCD: u32,
             /// Where the boosters are: deploying, ready, burning, reloading or spent.
             stateStatus: Option<RocketAccelerationStateStatus>,
+            /// The boosters are to light, sent while they are ready.
+            fn tryActivate();
+        }
+    }
+}
+
+component_schema! {
+    /// The staged jet boosters of a vehicle of `mechanics/stagedJetBoosters`: the client
+    /// lights them through it, and shows them, and which of their rockets burn, from
+    /// it, on the game object of their replicated prefab it belongs to.
+    pub StagedJetBoostersController {
+        cell {
+            /// The network id of the replicated game object it belongs to, the
+            /// `ReplicableComponent` interface's: their prefab's `normal` one.
+            game_object_network_id: u32,
+            /// Where the boosters are: deploying, ready, burning, reloading or spent,
+            /// `PHASED_MECHANIC_STATE`, numbered as `ROCKET_ACCELERATION_STATE`.
+            stateStatus: Option<RocketAccelerationStateStatus>,
+            /// Which of their rockets burn, an `AcceleratorStatus`: none, the left, the
+            /// right, or both.
+            acceleratorStatus: u8,
             /// The boosters are to light, sent while they are ready.
             fn tryActivate();
         }

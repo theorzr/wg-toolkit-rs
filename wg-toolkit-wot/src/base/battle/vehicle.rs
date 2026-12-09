@@ -64,6 +64,19 @@ const RECREATE_PREFAB_CHILD: u8 = 2;
 /// states none, its secondary guns' too.
 const GUN_PREFAB_IDS: u32 = 3;
 
+/// The hull slot staged jet boosters' prefab goes into: `slotPrefabs/rocket_joint`.
+const ROCKETS_SLOT: &str = "rocket_joint";
+
+/// How many network ids staged jet boosters' prefab takes: its slot's, its root's, its
+/// `normal` child's, which their component belongs to, then its `right_rocket` and
+/// `left_rocket`, active while they burn, the root's next ones, as the client numbers a
+/// prefab's replicable objects.
+const ROCKETS_PREFAB_IDS: u32 = 5;
+
+/// The first network id of staged jet boosters' prefabs, past every gun prefab's: our
+/// choice.
+const ROCKETS_FIRST_ID: u32 = 0x0100_0000;
+
 /// The fastest a wheel rolls as `wheelsScroll` packs it, in m/s, either way.
 const WHEEL_SCROLL_MAX: f32 = 25.0;
 
@@ -229,6 +242,8 @@ pub struct BattleVehicle {
     boosters: Option<RocketBoosters>,
     /// Its liquid fuel boosters, if it has some: a BZ-79's.
     liquid_boosters: Option<LiquidBoosters>,
+    /// Its staged jet boosters' replicated rockets, if it has some.
+    replicated_rockets: Option<ReplicatedRockets>,
     /// Its semi-automatic loading, if it has one: a T803's.
     fury: Option<BattleFury>,
     /// The game time it went under water at, its turret's ring under the surface, see
@@ -427,6 +442,10 @@ pub struct ClientDriver {
     /// The vehicle's component of its rocket boosters, for one that has some, which the
     /// client lights them through, and every client shows them from.
     rocket_acceleration: Option<ComponentKey<schema::RocketAccelerationController>>,
+    /// The vehicle's component of its staged jet boosters, for one that has some, which
+    /// the client lights them through, and every client shows them and their rockets
+    /// from.
+    staged_jet_boosters: Option<ComponentKey<schema::StagedJetBoostersController>>,
     /// The vehicle's component of its liquid fuel boosters, for one that has some,
     /// which the client lights them and puts them out through, and every client shows
     /// them from.
@@ -481,11 +500,12 @@ impl BattleVehicle {
         let mut entity = app.entity(vehicle)?;
         init_vehicle(&mut entity, avatar.id(), public, driven.turret.gun_angles_packed())?;
         
-        let prefabs = [
+        let gun_prefabs = [
             loadout.gun_prefab.as_deref(),
             loadout.rocket_launcher_def.as_ref().and_then(|def| def.prefab.as_deref()),
         ];
-        replicate_gun_prefabs(&mut entity, info_index, loadout.type_descr, prefabs)?;
+        let rockets_prefab = loadout.rocket_acceleration_def.as_ref().and_then(|def| def.prefab.as_deref());
+        let replicated_rockets = replicate_prefabs(&mut entity, info_index, loadout.type_descr, gun_prefabs, rockets_prefab)?;
 
         entity.set_isMyVehicle(true)?;
         entity.set_quickShellChangerFactor(QUICK_SHELL_CHANGER_FACTOR)?;
@@ -532,6 +552,7 @@ impl BattleVehicle {
                 low_charge_shot_public: None,
                 shell_switcher: None,
                 rocket_acceleration: None,
+                staged_jet_boosters: None,
                 rechargeable_nitro: None,
                 battle_fury: None,
                 engine_gear: None,
@@ -571,6 +592,7 @@ impl BattleVehicle {
             }),
             boosters: loadout.rocket_acceleration_def.clone().map(RocketBoosters::new),
             liquid_boosters: loadout.rechargeable_nitro_def.clone().map(LiquidBoosters::new),
+            replicated_rockets,
             fury: loadout.battle_fury_def.clone().map(BattleFury::new),
             under_water: None,
             gun_locked: false,
@@ -621,11 +643,12 @@ impl BattleVehicle {
         let mut entity = app.entity(vehicle)?;
         init_vehicle(&mut entity, EntityId(0), public, gun_angles)?;
         
-        let prefabs = [
+        let gun_prefabs = [
             def.gun_prefab.as_deref(),
             def.rocket_launcher_def.as_ref().and_then(|def| def.prefab.as_deref()),
         ];
-        replicate_gun_prefabs(&mut entity, info_index, def.descr.int_descr(), prefabs)?;
+        let rockets_prefab = def.rocket_acceleration_def.as_ref().and_then(|def| def.prefab.as_deref());
+        let replicated_rockets = replicate_prefabs(&mut entity, info_index, def.descr.int_descr(), gun_prefabs, rockets_prefab)?;
         
         Ok(Self {
             entity: vehicle,
@@ -658,6 +681,7 @@ impl BattleVehicle {
             }),
             boosters: def.rocket_acceleration_def.clone().map(RocketBoosters::new),
             liquid_boosters: def.rechargeable_nitro_def.clone().map(LiquidBoosters::new),
+            replicated_rockets,
             fury: def.battle_fury_def.clone().map(BattleFury::new),
             under_water: None,
             gun_locked: false,
@@ -675,8 +699,9 @@ impl BattleVehicle {
     /// show it hot from, the `schema::DualAccuracy` of a gun of two accuracies, which its
     /// clients draw its reticles from, the `schema::ShellParamsSwitcherController` of a
     /// shell switcher, which its clients show it from, and the
-    /// `schema::RocketAccelerationController` of rocket boosters, which the client lights
-    /// them through, and its clients show them from, the
+    /// `schema::RocketAccelerationController` of rocket boosters, or the
+    /// `schema::StagedJetBoostersController` of staged ones, on their replicated prefab,
+    /// which the client lights them through, and its clients show them from, the
     /// `schema::RechargeableNitroController` of liquid fuel boosters, which the client
     /// lights them and puts them out through, and its clients show them from, and the
     /// `schema::BattleFuryController` of a semi-automatic loading, which its clients show
@@ -825,7 +850,13 @@ impl BattleVehicle {
             driver.shell_switcher = Some(switcher.key());
         }
 
-        if let Some(boosters) = &self.boosters {
+        if let Some(boosters) = self.boosters.as_ref().filter(|boosters| boosters.def.staged) {
+            let mut rockets = entity.add_component::<schema::StagedJetBoostersController>(Audience::AllClients)?;
+            rockets.set_game_object_network_id(rockets_first_id(self.info_index) + 2)?;
+            rockets.set_stateStatus(Some(boosters.status()))?;
+            rockets.set_acceleratorStatus(boosters.sides() as u8)?;
+            driver.staged_jet_boosters = Some(rockets.key());
+        } else if let Some(boosters) = &self.boosters {
             let mut rockets = entity.add_component::<schema::RocketAccelerationController>(Audience::AllClients)?;
             rockets.set_vehTypeCD(loadout.type_descr.to_int() as u32)?;
             rockets.set_stateStatus(Some(boosters.status()))?;
@@ -2050,8 +2081,9 @@ impl BattleVehicle {
 
     /// Step its rocket boosters, if it has some, at game time `now`, while the battle is
     /// `fighting` or not, `driven` in the world, see [`RocketBoosters::step`]: out of
-    /// use once it is destroyed, they push it as they light, and its clients are told
-    /// where they are as that changes, it moving as they have it, see
+    /// use once it is destroyed, they push it as they light, within their speed limits,
+    /// staged ones' rockets burn as it is driven, see [`RocketBoosters::steer`], and its
+    /// clients are told where they are as that changes, it moving as they have it, see
     /// [`Self::apply_modifiers`].
     pub fn step_boosters(&mut self, app: &mut base::App, driven: &mut Vehicle, now: f64, fighting: bool) -> io::Result<()> {
 
@@ -2064,27 +2096,52 @@ impl BattleVehicle {
         } else { 
             boosters.disable(now)
         };
+        let steered = boosters.steer(driven.hull.flags);
 
-        driven.hull.thrust = boosters.pushing(now).then(|| HullThrust {
-            force: Vec3::Z * boosters.def.push_def.force,
-            point: boosters.def.push_def.point,
+        let push_def = &boosters.def.push_def;
+        let pushing = boosters.pushing(now) && push_def.pushes_at(driven.hull.speed);
+        driven.hull.thrust = pushing.then(|| HullThrust {
+            force: Vec3::Z * push_def.force,
+            point: push_def.point,
         });
-        
-        if !changed {
+
+        if steered {
+            debug!(%entity_id, sides = ?boosters.sides(), "Changed the burning jet boosters' sides");
+        }
+        if !changed && !steered {
             return Ok(());
         }
 
-        debug!(%entity_id, state = ?boosters.state(), "Changed the rocket boosters' state");
-        self.apply_modifiers(app, driven)?;
+        if changed {
+            debug!(%entity_id, state = ?boosters.state(), "Changed the rocket boosters' state");
+            self.apply_modifiers(app, driven)?;
+        }
         self.show_boosters(app)
 
     }
 
-    /// Tell the clients where its rocket boosters are, if a client drives it.
-    fn show_boosters(&self, app: &mut base::App) -> io::Result<()> {
+    /// Tell the clients where its rocket boosters are: if a client drives it, their
+    /// state, staged ones' burning rockets too, and staged ones' rockets active in their
+    /// replicated prefab while they burn.
+    fn show_boosters(&mut self, app: &mut base::App) -> io::Result<()> {
+
         let Some(boosters) = &self.boosters else { return Ok(()) };
-        let Some(rockets) = self.client_driver().and_then(|driver| driver.rocket_acceleration) else { return Ok(()) };
-        app.component(rockets)?.set_stateStatus(Some(boosters.status()))
+
+        if let Some(replicated_rockets) = &mut self.replicated_rockets {
+            replicated_rockets.show(app, boosters.burning())?;
+        }
+
+        let Some(driver) = self.client_driver() else { return Ok(()) };
+        if let Some(rockets) = driver.rocket_acceleration {
+            app.component(rockets)?.set_stateStatus(Some(boosters.status()))?;
+        }
+        if let Some(rockets) = driver.staged_jet_boosters {
+            let mut rockets = app.component(rockets)?;
+            rockets.set_stateStatus(Some(boosters.status()))?;
+            rockets.set_acceleratorStatus(boosters.sides() as u8)?;
+        }
+        Ok(())
+
     }
 
     /// Its client lights its rocket boosters at game time `now`, `driven` in the world,
@@ -2627,16 +2684,19 @@ fn init_vehicle(entity: &mut Entity<'_, schema::Vehicle>, avatar: EntityId, publ
 /// server's health observer switches each prefab to its normal state, which the
 /// clients' prefab leaves to it. Their network ids, unique in the battle, follow from
 /// the vehicle's index in `vehiclesInfo` and the gun installation, 0 being none.
-fn replicate_gun_prefabs(
+/// Its staged jet boosters' prefab too, if it has one, in its [`ROCKETS_SLOT`], its
+/// rockets inactive until they burn, see [`ReplicatedRockets`].
+fn replicate_prefabs(
     entity: &mut Entity<'_, schema::Vehicle>,
     info_index: u32,
     type_descr: IntCompactDescr,
-    prefabs: [Option<&str>; GUN_INSTALLATIONS],
-) -> io::Result<()> {
+    gun_prefabs: [Option<&str>; GUN_INSTALLATIONS],
+    rockets_prefab: Option<&str>,
+) -> io::Result<Option<ReplicatedRockets>> {
 
     let mut objects = Vec::new();
     let mut slots = Vec::new();
-    for (installation, prefab) in prefabs.into_iter().enumerate() {
+    for (installation, prefab) in gun_prefabs.into_iter().enumerate() {
 
         let Some(prefab) = prefab else { continue };
         let slot_id = 1 + (info_index * GUN_INSTALLATIONS as u32 + installation as u32) * GUN_PREFAB_IDS;
@@ -2662,17 +2722,91 @@ fn replicate_gun_prefabs(
         });
 
     }
+
+    let mut rockets_index = None;
+    if let Some(prefab) = rockets_prefab {
+
+        let slot_id = rockets_first_id(info_index);
+        let root_id = slot_id + 1;
+
+        objects.push(schema::GameObjectStateInfo {
+            prefabPath: prefab.to_string(),
+            recreateMethod: RECREATE_PREFAB_ROOT,
+            networkID: root_id,
+            parentID: slot_id,
+            active: true,
+        });
+        // Its `normal` child, then its right and left rockets.
+        for (child_id, active) in [(root_id + 1, true), (root_id + 2, false), (root_id + 3, false)] {
+            objects.push(schema::GameObjectStateInfo {
+                prefabPath: String::new(),
+                recreateMethod: RECREATE_PREFAB_CHILD,
+                networkID: child_id,
+                parentID: root_id,
+                active,
+            });
+        }
+        rockets_index = Some(objects.len() - 2);
+        slots.push(schema::VehicleHierarchyInfo {
+            slotName: ROCKETS_SLOT.to_string(),
+            networkID: slot_id,
+        });
+
+    }
+
     if slots.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
 
     let mut point = entity.add_component::<schema::NetworkReplicationPointComponent>(Audience::AllClients)?;
     point.set_status(objects)?;
     point.set_removed(Vec::new())?;
+    let point = point.key();
 
     let mut hierarchy = entity.add_component::<schema::NetworkVehicleHierarchy>(Audience::AllClients)?;
     hierarchy.set_vehTypeCD(type_descr.to_int() as u32)?;
-    hierarchy.set_hierarchyInfo(slots)
+    hierarchy.set_hierarchyInfo(slots)?;
+
+    Ok(rockets_index.map(|index| ReplicatedRockets { point, index, burning: false }))
+
+}
+
+/// The first network id of the vehicle's staged jet boosters' prefab, its slot's, of
+/// its index in `vehiclesInfo`, see [`ROCKETS_PREFAB_IDS`].
+fn rockets_first_id(info_index: u32) -> u32 {
+    ROCKETS_FIRST_ID + info_index * ROCKETS_PREFAB_IDS
+}
+
+/// A vehicle's staged jet boosters' rockets in their replicated prefab, see
+/// [`replicate_prefabs`]: active while the boosters burn, each then cycling through its
+/// nozzles, which burn or fail as `schema::StagedJetBoostersController` has it.
+#[derive(Debug)]
+struct ReplicatedRockets {
+    /// The vehicle's component of its replicated game objects.
+    point: ComponentKey<schema::NetworkReplicationPointComponent>,
+    /// The index of its right rocket in the component's `status`, its left one's next.
+    index: usize,
+    /// Whether the rockets are active as last sent.
+    burning: bool,
+}
+
+impl ReplicatedRockets {
+
+    /// Tell the clients whether the rockets burn, if that changed.
+    fn show(&mut self, app: &mut base::App, burning: bool) -> io::Result<()> {
+
+        if burning == self.burning {
+            return Ok(());
+        }
+
+        self.burning = burning;
+        let mut point = app.component(self.point)?;
+        for index in [self.index, self.index + 1] {
+            point.set_status_at(vec![PathStep::Index(index as u32), PathStep::Field("active".into())], burning)?;
+        }
+        Ok(())
+
+    }
 
 }
 
