@@ -57,6 +57,14 @@
 //! The foliage is as it stands or lies now, the trees knocked down where they fell,
 //! see `World::foliage`.
 //!
+//! # Infrared scanners
+//!
+//! Within the sector of a vehicle's infrared scanner, while it scans, see
+//! [`ScanSector`], it sees as far as the sector reaches, the foliage hides its enemies
+//! by its foliage factor, and those moving their camouflage by its moving factor. An
+//! enemy hidden until then that it so spots reveals it, its team spotting it for the
+//! scanner's self reveal time, see [`ScannerReveal`].
+//!
 //! # A team's sightings
 //!
 //! A team spots what any of its vehicles spots, still for LINGER once none does.
@@ -73,6 +81,7 @@ use crate::base::physics::World;
 
 use super::vehicle::{BattleVehicle, Driver};
 use super::{CLIENT_VIEW_DELAY, VIEW_RANGE};
+use super::scanner::ScanSector;
 use super::team::Team;
 
 
@@ -139,6 +148,31 @@ pub struct Spotting {
     /// For each of the battle's vehicles, by index, which of its view range ports it
     /// looks from this tick, see the module's documentation.
     ports: Vec<usize>,
+    /// For each of the battle's vehicles, by index, until when its enemies spot it
+    /// whatever they see, an infrared scanner's having spotted one of them, see
+    /// [`ScannerReveal`]: the team that does, and the game time it does until.
+    reveals: Vec<Option<Sighting>>,
+    /// For each of the battle's vehicles, by index, the sector its infrared scanner
+    /// scans this tick, if it does.
+    sectors: Vec<Option<ScanSector>>,
+    /// For each of the battle's vehicles, by index, whether some enemy alive is within
+    /// its infrared scanner's sector this tick.
+    under_scan: Vec<bool>,
+    /// For each of the battle's vehicles, by index, whether it is within an enemy
+    /// infrared scanner's sector this tick, alive.
+    scanned: Vec<bool>,
+    /// The enemies the infrared scanners spotted this tick, hidden until then.
+    scanner_reveals: Vec<ScannerReveal>,
+}
+
+/// An enemy an infrared scanner spotted, hidden until then, see the module's
+/// documentation.
+#[derive(Debug, Clone, Copy)]
+pub struct ScannerReveal {
+    /// The index in the battle of the scanner's vehicle.
+    pub scanner: usize,
+    /// The index in the battle of the enemy spotted.
+    pub target: usize,
 }
 
 /// How an observer looks at a checkpoint of an enemy, see [`look`], whether it spots
@@ -225,6 +259,9 @@ struct SpottingEye {
     gun: Vec3,
     /// How far it sees, in metres.
     view_range: f32,
+    /// What the camouflage the foliage gives its target is multiplied by: 1, but within
+    /// its infrared scanner's sector.
+    foliage_factor: f32,
 }
 
 /// The checkpoints of a vehicle, in the order they are looked at.
@@ -250,35 +287,50 @@ impl Spotting {
             looks: vec![None; vehicles],
             points: vec![[Vec3::ZERO; 6]; vehicles],
             ports: (0..vehicles).map(|_| rng.gen_range(0..2)).collect(),
+            reveals: vec![None; vehicles],
+            sectors: vec![None; vehicles],
+            under_scan: vec![false; vehicles],
+            scanned: vec![false; vehicles],
+            scanner_reveals: Vec::new(),
         }
     }
 
     /// At game time `now`, what each team spots of the other's vehicles alive, see the
     /// module's documentation:
     ///
-    /// 1. Each vehicle's ports and checkpoints in the world, once for the tick.
+    /// 1. Each vehicle's ports and checkpoints in the world, and the sector its
+    ///    infrared scanner scans, once for the tick.
     /// 2. For each target alive, whether it fired lately, and its camouflage now, cut
     ///    to its share at a shot if it did.
-    /// 3. An enemy alive within [`MIN_RADIUS`] of it, hull to hull, spots it, see
+    /// 3. Which enemies' sectors it is within, and so which of them scan it.
+    /// 4. An enemy alive within [`MIN_RADIUS`] of it, hull to hull, spots it, see
     ///    [`near`], the nearest the look kept.
-    /// 4. Else each enemy alive looks at its checkpoints from its port of this tick, see
-    ///    [`look_at`], until one spots one: then the target is spotted, and the look
-    ///    kept is that one. Else the look kept is the nearest to spotting it, see
-    ///    [`better`].
-    /// 5. Spotted, its enemies' sighting of it is now. Else their last one lingers.
-    /// 6. Each vehicle's other port looks the next tick.
+    /// 5. Else each enemy alive looks at its checkpoints from its port of this tick, see
+    ///    [`look_at`], as its sector has it if it is within it, until one spots one:
+    ///    then the target is spotted, and the look kept is that one. Else the look kept
+    ///    is the nearest to spotting it, see [`better`].
+    /// 6. Spotted, its enemies' sighting of it is now. Else their last one lingers.
+    ///    Hidden until then, and spotted by a scanner within its sector, it reveals
+    ///    the scanner, see [`ScannerReveal`].
+    /// 7. Each vehicle's other port looks the next tick.
     ///
     /// A destroyed vehicle is forgotten.
     pub fn update(&mut self, now: f64, vehicles: &[BattleVehicle], world: &World, history: &ShotTargetHistory) {
 
-        // 1. Where each vehicle looks from and is looked at, as it stands now, and its
-        //    gun as its client shows it.
+        // 1. Where each vehicle looks from and is looked at, as it stands now, its gun
+        //    as its client shows it, and its scanner's sector.
         let viewed = vehicles.iter()
             .map(|vehicle| viewed(world, history, now, vehicle))
             .collect::<Vec<_>>();
         for (points, seen) in self.points.iter_mut().zip(&viewed) {
             *points = seen.points;
         }
+        for (sector, vehicle) in self.sectors.iter_mut().zip(vehicles) {
+            *sector = vehicle.scan_sector(world);
+        }
+        self.under_scan.fill(false);
+        self.scanned.fill(false);
+        self.scanner_reveals.clear();
 
         for (index, target) in vehicles.iter().enumerate() {
 
@@ -286,73 +338,121 @@ impl Spotting {
             self.looks[index] = None;
             if !target.alive() {
                 self.sightings[index] = None;
+                self.reveals[index] = None;
                 continue;
             }
 
             // 3. How hard it is to see, its foliage aside: still or moving, and for a
             //    while after it fired, only its share at a shot, when the foliage near it
             //    hides it less too.
-            let (camouflage, revealed) = target.camouflage(world.vehicle(target.id), now);
-            let observers = vehicles.iter()
-                .zip(&viewed)
-                .zip(&self.ports)
-                .filter(|((observer, _), _)| observer.alive() && observer.team != target.team);
+            let driven = world.vehicle(target.id);
+            let (camouflage, revealed) = target.camouflage(driven, now);
+            let moving = target.moving(driven);
+            let observers = (0..vehicles.len())
+                .filter(|&observer| vehicles[observer].alive() && vehicles[observer].team != target.team);
 
-            // 4. Near an enemy alive, hull to hull, it is spotted, whatever is in the
+            // 4. The enemies scanning it, within their sectors.
+            let center = viewed[index].center;
+            for observer in observers.clone() {
+                if self.sectors[observer].as_ref().is_some_and(|sector| sector.covers(center)) {
+                    self.under_scan[observer] = true;
+                    self.scanned[index] = true;
+                }
+            }
+
+            // 5. Near an enemy alive, hull to hull, it is spotted, whatever is in the
             //    way: nothing else is looked at.
             let near = observers.clone()
-                .filter_map(|((observer, seen), _)| near(observer.view_range(), seen, &viewed[index], camouflage))
+                .filter_map(|observer| near(vehicles[observer].view_range(), &viewed[observer], &viewed[index], camouflage))
                 .min_by(|a, b| a.distance.total_cmp(&b.distance));
 
-            // 5. Else each enemy alive looks at its checkpoints from its port of this tick,
-            //    the first spotting one ending it all: spotted once by one, it is by its
-            //    team. The look kept, for the debug drawing, is that one, else the
-            //    nearest to.
+            // 6. Else each enemy alive looks at its checkpoints from its port of this tick,
+            //    as its sector has it within it, the first spotting one ending it all:
+            //    spotted once by one, it is by its team. The look kept, for the debug
+            //    drawing, is that one, else the nearest to.
             let mut best = near;
-            let looks = observers.clone()
-                .filter(|_| near.is_none())
-                .map(|((observer, seen), &port)| SpottingEye {
-                    port: seen.ports[port],
-                    gun: seen.sight,
-                    view_range: observer.view_range(),
-                });
-            for from in looks {
-                let look = look_at(world, from, &viewed[index], camouflage, revealed);
+            let mut scanner = None;
+            for observer in observers.filter(|_| near.is_none()) {
+                let sector = self.sectors[observer].as_ref().filter(|sector| sector.covers(center));
+                let from = SpottingEye {
+                    port: viewed[observer].ports[self.ports[observer]],
+                    gun: viewed[observer].sight,
+                    view_range: sector.map_or(vehicles[observer].view_range(), |sector| sector.range),
+                    foliage_factor: sector.map_or(1.0, |sector| sector.foliage_factor),
+                };
+                let moving_factor = sector.filter(|_| moving).map_or(1.0, |sector| sector.moving_factor);
+                let look = look_at(world, from, &viewed[index], camouflage * moving_factor, revealed);
                 if best.is_none_or(|best| better(&look, &best) == Ordering::Less) {
                     best = Some(look);
                 }
                 if look.spots() {
+                    scanner = sector.map(|sector| (observer, sector.self_reveal_time));
                     break;
                 }
             }
             self.looks[index] = best;
 
-            // 6. Spotted: its enemies' sighting is now. Else their last one lingers,
-            //    spotting it still for LINGER, see `Self::spotted`.
+            // 7. Spotted: its enemies' sighting is now. Else their last one lingers,
+            //    spotting it still for LINGER, see `Self::spotted`. Hidden until then,
+            //    spotted by a scanner, it reveals the scanner.
             if best.is_some_and(|best| best.spots()) {
                 let by = target.team.enemy();
+                if let Some((scanner, self_reveal_time)) = scanner.filter(|_| !self.spotted(by, index, now)) {
+                    self.scanner_reveals.push(ScannerReveal { scanner, target: index });
+                    if let Some(time) = self_reveal_time {
+                        self.reveal(scanner, target.team, now + f64::from(time));
+                    }
+                }
                 self.sightings[index] = Some(Sighting { by, at: now });
             }
 
         }
 
-        // 7. Each vehicle's other port looks the next tick.
+        // 8. Each vehicle's other port looks the next tick.
         for port in &mut self.ports {
             *port = 1 - *port;
         }
 
     }
 
+    /// Have `team` spot the battle's `index`th vehicle until game time `until`, whatever
+    /// it sees, or longer if it already does.
+    fn reveal(&mut self, index: usize, team: Team, until: f64) {
+        let reveal = &mut self.reveals[index];
+        if reveal.is_none_or(|reveal| reveal.at < until) {
+            *reveal = Some(Sighting { by: team, at: until });
+        }
+    }
+
     /// Whether `team` spots the battle's `index`th vehicle at game time `now`: it did
     /// within [`LINGER`]. Its own it doesn't, see [`Self::update`].
     pub fn spotted(&self, team: Team, index: usize, now: f64) -> bool {
         self.sightings[index].is_some_and(|sighting| sighting.by == team && now - sighting.at <= LINGER)
+            || self.reveals[index].is_some_and(|reveal| reveal.by == team && now <= reveal.at)
     }
 
     /// Whether its enemies spot the battle's `index`th vehicle at game time `now`, as
     /// [`Self::spotted`] says: its own team never does.
     pub fn observed(&self, index: usize, now: f64) -> bool {
         self.sightings[index].is_some_and(|sighting| now - sighting.at <= LINGER)
+            || self.reveals[index].is_some_and(|reveal| now <= reveal.at)
+    }
+
+    /// Whether some enemy alive is within the sector of the battle's `index`th
+    /// vehicle's infrared scanner this tick.
+    pub fn under_scan(&self, index: usize) -> bool {
+        self.under_scan[index]
+    }
+
+    /// Whether the battle's `index`th vehicle, alive, is within an enemy infrared
+    /// scanner's sector this tick.
+    pub fn scanned(&self, index: usize) -> bool {
+        self.scanned[index]
+    }
+
+    /// The enemies the infrared scanners spotted this tick, hidden until then.
+    pub fn scanner_reveals(&self) -> &[ScannerReveal] {
+        &self.scanner_reveals
     }
 
     /// Its enemies' best look at the battle's `index`th vehicle this tick, alive: one
@@ -594,8 +694,8 @@ fn debug_spotting_text(vehicle: &BattleVehicle, look: Option<&Look>) -> (String,
 
 /// How much the foliage between an observer looking from `from` and a checkpoint at
 /// `at`, of a target `revealed` where its gun pitches if it just fired, adds to
-/// the target's camouflage, and how many plants hide it, see the module's
-/// documentation.
+/// the target's camouflage, by the observer's foliage factor, and how many plants hide
+/// it, see the module's documentation.
 fn foliage_camouflage(world: &World, from: SpottingEye, at: Vec3, revealed: Option<Vec3>) -> (f32, usize) {
 
     let mut far = 0.0;
@@ -613,7 +713,7 @@ fn foliage_camouflage(world: &World, from: SpottingEye, at: Vec3, revealed: Opti
         }
     }
 
-    ((far + near).min(VEGETATION_CAP), plants)
+    ((far + near).min(VEGETATION_CAP) * from.foliage_factor, plants)
 
 }
 
@@ -733,6 +833,7 @@ mod tests {
             port: eye,
             gun: Vec3::new(4.0, 2.0, -100.0),
             view_range: 400.0,
+            foliage_factor: 1.0,
         };
         let hidden = look(&world, from, Point::Top, target, 0.0, None);
         assert!(hidden.plants == 1, "{hidden:?}");
@@ -742,6 +843,7 @@ mod tests {
             port: eye,
             gun: Vec3::new(5.0, 1.0, -100.0),
             view_range: 400.0,
+            foliage_factor: 1.0,
         };
         let seen = look(&world, from, Point::Top, target, 0.0, None);
         assert!(seen.plants == 0 && seen.hidden == 0.0, "{seen:?}");
@@ -784,7 +886,12 @@ mod tests {
 
     /// An observer whose port and gun are both at `at`, seeing as far as `view_range`.
     fn eye_at(at: Vec3, view_range: f32) -> SpottingEye {
-        SpottingEye { port: at, gun: at, view_range }
+        SpottingEye {
+            port: at,
+            gun: at,
+            view_range,
+            foliage_factor: 1.0,
+        }
     }
 
     /// A vehicle whose hull's middle, ports and checkpoints are all at `at`.

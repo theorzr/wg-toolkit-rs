@@ -41,6 +41,7 @@ pub fn register(app: &mut base::App) -> Result<(), BindError> {
     app.register_component::<RocketAccelerationController>()?;
     app.register_component::<RechargeableNitroController>()?;
     app.register_component::<StagedJetBoostersController>()?;
+    app.register_component::<SightPointerComponent>()?;
     app.register_component::<NetworkReplicationPointComponent>()?;
     app.register_component::<NetworkVehicleHierarchy>()?;
     Ok(())
@@ -353,6 +354,15 @@ component_schema! {
             /// The enemies spot the vehicle, as a `DIRECT_DETECTION_TYPE`: its sixth
             /// sense's lamp.
             fn onObservedByEnemy(detection_type: i16);
+            /// The vehicle came into an enemy infrared scanner's sector, or left it: a
+            /// lamp of its sixth sense.
+            fn onSightPointerInSectorChanged(scanned: bool);
+            /// An enemy infrared scanner spotted the vehicle, hidden until then: a lamp
+            /// of its sixth sense.
+            fn onSightPointerVehicleDetected();
+            /// The vehicle's infrared scanner spotted this enemy, hidden until then: its
+            /// gauge flashes.
+            fn onSightPointerEnemySpotted(vehicle_id: EntityId);
             /// What the vehicle did and took since, for its ribbons and damage log.
             fn onBattleEvents(events: Vec<BattleEvent>);
         }
@@ -980,6 +990,56 @@ component_schema! {
             /// The boosters are to light, sent while they are ready.
             fn tryActivate();
         }
+    }
+}
+
+component_schema! {
+    /// The infrared scanner of a vehicle of `mechanics/sightPointer`: the client switches
+    /// it on and off through it, and its clients show it, its sector and its gauge from
+    /// it.
+    pub SightPointerComponent {
+        cell {
+            /// Where the scanner is: deploying, ready, scanning or cooling down.
+            status: SightPointerStatus,
+            /// Its scan, while it scans.
+            abilityInfo: SightPointerAbilityInfo,
+            /// The scanner is to scan, sent while it is ready.
+            fn tryActivate();
+            /// The scanner is to stop scanning, sent while it scans, once it has for
+            /// `MIN_ACTIVE_DURATION`.
+            fn tryDeactivate();
+        }
+    }
+}
+
+script_dict! {
+    /// `SIGHT_POINTER_STATUS`: where a vehicle's infrared scanner is.
+    #[derive(Debug, Clone)]
+    pub struct SightPointerStatus {
+        /// A `SIGHT_POINTER_STATE`.
+        pub state: u8,
+        /// The `SIGHT_POINTER_STATE` after this one.
+        pub nextState: u8,
+        /// The game time its state started at, 0 for none.
+        pub baseTime: f32,
+        /// The game time its state ends at, 0 for one that doesn't, those its clients
+        /// animate after short of their `ANIMATION_DELAY`.
+        pub endTime: f32,
+    }
+}
+
+script_dict! {
+    /// `SIGHT_POINTER_ABILITY_INFO`: a vehicle's infrared scanner's scan.
+    #[derive(Debug, Clone)]
+    pub struct SightPointerAbilityInfo {
+        /// Some enemy is within its sector.
+        pub vehiclesUnderScan: bool,
+        /// How wide its sector is, side to side, in degrees.
+        pub angle: f32,
+        /// How far its sector reaches, in metres.
+        pub distance: f32,
+        /// The stage it is at, from 0.
+        pub stage: u8,
     }
 }
 

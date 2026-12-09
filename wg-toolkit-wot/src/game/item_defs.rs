@@ -109,6 +109,50 @@ pub struct VehicleDef {
     pub battle_fury_def: Option<BattleFuryDef>,
     /// Its default gun's coaxial rocket launcher, if it has one: a Ho-Ri Shugo's.
     pub rocket_launcher_def: Option<RocketLauncherDef>,
+    /// Its infrared scanner, if it has one, `mechanics/sightPointer`: a WZ-219's.
+    pub sight_pointer_def: Option<SightPointerDef>,
+}
+
+/// A vehicle's infrared scanner, as `SightPointerParams` reads its
+/// `mechanics/sightPointer` section: switched on, it scans a sector ahead of its
+/// turret, narrowing stage by stage, where it sees farther and its enemies hide less,
+/// its turret slower; then it cools down. Spotting an enemy hidden until then, it
+/// reveals its vehicle to its enemies a while.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SightPointerDef {
+    /// How long it takes to deploy as the battle starts, in seconds, the clients'
+    /// animation included: `initialDeployTime`.
+    pub deploy_time: f32,
+    /// How long it takes to cool down after a scan, in seconds, the clients' animation
+    /// included: `reloadTime`.
+    pub reload_time: f32,
+    /// The stages of a scan, in order: the first `activeStages` of
+    /// `sightPointerStages`, by `id`.
+    pub stage_defs: Vec<SightPointerStageDef>,
+    /// How long spotting an enemy hidden until then reveals its vehicle, in seconds,
+    /// none if it doesn't: `selfRevealVisionTime`, if `selfReveal`.
+    pub self_reveal_time: Option<f32>,
+}
+
+/// A stage of an infrared scanner's scan, of its `sightPointerStages`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SightPointerStageDef {
+    /// How long it lasts, in seconds: `duration`.
+    pub duration: f32,
+    /// How wide its sector is, side to side, in radians: `angle`, in degrees.
+    pub angle: f32,
+    /// What its vehicle's view range is multiplied by within its sector:
+    /// `vision_modifiers` `dynAttrs/inConeVision/circularVisionRadiusFactor`.
+    pub view_range_factor: f32,
+    /// What the camouflage the foliage gives enemies within its sector is multiplied by:
+    /// `vision_modifiers` `dynAttrs/inConeVision/demaskFoliageFactor`.
+    pub foliage_factor: f32,
+    /// What the camouflage of enemies moving within its sector is multiplied by:
+    /// `vision_modifiers` `dynAttrs/inConeVision/demaskMovingFactor`.
+    pub moving_factor: f32,
+    /// What how fast its vehicle's turret turns is multiplied by: `vehicle_modifiers`
+    /// `dynAttrs/turret/rotationSpeed`.
+    pub turret_rotation_speed: f32,
 }
 
 /// A gun's coaxial rocket launcher, its secondary gun of `mechanics/auxiliaryRocketLauncher`,
@@ -2158,6 +2202,11 @@ impl VehicleDef {
             .map(|section| BattleFuryDef::read(section, name))
             .transpose()?;
 
+        let sight_pointer_def = vehicle.get_child_element("mechanics")
+            .and_then(|mechanics| mechanics.get_child_element("sightPointer"))
+            .map(|section| SightPointerDef::read(section, name))
+            .transpose()?;
+
         let rocket_launcher_def = RocketLauncherDef::read(turret, &guns_components, &shot_files, &gun)?;
 
         let crew_roles = vehicle.get_child_element("crew")
@@ -2272,6 +2321,7 @@ impl VehicleDef {
             rechargeable_nitro_def,
             battle_fury_def,
             rocket_launcher_def,
+            sight_pointer_def,
         })
 
     }
@@ -2315,6 +2365,91 @@ impl BattleFuryDef {
     fn read_float(section: &Element, key: &str, name: &str) -> io::Result<f32> {
         section.get_child_float(key)
             .ok_or_else(|| invalid(format!("{name} has no battleFury/{key}")))
+    }
+
+}
+
+impl SightPointerDef {
+
+    /// A vehicle `name`'s, from its `mechanics/sightPointer` section.
+    fn read(section: &Element, name: &str) -> io::Result<Self> {
+
+        let active_stages = section.get_child_integer("activeStages")
+            .ok_or_else(|| invalid(format!("{name} has no sightPointer/activeStages")))?;
+        let mut stages = section.get_child_element("sightPointerStages")
+            .ok_or_else(|| invalid(format!("{name} has no sightPointer/sightPointerStages")))?
+            .iter_children("stage")
+            .filter_map(pxml::Value::as_element)
+            .map(|stage| {
+                let id = stage.get_child_integer("id")
+                    .ok_or_else(|| invalid(format!("{name} has a sightPointer stage without id")))?;
+                Ok((id, SightPointerStageDef::read(stage, name)?))
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        stages.sort_by_key(|&(id, _)| id);
+        if stages.len() < active_stages as usize {
+            return Err(invalid(format!("{name} has fewer sightPointer stages than {active_stages}")));
+        }
+
+        let self_reveal = section.get_child_boolean("selfReveal").unwrap_or(false);
+        let self_reveal_time = Self::read_float(section, "selfRevealVisionTime", name)?;
+
+        Ok(Self {
+            deploy_time: Self::read_float(section, "initialDeployTime", name)?,
+            reload_time: Self::read_float(section, "reloadTime", name)?,
+            stage_defs: stages.into_iter()
+                .take(active_stages as usize)
+                .map(|(_, stage_def)| stage_def)
+                .collect(),
+            self_reveal_time: self_reveal.then_some(self_reveal_time),
+        })
+
+    }
+
+    /// A float of the vehicle `name`'s section, at `key`.
+    fn read_float(section: &Element, key: &str, name: &str) -> io::Result<f32> {
+        section.get_child_float(key)
+            .ok_or_else(|| invalid(format!("{name} has no sightPointer/{key}")))
+    }
+
+    /// How long a scan lasts, all its stages, in seconds.
+    pub fn duration(&self) -> f32 {
+        self.stage_defs.iter().map(|stage_def| stage_def.duration).sum()
+    }
+
+}
+
+impl SightPointerStageDef {
+
+    /// A vehicle `name`'s, from one of its `sightPointerStages/stage`.
+    fn read(section: &Element, name: &str) -> io::Result<Self> {
+
+        let vision = section.get_child_element("vision_modifiers");
+        let vehicle = section.get_child_element("vehicle_modifiers");
+
+        Ok(Self {
+            duration: section.get_child_float("duration")
+                .ok_or_else(|| invalid(format!("{name} has a sightPointer stage without duration")))?,
+            angle: section.get_child_float("angle")
+                .ok_or_else(|| invalid(format!("{name} has a sightPointer stage without angle")))?
+                .to_radians(),
+            view_range_factor: Self::read_factor(vision, "dynAttrs/inConeVision/circularVisionRadiusFactor"),
+            foliage_factor: Self::read_factor(vision, "dynAttrs/inConeVision/demaskFoliageFactor"),
+            moving_factor: Self::read_factor(vision, "dynAttrs/inConeVision/demaskMovingFactor"),
+            turret_rotation_speed: Self::read_factor(vehicle, "dynAttrs/turret/rotationSpeed"),
+        })
+
+    }
+
+    /// The product of the `mul` modifiers of the given attribute in a stage's
+    /// `modifiers` section, 1 without any.
+    fn read_factor(modifiers: Option<&Element>, attribute: &str) -> f32 {
+        modifiers.into_iter()
+            .flat_map(|modifiers| modifiers.iter_children("mul"))
+            .filter_map(pxml::Value::as_element)
+            .filter(|modifier| modifier.get_child_string("name") == Some(attribute))
+            .filter_map(|modifier| modifier.get_child_float("value"))
+            .product()
     }
 
 }
@@ -3381,6 +3516,26 @@ mod tests {
         assert!(rockets.prefab.unwrap().ends_with("Ch70_PTZ_78_staged_boosters.prefab"));
         let [backward, forward] = rockets.push_def.speed_limits.unwrap();
         assert!((backward + 20.0 / 3.6).abs() < 1e-5 && (forward - 20.0 / 3.6).abs() < 1e-5);
+    }
+
+    /// With the game's `res` directory in `WGT_RES_PATH`: the WZ-219's infrared scanner,
+    /// deployed in 40 s, cooling down 40 s, scanning 5 stages of 1 s from 15° to 7.2°,
+    /// its last seeing 1.26 times as far, enemies' foliage and moving camouflage 0.65 and
+    /// 0.855 times, its turret half as fast, revealing it 6 s.
+    #[test]
+    fn real_sight_pointer() {
+        let Ok(res) = std::env::var("WGT_RES_PATH") else { return };
+        let fs = ResFilesystem::new(res).unwrap();
+        let def = VehicleDef::load(&fs, "china", "Ch71_WZ_219").unwrap();
+        let scanner = def.sight_pointer_def.unwrap();
+        assert_eq!([scanner.deploy_time, scanner.reload_time, scanner.duration()], [40.0, 40.0, 5.0]);
+        assert_eq!(scanner.self_reveal_time, Some(6.0));
+        assert_eq!(scanner.stage_defs.len(), 5);
+        let first = &scanner.stage_defs[0];
+        let last = &scanner.stage_defs[4];
+        assert!((first.angle.to_degrees() - 15.0).abs() < 1e-4 && (last.angle.to_degrees() - 7.2).abs() < 1e-4);
+        assert_eq!([last.view_range_factor, last.foliage_factor, last.moving_factor], [1.26, 0.65, 0.855]);
+        assert_eq!(last.turret_rotation_speed, 0.5);
     }
 
     /// With the game's `res` directory in `WGT_RES_PATH`: the BZ-79's liquid fuel

@@ -22,6 +22,7 @@
 //!   vehicle      a vehicle of it, a player's or a bot's: shown, its gun, damaged
 //!   rockets      a vehicle's rocket boosters: deployed, lit, burning, reloading
 //!   nitro        a vehicle's liquid fuel boosters: lit, put out, refilling
+//!   scanner      a vehicle's infrared scanner: deployed, scanning, cooling down
 //!   bot          the server driving a vehicle as a dev orders it: where, at what
 //!   shells       its shells in flight, and their tracers
 //!   hit          what a shell does to a vehicle, as the clients are told
@@ -36,6 +37,7 @@ mod period;
 mod vehicle;
 mod rockets;
 mod nitro;
+mod scanner;
 mod fury;
 mod bot;
 mod shells;
@@ -80,10 +82,10 @@ use bot::{Bot, BotAlly, BotFire, BotFireMode, BotRoute, BotSpot, BotTravel};
 use vehicle::{hold_gun, BattleVehicle, Driver, MobilityFactors};
 use areas::{explosion_obstacle, DestructibleAreas};
 use shells::{show_shot, show_tracer, Shells};
+use spotting::{ScannerReveal, Spotting};
 use period::ArenaPeriod;
 pub use team::Team;
 use participant::Participant;
-use spotting::Spotting;
 use spawn::TeamStart;
 
 
@@ -723,6 +725,29 @@ impl Battle {
 
         if let Err(e) = vehicle.switch_liquid_boosters(app, driven, client, lit, now, fighting) {
             warn!(%client, "Failed to switch the liquid fuel boosters: {e}");
+        }
+
+    }
+
+    /// A cell method of its vehicle's infrared scanner a client called: it switches on
+    /// or off, see [`BattleVehicle::switch_scanner`].
+    pub fn scanner_call(&mut self, app: &mut base::App, client: ClientKey, call: schema::SightPointerComponentCell) {
+
+        let now = self.game_time();
+        let fighting = self.period.fighting();
+        let Some(own) = self.own(client) else { return };
+        let Self { vehicles, world, .. } = self;
+        let vehicle = &mut vehicles[own];
+        let driven = world.vehicle_mut(vehicle.id);
+
+        debug!(%client, "Received an infrared scanner's call: {call:?}");
+        let on = match call {
+            schema::SightPointerComponentCell::TryActivate {} => true,
+            schema::SightPointerComponentCell::TryDeactivate {} => false,
+        };
+
+        if let Err(e) = vehicle.switch_scanner(app, driven, client, on, now, fighting) {
+            warn!(%client, "Failed to switch the infrared scanner: {e}");
         }
 
     }
@@ -1641,9 +1666,10 @@ impl Battle {
 
     }
 
-    /// Step it by a tick: every vehicle's siege mode, rocket boosters and liquid fuel
-    /// boosters step, see [`BattleVehicle::step_siege`], [`BattleVehicle::step_boosters`]
-    /// and [`BattleVehicle::step_liquid_boosters`], its gun aims
+    /// Step it by a tick: every vehicle's siege mode, rocket boosters, liquid fuel
+    /// boosters and infrared scanner step, see [`BattleVehicle::step_siege`],
+    /// [`BattleVehicle::step_boosters`], [`BattleVehicle::step_liquid_boosters`] and
+    /// [`BattleVehicle::step_scanner`], its gun aims
     /// with the shell it has loaded, see
     /// [`Turret::load`](crate::base::physics::Turret::load), and every vehicle moves as
     /// its driver drives it, a bot as it is ordered, see [`Bot::drive`], its fire order
@@ -1652,7 +1678,8 @@ impl Battle {
     /// [`World::step`], and are kept as they end it, see [`ShotTargetHistory::record`].
     /// Then the bots' route gets where its recorder is, see [`BotRoute::record`], each
     /// team spots the other's vehicles, see [`Spotting`], each client is shown those
-    /// its team spots, and each vehicle fires the rest of its burst, a bot as it is
+    /// its team spots, and the infrared scanners' sectors and what they revealed, and
+    /// each vehicle fires the rest of its burst, a bot as it is
     /// ordered too, while the battle fights, see [`Bot::fires`], and the clients see
     /// each where it is, see [`BattleVehicle::show`].
     fn step(&mut self, app: &mut base::App) -> io::Result<()> {
@@ -1670,6 +1697,7 @@ impl Battle {
             vehicle.step_siege(app, driven, now)?;
             vehicle.step_boosters(app, driven, now, fighting)?;
             vehicle.step_liquid_boosters(app, driven, now, fighting)?;
+            vehicle.step_scanner(app, driven, now, fighting)?;
             vehicle.step_fury(app, now)?;
             if let (Some(loaded), _) = vehicle.gun.shells() {
                 driven.turret.load(loaded);
@@ -1726,6 +1754,13 @@ impl Battle {
         }
         for (index, vehicle) in vehicles.iter_mut().enumerate() {
             vehicle.sense(app, spotting.observed(index, now), now)?;
+            vehicle.show_scan(app, spotting.under_scan(index), spotting.scanned(index))?;
+        }
+        for &ScannerReveal { scanner, target } in spotting.scanner_reveals() {
+            let enemy = vehicles[target].entity.id();
+            info!(battle = id, scanner = %vehicles[scanner].entity.id(), target = %enemy, "Revealed an enemy by an infrared scanner");
+            vehicles[scanner].scanner_spotted(app, enemy)?;
+            vehicles[target].spotted_by_scanner(app)?;
         }
         
         spotting.debug_draw(vehicles, world);

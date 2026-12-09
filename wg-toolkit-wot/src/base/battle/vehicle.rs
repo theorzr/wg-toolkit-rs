@@ -35,6 +35,7 @@ use crate::game::items::IntCompactDescr;
 use crate::base::ballistics::gun::Gun;
 use crate::game::schema;
 
+use super::scanner::{InfraredScanner, ScanSector};
 use super::efficiency::VehicleEfficiency;
 use super::rockets::RocketBoosters;
 use super::nitro::LiquidBoosters;
@@ -244,6 +245,8 @@ pub struct BattleVehicle {
     liquid_boosters: Option<LiquidBoosters>,
     /// Its staged jet boosters' replicated rockets, if it has some.
     replicated_rockets: Option<ReplicatedRockets>,
+    /// Its infrared scanner, if it has one: a WZ-219's.
+    scanner: Option<InfraredScanner>,
     /// Its semi-automatic loading, if it has one: a T803's.
     fury: Option<BattleFury>,
     /// The game time it went under water at, its turret's ring under the surface, see
@@ -450,6 +453,12 @@ pub struct ClientDriver {
     /// which the client lights them and puts them out through, and every client shows
     /// them from.
     rechargeable_nitro: Option<ComponentKey<schema::RechargeableNitroController>>,
+    /// The vehicle's component of its infrared scanner, for one that has one, which
+    /// the client switches it on and off through, and every client shows it from.
+    sight_pointer: Option<ComponentKey<schema::SightPointerComponent>>,
+    /// Whether the vehicle was within an enemy infrared scanner's sector as its client
+    /// was last told.
+    scanned: bool,
     /// The vehicle's component of its semi-automatic loading, for one that has it,
     /// which every client shows its level from.
     battle_fury: Option<ComponentKey<schema::BattleFuryController>>,
@@ -554,6 +563,8 @@ impl BattleVehicle {
                 rocket_acceleration: None,
                 staged_jet_boosters: None,
                 rechargeable_nitro: None,
+                sight_pointer: None,
+                scanned: false,
                 battle_fury: None,
                 engine_gear: None,
                 hull_tilt: None,
@@ -592,6 +603,7 @@ impl BattleVehicle {
             }),
             boosters: loadout.rocket_acceleration_def.clone().map(RocketBoosters::new),
             liquid_boosters: loadout.rechargeable_nitro_def.clone().map(LiquidBoosters::new),
+            scanner: loadout.sight_pointer_def.clone().map(InfraredScanner::new),
             replicated_rockets,
             fury: loadout.battle_fury_def.clone().map(BattleFury::new),
             under_water: None,
@@ -681,6 +693,7 @@ impl BattleVehicle {
             }),
             boosters: def.rocket_acceleration_def.clone().map(RocketBoosters::new),
             liquid_boosters: def.rechargeable_nitro_def.clone().map(LiquidBoosters::new),
+            scanner: def.sight_pointer_def.clone().map(InfraredScanner::new),
             replicated_rockets,
             fury: def.battle_fury_def.clone().map(BattleFury::new),
             under_water: None,
@@ -703,7 +716,9 @@ impl BattleVehicle {
     /// `schema::StagedJetBoostersController` of staged ones, on their replicated prefab,
     /// which the client lights them through, and its clients show them from, the
     /// `schema::RechargeableNitroController` of liquid fuel boosters, which the client
-    /// lights them and puts them out through, and its clients show them from, and the
+    /// lights them and puts them out through, and its clients show them from, the
+    /// `schema::SightPointerComponent` of an infrared scanner, which the client switches
+    /// it on and off through, and its clients show it from, and the
     /// `schema::BattleFuryController` of a semi-automatic loading, which its clients show
     /// its level from, the `schema::StationaryReloadController` of a stationary reload,
     /// which its clients show it from, the `schema::ExtraShotClipComponent` of a
@@ -869,6 +884,13 @@ impl BattleVehicle {
             driver.rechargeable_nitro = Some(nitro.key());
         }
 
+        if let Some(scanner) = &self.scanner {
+            let mut sight_pointer = entity.add_component::<schema::SightPointerComponent>(Audience::AllClients)?;
+            sight_pointer.set_status(scanner.status())?;
+            sight_pointer.set_abilityInfo(scanner.ability_info(self.vision_def.view_range))?;
+            driver.sight_pointer = Some(sight_pointer.key());
+        }
+
         if let Some(fury) = &self.fury {
             let mut component = entity.add_component::<schema::BattleFuryController>(Audience::AllClients)?;
             component.set_abilityState(fury.status())?;
@@ -919,8 +941,7 @@ impl BattleVehicle {
     /// less too, see the `spotting` module.
     pub fn camouflage(&self, driven: &Vehicle, now: f64) -> (f32, bool) {
 
-        let hull = &driven.hull;
-        let camouflage = if hull.speed.hypot(hull.slide) > MOVING_SPEED {
+        let camouflage = if self.moving(driven) {
             self.vision_def.camouflage_moving
         } else {
             self.vision_def.camouflage_still
@@ -932,6 +953,28 @@ impl BattleVehicle {
         } else {
             (camouflage, false)
         }
+
+    }
+
+    /// Whether it moves, `driven` in the world: faster than [`MOVING_SPEED`].
+    pub fn moving(&self, driven: &Vehicle) -> bool {
+        let hull = &driven.hull;
+        hull.speed.hypot(hull.slide) > MOVING_SPEED
+    }
+
+    /// The sector its infrared scanner scans, if it has one and it scans, alive, from
+    /// its turret ahead, as it stands in `world`, see [`InfraredScanner::sector`].
+    pub fn scan_sector(&self, world: &World) -> Option<ScanSector> {
+
+        let scanner = self.scanner.as_ref().filter(|_| self.alive())?;
+        let transforms = world.vehicle(self.id).part_transforms(self.collision.hull_position);
+        let turret = transforms[VehiclePart::Turret as usize];
+
+        scanner.sector(
+            Vec3::from(turret.translation),
+            Vec3::from(turret.matrix3.z_axis),
+            self.view_range(),
+        )
 
     }
 
@@ -1823,7 +1866,8 @@ impl BattleVehicle {
     /// unstunned, see [`StunEffects`], its engine's power, top speeds and traverse
     /// multiplied as set, see [`Self::set_mobility_factors`], and as its rocket boosters
     /// or its liquid fuel boosters have them while they burn, see [`RocketBoosters`] and
-    /// [`LiquidBoosters`], its gun reload as long, its
+    /// [`LiquidBoosters`], its turret as slow as its infrared scanner's stage has it,
+    /// see [`InfraredScanner`], its gun reload as long, its
     /// gun as dispersed as its temperature's thermal state has it too, see
     /// [`GunHeat::dispersion_factor`], and as its two accuracies have it, see
     /// [`GunDualAccuracy::dispersion_factor`], its gun aiming as its burst charged has
@@ -1862,6 +1906,9 @@ impl BattleVehicle {
             *mobility = liquid_boosters.def.boost_def.boosted(mobility);
         }
 
+        let scan_stage_def = self.scanner.as_ref().and_then(InfraredScanner::stage_def);
+        let turret_rotation_factor = scan_stage_def.map_or(1.0, |stage_def| stage_def.turret_rotation_speed);
+
         let heat_dispersion = self.gun.heat().map_or(1.0, GunHeat::dispersion_factor);
         // Its clients apply the dual accuracy themselves, from its state.
         let dual_dispersion = self.gun.dual_accuracy()
@@ -1881,6 +1928,7 @@ impl BattleVehicle {
         let propellant_dispersion = propellant_stage_def.map_or(1.0, |stage_def| stage_def.dispersion_factor);
         let low_charge_dispersion = self.gun.low_charge_shot().map_or(1.0, GunLowChargeShot::dispersion_factor);
         driven.turret.aiming_def.aiming_time *= propellant_stage_def.map_or(1.0, |stage_def| stage_def.aiming_time_factor);
+        driven.turret.aiming_def.turret_rotation_speed *= turret_rotation_factor;
         driven.turret.aiming_def.dispersion_angle *= heat_dispersion
             * dual_dispersion
             * stacks_dispersion
@@ -2261,6 +2309,120 @@ impl BattleVehicle {
         self.apply_modifiers(app, driven)?;
         self.show_liquid_boosters(app)
 
+    }
+
+    // -- Its infrared scanner --
+
+    /// Step its infrared scanner, if it has one, at game time `now`, while the battle is
+    /// `fighting` or not, `driven` in the world, see [`InfraredScanner::step`]: out of
+    /// use once it is destroyed, and its clients are told where it is as that changes,
+    /// its turret turning as it has it, see [`Self::apply_modifiers`].
+    pub fn step_scanner(&mut self, app: &mut base::App, driven: &mut Vehicle, now: f64, fighting: bool) -> io::Result<()> {
+
+        let entity_id = self.entity.id();
+        let alive = self.alive();
+        let Some(scanner) = &mut self.scanner else { return Ok(()) };
+
+        let changed = if alive {
+            scanner.step(now, fighting)
+        } else {
+            scanner.disable(now)
+        };
+        if !changed {
+            return Ok(());
+        }
+
+        debug!(%entity_id, state = ?scanner.state(), "Changed the infrared scanner's state");
+        self.apply_modifiers(app, driven)?;
+        self.show_scanner(app)
+
+    }
+
+    /// Tell the clients where its infrared scanner is and its scan, if a client drives
+    /// it.
+    fn show_scanner(&self, app: &mut base::App) -> io::Result<()> {
+
+        let Some(scanner) = &self.scanner else { return Ok(()) };
+        let Some(sight_pointer) = self.client_driver().and_then(|driver| driver.sight_pointer) else { return Ok(()) };
+
+        let mut component = app.component(sight_pointer)?;
+        component.set_status(scanner.status())?;
+        component.set_abilityInfo(scanner.ability_info(self.view_range()))
+
+    }
+
+    /// Its client switches its infrared scanner on at game time `now`, or off as `on`
+    /// says, `driven` in the world, while the battle is `fighting` and it is alive, see
+    /// [`InfraredScanner::switch_on`] and [`InfraredScanner::switch_off`]: its turret
+    /// turns as it has it, see [`Self::apply_modifiers`], and its clients are told.
+    pub fn switch_scanner(
+        &mut self,
+        app: &mut base::App,
+        driven: &mut Vehicle,
+        client: ClientKey,
+        on: bool,
+        now: f64,
+        fighting: bool,
+    ) -> io::Result<()> {
+
+        let entity_id = self.entity.id();
+        let alive = self.alive();
+
+        let Some(scanner) = &mut self.scanner else {
+            warn!(%client, "Ignored an infrared scanner without any");
+            return Ok(());
+        };
+
+        if !fighting || !alive {
+            debug!(%client, on, "Refused an infrared scanner: the battle is not on, or the vehicle is destroyed");
+            return Ok(());
+        }
+
+        let switched = if on { scanner.switch_on(now) } else { scanner.switch_off(now) };
+        if !switched {
+            debug!(%client, on, state = ?scanner.state(), "Refused an infrared scanner: not in a state to switch");
+            return Ok(());
+        }
+
+        info!(%client, %entity_id, on, status = ?scanner.status(), "Switched the infrared scanner");
+        self.apply_modifiers(app, driven)?;
+        self.show_scanner(app)
+
+    }
+
+    /// Tell its clients, if a client drives it, whether some enemy is within its
+    /// infrared scanner's sector, `under_scan`, and its client whether it is within an
+    /// enemy's, `scanned`, once either changes.
+    pub fn show_scan(&mut self, app: &mut base::App, under_scan: bool, scanned: bool) -> io::Result<()> {
+
+        if self.scanner.as_mut().is_some_and(|scanner| scanner.set_under_scan(under_scan)) {
+            self.show_scanner(app)?;
+        }
+
+        let Driver::Client(driver) = &mut self.driver else { return Ok(()) };
+        if driver.scanned == scanned {
+            return Ok(());
+        }
+        driver.scanned = scanned;
+
+        let Some(own_vehicle) = driver.own_vehicle else { return Ok(()) };
+        debug!(client = %driver.client, scanned, "Changed whether an enemy infrared scanner scans the vehicle");
+        app.component(own_vehicle)?.onSightPointerInSectorChanged(scanned)
+
+    }
+
+    /// Its infrared scanner spotted the `enemy`, hidden until then: its client's gauge
+    /// flashes.
+    pub fn scanner_spotted(&self, app: &mut base::App, enemy: EntityId) -> io::Result<()> {
+        let Some(own_vehicle) = self.client_driver().and_then(|driver| driver.own_vehicle) else { return Ok(()) };
+        app.component(own_vehicle)?.onSightPointerEnemySpotted(enemy)
+    }
+
+    /// An enemy infrared scanner spotted it, hidden until then: its client's sixth
+    /// sense lights.
+    pub fn spotted_by_scanner(&self, app: &mut base::App) -> io::Result<()> {
+        let Some(own_vehicle) = self.client_driver().and_then(|driver| driver.own_vehicle) else { return Ok(()) };
+        app.component(own_vehicle)?.onSightPointerVehicleDetected()
     }
 
     // -- In water --
