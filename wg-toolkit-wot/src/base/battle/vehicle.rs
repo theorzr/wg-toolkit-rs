@@ -24,6 +24,7 @@ use crate::base::ballistics::dual::{DualGun, DualGunChargerStatus};
 use crate::base::ballistics::charge_shot::CHARGE_SHOT_PUBLIC_MASK;
 use crate::base::ballistics::stationary_reload::{GunStationaryReload, StationaryReloadState};
 use crate::base::ballistics::accuracy_stacks::GunAccuracyStacks;
+use crate::base::ballistics::propellant_gun::GunPropellant;
 use crate::game::collision::{VehicleCollision, VehiclePart};
 use crate::base::ballistics::shot::{Shot, ShotTarget};
 use crate::base::ballistics::heat::GunHeat;
@@ -393,6 +394,12 @@ pub struct ClientDriver {
     /// The vehicle's component of its last shell, for one whose magazine reloads whole
     /// while it holds it, which the client fires it from.
     extra_shot_clip: Option<ComponentKey<schema::ExtraShotClipComponent>>,
+    /// The vehicle's component of its gun's charge, for one whose charge boosts its
+    /// shells' damage, which the client switches its limit through, and every client
+    /// shows it from.
+    propellant_gun: Option<ComponentKey<schema::PropellantGunController>>,
+    /// Its gun's charge's status last sent, sent again only once it changes.
+    propellant_gun_status: Option<schema::PropellantGunStatus>,
     /// The vehicle's component of its shell switcher, for one whose siege mode
     /// calibrates its shells, which every client shows it from.
     shell_switcher: Option<ComponentKey<schema::ShellParamsSwitcherController>>,
@@ -489,6 +496,8 @@ impl BattleVehicle {
                 accuracy_stacks: None,
                 stationary_reload: None,
                 extra_shot_clip: None,
+                propellant_gun: None,
+                propellant_gun_status: None,
                 shell_switcher: None,
                 rocket_acceleration: None,
                 battle_fury: None,
@@ -628,8 +637,10 @@ impl BattleVehicle {
     /// them through, and its clients show them from, and the
     /// `schema::BattleFuryController` of a semi-automatic loading, which its clients show
     /// its level from, the `schema::StationaryReloadController` of a stationary reload,
-    /// which its clients show it from, and the `schema::ExtraShotClipComponent` of a
-    /// magazine reloading while it holds its last shell, which the client fires it from.
+    /// which its clients show it from, the `schema::ExtraShotClipComponent` of a
+    /// magazine reloading while it holds its last shell, which the client fires it from,
+    /// and the `schema::PropellantGunController` of a gun's charge, which the client
+    /// switches its limit through, and its clients show it from.
     pub fn enter(&mut self, app: &mut base::App, loadout: &VehicleLoadout) -> io::Result<()> {
 
         let Driver::Client(driver) = &mut self.driver else { return Ok(()) };
@@ -726,6 +737,13 @@ impl BattleVehicle {
             let mut component = entity.add_component::<schema::StationaryReloadController>(Audience::AllClients)?;
             component.set_status(Some(stationary_reload_status(stationary_reload, 0.0)))?;
             driver.stationary_reload = Some(component.key());
+        }
+
+        if let Some(status) = propellant_gun_status(&self.gun, 0.0) {
+            let mut component = entity.add_component::<schema::PropellantGunController>(Audience::AllClients)?;
+            component.set_status(Some(status.clone()))?;
+            driver.propellant_gun = Some(component.key());
+            driver.propellant_gun_status = Some(status);
         }
 
         if let Some(siege) = self.siege.as_ref().filter(|siege| siege.def.shell_switcher) {
@@ -1105,7 +1123,7 @@ impl BattleVehicle {
     /// Step its gun's parts at game time `now`, `driven` in the world, those it has: its
     /// dual gun's barrels, its automatic gun's trigger, its temperature, its two
     /// accuracies, its burst charged, its shot heating up, its surge's charges, its
-    /// accuracy levels, its stationary reload.
+    /// accuracy levels, its stationary reload, its charge.
     pub fn step_gun(&mut self, app: &mut base::App, driven: &mut Vehicle, now: f64) -> io::Result<()> {
         self.step_dual_gun(app, now)?;
         self.step_auto_shoot(app, driven, now)?;
@@ -1115,7 +1133,8 @@ impl BattleVehicle {
         self.step_charge_shot(app, now)?;
         self.step_auto_reload_surge(app, now)?;
         self.step_accuracy_stacks(app, driven, now)?;
-        self.step_stationary_reload(app, driven, now)
+        self.step_stationary_reload(app, driven, now)?;
+        self.step_propellant_gun(app, driven, now)
     }
 
     /// Step its dual gun, if it has one, at game time `now`: its client is told its volley
@@ -1441,6 +1460,47 @@ impl BattleVehicle {
 
     }
 
+    /// Step its gun's charge, if it has one, at game time `now`, `driven` in the world:
+    /// settled, see [`GunPropellant::settle`], every client is told its status once it
+    /// changed, and its gun aims as the stage its charge is in has it once that changed,
+    /// see [`Self::apply_modifiers`].
+    fn step_propellant_gun(&mut self, app: &mut base::App, driven: &mut Vehicle, now: f64) -> io::Result<()> {
+
+        let Some(propellant) = self.gun.propellant_gun_mut() else { return Ok(()) };
+        propellant.settle(now);
+        let Some(status) = propellant_gun_status(&self.gun, now) else { return Ok(()) };
+
+        let Driver::Client(driver) = &mut self.driver else { return Ok(()) };
+        let Some(component) = driver.propellant_gun else { return Ok(()) };
+        let last_status = driver.propellant_gun_status.replace(status.clone());
+        if last_status.as_ref() == Some(&status) {
+            return Ok(());
+        }
+
+        debug!(entity_id = %self.entity.id(), "Gave the gun's charge: {status:?}");
+        app.component(component)?.set_status(Some(status.clone()))?;
+        if last_status.is_none_or(|last_status| last_status.chargeStageID != status.chargeStageID) {
+            self.apply_modifiers(app, driven)?;
+        }
+        Ok(())
+
+    }
+
+    /// Its client lifts or sets again its gun's charge's limit at game time `now`, the
+    /// battle `fighting` or not: switched unless its switch cools down, see
+    /// [`GunPropellant::switch_overcharge`], its clients told as the gun steps next.
+    pub fn switch_overcharge(&mut self, now: f64, fighting: bool) {
+
+        let alive = self.alive();
+        let Some(propellant) = self.gun.propellant_gun_mut() else { return };
+        if fighting && alive && propellant.switch_overcharge(now) {
+            info!(entity_id = %self.entity.id(), overcharge = propellant.overcharge(), "Switched the gun's charge limit");
+        } else {
+            debug!(entity_id = %self.entity.id(), "Refused a charge limit switch: cooling down or not fighting");
+        }
+
+    }
+
     /// Tell its client, if a client drives it, once `driven`'s turret is locked, or free
     /// again, see `Turret::locked`: the client locks its gun too.
     pub fn show_gun_lock(&mut self, app: &mut base::App, driven: &Vehicle) -> io::Result<()> {
@@ -1611,13 +1671,16 @@ impl BattleVehicle {
         if let Some(accuracy_stacks) = self.gun.accuracy_stacks().filter(|stacks| stacks.stabilized()) {
             driven.turret.aiming_def = accuracy_stacks.def().stabilized(&driven.turret.aiming_def);
         }
-        driven.turret.aiming_def.dispersion_angle *= heat_dispersion * dual_dispersion * stacks_dispersion;
+        let propellant_stage_def = self.gun.propellant_gun().map(GunPropellant::stage_def);
+        let propellant_dispersion = propellant_stage_def.map_or(1.0, |stage_def| stage_def.dispersion_factor);
+        driven.turret.aiming_def.aiming_time *= propellant_stage_def.map_or(1.0, |stage_def| stage_def.aiming_time_factor);
+        driven.turret.aiming_def.dispersion_angle *= heat_dispersion * dual_dispersion * stacks_dispersion * propellant_dispersion;
         self.apply_reload_factor();
 
         let Some(own_vehicle) = self.client_driver().and_then(|driver| driver.own_vehicle) else { return Ok(()) };
         let turret = &driven.turret;
         let stun_dispersion = effects.as_ref().map_or(1.0, |effects| effects.min_dispersion);
-        let dispersion_factor = stun_dispersion * heat_dispersion * stacks_dispersion;
+        let dispersion_factor = stun_dispersion * heat_dispersion * stacks_dispersion * propellant_dispersion;
         
         let mut own_vehicle = app.component(own_vehicle)?;
         own_vehicle.set_targetingInfo(Some(targeting_info(&turret.aiming_def, dispersion_factor, turret.yaw, turret.pitch)))?;
@@ -2419,6 +2482,27 @@ fn stationary_reload_status(stationary_reload: &GunStationaryReload, now: f64) -
         gunLockMask: 0,
         sequenceEndTime: stationary_reload.delay_end().unwrap_or(0.0) as f32,
     }
+
+}
+
+/// The `status` of a gun's charge at game time `now`, for a gun of one: its charge as
+/// of its last change, which its clients run on from, and whether the shell loaded is
+/// one it boosts none of.
+fn propellant_gun_status(gun: &Gun, now: f64) -> Option<schema::PropellantGunStatus> {
+
+    let propellant = gun.propellant_gun()?;
+    let (last_shot_time, last_shot_charge) = propellant.last_shot();
+    Some(schema::PropellantGunStatus {
+        state: propellant.state() as u8,
+        chargeStageID: propellant.stage() as u8,
+        chargeProgress: propellant.charge(),
+        isOverchargeEnabled: propellant.overcharge(),
+        isSwitchCooldownActive: propellant.switch_cooling(now),
+        updateTimestamp: propellant.charge_time() as f32,
+        isForbiddenShell: gun.propellant_forbidden(),
+        lastShotTimestamp: last_shot_time as f32,
+        lastShotCharge: last_shot_charge,
+    })
 
 }
 

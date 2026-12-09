@@ -995,6 +995,8 @@ impl BaseThread {
             battle.charge_shot_call(app, client, call);
         } else if let Some((_, call)) = app.decode_component::<schema::AutoreloaderSurgeControllerCell>(component, call) {
             battle.auto_reload_surge_call(app, client, call);
+        } else if let Some((_, call)) = app.decode_component::<schema::PropellantGunControllerCell>(component, call) {
+            battle.propellant_gun_call(client, call);
         } else {
             debug!(%client, ?component, "Ignored a component's cell method call: {call:?}");
         }

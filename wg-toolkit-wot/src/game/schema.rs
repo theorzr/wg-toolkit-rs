@@ -33,6 +33,7 @@ pub fn register(app: &mut base::App) -> Result<(), BindError> {
     app.register_component::<AccuracyStacksController>()?;
     app.register_component::<StationaryReloadController>()?;
     app.register_component::<ExtraShotClipComponent>()?;
+    app.register_component::<PropellantGunController>()?;
     app.register_component::<RocketAccelerationController>()?;
     app.register_component::<NetworkReplicationPointComponent>()?;
     app.register_component::<NetworkVehicleHierarchy>()?;
@@ -690,6 +691,47 @@ script_dict! {
         pub turretYaw: f32,
         /// Its gun's pitch, in radians.
         pub gunPitch: f32,
+    }
+}
+
+component_schema! {
+    /// The charge of a vehicle's gun boosting its shells' damage, its gun's
+    /// `mechanics/propellantAfterburnerGun`: every client shows it from its status, and
+    /// its own client lifts or sets its limit through it.
+    pub PropellantGunController {
+        cell {
+            /// Where it is, see [`PropellantGunStatus`].
+            status: Option<PropellantGunStatus>,
+            /// Its limit is to be lifted, or set again, sent unless its switch cools
+            /// down.
+            fn switchOvercharge();
+        }
+    }
+}
+
+script_dict! {
+    /// `PROPELLANT_GUN_STATUS`: a gun's charge as its clients show it, which they run
+    /// on from its time at its rates.
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct PropellantGunStatus {
+        /// Its `PROPELLANT_GUN_STATE`.
+        pub state: u8,
+        /// The index of the stage its charge is in.
+        pub chargeStageID: u8,
+        /// Its charge at `updateTimestamp`.
+        pub chargeProgress: f32,
+        /// Whether its limit is lifted.
+        pub isOverchargeEnabled: bool,
+        /// Whether its limit can't be switched yet.
+        pub isSwitchCooldownActive: bool,
+        /// The server time its charge was at `chargeProgress`.
+        pub updateTimestamp: f32,
+        /// Whether the shell loaded is one it boosts none of.
+        pub isForbiddenShell: bool,
+        /// The server time of its last shot it boosted, 0 before any.
+        pub lastShotTimestamp: f32,
+        /// Its charge as that shot was fired.
+        pub lastShotCharge: f32,
     }
 }
 

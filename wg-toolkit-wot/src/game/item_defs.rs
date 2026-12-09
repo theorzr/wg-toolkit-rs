@@ -1016,6 +1016,9 @@ pub struct MagazineDef {
     /// How its magazine starts reloading holding its last shell, which it still fires,
     /// for a gun with the `extraShotClip` mechanic: an AMX 67 Imbattable's.
     pub extra_shot_clip_def: Option<ExtraShotClipDef>,
+    /// How its gun's charge builds up and boosts its shells' damage, for a gun with the
+    /// `propellantAfterburnerGun` mechanic: a Fauteur's.
+    pub propellant_gun_def: Option<PropellantGunDef>,
 }
 
 /// How a vehicle's next shot gets more accurate while it stays slow, its
@@ -1084,6 +1087,53 @@ pub struct StationaryReloadDef {
     pub fix_yaw: f32,
     /// The gun's pitch it is locked at, in radians: `fixAngles`' second, in degrees.
     pub fix_pitch: f32,
+}
+
+/// How a gun's charge builds up and boosts its shells' damage, its
+/// `mechanics/propellantAfterburnerGun` section, as `PropellantGunParams` reads it: it
+/// charges over time up to its limit, its overcharge's once that limit is lifted, and
+/// discharges back to its limit once set again; each shell fired deals more the higher
+/// it is, and spends some. Its `shouldPauseOnReload` is false on the guns having it,
+/// and not read.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PropellantGunDef {
+    /// How fast it charges, per second: `chargingPerSec`.
+    pub charge_rate: f32,
+    /// How fast it discharges down to its limit, per second: `dischargingPerSec`.
+    pub discharge_rate: f32,
+    /// The charge a shell fired spends: `chargeSpendingAfterShot`.
+    pub shot_cost: f32,
+    /// The shells it boosts none of, by integer descriptor: `forbiddenShells`.
+    pub forbidden_shells: Vec<IntCompactDescr>,
+    /// How long it waits after a shot before it charges again, in seconds:
+    /// `chargeDelay`.
+    pub charge_delay: f32,
+    /// How long its limit can't be switched again once switched, in seconds:
+    /// `overchargeSwitchCooldown`.
+    pub switch_cooldown: f32,
+    /// Its stages, by their top charge, those of its overcharge last:
+    /// `chargeStages`.
+    pub stage_defs: Vec<PropellantStageDef>,
+}
+
+/// A stage of a gun's charge, a `chargeStages/stage` section: from the previous
+/// stage's top charge to its own, its shells' damage factor rising from its first to
+/// its last.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PropellantStageDef {
+    /// Its top charge: `maxCharge`.
+    pub max_charge: f32,
+    /// Whether it is reached only with its limit lifted: `isOvercharge`.
+    pub overcharge: bool,
+    /// What its shells' damage is multiplied by, at its start and at its top charge:
+    /// `damageFactorLimits`.
+    pub damage_factors: [f32; 2],
+    /// What its gun's dispersion is multiplied by, its
+    /// `dynAttrs/multShotDispersionFactor` modifiers.
+    pub dispersion_factor: f32,
+    /// What its gun's aiming time is multiplied by, its `dynAttrs/gun/aimingTime`
+    /// modifiers.
+    pub aiming_time_factor: f32,
 }
 
 /// How a gun's magazine reloads holding its last shell, its `mechanics/extraShotClip`
@@ -1256,6 +1306,7 @@ impl Default for MagazineDef {
             accuracy_stacks_def: None,
             stationary_reload_def: None,
             extra_shot_clip_def: None,
+            propellant_gun_def: None,
         }
     }
 }
@@ -1618,6 +1669,109 @@ impl StationaryReloadDef {
 
 }
 
+impl PropellantGunDef {
+
+    /// Read a gun's `propellantAfterburnerGun` section, of the gun of the given name, of
+    /// a vehicle of this nation, whose shells `files` has.
+    fn read(section: &Element, files: &ShotFiles, nation: &str, gun_name: &str) -> io::Result<Self> {
+
+        let forbidden_shells = section.get_child_string("forbiddenShells")
+            .unwrap_or_default()
+            .split_whitespace()
+            .map(|shell| Self::read_shell(shell, files, nation, gun_name))
+            .collect::<io::Result<Vec<_>>>()?;
+
+        let mut stage_defs = section.get_child_element("chargeStages")
+            .into_iter()
+            .flat_map(|stages| stages.iter_children("stage"))
+            .map(|stage| stage.as_element()
+                .ok_or_else(|| invalid(format!("gun {gun_name} has an invalid propellantAfterburnerGun stage")))
+                .and_then(|stage| PropellantStageDef::read(stage, gun_name)))
+            .collect::<io::Result<Vec<_>>>()?;
+        
+        stage_defs.sort_by(|a, b| a.max_charge.total_cmp(&b.max_charge));
+        if stage_defs.is_empty() {
+            return Err(invalid(format!("gun {gun_name} has no propellantAfterburnerGun stage")));
+        }
+
+        Ok(Self {
+            charge_rate: Self::read_value(section, "chargingPerSec", gun_name)?,
+            discharge_rate: Self::read_value(section, "dischargingPerSec", gun_name)?,
+            shot_cost: Self::read_value(section, "chargeSpendingAfterShot", gun_name)?,
+            forbidden_shells,
+            charge_delay: Self::read_value(section, "chargeDelay", gun_name)?,
+            switch_cooldown: Self::read_value(section, "overchargeSwitchCooldown", gun_name)?,
+            stage_defs,
+        })
+
+    }
+
+    /// The integer descriptor of a shell, `nation:name`, of the vehicle's nation, whose
+    /// shells `files` has.
+    fn read_shell(shell: &str, files: &ShotFiles, nation: &str, gun_name: &str) -> io::Result<IntCompactDescr> {
+        let id = shell.split_once(':')
+            .filter(|&(shell_nation, _)| shell_nation == nation)
+            .and_then(|(_, name)| files.shells.get_child_element(name))
+            .and_then(|shell| shell.get_child_integer("id"))
+            .ok_or_else(|| invalid(format!("gun {gun_name} forbids an unknown shell: {shell}")))?;
+        Ok(IntCompactDescr { item_type: item_type::SHELL, nation: files.nation_id, id: id as u16 })
+    }
+
+    /// Read a value of a gun's `propellantAfterburnerGun` section, not negative, of the
+    /// gun of the given name.
+    fn read_value(section: &Element, key: &str, gun_name: &str) -> io::Result<f32> {
+        section.get_child_float(key)
+            .filter(|&value| value >= 0.0)
+            .ok_or_else(|| invalid(format!("gun {gun_name} has no valid propellantAfterburnerGun/{key}")))
+    }
+
+    /// Its top charge with its limit set: its last stage's before its overcharge.
+    pub fn max_charge(&self) -> f32 {
+        self.stage_defs.iter()
+            .take_while(|stage_def| !stage_def.overcharge)
+            .last()
+            .map_or(0.0, |stage_def| stage_def.max_charge)
+    }
+
+    /// Its top charge with its limit lifted: its last stage's, if of its overcharge,
+    /// else its limit's.
+    pub fn max_overcharge(&self) -> f32 {
+        match self.stage_defs.last() {
+            Some(stage_def) if stage_def.overcharge => stage_def.max_charge,
+            _ => self.max_charge(),
+        }
+    }
+
+}
+
+impl PropellantStageDef {
+
+    /// Read a `chargeStages/stage` section, of the gun of the given name.
+    fn read(section: &Element, gun_name: &str) -> io::Result<Self> {
+
+        let max_charge = section.get_child_float("maxCharge")
+            .filter(|&charge| charge > 0.0)
+            .ok_or_else(|| invalid(format!("gun {gun_name} has a propellantAfterburnerGun stage without maxCharge")))?;
+        let damage_factors = section.get_child_string("damageFactorLimits")
+            .and_then(|factors| factors.split_whitespace()
+                .map(|factor| factor.parse::<f32>().ok())
+                .collect::<Option<Vec<_>>>())
+            .and_then(|factors| <[f32; 2]>::try_from(factors).ok())
+            .ok_or_else(|| invalid(format!("gun {gun_name} has a propellantAfterburnerGun stage without damageFactorLimits")))?;
+
+        let modifiers = section.get_child_element("modifiers");
+        Ok(Self {
+            max_charge,
+            overcharge: section.get_child_boolean("isOvercharge").unwrap_or(false),
+            damage_factors,
+            dispersion_factor: ChargeableBurstDef::read_factor(modifiers, "dynAttrs/multShotDispersionFactor"),
+            aiming_time_factor: ChargeableBurstDef::read_factor(modifiers, "dynAttrs/gun/aimingTime"),
+        })
+
+    }
+
+}
+
 impl ExtraShotClipDef {
 
     /// Read a gun's `extraShotClip` section, of the gun of the given name.
@@ -1942,6 +2096,10 @@ impl VehicleDef {
             extra_shot_clip_def: gun.child("mechanics")
                 .and_then(|mechanics| mechanics.get_child_element("extraShotClip"))
                 .map(|section| ExtraShotClipDef::read(section, gun.name))
+                .transpose()?,
+            propellant_gun_def: gun.child("mechanics")
+                .and_then(|mechanics| mechanics.get_child_element("propellantAfterburnerGun"))
+                .map(|section| PropellantGunDef::read(section, &shot_files, nation, gun.name))
                 .transpose()?,
         };
 
@@ -3043,6 +3201,22 @@ mod tests {
         assert_eq!(def.magazine_def.interval, 2.5);
         let extra_shot_clip = def.magazine_def.extra_shot_clip_def.clone().unwrap();
         assert_eq!(extra_shot_clip.extra_reload_time, 4.5);
+    }
+
+    /// The Fauteur's real propellant gun: charging 4 a second up to 70, 100 overcharged,
+    /// its HE shell not boosted.
+    #[test]
+    fn real_propellant_gun() {
+        let Ok(res) = std::env::var("WGT_RES_PATH") else { return };
+        let fs = ResFilesystem::new(res).unwrap();
+        let def = VehicleDef::load(&fs, "france", "F143_Fauteur").unwrap();
+        let propellant = def.magazine_def.propellant_gun_def.clone().unwrap();
+        assert_eq!([propellant.charge_rate, propellant.discharge_rate, propellant.shot_cost], [4.0, 10.0, 61.0]);
+        assert_eq!([propellant.max_charge(), propellant.max_overcharge()], [70.0, 100.0]);
+        assert_eq!(propellant.stage_defs[1].damage_factors, [1.45, 1.575]);
+        assert_eq!([propellant.stage_defs[1].dispersion_factor, propellant.stage_defs[1].aiming_time_factor], [1.95, 2.0]);
+        assert_eq!(propellant.forbidden_shells.len(), 1);
+        assert!(def.shot_defs.iter().any(|shot_def| shot_def.compact_descr == propellant.forbidden_shells[0]));
     }
 
     /// Its gun's pitch limits forward, `minPitch` then `maxPitch`, in degrees, rounded.

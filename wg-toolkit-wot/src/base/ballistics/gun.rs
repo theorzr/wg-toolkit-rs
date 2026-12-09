@@ -38,6 +38,8 @@
 //!                  once empty, or on demand, which stops it too: it fires only idle
 //!   extra_shot_clip  its magazine reloads whole once it holds one shell, which it
 //!                  still fires meanwhile, its reload then longer
+//!   propellant_gun  a charge building up over time: each shell deals more the higher
+//!                  it is, and spends some
 //! ```
 
 use std::f32::consts::TAU;
@@ -53,6 +55,7 @@ use super::chargeable_burst::GunChargeableBurst;
 use super::auto_reload_surge::{self, GunAutoReloadSurge};
 use super::stationary_reload::GunStationaryReload;
 use super::extra_shot_clip::GunExtraShotClip;
+use super::propellant_gun::GunPropellant;
 use super::accuracy_stacks::GunAccuracyStacks;
 use super::charge_shot::GunChargeShot;
 use super::dual_accuracy::GunDualAccuracy;
@@ -142,6 +145,8 @@ pub struct Gun {
     /// Its last shell, for a magazine reloading whole while it holds it, which it still
     /// fires meanwhile.
     extra_shot_clip: Option<GunExtraShotClip>,
+    /// Its charge, for a gun whose charge builds up and boosts its shells' damage.
+    propellant_gun: Option<GunPropellant>,
     /// The id the next shell fired takes.
     next_shot_id: i32,
 }
@@ -199,6 +204,7 @@ impl Gun {
             accuracy_stacks: None,
             stationary_reload: None,
             extra_shot_clip: None,
+            propellant_gun: None,
             next_shot_id: 1,
         }
 
@@ -239,6 +245,7 @@ impl Gun {
         self.accuracy_stacks = magazine_def.accuracy_stacks_def.clone().map(GunAccuracyStacks::new);
         self.stationary_reload = magazine_def.stationary_reload_def.clone().map(GunStationaryReload::new);
         self.extra_shot_clip = magazine_def.extra_shot_clip_def.clone().map(GunExtraShotClip::new);
+        self.propellant_gun = magazine_def.propellant_gun_def.clone().map(GunPropellant::new);
         self.magazine_def = magazine_def;
         self
     }
@@ -255,7 +262,8 @@ impl Gun {
     /// with its level's damage, and nothing while blocked, see [`GunChargeShot`]; a gun
     /// of a stationary reload nothing unless idle, see [`GunStationaryReload`]; a
     /// magazine reloading while it holds its last shell fires it meanwhile, see
-    /// [`GunExtraShotClip`].
+    /// [`GunExtraShotClip`]; a gun of a charge fires its shell boosted by it, unless
+    /// one it boosts none of, and spends some, see [`GunPropellant`].
     ///
     /// A dual gun fires its active barrel instead, see [`DualGun::fire`].
     pub fn fire(&mut self, now: f64, aim: &GunAim) -> Option<Shot> {
@@ -287,6 +295,15 @@ impl Gun {
             shot.def.damage_near *= damage_factor;
             shot.def.damage_far *= damage_factor;
             charge_shot.fired();
+        }
+        if let Some(propellant) = &mut self.propellant_gun {
+            propellant.settle(now);
+            if !propellant.def().forbidden_shells.contains(&shot.def.compact_descr) {
+                let damage_factor = propellant.damage_factor(now);
+                shot.def.damage_near *= damage_factor;
+                shot.def.damage_far *= damage_factor;
+                propellant.fired(now);
+            }
         }
 
         // The rest of its burst to come, then the magazine's interval, or a whole reload
@@ -686,6 +703,25 @@ impl Gun {
         self.stationary_reload.as_mut()
     }
 
+    /// Its charge, for a gun whose charge builds up and boosts its shells' damage.
+    pub fn propellant_gun(&self) -> Option<&GunPropellant> {
+        self.propellant_gun.as_ref()
+    }
+
+    /// Its charge, for a gun whose charge builds up and boosts its shells' damage, to be
+    /// settled or switched.
+    pub fn propellant_gun_mut(&mut self) -> Option<&mut GunPropellant> {
+        self.propellant_gun.as_mut()
+    }
+
+    /// Whether the shell loaded is one its charge boosts none of, for a gun of a charge.
+    pub fn propellant_forbidden(&self) -> bool {
+        let loaded = self.ammo.get(self.loaded_shell).map(|(def, _)| def.compact_descr);
+        self.propellant_gun.as_ref()
+            .zip(loaded)
+            .is_some_and(|(propellant, loaded)| propellant.def().forbidden_shells.contains(&loaded))
+    }
+
     /// Its last shell, for a magazine reloading whole while it holds it.
     pub fn extra_shot_clip(&self) -> Option<&GunExtraShotClip> {
         self.extra_shot_clip.as_ref()
@@ -960,11 +996,14 @@ impl Gun {
     /// reloads whole from then, a magazine loading one shell at a time loading its first
     /// one, a dual gun its active barrel, then its other one, see
     /// [`DualGun::start_loading`], a stationary reload's magazine starting it. A surge's
-    /// charges come back from then, and accuracy levels are gained.
+    /// charges come back from then, accuracy levels are gained, and a charge builds up.
     pub fn start_loading(&mut self, now: f64) {
 
         if let Some(accuracy_stacks) = &mut self.accuracy_stacks {
             accuracy_stacks.start();
+        }
+        if let Some(propellant) = &mut self.propellant_gun {
+            propellant.start(now);
         }
         if let Some(dual_gun) = &mut self.dual_gun {
             dual_gun.start_loading(now);
@@ -985,10 +1024,14 @@ impl Gun {
 
     /// Load it whole at once at game time `now`, its magazine full, a dual gun both its
     /// barrels, see [`DualGun::fill`]: as its battle starts fighting with its guns
-    /// loaded. A surge's charges come back from then, and accuracy levels are gained.
+    /// loaded. A surge's charges come back from then, accuracy levels are gained, and a
+    /// charge builds up.
     pub fn fill(&mut self, now: f64) {
         if let Some(accuracy_stacks) = &mut self.accuracy_stacks {
             accuracy_stacks.start();
+        }
+        if let Some(propellant) = &mut self.propellant_gun {
+            propellant.start(now);
         }
         self.magazine_shells = self.full_magazine();
         if let Some(dual_gun) = &mut self.dual_gun {
@@ -1297,6 +1340,7 @@ mod tests {
             accuracy_stacks_def: None,
             stationary_reload_def: None,
             extra_shot_clip_def: None,
+            propellant_gun_def: None,
         }
     }
 

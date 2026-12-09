@@ -712,6 +712,21 @@ impl Battle {
 
     }
 
+    /// A cell method of its vehicle's gun's charge a client called: its limit is lifted
+    /// or set again, see [`BattleVehicle::switch_overcharge`].
+    pub fn propellant_gun_call(&mut self, client: ClientKey, call: schema::PropellantGunControllerCell) {
+
+        let now = self.game_time();
+        let fighting = self.period.fighting();
+        let Some(own) = self.own(client) else { return };
+
+        debug!(%client, "Received a gun charge's call: {call:?}");
+        match call {
+            schema::PropellantGunControllerCell::SwitchOvercharge {} => self.vehicles[own].switch_overcharge(now, fighting),
+        }
+
+    }
+
     /// A cell method of its vehicle's surge a client called: a charge is spent hurrying
     /// its shell loading, see [`BattleVehicle::auto_reload_surge`].
     pub fn auto_reload_surge_call(&mut self, app: &mut base::App, client: ClientKey, call: schema::AutoreloaderSurgeControllerCell) {
