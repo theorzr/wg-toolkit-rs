@@ -30,6 +30,7 @@ pub fn register(app: &mut base::App) -> Result<(), BindError> {
     app.register_component::<ChargeableBurstComponent>()?;
     app.register_component::<ChargeShotComponent>()?;
     app.register_component::<AutoreloaderSurgeController>()?;
+    app.register_component::<AccuracyStacksController>()?;
     app.register_component::<RocketAccelerationController>()?;
     app.register_component::<NetworkReplicationPointComponent>()?;
     app.register_component::<NetworkVehicleHierarchy>()?;
@@ -639,6 +640,40 @@ script_dict! {
         /// When its next charge started coming back and comes back, both 0 while none
         /// does, see [`TimeInterval`].
         pub chargeTimeInterval: TimeInterval,
+    }
+}
+
+component_schema! {
+    /// The accuracy levels of a vehicle more accurate the longer it stays slow, its
+    /// `mechanics/accuracyStacks`: every client shows its level from it, and its own
+    /// client its progress.
+    pub AccuracyStacksController {
+        cell {
+            /// Its level and progress, see [`AccuracyStacksState`].
+            abilityState: AccuracyStacksState,
+        }
+    }
+}
+
+script_dict! {
+    /// `ACCURACY_STACKS_STATE`: accuracy levels as their clients show them.
+    #[derive(Debug, Clone)]
+    pub struct AccuracyStacksState {
+        /// Its level.
+        pub curLevel: u8,
+        /// Its top level.
+        pub maxLevel: u8,
+        /// Its progress toward its next level banked while paused, in seconds.
+        pub timeElapsed: f32,
+        /// When it gains again since and gains its next level at, both 0 while paused,
+        /// see [`TimeInterval`].
+        pub timeNextGain: TimeInterval,
+        /// The fastest it gains levels at, in km/h.
+        pub gainMaxSpdKmh: f32,
+        /// How long a level takes to gain, in seconds.
+        pub gainTime: f32,
+        /// How much less its gun disperses per level, a share of its dispersion.
+        pub aimLevelBonus: f32,
     }
 }
 

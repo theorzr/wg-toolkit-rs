@@ -33,6 +33,7 @@
 //!   charge_shot    its loaded shot heats up, dealing more fired; held too long, it
 //!                  fires nothing for a while
 //!   auto_reload_surge  a charge spent cuts its magazine's shell loading short
+//!   accuracy_stacks  more accurate the longer its vehicle stays slow, until it fires
 //! ```
 
 use std::f32::consts::TAU;
@@ -46,6 +47,7 @@ use crate::base::physics::{GunAim, GunDispersion};
 use super::dual::{DualGun, DualGunChargerAction, DualGunChargerStatus};
 use super::chargeable_burst::GunChargeableBurst;
 use super::auto_reload_surge::{self, GunAutoReloadSurge};
+use super::accuracy_stacks::GunAccuracyStacks;
 use super::charge_shot::GunChargeShot;
 use super::dual_accuracy::GunDualAccuracy;
 use super::auto_reload::GunAutoReload;
@@ -126,6 +128,8 @@ pub struct Gun {
     /// Its charges hurrying its magazine's shell loading, for a magazine whose loading
     /// is hurried on demand.
     auto_reload_surge: Option<GunAutoReloadSurge>,
+    /// Its accuracy levels, for a gun more accurate the longer its vehicle stays slow.
+    accuracy_stacks: Option<GunAccuracyStacks>,
     /// The id the next shell fired takes.
     next_shot_id: i32,
 }
@@ -180,6 +184,7 @@ impl Gun {
             chargeable_burst: None,
             charge_shot: None,
             auto_reload_surge: None,
+            accuracy_stacks: None,
             next_shot_id: 1,
         }
 
@@ -204,8 +209,9 @@ impl Gun {
     /// gun that heats, cold, its two accuracies for a gun that has them, cooled, its
     /// loading for a magazine loading one shell at a time, loading nothing, its
     /// charges for a gun firing its bursts once charged, none, its shot heating up for
-    /// a gun whose shot does, idle, and its surge's charges for a magazine whose loading
-    /// is hurried on demand, its first ones.
+    /// a gun whose shot does, idle, its surge's charges for a magazine whose loading is
+    /// hurried on demand, its first ones, and its accuracy levels for a gun more
+    /// accurate the longer its vehicle stays slow, its initial one.
     pub fn with_magazine(mut self, magazine_def: MagazineDef) -> Self {
         self.dual_gun = magazine_def.dual_gun_def.clone().map(DualGun::new);
         self.auto_shoot = magazine_def.auto_shoot_def.clone().map(|def| AutoShootGun::new(def, magazine_def.interval));
@@ -215,6 +221,7 @@ impl Gun {
         self.chargeable_burst = magazine_def.chargeable_burst_def.clone().map(GunChargeableBurst::new);
         self.charge_shot = magazine_def.charge_shot_def.clone().map(GunChargeShot::new);
         self.auto_reload_surge = magazine_def.auto_reload_surge_def.clone().map(GunAutoReloadSurge::new);
+        self.accuracy_stacks = magazine_def.accuracy_stacks_def.clone().map(GunAccuracyStacks::new);
         self.magazine_def = magazine_def;
         self
     }
@@ -290,8 +297,9 @@ impl Gun {
     }
 
     /// Fire the shell loaded at game time `now`, aimed so, if any is left and the gun is
-    /// not overheated: one fewer, unless its reload is forced, the gun heats, and a gun of
-    /// two accuracies disperses more for a while, after this shell. A dual gun loads the
+    /// not overheated: one fewer, unless its reload is forced, the gun heats, a gun of
+    /// two accuracies disperses more for a while, and one of accuracy levels drops back,
+    /// after this shell. A dual gun loads the
     /// next shell once none of it is left.
     fn take_shell(&mut self, now: f64, aim: &GunAim) -> Option<Shot> {
 
@@ -316,6 +324,9 @@ impl Gun {
         }
         if let Some(dual_accuracy) = &mut self.dual_accuracy {
             dual_accuracy.fired(now);
+        }
+        if let Some(accuracy_stacks) = &mut self.accuracy_stacks {
+            accuracy_stacks.fired();
         }
 
         let id = self.next_shot_id;
@@ -577,6 +588,17 @@ impl Gun {
 
     }
 
+    /// Its accuracy levels, for a gun more accurate the longer its vehicle stays slow.
+    pub fn accuracy_stacks(&self) -> Option<&GunAccuracyStacks> {
+        self.accuracy_stacks.as_ref()
+    }
+
+    /// Its accuracy levels, for a gun more accurate the longer its vehicle stays slow, to
+    /// be settled.
+    pub fn accuracy_stacks_mut(&mut self) -> Option<&mut GunAccuracyStacks> {
+        self.accuracy_stacks.as_mut()
+    }
+
     /// Its surge's charges, for a magazine whose loading is hurried on demand.
     pub fn auto_reload_surge(&self) -> Option<&GunAutoReloadSurge> {
         self.auto_reload_surge.as_ref()
@@ -778,9 +800,13 @@ impl Gun {
     /// Start loading it, empty, at game time `now`, as its battle starts fighting: it
     /// reloads whole from then, a magazine loading one shell at a time loading its first
     /// one, a dual gun its active barrel, then its other one, see
-    /// [`DualGun::start_loading`]. A surge's charges come back from then.
+    /// [`DualGun::start_loading`]. A surge's charges come back from then, and accuracy
+    /// levels are gained.
     pub fn start_loading(&mut self, now: f64) {
 
+        if let Some(accuracy_stacks) = &mut self.accuracy_stacks {
+            accuracy_stacks.start();
+        }
         if let Some(dual_gun) = &mut self.dual_gun {
             dual_gun.start_loading(now);
             return;
@@ -796,8 +822,11 @@ impl Gun {
 
     /// Load it whole at once at game time `now`, its magazine full, a dual gun both its
     /// barrels, see [`DualGun::fill`]: as its battle starts fighting with its guns
-    /// loaded. A surge's charges come back from then.
+    /// loaded. A surge's charges come back from then, and accuracy levels are gained.
     pub fn fill(&mut self, now: f64) {
+        if let Some(accuracy_stacks) = &mut self.accuracy_stacks {
+            accuracy_stacks.start();
+        }
         self.magazine_shells = self.full_magazine();
         if let Some(dual_gun) = &mut self.dual_gun {
             dual_gun.fill();
@@ -1071,6 +1100,7 @@ mod tests {
             chargeable_burst_def: None,
             charge_shot_def: None,
             auto_reload_surge_def: None,
+            accuracy_stacks_def: None,
         }
     }
 

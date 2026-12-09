@@ -22,6 +22,7 @@ use crate::game::item_defs::{AimingDef, GeneralWheels, MobilityDef, ShotDef, Sie
 use crate::base::physics::{GunAim, Hull, HullThrust, Vehicle, VehicleId, World};
 use crate::base::ballistics::dual::{DualGun, DualGunChargerStatus};
 use crate::base::ballistics::charge_shot::CHARGE_SHOT_PUBLIC_MASK;
+use crate::base::ballistics::accuracy_stacks::GunAccuracyStacks;
 use crate::game::collision::{VehicleCollision, VehiclePart};
 use crate::base::ballistics::shot::{Shot, ShotTarget};
 use crate::base::ballistics::heat::GunHeat;
@@ -377,6 +378,9 @@ pub struct ClientDriver {
     auto_reload_surge: Option<ComponentKey<schema::AutoreloaderSurgeController>>,
     /// Its surge's state last sent, sent again only once it changes.
     auto_reload_surge_state: Option<schema::AutoreloaderSurgeState>,
+    /// The vehicle's component of its accuracy levels, for one more accurate the longer
+    /// it stays slow, which every client shows them from.
+    accuracy_stacks: Option<ComponentKey<schema::AccuracyStacksController>>,
     /// The vehicle's component of its shell switcher, for one whose siege mode
     /// calibrates its shells, which every client shows it from.
     shell_switcher: Option<ComponentKey<schema::ShellParamsSwitcherController>>,
@@ -470,6 +474,7 @@ impl BattleVehicle {
                 charge_shot_state: None,
                 auto_reload_surge: None,
                 auto_reload_surge_state: None,
+                accuracy_stacks: None,
                 shell_switcher: None,
                 rocket_acceleration: None,
                 battle_fury: None,
@@ -684,6 +689,12 @@ impl BattleVehicle {
             component.set_abilityState(state.clone())?;
             driver.auto_reload_surge = Some(component.key());
             driver.auto_reload_surge_state = Some(state);
+        }
+
+        if let Some(accuracy_stacks) = self.gun.accuracy_stacks() {
+            let mut component = entity.add_component::<schema::AccuracyStacksController>(Audience::AllClients)?;
+            component.set_abilityState(accuracy_stacks_state(accuracy_stacks))?;
+            driver.accuracy_stacks = Some(component.key());
         }
 
         if let Some(siege) = self.siege.as_ref().filter(|siege| siege.def.shell_switcher) {
@@ -1040,7 +1051,8 @@ impl BattleVehicle {
 
     /// Step its gun's parts at game time `now`, `driven` in the world, those it has: its
     /// dual gun's barrels, its automatic gun's trigger, its temperature, its two
-    /// accuracies, its burst charged, its shot heating up, its surge's charges.
+    /// accuracies, its burst charged, its shot heating up, its surge's charges, its
+    /// accuracy levels.
     pub fn step_gun(&mut self, app: &mut base::App, driven: &mut Vehicle, now: f64) -> io::Result<()> {
         self.step_dual_gun(app, now)?;
         self.step_auto_shoot(app, driven, now)?;
@@ -1048,7 +1060,8 @@ impl BattleVehicle {
         self.step_dual_accuracy(app, driven, now)?;
         self.step_chargeable_burst(app, driven, now)?;
         self.step_charge_shot(app, now)?;
-        self.step_auto_reload_surge(app, now)
+        self.step_auto_reload_surge(app, now)?;
+        self.step_accuracy_stacks(app, driven, now)
     }
 
     /// Step its dual gun, if it has one, at game time `now`: its client is told its volley
@@ -1302,6 +1315,27 @@ impl BattleVehicle {
 
     }
 
+    /// Step its gun's accuracy levels, if it has them, at game time `now`, `driven` in the
+    /// world: gained while slow enough, see [`GunAccuracyStacks::settle`], its gun then
+    /// aims as its level has it, see [`Self::apply_modifiers`], and every client is told
+    /// once they changed.
+    fn step_accuracy_stacks(&mut self, app: &mut base::App, driven: &mut Vehicle, now: f64) -> io::Result<()> {
+
+        let speed_kmh = driven.hull.speed.hypot(driven.hull.slide) * 3.6;
+        let Some(accuracy_stacks) = self.gun.accuracy_stacks_mut() else { return Ok(()) };
+        accuracy_stacks.settle(now, speed_kmh);
+        if !accuracy_stacks.take_changed() {
+            return Ok(());
+        }
+
+        let state = accuracy_stacks_state(accuracy_stacks);
+        debug!(entity_id = %self.entity.id(), level = state.curLevel, "Changed the gun's accuracy level");
+        self.apply_modifiers(app, driven)?;
+        let Some(component) = self.client_driver().and_then(|driver| driver.accuracy_stacks) else { return Ok(()) };
+        app.component(component)?.set_abilityState(state)
+
+    }
+
     /// Tell its client, if a client drives it, once `driven`'s turret is locked, or free
     /// again, see `Turret::locked`: the client locks its gun too.
     pub fn show_gun_lock(&mut self, app: &mut base::App, driven: &Vehicle) -> io::Result<()> {
@@ -1421,11 +1455,13 @@ impl BattleVehicle {
     /// gun as dispersed as its temperature's thermal state has it too, see
     /// [`GunHeat::dispersion_factor`], and as its two accuracies have it, see
     /// [`GunDualAccuracy::dispersion_factor`], its gun aiming as its burst charged has
-    /// it, see [`ChargeableBurstDef::aiming`], and tell its client, if a client drives
-    /// it, how it aims and how far it sees now.
+    /// it, see [`ChargeableBurstDef::aiming`], and as its accuracy level has it, see
+    /// [`GunAccuracyStacks::dispersion_factor`] and [`AccuracyStacksDef::stabilized`],
+    /// and tell its client, if a client drives it, how it aims and how far it sees now.
     ///
     /// [`GunDualAccuracy::dispersion_factor`]: crate::base::ballistics::dual_accuracy::GunDualAccuracy::dispersion_factor
     /// [`ChargeableBurstDef::aiming`]: crate::game::item_defs::ChargeableBurstDef::aiming
+    /// [`AccuracyStacksDef::stabilized`]: crate::game::item_defs::AccuracyStacksDef::stabilized
     fn apply_modifiers(&mut self, app: &mut base::App, driven: &mut Vehicle) -> io::Result<()> {
 
         let effects = self.stun.as_ref().map(|stun| stun.effects.scaled(stun.effect));
@@ -1465,12 +1501,17 @@ impl BattleVehicle {
         if let Some(chargeable_burst) = self.gun.chargeable_burst().filter(|burst| burst.charged()) {
             driven.turret.aiming_def = chargeable_burst.def().aiming(&driven.turret.aiming_def);
         }
-        driven.turret.aiming_def.dispersion_angle *= heat_dispersion * dual_dispersion;
+        let stacks_dispersion = self.gun.accuracy_stacks().map_or(1.0, GunAccuracyStacks::dispersion_factor);
+        if let Some(accuracy_stacks) = self.gun.accuracy_stacks().filter(|stacks| stacks.stabilized()) {
+            driven.turret.aiming_def = accuracy_stacks.def().stabilized(&driven.turret.aiming_def);
+        }
+        driven.turret.aiming_def.dispersion_angle *= heat_dispersion * dual_dispersion * stacks_dispersion;
         self.apply_reload_factor();
 
         let Some(own_vehicle) = self.client_driver().and_then(|driver| driver.own_vehicle) else { return Ok(()) };
         let turret = &driven.turret;
-        let dispersion_factor = effects.as_ref().map_or(1.0, |effects| effects.min_dispersion) * heat_dispersion;
+        let stun_dispersion = effects.as_ref().map_or(1.0, |effects| effects.min_dispersion);
+        let dispersion_factor = stun_dispersion * heat_dispersion * stacks_dispersion;
         
         let mut own_vehicle = app.component(own_vehicle)?;
         own_vehicle.set_targetingInfo(Some(targeting_info(&turret.aiming_def, dispersion_factor, turret.yaw, turret.pitch)))?;
@@ -2252,6 +2293,23 @@ fn clip_reload_time(gun: &Gun, now: f64) -> schema::ClipReloadTime {
         isBoostApplicable: false,
         stunned: gun.reload_slowed(),
         timeLeft: time_left,
+    }
+
+}
+
+/// The `abilityState` of a gun's accuracy levels.
+fn accuracy_stacks_state(accuracy_stacks: &GunAccuracyStacks) -> schema::AccuracyStacksState {
+
+    let def = accuracy_stacks.def();
+    let (start, end) = accuracy_stacks.next_gain().unwrap_or((0.0, 0.0));
+    schema::AccuracyStacksState {
+        curLevel: accuracy_stacks.level(),
+        maxLevel: def.max_level,
+        timeElapsed: accuracy_stacks.banked_time(),
+        timeNextGain: schema::TimeInterval { startTime: start as f32, endTime: end as f32 },
+        gainMaxSpdKmh: def.max_gain_speed,
+        gainTime: def.gain_time,
+        aimLevelBonus: def.level_dispersion_bonus,
     }
 
 }

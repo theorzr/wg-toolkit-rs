@@ -1007,6 +1007,36 @@ pub struct MagazineDef {
     /// How its magazine's shell loading is hurried on demand, for a vehicle with the
     /// `autoreloaderSurge` mechanic: a CAV mod. 71's.
     pub auto_reload_surge_def: Option<AutoReloadSurgeDef>,
+    /// How its shot gets more accurate while its vehicle stays slow, for a vehicle with
+    /// the `accuracyStacks` mechanic: a Leopard 120 Verbessert's.
+    pub accuracy_stacks_def: Option<AccuracyStacksDef>,
+}
+
+/// How a vehicle's next shot gets more accurate while it stays slow, its
+/// `mechanics/accuracyStacks` section, as `AccuracyStacksParams` reads it: a level
+/// after each gain time spent slow enough, each less dispersed, its top one stabilized
+/// too; a shot drops it back.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AccuracyStacksDef {
+    /// Its top level: `levelMax`.
+    pub max_level: u8,
+    /// Its level as its battle starts: `levelInitial`.
+    pub initial_level: u8,
+    /// Its level once its gun fired: `levelAfterShot`.
+    pub level_after_shot: u8,
+    /// How much less its gun disperses per level, a share of its dispersion:
+    /// `aimLevelBonus`.
+    pub level_dispersion_bonus: f32,
+    /// The most less its gun disperses from its levels, a share of its dispersion:
+    /// `aimBonusCap`.
+    pub max_dispersion_bonus: f32,
+    /// The fastest it gains levels at, in km/h: `gainMaxSpd`.
+    pub max_gain_speed: f32,
+    /// How long a level takes to gain, in seconds: `gainTime`.
+    pub gain_time: f32,
+    /// How much less its gun disperses moving and turning at its top level, a share of
+    /// those dispersions: `stabilizeBonus`.
+    pub stabilize_bonus: f32,
 }
 
 /// How a vehicle hurries its magazine's shell loading on demand, its
@@ -1186,6 +1216,7 @@ impl Default for MagazineDef {
             chargeable_burst_def: None,
             charge_shot_def: None,
             auto_reload_surge_def: None,
+            accuracy_stacks_def: None,
         }
     }
 }
@@ -1420,6 +1451,63 @@ impl ChargeShotDef {
     /// Its top level.
     pub fn max_level(&self) -> u8 {
         (self.level_times.len() - 1) as u8
+    }
+
+}
+
+impl AccuracyStacksDef {
+
+    /// Read a vehicle's `accuracyStacks` section, of the vehicle of the given name.
+    fn read(section: &Element, name: &str) -> io::Result<Self> {
+
+        let max_level = Self::read_level(section, "levelMax", name)?;
+        let initial_level = Self::read_level(section, "levelInitial", name)?;
+        let level_after_shot = Self::read_level(section, "levelAfterShot", name)?;
+
+        Ok(Self {
+            max_level,
+            initial_level: initial_level.min(max_level),
+            level_after_shot: level_after_shot.min(max_level),
+            level_dispersion_bonus: Self::read_float(section, "aimLevelBonus", name)?,
+            max_dispersion_bonus: section.get_child_float("aimBonusCap").unwrap_or(0.99),
+            max_gain_speed: Self::read_float(section, "gainMaxSpd", name)?,
+            gain_time: Self::read_float(section, "gainTime", name)?,
+            stabilize_bonus: Self::read_float(section, "stabilizeBonus", name)?,
+        })
+
+    }
+
+    /// Read a level of a vehicle's `accuracyStacks` section, of the vehicle of the given
+    /// name.
+    fn read_level(section: &Element, key: &str, name: &str) -> io::Result<u8> {
+        section.get_child_integer(key)
+            .and_then(|level| u8::try_from(level).ok())
+            .ok_or_else(|| invalid(format!("{name} has no valid accuracyStacks/{key}")))
+    }
+
+    /// Read a number of a vehicle's `accuracyStacks` section, of the vehicle of the given
+    /// name.
+    fn read_float(section: &Element, key: &str, name: &str) -> io::Result<f32> {
+        section.get_child_float(key)
+            .filter(|&value| value >= 0.0)
+            .ok_or_else(|| invalid(format!("{name} has no valid accuracyStacks/{key}")))
+    }
+
+    /// What its gun's dispersion is multiplied by at this level.
+    pub fn dispersion_factor(&self, level: u8) -> f32 {
+        1.0 - (f32::from(level) * self.level_dispersion_bonus).min(self.max_dispersion_bonus)
+    }
+
+    /// This aiming stabilized as its top level has it: less dispersed moving and
+    /// turning.
+    pub fn stabilized(&self, aiming_def: &AimingDef) -> AimingDef {
+        let stabilize_factor = 1.0 - self.stabilize_bonus;
+        AimingDef {
+            dispersion_movement: aiming_def.dispersion_movement * stabilize_factor,
+            dispersion_rotation: aiming_def.dispersion_rotation * stabilize_factor,
+            dispersion_turret_rotation: aiming_def.dispersion_turret_rotation * stabilize_factor,
+            ..aiming_def.clone()
+        }
     }
 
 }
@@ -1760,6 +1848,10 @@ impl VehicleDef {
             auto_reload_surge_def: vehicle.get_child_element("mechanics")
                 .and_then(|mechanics| mechanics.get_child_element("autoreloaderSurge"))
                 .map(|section| AutoReloadSurgeDef::read(section, name))
+                .transpose()?,
+            accuracy_stacks_def: vehicle.get_child_element("mechanics")
+                .and_then(|mechanics| mechanics.get_child_element("accuracyStacks"))
+                .map(|section| AccuracyStacksDef::read(section, name))
                 .transpose()?,
         };
 
@@ -2821,6 +2913,20 @@ mod tests {
         let surge = def.magazine_def.auto_reload_surge_def.clone().unwrap();
         assert_eq!((surge.max_charges, surge.start_charges), (3, 1));
         assert_eq!([surge.charge_time, surge.full_charge_time, surge.reload_time], [50.0, 18.0, 8.5]);
+    }
+
+    /// The Leopard 120 Verbessert's real accuracy stacks: 4 levels of 5 s each below
+    /// 20 km/h, 4% less dispersed each, stabilized by 70% at the top.
+    #[test]
+    fn real_accuracy_stacks() {
+        let Ok(res) = std::env::var("WGT_RES_PATH") else { return };
+        let fs = ResFilesystem::new(res).unwrap();
+        let def = VehicleDef::load(&fs, "germany", "G185_Leopard_120_Verbessert").unwrap();
+        let stacks = def.magazine_def.accuracy_stacks_def.clone().unwrap();
+        assert_eq!((stacks.max_level, stacks.initial_level, stacks.level_after_shot), (4, 0, 0));
+        assert_eq!([stacks.max_gain_speed, stacks.gain_time], [20.0, 5.0]);
+        assert!((stacks.dispersion_factor(4) - 0.84).abs() < 1e-6);
+        assert!((stacks.stabilize_bonus - 0.7).abs() < 1e-6);
     }
 
     /// Its gun's pitch limits forward, `minPitch` then `maxPitch`, in degrees, rounded.
