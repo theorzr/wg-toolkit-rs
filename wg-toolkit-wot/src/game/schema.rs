@@ -29,6 +29,7 @@ pub fn register(app: &mut base::App) -> Result<(), BindError> {
     app.register_component::<BattleFuryController>()?;
     app.register_component::<ChargeableBurstComponent>()?;
     app.register_component::<ChargeShotComponent>()?;
+    app.register_component::<AutoreloaderSurgeController>()?;
     app.register_component::<RocketAccelerationController>()?;
     app.register_component::<NetworkReplicationPointComponent>()?;
     app.register_component::<NetworkVehicleHierarchy>()?;
@@ -611,9 +612,39 @@ script_dict! {
     }
 }
 
+component_schema! {
+    /// The surge of a vehicle hurrying its magazine's shell loading on demand, its
+    /// `mechanics/autoreloaderSurge`: its client spends a charge through it, and every
+    /// client shows its charges from it.
+    pub AutoreloaderSurgeController {
+        cell {
+            /// Its state, charges and restrictions, see [`AutoreloaderSurgeState`].
+            abilityState: AutoreloaderSurgeState,
+            /// A charge is to be spent, sent once its client finds no restriction.
+            fn activate();
+        }
+    }
+}
+
+script_dict! {
+    /// `AUTORELOADER_SURGE_STATE`: a surge as its clients show it.
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct AutoreloaderSurgeState {
+        /// Its `AUTORELOADER_SURGE_STATE`.
+        pub state: u8,
+        /// The charges it holds.
+        pub charges: u8,
+        /// Its `AUTORELOADER_SURGE_RESTRICTION` flags.
+        pub restrictions: u16,
+        /// When its next charge started coming back and comes back, both 0 while none
+        /// does, see [`TimeInterval`].
+        pub chargeTimeInterval: TimeInterval,
+    }
+}
+
 script_dict! {
     /// `TIME_INTERVAL`: a span of game time.
-    #[derive(Debug, Clone)]
+    #[derive(Debug, Clone, PartialEq)]
     pub struct TimeInterval {
         /// The game time it starts at.
         pub startTime: f32,

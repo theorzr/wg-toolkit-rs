@@ -1004,6 +1004,29 @@ pub struct MagazineDef {
     /// How its shot heats up before it is fired, for a vehicle with the `chargeShot`
     /// mechanic: an Object 432U's.
     pub charge_shot_def: Option<ChargeShotDef>,
+    /// How its magazine's shell loading is hurried on demand, for a vehicle with the
+    /// `autoreloaderSurge` mechanic: a CAV mod. 71's.
+    pub auto_reload_surge_def: Option<AutoReloadSurgeDef>,
+}
+
+/// How a vehicle hurries its magazine's shell loading on demand, its
+/// `mechanics/autoreloaderSurge` section, as `AutoreloaderSurgeParams` reads it: each
+/// charge spent cuts the shell loading to a short fixed time, the charges coming back
+/// one at a time, faster while its magazine is full.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AutoReloadSurgeDef {
+    /// The most charges it holds: `maxCharges`.
+    pub max_charges: u8,
+    /// The charges it holds as its battle starts: `startCharges`.
+    pub start_charges: u8,
+    /// How long a charge takes to come back while its magazine is not full, in
+    /// seconds: `chargeTimeSRegular`.
+    pub charge_time: f32,
+    /// How long a charge takes to come back while its magazine is full, in seconds:
+    /// `chargeTimeSFullClip`.
+    pub full_charge_time: f32,
+    /// How long the shell loading takes from a charge spent, in seconds: `reloadTime`.
+    pub reload_time: f32,
 }
 
 /// How a vehicle's shot heats up before it is fired, its `mechanics/chargeShot` section,
@@ -1162,6 +1185,7 @@ impl Default for MagazineDef {
             auto_reload_def: None,
             chargeable_burst_def: None,
             charge_shot_def: None,
+            auto_reload_surge_def: None,
         }
     }
 }
@@ -1396,6 +1420,42 @@ impl ChargeShotDef {
     /// Its top level.
     pub fn max_level(&self) -> u8 {
         (self.level_times.len() - 1) as u8
+    }
+
+}
+
+impl AutoReloadSurgeDef {
+
+    /// Read a vehicle's `autoreloaderSurge` section, of the vehicle of the given name.
+    fn read(section: &Element, name: &str) -> io::Result<Self> {
+
+        let max_charges = Self::read_charges(section, "maxCharges", name)?;
+        let start_charges = Self::read_charges(section, "startCharges", name)?;
+
+        Ok(Self {
+            max_charges,
+            start_charges: start_charges.min(max_charges),
+            charge_time: Self::read_time(section, "chargeTimeSRegular", name)?,
+            full_charge_time: Self::read_time(section, "chargeTimeSFullClip", name)?,
+            reload_time: Self::read_time(section, "reloadTime", name)?,
+        })
+
+    }
+
+    /// Read a count of charges of a vehicle's `autoreloaderSurge` section, of the
+    /// vehicle of the given name.
+    fn read_charges(section: &Element, key: &str, name: &str) -> io::Result<u8> {
+        section.get_child_integer(key)
+            .and_then(|charges| u8::try_from(charges).ok())
+            .ok_or_else(|| invalid(format!("{name} has no valid autoreloaderSurge/{key}")))
+    }
+
+    /// Read a time of a vehicle's `autoreloaderSurge` section, in seconds, of the vehicle
+    /// of the given name.
+    fn read_time(section: &Element, key: &str, name: &str) -> io::Result<f32> {
+        section.get_child_float(key)
+            .filter(|&time| time > 0.0)
+            .ok_or_else(|| invalid(format!("{name} has no valid autoreloaderSurge/{key}")))
     }
 
 }
@@ -1696,6 +1756,10 @@ impl VehicleDef {
             charge_shot_def: vehicle.get_child_element("mechanics")
                 .and_then(|mechanics| mechanics.get_child_element("chargeShot"))
                 .map(|section| ChargeShotDef::read(section, name))
+                .transpose()?,
+            auto_reload_surge_def: vehicle.get_child_element("mechanics")
+                .and_then(|mechanics| mechanics.get_child_element("autoreloaderSurge"))
+                .map(|section| AutoReloadSurgeDef::read(section, name))
                 .transpose()?,
         };
 
@@ -2744,6 +2808,19 @@ mod tests {
         assert_eq!(charge_shot.level_times, [1.0, 2.5, 3.5, 6.0]);
         assert_eq!(charge_shot.damage_factors, [1.0, 1.045, 1.177, 1.244]);
         assert_eq!((charge_shot.max_level(), charge_shot.block_time), (3, 4.0));
+    }
+
+    /// The CAV mod. 71's real surge: 3 charges, 1 to start with, back in 50 s, 18 s with
+    /// its magazine full, each loading a shell in 8.5 s.
+    #[test]
+    fn real_auto_reload_surge() {
+        let Ok(res) = std::env::var("WGT_RES_PATH") else { return };
+        let fs = ResFilesystem::new(res).unwrap();
+        let def = VehicleDef::load(&fs, "italy", "It43_CAV_mod_71").unwrap();
+        assert_eq!(def.magazine_def.size, 4);
+        let surge = def.magazine_def.auto_reload_surge_def.clone().unwrap();
+        assert_eq!((surge.max_charges, surge.start_charges), (3, 1));
+        assert_eq!([surge.charge_time, surge.full_charge_time, surge.reload_time], [50.0, 18.0, 8.5]);
     }
 
     /// Its gun's pitch limits forward, `minPitch` then `maxPitch`, in degrees, rounded.

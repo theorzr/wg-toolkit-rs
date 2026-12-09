@@ -32,6 +32,7 @@
 //!                  magazine holds its whole burst, which its next shot fires
 //!   charge_shot    its loaded shot heats up, dealing more fired; held too long, it
 //!                  fires nothing for a while
+//!   auto_reload_surge  a charge spent cuts its magazine's shell loading short
 //! ```
 
 use std::f32::consts::TAU;
@@ -44,6 +45,7 @@ use crate::base::physics::{GunAim, GunDispersion};
 
 use super::dual::{DualGun, DualGunChargerAction, DualGunChargerStatus};
 use super::chargeable_burst::GunChargeableBurst;
+use super::auto_reload_surge::{self, GunAutoReloadSurge};
 use super::charge_shot::GunChargeShot;
 use super::dual_accuracy::GunDualAccuracy;
 use super::auto_reload::GunAutoReload;
@@ -121,6 +123,9 @@ pub struct Gun {
     chargeable_burst: Option<GunChargeableBurst>,
     /// Its shot heating up, for a gun whose shot does.
     charge_shot: Option<GunChargeShot>,
+    /// Its charges hurrying its magazine's shell loading, for a magazine whose loading
+    /// is hurried on demand.
+    auto_reload_surge: Option<GunAutoReloadSurge>,
     /// The id the next shell fired takes.
     next_shot_id: i32,
 }
@@ -174,6 +179,7 @@ impl Gun {
             auto_reload: None,
             chargeable_burst: None,
             charge_shot: None,
+            auto_reload_surge: None,
             next_shot_id: 1,
         }
 
@@ -197,8 +203,9 @@ impl Gun {
     /// dual gun, empty too, its trigger for an automatic gun, its temperature for a
     /// gun that heats, cold, its two accuracies for a gun that has them, cooled, its
     /// loading for a magazine loading one shell at a time, loading nothing, its
-    /// charges for a gun firing its bursts once charged, none, and its shot heating up
-    /// for a gun whose shot does, idle.
+    /// charges for a gun firing its bursts once charged, none, its shot heating up for
+    /// a gun whose shot does, idle, and its surge's charges for a magazine whose loading
+    /// is hurried on demand, its first ones.
     pub fn with_magazine(mut self, magazine_def: MagazineDef) -> Self {
         self.dual_gun = magazine_def.dual_gun_def.clone().map(DualGun::new);
         self.auto_shoot = magazine_def.auto_shoot_def.clone().map(|def| AutoShootGun::new(def, magazine_def.interval));
@@ -207,6 +214,7 @@ impl Gun {
         self.auto_reload = magazine_def.auto_reload_def.clone().map(GunAutoReload::new);
         self.chargeable_burst = magazine_def.chargeable_burst_def.clone().map(GunChargeableBurst::new);
         self.charge_shot = magazine_def.charge_shot_def.clone().map(GunChargeShot::new);
+        self.auto_reload_surge = magazine_def.auto_reload_surge_def.clone().map(GunAutoReloadSurge::new);
         self.magazine_def = magazine_def;
         self
     }
@@ -569,6 +577,60 @@ impl Gun {
 
     }
 
+    /// Its surge's charges, for a magazine whose loading is hurried on demand.
+    pub fn auto_reload_surge(&self) -> Option<&GunAutoReloadSurge> {
+        self.auto_reload_surge.as_ref()
+    }
+
+    /// Spend a surge's charge at game time `now`, for a magazine whose loading is
+    /// hurried on demand, unless restricted, see [`Self::surge_restrictions`]: its shell
+    /// loading ends in the surge's time from now, the gun's reload too while its
+    /// magazine is empty. Whether it was spent.
+    pub fn surge(&mut self, now: f64) -> bool {
+
+        self.settle(now);
+        if self.surge_restrictions(now) != 0 {
+            return false;
+        }
+        let Some(surge) = &mut self.auto_reload_surge else { return false };
+        surge.spend(now);
+
+        let time = surge.reload_time();
+        let loading = GunReload { base_time: time, end: now + f64::from(time) };
+        if let Some(auto_reload) = &mut self.auto_reload {
+            auto_reload.load(Some(loading));
+        }
+        if self.magazine_shells == 0 {
+            self.reload = Some(loading);
+        }
+        true
+
+    }
+
+    /// What keeps a surge from being spent at game time `now`, as
+    /// `AUTORELOADER_SURGE_RESTRICTION` flags, see [`GunAutoReloadSurge::restrictions`]:
+    /// its magazine full, its shell loading ending sooner than the surge's time, or no
+    /// shell left to load too. Unavailable without a surge.
+    pub fn surge_restrictions(&self, now: f64) -> u16 {
+
+        let Some(surge) = &self.auto_reload_surge else {
+            return auto_reload_surge::AUTO_RELOAD_SURGE_UNAVAILABLE;
+        };
+        let mut restrictions = surge.restrictions();
+
+        let left = self.ammo.get(self.loaded_shell).map_or(0, |&(_, count)| count);
+        match self.shell_loading() {
+            None if left <= self.magazine_shells => restrictions |= auto_reload_surge::AUTO_RELOAD_SURGE_NO_AMMO,
+            None => restrictions |= auto_reload_surge::AUTO_RELOAD_SURGE_CLIP_FULL,
+            Some(loading) if loading.end - now <= f64::from(surge.reload_time()) => {
+                restrictions |= auto_reload_surge::AUTO_RELOAD_SURGE_SHORT_RELOAD_TIME;
+            }
+            Some(_) => {}
+        }
+        restrictions
+
+    }
+
     /// Whether it is overheated, for a gun that heats: it fires nothing until cooled.
     pub fn overheated(&self) -> bool {
         self.heat.as_ref().is_some_and(|heat| !heat.fires())
@@ -716,7 +778,7 @@ impl Gun {
     /// Start loading it, empty, at game time `now`, as its battle starts fighting: it
     /// reloads whole from then, a magazine loading one shell at a time loading its first
     /// one, a dual gun its active barrel, then its other one, see
-    /// [`DualGun::start_loading`].
+    /// [`DualGun::start_loading`]. A surge's charges come back from then.
     pub fn start_loading(&mut self, now: f64) {
 
         if let Some(dual_gun) = &mut self.dual_gun {
@@ -726,15 +788,22 @@ impl Gun {
 
         self.start_reload(now, self.reload_time());
         self.load_first_shell();
+        if let Some(surge) = &mut self.auto_reload_surge {
+            surge.start(now, false);
+        }
 
     }
 
-    /// Load it whole at once, its magazine full, a dual gun both its barrels, see
-    /// [`DualGun::fill`]: as its battle starts fighting with its guns loaded.
-    pub fn fill(&mut self) {
+    /// Load it whole at once at game time `now`, its magazine full, a dual gun both its
+    /// barrels, see [`DualGun::fill`]: as its battle starts fighting with its guns
+    /// loaded. A surge's charges come back from then.
+    pub fn fill(&mut self, now: f64) {
         self.magazine_shells = self.full_magazine();
         if let Some(dual_gun) = &mut self.dual_gun {
             dual_gun.fill();
+        }
+        if let Some(surge) = &mut self.auto_reload_surge {
+            surge.start(now, true);
         }
     }
 
@@ -828,13 +897,21 @@ impl Gun {
     /// Fill the magazine again once its whole reload is over by game time `now`, before
     /// [`Self::take_loaded`] tells it, for the client to fire as soon as it is. A
     /// magazine loading one shell at a time takes each shell loaded by then instead,
-    /// loading the next one from the time it was.
+    /// loading the next one from the time it was, a surge's hurried one ending its use,
+    /// and its surge's charges come back at its magazine's pace.
     fn settle(&mut self, now: f64) {
 
         if self.auto_reload.is_some() {
             while let Some(loaded) = self.auto_reload.as_mut().and_then(|auto_reload| auto_reload.take_due(now)) {
                 self.magazine_shells += 1;
+                if let Some(surge) = &mut self.auto_reload_surge {
+                    surge.loaded();
+                }
                 self.load_shell(loaded.end);
+            }
+            let magazine_full = self.shell_loading().is_none();
+            if let Some(surge) = &mut self.auto_reload_surge {
+                surge.settle(now, magazine_full);
             }
             return;
         }
@@ -846,11 +923,15 @@ impl Gun {
     }
 
     /// Have a magazine loading one shell at a time load its next one from game time `at`,
-    /// as long as the shells it holds have it, unless full.
+    /// as long as the shells it holds have it, unless full: no longer than its surge's
+    /// time while a charge spent hurries it.
     fn load_shell(&mut self, at: f64) {
 
         let held = self.magazine_shells;
-        let time = self.shell_time(held);
+        let time = match self.auto_reload_surge.as_ref().filter(|surge| surge.in_use()) {
+            Some(surge) => surge.reload_time().min(self.shell_time(held)),
+            None => self.shell_time(held),
+        };
         let full = held >= self.full_magazine();
 
         if let Some(auto_reload) = &mut self.auto_reload {
@@ -989,6 +1070,7 @@ mod tests {
             auto_reload_def: None,
             chargeable_burst_def: None,
             charge_shot_def: None,
+            auto_reload_surge_def: None,
         }
     }
 
@@ -1034,7 +1116,7 @@ mod tests {
 
     /// The gun loaded whole, as its battle starts fighting with its guns loaded.
     fn filled(mut gun: Gun) -> Gun {
-        gun.fill();
+        gun.fill(0.0);
         gun
     }
 

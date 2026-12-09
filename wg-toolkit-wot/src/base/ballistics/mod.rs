@@ -41,7 +41,7 @@
 //! Then the battle steps each gun's part, `BattleVehicle::step_gun`: a dual gun's
 //! barrels reload, an automatic gun's trigger lapses or shoots on continuously, a hot
 //! gun cools, a gun of two accuracies cools down to its own, a burst charged by enemies
-//! pierced aims as it has it; and every client is shown them, and its magazine's shells loading one at a time, `BattleVehicle::show_loaded`,
+//! pierced aims as it has it, a surge's charges come back; and every client is shown them, and its magazine's shells loading one at a time, `BattleVehicle::show_loaded`,
 //! as the client's components expect:
 //!
 //! ```text
@@ -52,6 +52,7 @@
 //!   auto_reload    OwnVehicle.vehicleClipReloadTime, vehicleAmmoList
 //!   chargeable_burst  ChargeableBurstComponent: charges, shots, isBurstActive
 //!   charge_shot    ChargeShotComponent: publicState, privateState, tryCharge
+//!   auto_reload_surge  AutoreloaderSurgeController: abilityState, activate
 //! ```
 //!
 //! The modules:
@@ -66,6 +67,8 @@
 //!   chargeable_burst  bursts fired only once charged by enemies pierced
 //!   charge_shot    a shot heating up before it is fired, dealing more, blocking the gun
 //!                  once held too long
+//!   auto_reload_surge  a charge spent hurrying a magazine's shell loading, charges
+//!                  coming back over time
 //!   shot           a shell's flight, step by step as the battle goes, until it lands
 //!   history        the vehicles as they were on the last ticks, which shells fly against
 //!   speed          a shell's speed, and the armour it pierces at it
@@ -79,6 +82,7 @@ pub mod auto_shoot;
 pub mod heat;
 pub mod dual_accuracy;
 pub mod auto_reload;
+pub mod auto_reload_surge;
 pub mod chargeable_burst;
 pub mod charge_shot;
 pub mod history;

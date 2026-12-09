@@ -712,6 +712,26 @@ impl Battle {
 
     }
 
+    /// A cell method of its vehicle's surge a client called: a charge is spent hurrying
+    /// its shell loading, see [`BattleVehicle::auto_reload_surge`].
+    pub fn auto_reload_surge_call(&mut self, app: &mut base::App, client: ClientKey, call: schema::AutoreloaderSurgeControllerCell) {
+
+        let now = self.game_time();
+        let fighting = self.period.fighting();
+        let Some(own) = self.own(client) else { return };
+        let vehicle = &mut self.vehicles[own];
+
+        debug!(%client, "Received a surge's call: {call:?}");
+        let result = match call {
+            schema::AutoreloaderSurgeControllerCell::Activate {} => vehicle.auto_reload_surge(app, now, fighting),
+        };
+
+        if let Err(e) = result {
+            warn!(%client, "Failed to spend the surge's charge: {e}");
+        }
+
+    }
+
     /// A client changes one of its vehicle's settings, see
     /// [`BattleVehicle::change_setting`], switches its siege mode, see
     /// [`BattleVehicle::switch_siege`], or its hull auto-rotation, see

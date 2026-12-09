@@ -371,6 +371,12 @@ pub struct ClientDriver {
     charge_shot: Option<ComponentKey<schema::ChargeShotComponent>>,
     /// Its charge shot's private state last sent, sent again only once it changes.
     charge_shot_state: Option<(u16, u8)>,
+    /// The vehicle's component of its surge, for one hurrying its magazine's shell
+    /// loading on demand, which the client spends its charges through, and every client
+    /// shows them from.
+    auto_reload_surge: Option<ComponentKey<schema::AutoreloaderSurgeController>>,
+    /// Its surge's state last sent, sent again only once it changes.
+    auto_reload_surge_state: Option<schema::AutoreloaderSurgeState>,
     /// The vehicle's component of its shell switcher, for one whose siege mode
     /// calibrates its shells, which every client shows it from.
     shell_switcher: Option<ComponentKey<schema::ShellParamsSwitcherController>>,
@@ -462,6 +468,8 @@ impl BattleVehicle {
                 chargeable_burst: None,
                 charge_shot: None,
                 charge_shot_state: None,
+                auto_reload_surge: None,
+                auto_reload_surge_state: None,
                 shell_switcher: None,
                 rocket_acceleration: None,
                 battle_fury: None,
@@ -671,6 +679,13 @@ impl BattleVehicle {
             driver.charge_shot_state = None;
         }
 
+        if let Some(state) = auto_reload_surge_state(&self.gun, 0.0) {
+            let mut component = entity.add_component::<schema::AutoreloaderSurgeController>(Audience::AllClients)?;
+            component.set_abilityState(state.clone())?;
+            driver.auto_reload_surge = Some(component.key());
+            driver.auto_reload_surge_state = Some(state);
+        }
+
         if let Some(siege) = self.siege.as_ref().filter(|siege| siege.def.shell_switcher) {
             let mut switcher = entity.add_component::<schema::ShellParamsSwitcherController>(Audience::AllClients)?;
             switcher.set_status(siege.switcher_status())?;
@@ -878,7 +893,7 @@ impl BattleVehicle {
     /// fighting, see [`Gun::start_loading`], or is loaded at once if `at_once`, see
     /// [`Gun::fill`]: its client is told.
     pub fn load_gun(&mut self, app: &mut base::App, now: f64, at_once: bool) -> io::Result<()> {
-        if at_once { self.gun.fill() } else { self.gun.start_loading(now) }
+        if at_once { self.gun.fill(now) } else { self.gun.start_loading(now) }
         self.show_gun(app, now)
     }
 
@@ -1025,14 +1040,15 @@ impl BattleVehicle {
 
     /// Step its gun's parts at game time `now`, `driven` in the world, those it has: its
     /// dual gun's barrels, its automatic gun's trigger, its temperature, its two
-    /// accuracies, its burst charged, its shot heating up.
+    /// accuracies, its burst charged, its shot heating up, its surge's charges.
     pub fn step_gun(&mut self, app: &mut base::App, driven: &mut Vehicle, now: f64) -> io::Result<()> {
         self.step_dual_gun(app, now)?;
         self.step_auto_shoot(app, driven, now)?;
         self.step_gun_heat(app, driven, now)?;
         self.step_dual_accuracy(app, driven, now)?;
         self.step_chargeable_burst(app, driven, now)?;
-        self.step_charge_shot(app, now)
+        self.step_charge_shot(app, now)?;
+        self.step_auto_reload_surge(app, now)
     }
 
     /// Step its dual gun, if it has one, at game time `now`: its client is told its volley
@@ -1248,6 +1264,41 @@ impl BattleVehicle {
             level,
         }))?;
         component.set_privateState(Some(schema::ChargeShotPrivateState { flags, level, endTime: end as f32 }))
+
+    }
+
+    /// Its client spent its surge's charge at game time `now`, the battle `fighting` or
+    /// not: its shell loading is hurried, if not restricted, see [`Gun::surge`], and its
+    /// client told its gun, and every client its surge.
+    pub fn auto_reload_surge(&mut self, app: &mut base::App, now: f64, fighting: bool) -> io::Result<()> {
+
+        let spent = fighting && self.alive() && self.gun.surge(now);
+        if spent {
+            info!(entity_id = %self.entity.id(), "Spent a surge's charge");
+            self.show_gun(app, now)?;
+        } else {
+            let restrictions = self.gun.surge_restrictions(now);
+            debug!(entity_id = %self.entity.id(), "Refused a surge: restricted: {restrictions}");
+        }
+        self.step_auto_reload_surge(app, now)
+
+    }
+
+    /// Step its surge, if it hurries its magazine's shell loading on demand, at game time
+    /// `now`: every client is told its state once it changed, its charges coming back
+    /// and its restrictions as its magazine has them.
+    fn step_auto_reload_surge(&mut self, app: &mut base::App, now: f64) -> io::Result<()> {
+
+        let Some(state) = auto_reload_surge_state(&self.gun, now) else { return Ok(()) };
+        let Driver::Client(driver) = &mut self.driver else { return Ok(()) };
+        let Some(component) = driver.auto_reload_surge else { return Ok(()) };
+        if driver.auto_reload_surge_state.as_ref() == Some(&state) {
+            return Ok(());
+        }
+
+        debug!(entity_id = %self.entity.id(), "Gave the surge's state: {state:?}");
+        driver.auto_reload_surge_state = Some(state.clone());
+        app.component(component)?.set_abilityState(state)
 
     }
 
@@ -2202,6 +2253,22 @@ fn clip_reload_time(gun: &Gun, now: f64) -> schema::ClipReloadTime {
         stunned: gun.reload_slowed(),
         timeLeft: time_left,
     }
+
+}
+
+/// The `abilityState` of a gun's surge, if it has one, at game time `now`: its state,
+/// charges and restrictions, and its next charge coming back.
+fn auto_reload_surge_state(gun: &Gun, now: f64) -> Option<schema::AutoreloaderSurgeState> {
+
+    let restrictions = gun.surge_restrictions(now);
+    let surge = gun.auto_reload_surge()?;
+    let (start, end) = surge.charge_interval();
+    Some(schema::AutoreloaderSurgeState {
+        state: surge.state() as u8,
+        charges: surge.charges(),
+        restrictions,
+        chargeTimeInterval: schema::TimeInterval { startTime: start as f32, endTime: end as f32 },
+    })
 
 }
 
