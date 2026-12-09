@@ -32,6 +32,7 @@ pub fn register(app: &mut base::App) -> Result<(), BindError> {
     app.register_component::<AutoreloaderSurgeController>()?;
     app.register_component::<AccuracyStacksController>()?;
     app.register_component::<StationaryReloadController>()?;
+    app.register_component::<ExtraShotClipComponent>()?;
     app.register_component::<RocketAccelerationController>()?;
     app.register_component::<NetworkReplicationPointComponent>()?;
     app.register_component::<NetworkVehicleHierarchy>()?;
@@ -689,6 +690,20 @@ script_dict! {
         pub turretYaw: f32,
         /// Its gun's pitch, in radians.
         pub gunPitch: f32,
+    }
+}
+
+component_schema! {
+    /// The magazine of a vehicle reloading it holding its last shell, its gun's
+    /// `mechanics/extraShotClip`: its own client fires that shell during the reload, and
+    /// takes the reload's time from it.
+    pub ExtraShotClipComponent {
+        cell {
+            /// Its `ExtraShotClipStates` flags: `EXTRA_FULL_RELOAD` while it reloads
+            /// holding its last shell, `FULL_RELOAD_WITH_EXTRA_TIME` too once that shell
+            /// is fired.
+            reloadState: u8,
+        }
     }
 }
 

@@ -36,6 +36,8 @@
 //!   accuracy_stacks  more accurate the longer its vehicle stays slow, until it fires
 //!   stationary_reload  its magazine reloads only with its turret locked, on its own
 //!                  once empty, or on demand, which stops it too: it fires only idle
+//!   extra_shot_clip  its magazine reloads whole once it holds one shell, which it
+//!                  still fires meanwhile, its reload then longer
 //! ```
 
 use std::f32::consts::TAU;
@@ -50,6 +52,7 @@ use super::dual::{DualGun, DualGunChargerAction, DualGunChargerStatus};
 use super::chargeable_burst::GunChargeableBurst;
 use super::auto_reload_surge::{self, GunAutoReloadSurge};
 use super::stationary_reload::GunStationaryReload;
+use super::extra_shot_clip::GunExtraShotClip;
 use super::accuracy_stacks::GunAccuracyStacks;
 use super::charge_shot::GunChargeShot;
 use super::dual_accuracy::GunDualAccuracy;
@@ -136,6 +139,9 @@ pub struct Gun {
     /// Its stationary reload, for a magazine reloading only with its turret locked,
     /// which never reloads whole otherwise.
     stationary_reload: Option<GunStationaryReload>,
+    /// Its last shell, for a magazine reloading whole while it holds it, which it still
+    /// fires meanwhile.
+    extra_shot_clip: Option<GunExtraShotClip>,
     /// The id the next shell fired takes.
     next_shot_id: i32,
 }
@@ -192,6 +198,7 @@ impl Gun {
             auto_reload_surge: None,
             accuracy_stacks: None,
             stationary_reload: None,
+            extra_shot_clip: None,
             next_shot_id: 1,
         }
 
@@ -231,6 +238,7 @@ impl Gun {
         self.auto_reload_surge = magazine_def.auto_reload_surge_def.clone().map(GunAutoReloadSurge::new);
         self.accuracy_stacks = magazine_def.accuracy_stacks_def.clone().map(GunAccuracyStacks::new);
         self.stationary_reload = magazine_def.stationary_reload_def.clone().map(GunStationaryReload::new);
+        self.extra_shot_clip = magazine_def.extra_shot_clip_def.clone().map(GunExtraShotClip::new);
         self.magazine_def = magazine_def;
         self
     }
@@ -245,7 +253,9 @@ impl Gun {
     /// That reload starts now, the burst's other shells in it, for the client to know
     /// when it can fire again as soon as it fires. A gun whose shot heats up fires it
     /// with its level's damage, and nothing while blocked, see [`GunChargeShot`]; a gun
-    /// of a stationary reload nothing unless idle, see [`GunStationaryReload`].
+    /// of a stationary reload nothing unless idle, see [`GunStationaryReload`]; a
+    /// magazine reloading while it holds its last shell fires it meanwhile, see
+    /// [`GunExtraShotClip`].
     ///
     /// A dual gun fires its active barrel instead, see [`DualGun::fire`].
     pub fn fire(&mut self, now: f64, aim: &GunAim) -> Option<Shot> {
@@ -255,7 +265,8 @@ impl Gun {
         }
 
         self.settle(now);
-        if self.burst_shells.is_some() || !self.is_loaded(now) || self.magazine_shells == 0 {
+        let fires_last = self.extra_shot_clip.as_ref().is_some_and(|extra_shot_clip| extra_shot_clip.fires_last(now));
+        if self.burst_shells.is_some() || !(self.is_loaded(now) || fires_last) || self.magazine_shells == 0 {
             return None;
         }
         if self.stationary_reload.as_ref().is_some_and(|stationary_reload| !stationary_reload.fires()) {
@@ -371,8 +382,15 @@ impl Gun {
     /// After a shot or a burst at game time `now`: wait for the magazine's interval while
     /// it has some left, else reload whole with the next shell, a stationary reload's
     /// magazine starting it. A magazine loading one shell at a time starts its next one
-    /// again, and its gun waits for it once empty.
+    /// again, and its gun waits for it once empty. A magazine reloading while it holds
+    /// its last shell starts its reload once it holds one, and takes longer once that
+    /// one is fired, see [`Self::extra_shot_fired`].
     fn after_shots(&mut self, now: f64) {
+        
+        if self.extra_shot_clip.is_some() && self.extra_shot_fired(now) {
+            return;
+        }
+
         if self.auto_reload.is_some() {
 
             if self.magazine_shells == 0 {
@@ -397,6 +415,44 @@ impl Gun {
                 None => self.start_reload(now, self.reload_time()),
             }
         }
+
+    }
+
+    /// After a shot at game time `now`, for a magazine reloading while it holds its last
+    /// shell: its last shell fired during its reload, the reload takes longer, the next
+    /// shell loaded; or its shot left it the last one, and more to load, its whole reload
+    /// starts, that last shell firing once the magazine's interval is over. Whether
+    /// either did.
+    fn extra_shot_fired(&mut self, now: f64) -> bool {
+
+        let holding_last = self.extra_shot_clip.as_ref().is_some_and(GunExtraShotClip::holds_last);
+        let starts_reload = self.magazine_shells == 1 && self.full_magazine() > 1;
+        
+        let interval = GunReload {
+            base_time: self.interval(),
+            end: now + f64::from(self.interval()),
+        };
+
+        let reload_time = self.reload_time();
+        let Some(extra_shot_clip) = &mut self.extra_shot_clip else { return false };
+
+        if holding_last {
+            let extra_reload_time = extra_shot_clip.extra_reload_time();
+            extra_shot_clip.last_fired();
+            if let Some(reload) = &mut self.reload {
+                reload.base_time += extra_reload_time;
+                reload.end += f64::from(extra_reload_time);
+            }
+            self.load_next();
+            true
+        } else if starts_reload {
+            extra_shot_clip.hold_last(Some(interval));
+            self.start_reload(now, reload_time);
+            true
+        } else {
+            false
+        }
+
     }
 
     /// Fire what comes on its own by game time `now`, aimed so: the rest of its burst,
@@ -630,6 +686,16 @@ impl Gun {
         self.stationary_reload.as_mut()
     }
 
+    /// Its last shell, for a magazine reloading whole while it holds it.
+    pub fn extra_shot_clip(&self) -> Option<&GunExtraShotClip> {
+        self.extra_shot_clip.as_ref()
+    }
+
+    /// Its last shell, for a magazine reloading whole while it holds it, mutably.
+    pub fn extra_shot_clip_mut(&mut self) -> Option<&mut GunExtraShotClip> {
+        self.extra_shot_clip.as_mut()
+    }
+
     /// Its surge's charges, for a magazine whose loading is hurried on demand.
     pub fn auto_reload_surge(&self) -> Option<&GunAutoReloadSurge> {
         self.auto_reload_surge.as_ref()
@@ -739,6 +805,9 @@ impl Gun {
         self.magazine_shells = 0;
         self.start_reload(now, time);
         self.load_first_shell();
+        if let Some(extra_shot_clip) = &mut self.extra_shot_clip {
+            extra_shot_clip.reset();
+        }
         true
 
     }
@@ -746,7 +815,9 @@ impl Gun {
     /// Reload a magazine that is not full or not of the next shell, whole, with the next
     /// shell: `VEHICLE_SETTING.RELOAD_PARTIAL_CLIP`. Whether it reloads: not without a
     /// magazine, while firing a burst, or already reloading whole. A stationary reload's
-    /// magazine starts it, or stops it, see [`Self::toggle_stationary_reload`].
+    /// magazine starts it, or stops it, see [`Self::toggle_stationary_reload`]. A
+    /// magazine reloading while it holds its last shell keeps it, full too, see
+    /// [`Self::reload_holding_last`]: `VEHICLE_SETTING.RESET_FULL_CLIP` as well.
     pub fn reload_magazine(&mut self, now: f64) -> bool {
 
         self.settle(now);
@@ -756,8 +827,15 @@ impl Gun {
         if self.magazine_size() <= 1 || self.burst_shells.is_some() || self.magazine_shells == 0 {
             return false;
         }
+        if self.extra_shot_clip.as_ref().is_some_and(GunExtraShotClip::reloading) {
+            return false;
+        }
 
-        if self.magazine_shells == self.full_magazine() && self.next_shell == self.loaded_shell {
+        let other_shell = self.next_shell != self.loaded_shell;
+        if self.extra_shot_clip.is_some() && !other_shell {
+            return self.reload_holding_last(now);
+        }
+        if self.magazine_shells == self.full_magazine() && !other_shell {
             return false;
         }
 
@@ -765,6 +843,25 @@ impl Gun {
         self.load_next();
         self.start_reload(now, self.reload_time());
         self.load_first_shell();
+        true
+
+    }
+
+    /// Reload its magazine whole at game time `now`, holding its last shell, its others
+    /// taken out, if it has more to load: that shell fires once the magazine's interval
+    /// going on is over, if any. Whether it reloads.
+    fn reload_holding_last(&mut self, now: f64) -> bool {
+
+        if self.full_magazine() <= 1 {
+            return false;
+        }
+
+        let interval = self.reload.filter(|reload| !reload.over(now));
+        self.magazine_shells = 1;
+        self.start_reload(now, self.reload_time());
+        if let Some(extra_shot_clip) = &mut self.extra_shot_clip {
+            extra_shot_clip.hold_last(interval);
+        }
         true
 
     }
@@ -1001,7 +1098,8 @@ impl Gun {
     /// loading the next one from the time it was, a surge's hurried one ending its use,
     /// and its surge's charges come back at its magazine's pace. A stationary reload's
     /// magazine takes the shells it loaded by then, each its share of a whole reload, see
-    /// [`GunStationaryReload::settle`].
+    /// [`GunStationaryReload::settle`]. A magazine reloading while it holds its last
+    /// shell is full again once its reload is over, that shell fired or not.
     fn settle(&mut self, now: f64) {
 
         let held = self.magazine_shells;
@@ -1027,8 +1125,17 @@ impl Gun {
             return;
         }
 
-        if self.magazine_shells == 0 && self.is_loaded(now) && self.reload.is_some() {
-            self.magazine_shells = self.full_magazine();
+        let reload_over = self.is_loaded(now) && self.reload.is_some();
+        if let Some(extra_shot_clip) = self.extra_shot_clip.as_mut().filter(|clip| clip.reloading()) {
+            if reload_over {
+                extra_shot_clip.reset();
+                self.magazine_shells = full;
+            }
+            return;
+        }
+
+        if self.magazine_shells == 0 && reload_over {
+            self.magazine_shells = full;
         }
 
     }
@@ -1150,10 +1257,12 @@ mod tests {
 
     use crate::game::items::{item_type, IntCompactDescr};
     use crate::game::item_defs::{
-        AutoReloadDef, AutoShootDef, ChargeableBurstDef, DualGunDef, ShellKind, StationaryReloadDef,
+        AutoReloadDef, AutoShootDef, ChargeableBurstDef, DualGunDef, ExtraShotClipDef, ShellKind,
+        StationaryReloadDef,
     };
 
     use super::super::stationary_reload::StationaryReloadState;
+    use super::super::extra_shot_clip::ExtraShotClipState;
     use super::super::fixtures::shot;
     use super::*;
 
@@ -1187,6 +1296,7 @@ mod tests {
             auto_reload_surge_def: None,
             accuracy_stacks_def: None,
             stationary_reload_def: None,
+            extra_shot_clip_def: None,
         }
     }
 
@@ -1356,6 +1466,41 @@ mod tests {
         // Empty again, it reloads on its own, and stops not before it holds a shell.
         assert_eq!(gun.stationary_reload().unwrap().state(), StationaryReloadState::FixingGun);
         assert!(!gun.reload_magazine(25.0));
+
+    }
+
+    #[test]
+    fn reloads_its_magazine_holding_its_last_shell() {
+
+        // An AMX 67's: 4 shells, 2 s apart here, reloaded in 31 s, 4.5 s longer once the
+        // last one is fired during it.
+        let extra_shot_clip_def = ExtraShotClipDef { extra_reload_time: 4.5 };
+        let def = MagazineDef { extra_shot_clip_def: Some(extra_shot_clip_def), ..magazine(4, 1) };
+        let mut gun = filled(Gun::new(vec![(shell_of(1), 20)], 31.0).with_magazine(def));
+        for shot in 0..3 {
+            assert!(fire(&mut gun, f64::from(shot) * 2.0).is_some());
+        }
+
+        // Its third shot at 4 s starts its reload, its last shell fired from 6 s.
+        assert_eq!(gun.extra_shot_clip().unwrap().state(), ExtraShotClipState::HoldingLast);
+        assert_eq!(gun.reload(), reloading(31.0, 35.0));
+        assert!(fire(&mut gun, 5.0).is_none());
+        assert!(fire(&mut gun, 6.0).is_some());
+
+        // Fired, its reload ends 4.5 s later, full again.
+        assert_eq!(gun.extra_shot_clip().unwrap().state(), ExtraShotClipState::LastFired);
+        assert_eq!(gun.reload(), reloading(35.5, 39.5));
+        assert!(fire(&mut gun, 39.0).is_none());
+        assert!(fire(&mut gun, 39.5).is_some());
+        assert_eq!(gun.extra_shot_clip().unwrap().state(), ExtraShotClipState::Idle);
+        assert_eq!(magazine_shells(&gun), [3]);
+
+        // Reset full on demand, it keeps its last shell, and is full again unfired.
+        assert!(gun.reload_magazine(42.0));
+        assert_eq!(magazine_shells(&gun), [1]);
+        assert!(!gun.reload_magazine(43.0));
+        assert!(gun.take_loaded(73.0));
+        assert_eq!(magazine_shells(&gun), [4]);
 
     }
 

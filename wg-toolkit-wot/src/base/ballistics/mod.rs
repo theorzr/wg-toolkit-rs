@@ -58,6 +58,7 @@
 //!   accuracy_stacks  AccuracyStacksController.abilityState
 //!   stationary_reload  StationaryReloadController.status, OwnVehicle.fixAngles and
 //!                  vehicleClipReloadTime
+//!   extra_shot_clip  ExtraShotClipComponent.reloadState, before its reload's time
 //! ```
 //!
 //! The modules:
@@ -78,6 +79,8 @@
 //!                  fires
 //!   stationary_reload  a magazine reloading only with its turret locked, stopped on
 //!                  demand
+//!   extra_shot_clip  a magazine reloading whole once it holds one shell, which it still
+//!                  fires meanwhile, its reload then longer
 //!   shot           a shell's flight, step by step as the battle goes, until it lands
 //!   history        the vehicles as they were on the last ticks, which shells fly against
 //!   speed          a shell's speed, and the armour it pierces at it
@@ -94,6 +97,7 @@ pub mod auto_reload;
 pub mod auto_reload_surge;
 pub mod accuracy_stacks;
 pub mod stationary_reload;
+pub mod extra_shot_clip;
 pub mod chargeable_burst;
 pub mod charge_shot;
 pub mod history;

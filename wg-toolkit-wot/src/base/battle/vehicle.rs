@@ -390,6 +390,9 @@ pub struct ClientDriver {
     /// The vehicle's component of its stationary reload, for one whose magazine reloads
     /// only with its turret locked, which every client shows it from.
     stationary_reload: Option<ComponentKey<schema::StationaryReloadController>>,
+    /// The vehicle's component of its last shell, for one whose magazine reloads whole
+    /// while it holds it, which the client fires it from.
+    extra_shot_clip: Option<ComponentKey<schema::ExtraShotClipComponent>>,
     /// The vehicle's component of its shell switcher, for one whose siege mode
     /// calibrates its shells, which every client shows it from.
     shell_switcher: Option<ComponentKey<schema::ShellParamsSwitcherController>>,
@@ -485,6 +488,7 @@ impl BattleVehicle {
                 auto_reload_surge_state: None,
                 accuracy_stacks: None,
                 stationary_reload: None,
+                extra_shot_clip: None,
                 shell_switcher: None,
                 rocket_acceleration: None,
                 battle_fury: None,
@@ -623,13 +627,23 @@ impl BattleVehicle {
     /// `schema::RocketAccelerationController` of rocket boosters, which the client lights
     /// them through, and its clients show them from, and the
     /// `schema::BattleFuryController` of a semi-automatic loading, which its clients show
-    /// its level from, and the `schema::StationaryReloadController` of a stationary
-    /// reload, which its clients show it from.
+    /// its level from, the `schema::StationaryReloadController` of a stationary reload,
+    /// which its clients show it from, and the `schema::ExtraShotClipComponent` of a
+    /// magazine reloading while it holds its last shell, which the client fires it from.
     pub fn enter(&mut self, app: &mut base::App, loadout: &VehicleLoadout) -> io::Result<()> {
 
         let Driver::Client(driver) = &mut self.driver else { return Ok(()) };
         let entity_id = self.entity.id();
         let mut entity = app.entity(self.entity)?;
+
+        // A component's changes of a tick go out after those of the components added
+        // before it: the client reads its last shell's state as its reload's time comes.
+        if let Some(extra_shot_clip) = self.gun.extra_shot_clip() {
+            let mut component = entity.add_component::<schema::ExtraShotClipComponent>(Audience::AllClients)?;
+            component.set_reloadState(extra_shot_clip.state() as u8)?;
+            driver.extra_shot_clip = Some(component.key());
+        }
+
         let mut own_vehicle = entity.add_component::<schema::OwnVehicle>(Audience::OwnClient)?;
         // Its own view range, which its minimap circles, no crew or equipment bonus.
         own_vehicle.set_syncVehicleAttrs(schema::VehicleSyncAttrs {
@@ -930,7 +944,8 @@ impl BattleVehicle {
     /// their own, see [`Gun::fire_due`]. It is easier to see for a while, see
     /// [`Self::camouflage`]; each shell meets the vehicles as late as its client shows
     /// them; its turret's dispersion widens, but an automatic gun's, which grows on its
-    /// own; and its client is told its gun, see [`Self::show_shells`].
+    /// own; and its client is told its gun, see [`Self::show_shells`], after its last
+    /// shell's state, see [`Self::show_extra_shot_clip`].
     pub fn fired(
         &mut self,
         app: &mut base::App,
@@ -966,6 +981,7 @@ impl BattleVehicle {
         if volley {
             self.show_volley(app, DualGunChargerStatus::Applied, now)?;
         }
+        self.show_extra_shot_clip(app)?;
         self.show_shells(app, now, pulled)
 
     }
@@ -1011,6 +1027,25 @@ impl BattleVehicle {
 
     }
 
+    /// Tell its client its last shell's state once it changed, for a magazine reloading
+    /// whole while it holds it, before its gun's reload: the client takes the reload's
+    /// time and its last shell from it.
+    fn show_extra_shot_clip(&mut self, app: &mut base::App) -> io::Result<()> {
+
+        let Some(extra_shot_clip) = self.gun.extra_shot_clip_mut() else { return Ok(()) };
+        if !extra_shot_clip.take_changed() {
+            return Ok(());
+        }
+
+        let state = extra_shot_clip.state();
+        info!(entity_id = %self.entity.id(), ?state, "Changed the extra shot clip's state");
+        match self.client_driver().and_then(|driver| driver.extra_shot_clip) {
+            Some(component) => app.component(component)?.set_reloadState(state as u8),
+            None => Ok(()),
+        }
+
+    }
+
     /// Its client, if a client drives it, is told its gun after it fired at game time
     /// `now`: all of it, its reload included, when its trigger was pulled or an
     /// automatic gun's magazine emptied; else only its shells and their settings, its
@@ -1042,12 +1077,13 @@ impl BattleVehicle {
     }
 
     /// Its gun loaded at game time `now`, its magazine full again, or a shell loaded
-    /// into a magazine loading one at a time: its client is told, the shells first, as
-    /// it expects.
+    /// into a magazine loading one at a time: its client is told, its last shell's state
+    /// and the shells first, as it expects.
     pub fn show_loaded(&mut self, app: &mut base::App, now: f64) -> io::Result<()> {
 
         let shell_loaded = self.gun.take_shell_loaded(now);
         let loaded = self.gun.take_loaded(now);
+        self.show_extra_shot_clip(app)?;
         let Some(own_vehicle) = self.client_driver().and_then(|driver| driver.own_vehicle) else {
             return Ok(());
         };
@@ -1422,7 +1458,8 @@ impl BattleVehicle {
 
     /// Its client changes one of its settings, by `VEHICLE_SETTING` code, at game time
     /// `now`: the shell its gun loads next, or the one it is loaded with, which the gun
-    /// then reloads, or it reloads its magazine. The client predicts the change, so it is
+    /// then reloads, or it reloads its magazine, or resets it full, see
+    /// [`Gun::reload_magazine`]. The client predicts the change, so it is
     /// given the gun back even when it doesn't change, to undo what it predicted then.
     pub fn change_setting(&mut self, app: &mut base::App, client: ClientKey, now: f64, code: u8, value: i32) -> io::Result<()> {
 
@@ -1439,19 +1476,19 @@ impl BattleVehicle {
                 info!(%client, reloads, "Changed the loaded shell: {value}");
                 reloads
             }
-            SETTING_RELOAD_PARTIAL_CLIP => {
+            SETTING_RELOAD_PARTIAL_CLIP |
+            SETTING_RESET_FULL_CLIP => {
                 let reloads = gun.reload_magazine(now);
                 info!(%client, reloads, "Reloaded the magazine");
                 reloads
             }
-            // No gun empties its full magazine on demand.
-            SETTING_RESET_FULL_CLIP => return Ok(()),
             _ => {
                 debug!(%client, "Ignored a setting: {code} = {value}");
                 return Ok(());
             }
         };
 
+        self.show_extra_shot_clip(app)?;
         let Some(own_vehicle) = self.client_driver().and_then(|driver| driver.own_vehicle) else { return Ok(()) };
         if reloads {
             show_gun(app, own_vehicle, self.entity.id(), &self.gun, now)

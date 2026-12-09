@@ -1013,6 +1013,9 @@ pub struct MagazineDef {
     /// How its magazine reloads only with its turret locked, and stops on demand, for a
     /// gun with the `stationaryReload` mechanic: an AS XX 40 t's.
     pub stationary_reload_def: Option<StationaryReloadDef>,
+    /// How its magazine starts reloading holding its last shell, which it still fires,
+    /// for a gun with the `extraShotClip` mechanic: an AMX 67 Imbattable's.
+    pub extra_shot_clip_def: Option<ExtraShotClipDef>,
 }
 
 /// How a vehicle's next shot gets more accurate while it stays slow, its
@@ -1081,6 +1084,16 @@ pub struct StationaryReloadDef {
     pub fix_yaw: f32,
     /// The gun's pitch it is locked at, in radians: `fixAngles`' second, in degrees.
     pub fix_pitch: f32,
+}
+
+/// How a gun's magazine reloads holding its last shell, its `mechanics/extraShotClip`
+/// section, as `ExtraShotClipParams` reads it: its whole reload starts once its magazine
+/// holds one shell, which it still fires meanwhile, its reload then taking longer.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExtraShotClipDef {
+    /// How much longer its reload takes once its last shell is fired during it, in
+    /// seconds: `extraReloadTime`.
+    pub extra_reload_time: f32,
 }
 
 /// How a vehicle's shot heats up before it is fired, its `mechanics/chargeShot` section,
@@ -1242,6 +1255,7 @@ impl Default for MagazineDef {
             auto_reload_surge_def: None,
             accuracy_stacks_def: None,
             stationary_reload_def: None,
+            extra_shot_clip_def: None,
         }
     }
 }
@@ -1604,6 +1618,18 @@ impl StationaryReloadDef {
 
 }
 
+impl ExtraShotClipDef {
+
+    /// Read a gun's `extraShotClip` section, of the gun of the given name.
+    fn read(section: &Element, gun_name: &str) -> io::Result<Self> {
+        let extra_reload_time = section.get_child_float("extraReloadTime")
+            .filter(|&time| time >= 0.0)
+            .ok_or_else(|| invalid(format!("gun {gun_name} has no valid extraShotClip/extraReloadTime")))?;
+        Ok(Self { extra_reload_time })
+    }
+
+}
+
 impl AutoReloadDef {
 
     /// Read a gun's `autoreload` section, of the gun of the given name: a single time
@@ -1912,6 +1938,10 @@ impl VehicleDef {
             stationary_reload_def: gun.child("mechanics")
                 .and_then(|mechanics| mechanics.get_child_element("stationaryReload"))
                 .map(|section| StationaryReloadDef::read(section, gun.name))
+                .transpose()?,
+            extra_shot_clip_def: gun.child("mechanics")
+                .and_then(|mechanics| mechanics.get_child_element("extraShotClip"))
+                .map(|section| ExtraShotClipDef::read(section, gun.name))
                 .transpose()?,
         };
 
@@ -3000,6 +3030,19 @@ mod tests {
         let stationary = def.magazine_def.stationary_reload_def.clone().unwrap();
         assert_eq!([stationary.preparing_delay, stationary.finishing_delay], [4.5, 3.0]);
         assert_eq!([stationary.fix_yaw, stationary.fix_pitch], [0.0, 0.0]);
+    }
+
+    /// The AMX 67 Imbattable's real extra shot clip: 4 shells, reloaded in 31 s, 4.5 s
+    /// longer once its last one is fired during it.
+    #[test]
+    fn real_extra_shot_clip() {
+        let Ok(res) = std::env::var("WGT_RES_PATH") else { return };
+        let fs = ResFilesystem::new(res).unwrap();
+        let def = VehicleDef::load(&fs, "france", "F136_AMX_67_Imbattable").unwrap();
+        assert_eq!((def.magazine_def.size, def.aiming_def.reload_time), (4, 31.0));
+        assert_eq!(def.magazine_def.interval, 2.5);
+        let extra_shot_clip = def.magazine_def.extra_shot_clip_def.clone().unwrap();
+        assert_eq!(extra_shot_clip.extra_reload_time, 4.5);
     }
 
     /// Its gun's pitch limits forward, `minPitch` then `maxPitch`, in degrees, rounded.
