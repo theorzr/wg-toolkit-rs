@@ -727,6 +727,53 @@ impl Battle {
 
     }
 
+    /// A cell method of its vehicle's rocket launcher a client called: its rocket is
+    /// launched, see [`Self::launch_rocket`].
+    pub fn rocket_launcher_call(&mut self, app: &mut base::App, client: ClientKey, call: schema::AuxiliaryRocketLauncherComponentCell) {
+
+        debug!(%client, "Received a rocket launcher's call: {call:?}");
+        let result = match call {
+            schema::AuxiliaryRocketLauncherComponentCell::TryActivate {} => self.launch_rocket(app, client),
+        };
+        if let Err(e) = result {
+            warn!(%client, "Failed to launch a rocket: {e}");
+        }
+
+    }
+
+    /// Launch a client's rocket, if its launcher holds one and the battle is on, see
+    /// [`Gun::launch_rocket`](crate::base::ballistics::gun::Gun::launch_rocket): the
+    /// rocket's tracer, and the launcher firing and reloading. Where the rocket lands
+    /// follows with [`Self::land`].
+    fn launch_rocket(&mut self, app: &mut base::App, client: ClientKey) -> io::Result<()> {
+
+        let now = self.game_time();
+        if !self.period.fighting() {
+            debug!(%client, "Refused a rocket: the battle is not on");
+            return Ok(());
+        }
+        let Some(own) = self.own(client).filter(|&own| self.vehicles[own].alive()) else { return Ok(()) };
+        let avatars = self.avatars();
+        let Self { id, vehicles, world, shells, .. } = self;
+        let own = &mut vehicles[own];
+        let driven = world.vehicle(own.id);
+        if !driven.turret.fires() {
+            debug!(%client, "Refused a rocket: its gun is locked or under water");
+            return Ok(());
+        }
+        
+        let Some(mut shot) = own.gun.launch_rocket(now, &driven.turret.gun_aim(&driven.hull)) else {
+            debug!(%client, "Refused a rocket: none loaded");
+            return Ok(());
+        };
+
+        own.launched_rocket(app, *id, &mut shot, now)?;
+        show_tracer(app, &avatars, own.entity.id(), &shot, false)?;
+        shells.fly(now, own.entity.id(), shot);
+        Ok(())
+
+    }
+
     /// A cell method of its vehicle's surge a client called: a charge is spent hurrying
     /// its shell loading, see [`BattleVehicle::auto_reload_surge`].
     pub fn auto_reload_surge_call(&mut self, app: &mut base::App, client: ClientKey, call: schema::AutoreloaderSurgeControllerCell) {
@@ -1796,7 +1843,7 @@ impl Battle {
                     self.stun(app, seen, shot, &mut results)?;
                 }
 
-                self.show_shot_results(app, shooter, &results)
+                self.show_shot_results(app, shooter, shot, &results)
 
             }
             ShotLanding::Terrain |
@@ -1844,7 +1891,7 @@ impl Battle {
                 } else if explodes {
                     let mut results = self.splash(app, seen, shooter, shot, None)?;
                     self.stun(app, seen, shot, &mut results)?;
-                    self.show_shot_results(app, shooter, &results)?;
+                    self.show_shot_results(app, shooter, shot, &results)?;
                 }
                 
                 Ok(())
@@ -2003,8 +2050,9 @@ impl Battle {
 
     /// The client that fired a shell, if any, learns what each vehicle it sees took of
     /// it, see [`Participant::sees`], in one `showShotResults`, its crew calling each
-    /// out: nothing of a blind shot, but a kill, whose wreck it sees.
-    fn show_shot_results(&self, app: &mut base::App, shooter: EntityId, results: &[ShellHitResult]) -> io::Result<()> {
+    /// out, by the gun that fired it: nothing of a blind shot, but a kill, whose wreck
+    /// it sees.
+    fn show_shot_results(&self, app: &mut base::App, shooter: EntityId, shot: &Shot, results: &[ShellHitResult]) -> io::Result<()> {
 
         let participant = self.participants.iter()
             .find(|participant| self.vehicles[participant.vehicle].entity.id() == shooter);
@@ -2017,7 +2065,7 @@ impl Battle {
                     .is_some_and(|index| participant.sees(index))
             })
             .map(|result| schema::ShotResult {
-                gunInstallationIndex: 0,
+                gunInstallationIndex: shot.installation as u8,
                 hitFlags: result.flags,
                 vehicleID: result.entity_id,
             })

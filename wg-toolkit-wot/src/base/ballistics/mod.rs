@@ -42,9 +42,10 @@
 //! barrels reload, an automatic gun's trigger lapses or shoots on continuously, a hot
 //! gun cools, a gun of two accuracies cools down to its own, a burst charged by enemies
 //! pierced aims as it has it, a surge's charges come back, accuracy levels are gained
-//! while slow, a stationary reload locks its turret and goes on, a charge builds up;
-//! and every client is shown them, and its magazine's shells loading one at a time,
-//! `BattleVehicle::show_loaded`, as the client's components expect:
+//! while slow, a stationary reload locks its turret and goes on, a charge builds up, a
+//! rocket launcher reloads; and every client is shown them, and its magazine's shells
+//! loading one at a time, `BattleVehicle::show_loaded`, as the client's components
+//! expect:
 //!
 //! ```text
 //!   dual           OwnVehicle.dualGunState and dualGunStatus
@@ -60,6 +61,8 @@
 //!                  vehicleClipReloadTime
 //!   extra_shot_clip  ExtraShotClipComponent.reloadState, before its reload's time
 //!   propellant_gun  PropellantGunController: status, switchOvercharge
+//!   rocket_launcher  AuxiliaryRocketLauncherComponent: status, visualStatus,
+//!                  tryActivate; SecondaryGunComponent.onDiscreteShot
 //! ```
 //!
 //! The modules:
@@ -84,6 +87,8 @@
 //!                  fires meanwhile, its reload then longer
 //!   propellant_gun  a charge building up over time, boosting each shell's damage and
 //!                  spent by it, its limit lifted on demand
+//!   rocket_launcher  a coaxial rocket launcher, a second gun firing along the first on
+//!                  demand, then reloading
 //!   shot           a shell's flight, step by step as the battle goes, until it lands
 //!   history        the vehicles as they were on the last ticks, which shells fly against
 //!   speed          a shell's speed, and the armour it pierces at it
@@ -102,6 +107,7 @@ pub mod accuracy_stacks;
 pub mod stationary_reload;
 pub mod extra_shot_clip;
 pub mod propellant_gun;
+pub mod rocket_launcher;
 pub mod chargeable_burst;
 pub mod charge_shot;
 pub mod history;

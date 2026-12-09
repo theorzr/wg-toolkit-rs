@@ -49,8 +49,8 @@ use crate::game::account_commands::{
     CMD_SYNC_SHOP, REQUEST_ID_NO_RESPONSE, RES_CACHE, RES_STREAM, RES_SUCCESS,
 };
 use crate::game::item_defs::{
-    self, AimingDef, BattleFuryDef, MagazineDef, MobilityDef, RocketAccelerationDef, ShotDef, SiegeDef, VehicleDef,
-    VisionDef,
+    self, AimingDef, BattleFuryDef, MagazineDef, MobilityDef, RocketAccelerationDef, RocketLauncherDef, ShotDef,
+    SiegeDef, VehicleDef, VisionDef,
 };
 use crate::{init_tracing, load_script, AppBaseArgs, BaseArgs, CliResult};
 use crate::game::items::{IntCompactDescr, TankmanDescr, VehicleDescr};
@@ -593,6 +593,7 @@ impl BaseThread {
             siege_def: def.siege_def,
             rocket_acceleration_def: def.rocket_acceleration_def,
             battle_fury_def: def.battle_fury_def,
+            rocket_launcher_def: def.rocket_launcher_def,
         })
     }
 
@@ -997,6 +998,8 @@ impl BaseThread {
             battle.auto_reload_surge_call(app, client, call);
         } else if let Some((_, call)) = app.decode_component::<schema::PropellantGunControllerCell>(component, call) {
             battle.propellant_gun_call(client, call);
+        } else if let Some((_, call)) = app.decode_component::<schema::AuxiliaryRocketLauncherComponentCell>(component, call) {
+            battle.rocket_launcher_call(app, client, call);
         } else {
             debug!(%client, ?component, "Ignored a component's cell method call: {call:?}");
         }
@@ -1079,6 +1082,8 @@ pub struct VehicleLoadout {
     rocket_acceleration_def: Option<RocketAccelerationDef>,
     /// Its semi-automatic loading, if it has one.
     battle_fury_def: Option<BattleFuryDef>,
+    /// Its gun's coaxial rocket launcher, if it has one.
+    rocket_launcher_def: Option<RocketLauncherDef>,
 }
 
 /// The client version the server requires, which the client checks against the

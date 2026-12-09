@@ -40,6 +40,8 @@
 //!                  still fires meanwhile, its reload then longer
 //!   propellant_gun  a charge building up over time: each shell deals more the higher
 //!                  it is, and spends some
+//!   rocket_launcher  a second gun, coaxial: its rocket launched on demand, see
+//!                  Gun::launch_rocket, then reloaded
 //! ```
 
 use std::f32::consts::TAU;
@@ -47,14 +49,16 @@ use std::f32::consts::TAU;
 use glam::Vec3;
 use rand::Rng;
 
-use crate::game::item_defs::{MagazineDef, ShotDef};
+use crate::game::item_defs::{MagazineDef, RocketLauncherDef, ShotDef};
 use crate::base::physics::{GunAim, GunDispersion};
 
 use super::dual::{DualGun, DualGunChargerAction, DualGunChargerStatus};
 use super::chargeable_burst::GunChargeableBurst;
 use super::auto_reload_surge::{self, GunAutoReloadSurge};
 use super::stationary_reload::GunStationaryReload;
+use super::rocket_launcher::GunRocketLauncher;
 use super::extra_shot_clip::GunExtraShotClip;
+use super::shot::{GunInstallation, Shot};
 use super::propellant_gun::GunPropellant;
 use super::accuracy_stacks::GunAccuracyStacks;
 use super::charge_shot::GunChargeShot;
@@ -62,7 +66,6 @@ use super::dual_accuracy::GunDualAccuracy;
 use super::auto_reload::GunAutoReload;
 use super::auto_shoot::AutoShootGun;
 use super::heat::GunHeat;
-use super::shot::Shot;
 
 
 /// How many σ of its shots' normal distribution the dispersion's radius is, stopped, see
@@ -147,6 +150,8 @@ pub struct Gun {
     extra_shot_clip: Option<GunExtraShotClip>,
     /// Its charge, for a gun whose charge builds up and boosts its shells' damage.
     propellant_gun: Option<GunPropellant>,
+    /// Its coaxial rocket launcher, for a gun that has one.
+    rocket_launcher: Option<GunRocketLauncher>,
     /// The id the next shell fired takes.
     next_shot_id: i32,
 }
@@ -205,6 +210,7 @@ impl Gun {
             stationary_reload: None,
             extra_shot_clip: None,
             propellant_gun: None,
+            rocket_launcher: None,
             next_shot_id: 1,
         }
 
@@ -247,6 +253,13 @@ impl Gun {
         self.extra_shot_clip = magazine_def.extra_shot_clip_def.clone().map(GunExtraShotClip::new);
         self.propellant_gun = magazine_def.propellant_gun_def.clone().map(GunPropellant::new);
         self.magazine_def = magazine_def;
+        self
+    }
+
+    /// The same gun, of this base dispersion angle, in radians, with this coaxial rocket
+    /// launcher, if any, its rocket loaded.
+    pub fn with_rocket_launcher(mut self, rocket_launcher_def: Option<RocketLauncherDef>, dispersion_angle: f32) -> Self {
+        self.rocket_launcher = rocket_launcher_def.map(|def| GunRocketLauncher::new(def, dispersion_angle));
         self
     }
 
@@ -582,6 +595,33 @@ impl Gun {
 
     }
 
+    /// Launch its coaxial rocket launcher's rocket at game time `now`, if it holds one,
+    /// along its gun aimed so, as much more dispersed as the launcher is, see
+    /// [`GunRocketLauncher::launch`]: its reload starts.
+    pub fn launch_rocket(&mut self, now: f64, aim: &GunAim) -> Option<Shot> {
+
+        let rocket_launcher = self.rocket_launcher.as_mut()?;
+        if !rocket_launcher.launch(now) {
+            return None;
+        }
+
+        let def = rocket_launcher.def().shot_def.clone();
+        let dispersion = GunDispersion {
+            angle: aim.dispersion.angle * rocket_launcher.dispersion_factor(),
+            focus: aim.dispersion.focus,
+        };
+        
+        let id = self.next_shot_id;
+        self.next_shot_id += 1;
+
+        let direction = disperse(aim.velocity.normalize(), dispersion, &mut rand::thread_rng());
+        let velocity = direction * def.speed;
+        let mut shot = Shot::new(id, def, aim.position, velocity);
+        shot.installation = GunInstallation::Secondary;
+        Some(shot)
+
+    }
+
     // -- Its parts --
 
     /// Its two barrels, for a dual gun.
@@ -730,6 +770,11 @@ impl Gun {
     /// Its last shell, for a magazine reloading whole while it holds it, mutably.
     pub fn extra_shot_clip_mut(&mut self) -> Option<&mut GunExtraShotClip> {
         self.extra_shot_clip.as_mut()
+    }
+
+    /// Its coaxial rocket launcher, if it has one, to step.
+    pub fn rocket_launcher_mut(&mut self) -> Option<&mut GunRocketLauncher> {
+        self.rocket_launcher.as_mut()
     }
 
     /// Its surge's charges, for a magazine whose loading is hurried on demand.

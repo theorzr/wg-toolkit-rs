@@ -81,6 +81,9 @@ pub struct Shot {
     /// Whether it is the first of a dual gun's volley: the client shows both barrels
     /// firing.
     pub volley: bool,
+    /// Which of its vehicle's guns fired it: its tracer starts there, and its shooter's
+    /// client tells its hits by it. The same off its ricochets.
+    pub installation: GunInstallation,
     /// The times it ricocheted.
     pub ricochets: u32,
     /// How long before the battle's time it meets the vehicles, in seconds, see
@@ -120,6 +123,16 @@ pub struct Shot {
     slowed: f32,
     /// Where its path is drawn from next to be debugged, see [`DEBUG_PATH_STEPS`].
     debug_from: Vec3,
+}
+
+/// `gunInstallationIndex`: which of its vehicle's guns fired a shell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum GunInstallation {
+    /// Its gun: `DEFAULT_GUN_INSTALLATION_INDEX`.
+    Main = 0,
+    /// Its secondary gun, a coaxial rocket launcher.
+    Secondary = 1,
 }
 
 /// What a shell ends its flight on.
@@ -416,6 +429,7 @@ impl Shot {
 
         Some(Self {
             rewind: self.rewind,
+            installation: self.installation,
             ..Self::launch(self.id, self.def.clone(), launch, self.ricochets + 1)
         })
 
@@ -430,6 +444,7 @@ impl Shot {
             burst: None,
             barrel: 0,
             volley: false,
+            installation: GunInstallation::Main,
             ricochets,
             rewind: 0.0,
             start,

@@ -102,7 +102,7 @@ pub fn show_tracer(app: &mut base::App, avatars: &[EntityKey<schema::Avatar>], s
             def.gravity,
             shot.range,
             shot.barrel,
-            0,
+            shot.installation as u8,
         )?;
     }
     Ok(())

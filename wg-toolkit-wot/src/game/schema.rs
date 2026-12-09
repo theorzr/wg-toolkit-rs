@@ -34,6 +34,8 @@ pub fn register(app: &mut base::App) -> Result<(), BindError> {
     app.register_component::<StationaryReloadController>()?;
     app.register_component::<ExtraShotClipComponent>()?;
     app.register_component::<PropellantGunController>()?;
+    app.register_component::<SecondaryGunComponent>()?;
+    app.register_component::<AuxiliaryRocketLauncherComponent>()?;
     app.register_component::<RocketAccelerationController>()?;
     app.register_component::<NetworkReplicationPointComponent>()?;
     app.register_component::<NetworkVehicleHierarchy>()?;
@@ -103,7 +105,7 @@ entity_schema! {
                 gravity: f32,
                 max_distance: f32,
                 gun_index: u8,
-                unknown: u8,
+                gun_installation_index: u8,
             );
             fn stopTracer(shot_id: i32, end: Vec3);
             fn explodeProjectile(
@@ -190,10 +192,10 @@ entity_schema! {
                 damage_factor: u8,
                 last_material_is_shield: u8,
                 speed: f32,
-                unknown: u8,
+                gun_installation_index: u8,
             );
             // An explosion beside the vehicle, its damage as `showDamageFromShot`'s.
-            fn showDamageFromExplosion(attacker: EntityId, center: Vec3, effects_index: u8, damage: i32, damage_factor: u8, gun_index: u8);
+            fn showDamageFromExplosion(attacker: EntityId, center: Vec3, effects_index: u8, damage: i32, damage_factor: u8, gun_installation_index: u8);
             fn onHealthChanged(new_health: i16, old_health: i16, attacker: EntityId, attack_reason: u8, extended_reason: i8);
         }
         cell {
@@ -732,6 +734,64 @@ script_dict! {
         pub lastShotTimestamp: f32,
         /// Its charge as that shot was fired.
         pub lastShotCharge: f32,
+    }
+}
+
+component_schema! {
+    /// A vehicle's secondary gun, its second gun installation: every client shows it
+    /// firing from it.
+    pub SecondaryGunComponent {
+        client {
+            fn onDiscreteShot(gun_index: u8);
+        }
+        cell {
+            /// Its gun installation's index, 1.
+            gunInstallationIndex: u8,
+        }
+    }
+}
+
+component_schema! {
+    /// The coaxial rocket launcher of a vehicle, its secondary gun of
+    /// `mechanics/auxiliaryRocketLauncher`: every client shows it from it, and its own
+    /// client launches its rocket through it.
+    pub AuxiliaryRocketLauncherComponent {
+        cell {
+            /// Where it is, see [`AuxiliaryRocketLauncherStatus`].
+            status: Option<AuxiliaryRocketLauncherStatus>,
+            /// How its prefab shows it, see [`AuxiliaryRocketLauncherVisualStatus`].
+            visualStatus: AuxiliaryRocketLauncherVisualStatus,
+            /// Its gun installation's index, 1.
+            gunInstallationIndex: u8,
+            /// Its rocket is to be launched, sent while it is ready.
+            fn tryActivate();
+        }
+    }
+}
+
+script_dict! {
+    /// `AUXILIARY_ROCKET_LAUNCHER_STATUS`: where a rocket launcher is, its reload's
+    /// progress run on by its clients from its end.
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct AuxiliaryRocketLauncherStatus {
+        /// Its `SECONDARY_GUN_STATE`.
+        pub state: u8,
+        /// The length of its reload, in seconds, 0 while ready.
+        pub baseTime: f32,
+        /// The server time its reload ends at, -1 while ready.
+        pub endTime: f32,
+    }
+}
+
+script_dict! {
+    /// `AUXILIARY_ROCKET_LAUNCHER_VISUAL_STATUS`: whether a rocket launcher's prefab
+    /// shows its rocket, which it posts as `vehicle/secondaryGun` variables.
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct AuxiliaryRocketLauncherVisualStatus {
+        /// Whether it holds its rocket.
+        pub isReloaded: bool,
+        /// The server time its reload started at, while it reloads, else 0.
+        pub reloadStartTime: f32,
     }
 }
 
