@@ -100,17 +100,20 @@ impl GunChargeShot {
         !matches!(self.phase, ChargeShotPhase::Blocked { .. })
     }
 
-    /// Its gun fired: what its shot's damage is multiplied by, its level's factor while
-    /// charging, 1 else, idle again.
-    pub fn fired(&mut self) -> f32 {
-        let factor = match self.phase {
+    /// What its gun's shot's damage is multiplied by, if fired now: its level's factor
+    /// while charging, 1 else.
+    pub fn damage_factor(&self) -> f32 {
+        match self.phase {
             ChargeShotPhase::Charging { level, .. } => self.def.damage_factors[usize::from(level)],
             _ => 1.0,
-        };
+        }
+    }
+
+    /// Its gun fired: charging, it is idle again.
+    pub fn fired(&mut self) {
         if let ChargeShotPhase::Charging { .. } = self.phase {
             self.phase = ChargeShotPhase::Idle;
         }
-        factor
     }
 
     /// Its level, 0 while not charging.
@@ -173,9 +176,10 @@ mod tests {
         assert_eq!(gun.level(), 0);
         gun.settle(13.5);
         assert_eq!((gun.level(), gun.end()), (2, 17.0));
-        assert_eq!(gun.fired(), 1.177);
+        assert_eq!(gun.damage_factor(), 1.177);
+        gun.fired();
         assert_eq!((gun.level(), gun.end()), (0, 0.0));
-        assert_eq!(gun.fired(), 1.0);
+        assert_eq!(gun.damage_factor(), 1.0);
 
     }
 

@@ -166,6 +166,14 @@ Write degree constants as `25.0f32.to_radians()`, and convert for display with
 
 ### Naming
 
+- Be explicit: a name says what it holds or does, without its reader having to look at
+  its body or type. A function returning a value is named after that value, not after
+  the event that produces it: `damage_factor() -> f32`, not `fired() -> f32`; a
+  variable says what its number is: `damage_factor`, not `factor`. A function only
+  notifying an event, returning nothing, is named after it: `fired()`. A function
+  doing both is split in two, the getter then the notification. `take_` is only for
+  taking something out of its owner, as `Option::take` does. Prefer a longer clear
+  name to a short ambiguous one.
 - Type names must be clear on their own, wherever they're imported: prefix a name that
   could mean something else in this codebase with its domain. `FoliageCrossing`, not
   `Crossing`; `DriveOrder`, not `Order`; `BotTarget`, not `Target`.

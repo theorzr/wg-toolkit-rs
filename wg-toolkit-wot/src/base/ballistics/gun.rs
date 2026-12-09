@@ -244,9 +244,10 @@ impl Gun {
         let mut shot = self.shoot(now, aim)?;
         shot.burst = Some(burst);
         if let Some(charge_shot) = &mut self.charge_shot {
-            let factor = charge_shot.fired();
-            shot.def.damage_near *= factor;
-            shot.def.damage_far *= factor;
+            let damage_factor = charge_shot.damage_factor();
+            shot.def.damage_near *= damage_factor;
+            shot.def.damage_far *= damage_factor;
+            charge_shot.fired();
         }
 
         // The rest of its burst to come, then the magazine's interval, or a whole reload
