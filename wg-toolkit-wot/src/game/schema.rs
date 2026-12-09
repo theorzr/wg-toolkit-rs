@@ -31,6 +31,7 @@ pub fn register(app: &mut base::App) -> Result<(), BindError> {
     app.register_component::<ChargeShotComponent>()?;
     app.register_component::<AutoreloaderSurgeController>()?;
     app.register_component::<AccuracyStacksController>()?;
+    app.register_component::<StationaryReloadController>()?;
     app.register_component::<RocketAccelerationController>()?;
     app.register_component::<NetworkReplicationPointComponent>()?;
     app.register_component::<NetworkVehicleHierarchy>()?;
@@ -368,6 +369,9 @@ component_schema! {
             drownLevel: Option<DrownLevel>,
             /// Its totals, which its counters show, and who destroyed it.
             battleEventsSummary: BattleEventsSummary,
+            /// The angles its gun is held at, a stationary reload's, which its client
+            /// then aims at, if any.
+            fixAngles: Option<GunRotatorFixAngles>,
         }
     }
 }
@@ -674,6 +678,48 @@ script_dict! {
         pub gainTime: f32,
         /// How much less its gun disperses per level, a share of its dispersion.
         pub aimLevelBonus: f32,
+    }
+}
+
+script_dict! {
+    /// `GUN_ROTATOR_FIX_ANGLES`: the angles a vehicle's gun is held at, on its hull.
+    #[derive(Debug, Clone)]
+    pub struct GunRotatorFixAngles {
+        /// Its turret's yaw, in radians.
+        pub turretYaw: f32,
+        /// Its gun's pitch, in radians.
+        pub gunPitch: f32,
+    }
+}
+
+component_schema! {
+    /// The stationary reload of a vehicle whose magazine reloads only with its turret
+    /// locked, its gun's `mechanics/stationaryReload`: every client shows it from it, and
+    /// its own client fires only while it is idle.
+    pub StationaryReloadController {
+        cell {
+            /// Where it is, see [`StationaryReloadStatus`].
+            status: Option<StationaryReloadStatus>,
+        }
+    }
+}
+
+script_dict! {
+    /// `STATIONARY_RELOAD_STATUS`: a stationary reload as its clients show it.
+    #[derive(Debug, Clone)]
+    pub struct StationaryReloadStatus {
+        /// Its `STATIONARY_RELOAD_STATE`.
+        pub state: u8,
+        /// How long the shells it loads take in all, in seconds, while it reloads, else
+        /// 0.
+        pub baseTime: f32,
+        /// How long they take still, in seconds, while it reloads, else 0.
+        pub timeLeft: f32,
+        /// Its `GUN_LOCK_REASONS` flags.
+        pub gunLockMask: u8,
+        /// The game time its preparing or finishing delay ends at, while it waits one,
+        /// else 0.
+        pub sequenceEndTime: f32,
     }
 }
 

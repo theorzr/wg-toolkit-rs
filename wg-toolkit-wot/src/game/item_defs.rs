@@ -1010,6 +1010,9 @@ pub struct MagazineDef {
     /// How its shot gets more accurate while its vehicle stays slow, for a vehicle with
     /// the `accuracyStacks` mechanic: a Leopard 120 Verbessert's.
     pub accuracy_stacks_def: Option<AccuracyStacksDef>,
+    /// How its magazine reloads only with its turret locked, and stops on demand, for a
+    /// gun with the `stationaryReload` mechanic: an AS XX 40 t's.
+    pub stationary_reload_def: Option<StationaryReloadDef>,
 }
 
 /// How a vehicle's next shot gets more accurate while it stays slow, its
@@ -1057,6 +1060,27 @@ pub struct AutoReloadSurgeDef {
     pub full_charge_time: f32,
     /// How long the shell loading takes from a charge spent, in seconds: `reloadTime`.
     pub reload_time: f32,
+}
+
+/// How a gun reloads its magazine only with its turret locked, its
+/// `mechanics/stationaryReload` section, as `StationaryReloadParams` reads it: its turret
+/// turns to fixed angles and locks there, waits, loads its shells one at a time, then
+/// waits again before it is free to fire; its reload stops on demand once it holds a
+/// shell. Its turret turns at its own speed, both `…SpeedFactor`s of the guns having it
+/// being 1.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StationaryReloadDef {
+    /// How long it waits once its turret is locked, before it loads, in seconds:
+    /// `preparingDelay`.
+    pub preparing_delay: f32,
+    /// How long it waits once loaded or stopped, before it fires, in seconds:
+    /// `finishingDelay`.
+    pub finishing_delay: f32,
+    /// The turret's yaw it is locked at, on the hull, in radians: `fixAngles`' first,
+    /// in degrees.
+    pub fix_yaw: f32,
+    /// The gun's pitch it is locked at, in radians: `fixAngles`' second, in degrees.
+    pub fix_pitch: f32,
 }
 
 /// How a vehicle's shot heats up before it is fired, its `mechanics/chargeShot` section,
@@ -1217,6 +1241,7 @@ impl Default for MagazineDef {
             charge_shot_def: None,
             auto_reload_surge_def: None,
             accuracy_stacks_def: None,
+            stationary_reload_def: None,
         }
     }
 }
@@ -1548,6 +1573,37 @@ impl AutoReloadSurgeDef {
 
 }
 
+impl StationaryReloadDef {
+
+    /// Read a gun's `stationaryReload` section, of the gun of the given name.
+    fn read(section: &Element, gun_name: &str) -> io::Result<Self> {
+
+        let fix_angles = section.get_child_string("fixAngles")
+            .and_then(|angles| angles.split_whitespace()
+                .map(|angle| angle.parse::<f32>().ok())
+                .collect::<Option<Vec<_>>>())
+            .filter(|angles| angles.len() == 2)
+            .ok_or_else(|| invalid(format!("gun {gun_name} has no valid stationaryReload/fixAngles")))?;
+
+        Ok(Self {
+            preparing_delay: Self::read_time(section, "preparingDelay", gun_name)?,
+            finishing_delay: Self::read_time(section, "finishingDelay", gun_name)?,
+            fix_yaw: fix_angles[0].to_radians(),
+            fix_pitch: fix_angles[1].to_radians(),
+        })
+
+    }
+
+    /// Read a time of a gun's `stationaryReload` section, in seconds, of the gun of the
+    /// given name.
+    fn read_time(section: &Element, key: &str, gun_name: &str) -> io::Result<f32> {
+        section.get_child_float(key)
+            .filter(|&time| time >= 0.0)
+            .ok_or_else(|| invalid(format!("gun {gun_name} has no valid stationaryReload/{key}")))
+    }
+
+}
+
 impl AutoReloadDef {
 
     /// Read a gun's `autoreload` section, of the gun of the given name: a single time
@@ -1852,6 +1908,10 @@ impl VehicleDef {
             accuracy_stacks_def: vehicle.get_child_element("mechanics")
                 .and_then(|mechanics| mechanics.get_child_element("accuracyStacks"))
                 .map(|section| AccuracyStacksDef::read(section, name))
+                .transpose()?,
+            stationary_reload_def: gun.child("mechanics")
+                .and_then(|mechanics| mechanics.get_child_element("stationaryReload"))
+                .map(|section| StationaryReloadDef::read(section, gun.name))
                 .transpose()?,
         };
 
@@ -2927,6 +2987,19 @@ mod tests {
         assert_eq!([stacks.max_gain_speed, stacks.gain_time], [20.0, 5.0]);
         assert!((stacks.dispersion_factor(4) - 0.84).abs() < 1e-6);
         assert!((stacks.stabilize_bonus - 0.7).abs() < 1e-6);
+    }
+
+    /// The AS XX 40 t's real stationary reload: its turret locked straight ahead, 4.5 s
+    /// before it loads its 5 shells, 33 s in all, and 3 s after.
+    #[test]
+    fn real_stationary_reload() {
+        let Ok(res) = std::env::var("WGT_RES_PATH") else { return };
+        let fs = ResFilesystem::new(res).unwrap();
+        let def = VehicleDef::load(&fs, "france", "F135_AS_XX_40_t").unwrap();
+        assert_eq!((def.magazine_def.size, def.aiming_def.reload_time), (5, 33.0));
+        let stationary = def.magazine_def.stationary_reload_def.clone().unwrap();
+        assert_eq!([stationary.preparing_delay, stationary.finishing_delay], [4.5, 3.0]);
+        assert_eq!([stationary.fix_yaw, stationary.fix_pitch], [0.0, 0.0]);
     }
 
     /// Its gun's pitch limits forward, `minPitch` then `maxPitch`, in degrees, rounded.

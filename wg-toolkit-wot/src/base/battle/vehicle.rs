@@ -22,6 +22,7 @@ use crate::game::item_defs::{AimingDef, GeneralWheels, MobilityDef, ShotDef, Sie
 use crate::base::physics::{GunAim, Hull, HullThrust, Vehicle, VehicleId, World};
 use crate::base::ballistics::dual::{DualGun, DualGunChargerStatus};
 use crate::base::ballistics::charge_shot::CHARGE_SHOT_PUBLIC_MASK;
+use crate::base::ballistics::stationary_reload::{GunStationaryReload, StationaryReloadState};
 use crate::base::ballistics::accuracy_stacks::GunAccuracyStacks;
 use crate::game::collision::{VehicleCollision, VehiclePart};
 use crate::base::ballistics::shot::{Shot, ShotTarget};
@@ -121,6 +122,11 @@ const BOT_FIRST_SHOT_ID: i32 = 1_000_000;
 /// The `quickShellChangerFactor` of a vehicle, as captured: how much faster it changes
 /// shells, from its crew and equipment.
 const QUICK_SHELL_CHANGER_FACTOR: f32 = 0.268;
+
+/// How far off its stationary reload's fixed angles a gun points, in radians, for its
+/// turret to count as fixed there, see [`BattleVehicle::step_stationary_reload`]. Our
+/// choice.
+const STATIONARY_FIX_TOLERANCE: f32 = 0.5f32.to_radians();
 
 /// The default dog tag's components, as captured: their ids and grades.
 const DEFAULT_DOG_TAG: [(i32, i8); 2] = [(300, 9), (66, 0)];
@@ -381,6 +387,9 @@ pub struct ClientDriver {
     /// The vehicle's component of its accuracy levels, for one more accurate the longer
     /// it stays slow, which every client shows them from.
     accuracy_stacks: Option<ComponentKey<schema::AccuracyStacksController>>,
+    /// The vehicle's component of its stationary reload, for one whose magazine reloads
+    /// only with its turret locked, which every client shows it from.
+    stationary_reload: Option<ComponentKey<schema::StationaryReloadController>>,
     /// The vehicle's component of its shell switcher, for one whose siege mode
     /// calibrates its shells, which every client shows it from.
     shell_switcher: Option<ComponentKey<schema::ShellParamsSwitcherController>>,
@@ -475,6 +484,7 @@ impl BattleVehicle {
                 auto_reload_surge: None,
                 auto_reload_surge_state: None,
                 accuracy_stacks: None,
+                stationary_reload: None,
                 shell_switcher: None,
                 rocket_acceleration: None,
                 battle_fury: None,
@@ -613,7 +623,8 @@ impl BattleVehicle {
     /// `schema::RocketAccelerationController` of rocket boosters, which the client lights
     /// them through, and its clients show them from, and the
     /// `schema::BattleFuryController` of a semi-automatic loading, which its clients show
-    /// its level from.
+    /// its level from, and the `schema::StationaryReloadController` of a stationary
+    /// reload, which its clients show it from.
     pub fn enter(&mut self, app: &mut base::App, loadout: &VehicleLoadout) -> io::Result<()> {
 
         let Driver::Client(driver) = &mut self.driver else { return Ok(()) };
@@ -695,6 +706,12 @@ impl BattleVehicle {
             let mut component = entity.add_component::<schema::AccuracyStacksController>(Audience::AllClients)?;
             component.set_abilityState(accuracy_stacks_state(accuracy_stacks))?;
             driver.accuracy_stacks = Some(component.key());
+        }
+
+        if let Some(stationary_reload) = self.gun.stationary_reload() {
+            let mut component = entity.add_component::<schema::StationaryReloadController>(Audience::AllClients)?;
+            component.set_status(Some(stationary_reload_status(stationary_reload, 0.0)))?;
+            driver.stationary_reload = Some(component.key());
         }
 
         if let Some(siege) = self.siege.as_ref().filter(|siege| siege.def.shell_switcher) {
@@ -1052,7 +1069,7 @@ impl BattleVehicle {
     /// Step its gun's parts at game time `now`, `driven` in the world, those it has: its
     /// dual gun's barrels, its automatic gun's trigger, its temperature, its two
     /// accuracies, its burst charged, its shot heating up, its surge's charges, its
-    /// accuracy levels.
+    /// accuracy levels, its stationary reload.
     pub fn step_gun(&mut self, app: &mut base::App, driven: &mut Vehicle, now: f64) -> io::Result<()> {
         self.step_dual_gun(app, now)?;
         self.step_auto_shoot(app, driven, now)?;
@@ -1061,7 +1078,8 @@ impl BattleVehicle {
         self.step_chargeable_burst(app, driven, now)?;
         self.step_charge_shot(app, now)?;
         self.step_auto_reload_surge(app, now)?;
-        self.step_accuracy_stacks(app, driven, now)
+        self.step_accuracy_stacks(app, driven, now)?;
+        self.step_stationary_reload(app, driven, now)
     }
 
     /// Step its dual gun, if it has one, at game time `now`: its client is told its volley
@@ -1333,6 +1351,57 @@ impl BattleVehicle {
         self.apply_modifiers(app, driven)?;
         let Some(component) = self.client_driver().and_then(|driver| driver.accuracy_stacks) else { return Ok(()) };
         app.component(component)?.set_abilityState(state)
+
+    }
+
+    /// Step its gun's stationary reload, if it has one, at game time `now`, `driven` in
+    /// the world: its turret is held at its fixed angles unless idle, and the reload
+    /// waits its preparing delay once it is there, see [`GunStationaryReload::gun_fixed`];
+    /// every client is told its state once it changed, and its client the angles its
+    /// gun is held at and its shell loading, and its gun loaded once its reload ends,
+    /// full or stopped, and once idle: the client takes its gun as reloading until told
+    /// so.
+    fn step_stationary_reload(&mut self, app: &mut base::App, driven: &mut Vehicle, now: f64) -> io::Result<()> {
+
+        let Some(stationary_reload) = self.gun.stationary_reload_mut() else { return Ok(()) };
+        driven.turret.fix(stationary_reload.fix_angles());
+        let fixing = stationary_reload.state() == StationaryReloadState::FixingGun;
+        if fixing && driven.turret.aim_error(&driven.hull) < STATIONARY_FIX_TOLERANCE {
+            stationary_reload.gun_fixed(now);
+        }
+        if !stationary_reload.take_changed() {
+            return Ok(());
+        }
+
+        let status = stationary_reload_status(stationary_reload, now);
+        let ended = matches!(
+            stationary_reload.state(),
+            StationaryReloadState::Finishing |
+            StationaryReloadState::Idle
+        );
+        let fix_angles = stationary_reload.fix_angles().map(|(yaw, pitch)| schema::GunRotatorFixAngles {
+            turretYaw: yaw,
+            gunPitch: pitch,
+        });
+        info!(
+            entity_id = %self.entity.id(),
+            state = ?stationary_reload.state(),
+            "Changed the stationary reload's state",
+        );
+
+        let Some(driver) = self.client_driver() else { return Ok(()) };
+        if let Some(component) = driver.stationary_reload {
+            app.component(component)?.set_status(Some(status))?;
+        }
+        if let Some(own_vehicle) = driver.own_vehicle {
+            let mut own_vehicle = app.component(own_vehicle)?;
+            own_vehicle.set_fixAngles(fix_angles)?;
+            own_vehicle.set_vehicleClipReloadTime(clip_reload_time(&self.gun, now))?;
+            if ended {
+                own_vehicle.set_vehicleGunReloadTime(reload_time(&self.gun, now))?;
+            }
+        }
+        Ok(())
 
     }
 
@@ -2293,6 +2362,25 @@ fn clip_reload_time(gun: &Gun, now: f64) -> schema::ClipReloadTime {
         isBoostApplicable: false,
         stunned: gun.reload_slowed(),
         timeLeft: time_left,
+    }
+
+}
+
+/// The `status` of a gun's stationary reload at game time `now`: its reload's times
+/// while it reloads, and when its delay ends while it waits one.
+fn stationary_reload_status(stationary_reload: &GunStationaryReload, now: f64) -> schema::StationaryReloadStatus {
+
+    let (base_time, time_left) = match stationary_reload.reload() {
+        Some(reload) => (reload.base_time, (reload.end - now).max(0.0) as f32),
+        None => (0.0, 0.0),
+    };
+
+    schema::StationaryReloadStatus {
+        state: stationary_reload.state() as u8,
+        baseTime: base_time,
+        timeLeft: time_left,
+        gunLockMask: 0,
+        sequenceEndTime: stationary_reload.delay_end().unwrap_or(0.0) as f32,
     }
 
 }

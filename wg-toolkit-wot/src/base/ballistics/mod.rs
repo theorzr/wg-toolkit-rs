@@ -41,8 +41,10 @@
 //! Then the battle steps each gun's part, `BattleVehicle::step_gun`: a dual gun's
 //! barrels reload, an automatic gun's trigger lapses or shoots on continuously, a hot
 //! gun cools, a gun of two accuracies cools down to its own, a burst charged by enemies
-//! pierced aims as it has it, a surge's charges come back, accuracy levels are gained while slow; and every client is shown them, and its magazine's shells loading one at a time, `BattleVehicle::show_loaded`,
-//! as the client's components expect:
+//! pierced aims as it has it, a surge's charges come back, accuracy levels are gained
+//! while slow, a stationary reload locks its turret and goes on; and every client is
+//! shown them, and its magazine's shells loading one at a time,
+//! `BattleVehicle::show_loaded`, as the client's components expect:
 //!
 //! ```text
 //!   dual           OwnVehicle.dualGunState and dualGunStatus
@@ -54,6 +56,8 @@
 //!   charge_shot    ChargeShotComponent: publicState, privateState, tryCharge
 //!   auto_reload_surge  AutoreloaderSurgeController: abilityState, activate
 //!   accuracy_stacks  AccuracyStacksController.abilityState
+//!   stationary_reload  StationaryReloadController.status, OwnVehicle.fixAngles and
+//!                  vehicleClipReloadTime
 //! ```
 //!
 //! The modules:
@@ -72,6 +76,8 @@
 //!                  coming back over time
 //!   accuracy_stacks  a gun more accurate the longer its vehicle stays slow, until it
 //!                  fires
+//!   stationary_reload  a magazine reloading only with its turret locked, stopped on
+//!                  demand
 //!   shot           a shell's flight, step by step as the battle goes, until it lands
 //!   history        the vehicles as they were on the last ticks, which shells fly against
 //!   speed          a shell's speed, and the armour it pierces at it
@@ -87,6 +93,7 @@ pub mod dual_accuracy;
 pub mod auto_reload;
 pub mod auto_reload_surge;
 pub mod accuracy_stacks;
+pub mod stationary_reload;
 pub mod chargeable_burst;
 pub mod charge_shot;
 pub mod history;

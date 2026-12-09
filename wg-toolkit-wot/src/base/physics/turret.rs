@@ -21,6 +21,9 @@
 //! [`Turret::under_water`]): it turns not, nor its gun, until it is back on its tracks or
 //! out, and it fires not, nor with its gun under water, see [`Turret::fires`]. Where it
 //! is in the water is found once a step, see [`Turret::step`].
+//!
+//! A stationary reload holds it at fixed angles on the hull, whatever it is told to aim
+//! at, see [`Turret::fix`], until it lets it go.
 
 use glam::{Quat, Vec3};
 
@@ -92,6 +95,9 @@ pub struct Turret {
     shot_gravity: f32,
     /// What it turns toward: a point in the world, or angles on the hull.
     target: Aim,
+    /// The angles on the hull it is held at, yaw then pitch, whatever it is told to aim
+    /// at, see [`Self::fix`].
+    fixed: Option<(f32, f32)>,
     /// The last point in the world it tracked, kept once it holds angles instead: where a
     /// client's gun marker last was, see [`Self::marked`].
     marked: Option<Vec3>,
@@ -140,6 +146,7 @@ impl Turret {
             shot_gravity: aiming_def.shot_gravity,
             aiming_def,
             target: Aim::Angles(0.0, 0.0),
+            fixed: None,
             marked: None,
             yaw_rate: 0.0,
             dispersion_factor: 1.0,
@@ -161,6 +168,12 @@ impl Turret {
     /// Turn to angles relative to the hull, and stay there.
     pub fn hold(&mut self, yaw: f32, pitch: f32) {
         self.target = Aim::Angles(yaw, pitch);
+    }
+
+    /// Hold it at these angles on the hull, yaw then pitch, in radians, whatever it is
+    /// told to aim at, a stationary reload's, or let it aim again.
+    pub fn fix(&mut self, angles: Option<(f32, f32)>) {
+        self.fixed = angles;
     }
 
     /// Aim with this shell, the gun's loaded one, as the client does once told it is the
@@ -297,7 +310,8 @@ impl Turret {
     /// [`HullAimingDef::yaw`]: crate::game::item_defs::HullAimingDef::yaw
     pub fn hull_aim(&self, hull: &Hull) -> Option<f32> {
 
-        if !self.hull_auto_rotate || self.locked || !matches!(self.target, Aim::Point(_)) {
+        let tracks = matches!(self.target, Aim::Point(_)) && self.fixed.is_none();
+        if !self.hull_auto_rotate || self.locked || !tracks {
             return None;
         }
 
@@ -386,10 +400,15 @@ impl Turret {
         gun.angle_between(aimed)
     }
 
-    /// The yaw and pitch it aims at, on the hull: those held, or those that drop the
-    /// shell onto the point it tracks, in the hull's frame as it aims, tilted, see
-    /// `Hull::aiming_rotation`, which the turret and gun turn in.
+    /// The yaw and pitch it aims at, on the hull: those it is fixed at, those held, or
+    /// those that drop the shell onto the point it tracks, in the hull's frame as it
+    /// aims, tilted, see `Hull::aiming_rotation`, which the turret and gun turn in.
     fn aimed_angles(&self, hull: &Hull) -> (f32, f32) {
+
+        if let Some(angles) = self.fixed {
+            return angles;
+        }
+
         match self.target {
             Aim::Point(point) => {
                 let direction = self.ballistic_direction(point - gun_position(hull, self));
@@ -399,6 +418,7 @@ impl Turret {
             }
             Aim::Angles(yaw, pitch) => (yaw, pitch),
         }
+
     }
 
     /// The direction to fire the shell in for it to reach `to`, relative to the gun:
