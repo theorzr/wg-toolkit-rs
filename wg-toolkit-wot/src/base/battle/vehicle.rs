@@ -18,13 +18,15 @@ use crate::base::{
     NO_PREFAB_EFFECTS, SETTING_CURRENT_SHELLS, SETTING_NEXT_SHELLS, SETTING_RELOAD_PARTIAL_CLIP,
     SETTING_RESET_FULL_CLIP,
 };
-use crate::game::item_defs::{AimingDef, GeneralWheels, MobilityDef, ShotDef, SiegeDef, StunEffects, VehicleDef, VisionDef};
+use crate::game::item_defs::{
+    AimingDef, GeneralWheels, MobilityDef, SecondaryGunKind, ShotDef, SiegeDef, StunEffects, VehicleDef, VisionDef,
+};
 use crate::base::physics::{GunAim, Hull, HullThrust, Vehicle, VehicleId, World};
 use crate::base::ballistics::dual::{DualGun, DualGunChargerStatus};
 use crate::base::ballistics::charge_shot::CHARGE_SHOT_PUBLIC_MASK;
 use crate::base::ballistics::stationary_reload::{GunStationaryReload, StationaryReloadState};
 use crate::base::ballistics::shot::{GunInstallation, Shot, ShotTarget};
-use crate::base::ballistics::rocket_launcher::GunRocketLauncher;
+use crate::base::ballistics::secondary_gun::SecondaryGun;
 use crate::base::ballistics::accuracy_stacks::GunAccuracyStacks;
 use crate::base::ballistics::low_charge_shot::GunLowChargeShot;
 use crate::base::ballistics::propellant_gun::GunPropellant;
@@ -430,8 +432,11 @@ pub struct ClientDriver {
     /// one, which the client launches its rocket through, and every client shows it
     /// from.
     rocket_launcher: Option<ComponentKey<schema::AuxiliaryRocketLauncherComponent>>,
-    /// The vehicle's component of its secondary gun, its rocket launcher's, which every
-    /// client shows it firing from.
+    /// The vehicle's component of its gun's support weapon, for one that has one, which
+    /// the client fires its burst through, and every client shows it from.
+    support_weapon: Option<ComponentKey<schema::SupportWeaponComponent>>,
+    /// The vehicle's component of its secondary gun, its rocket launcher's or its
+    /// support weapon's, which every client shows it firing from.
     secondary_gun: Option<ComponentKey<schema::SecondaryGunComponent>>,
     /// The vehicle's component of its low-charge shot, for one whose gun fires early
     /// during its reload, which the client fires it from.
@@ -511,7 +516,7 @@ impl BattleVehicle {
         
         let gun_prefabs = [
             loadout.gun_prefab.as_deref(),
-            loadout.rocket_launcher_def.as_ref().and_then(|def| def.prefab.as_deref()),
+            loadout.secondary_gun_def.as_ref().and_then(|def| def.prefab.as_deref()),
         ];
         let rockets_prefab = loadout.rocket_acceleration_def.as_ref().and_then(|def| def.prefab.as_deref());
         let replicated_rockets = replicate_prefabs(&mut entity, info_index, loadout.type_descr, gun_prefabs, rockets_prefab)?;
@@ -556,6 +561,7 @@ impl BattleVehicle {
                 propellant_gun: None,
                 propellant_gun_status: None,
                 rocket_launcher: None,
+                support_weapon: None,
                 secondary_gun: None,
                 low_charge_shot: None,
                 low_charge_shot_public: None,
@@ -573,7 +579,7 @@ impl BattleVehicle {
             id: world.add(driven),
             gun: Gun::new(ammo, loadout.aiming_def.reload_time)
                 .with_magazine(loadout.magazine_def.clone())
-                .with_rocket_launcher(loadout.rocket_launcher_def.clone(), loadout.aiming_def.dispersion_angle)
+                .with_secondary_gun(loadout.secondary_gun_def.clone(), loadout.aiming_def.dispersion_angle)
                 .with_quick_change_factor(QUICK_SHELL_CHANGER_FACTOR),
             collision: loadout.collision.clone(),
             vision_def: loadout.vision_def.clone(),
@@ -634,7 +640,7 @@ impl BattleVehicle {
         let ammo = def.shot_defs.iter().cloned().zip(def.default_ammo().into_iter().map(|(_, count)| count)).collect();
         let gun = Gun::new(ammo, def.aiming_def.reload_time)
             .with_magazine(def.magazine_def.clone())
-            .with_rocket_launcher(def.rocket_launcher_def.clone(), def.aiming_def.dispersion_angle)
+            .with_secondary_gun(def.secondary_gun_def.clone(), def.aiming_def.dispersion_angle)
             .with_shot_ids_from(BOT_FIRST_SHOT_ID * (index + 1));
         
         let driven = Vehicle::new(position, direction, def.mobility_def.clone(), def.aiming_def.clone());
@@ -657,7 +663,7 @@ impl BattleVehicle {
         
         let gun_prefabs = [
             def.gun_prefab.as_deref(),
-            def.rocket_launcher_def.as_ref().and_then(|def| def.prefab.as_deref()),
+            def.secondary_gun_def.as_ref().and_then(|def| def.prefab.as_deref()),
         ];
         let rockets_prefab = def.rocket_acceleration_def.as_ref().and_then(|def| def.prefab.as_deref());
         let replicated_rockets = replicate_prefabs(&mut entity, info_index, def.descr.int_descr(), gun_prefabs, rockets_prefab)?;
@@ -725,9 +731,10 @@ impl BattleVehicle {
     /// magazine reloading while it holds its last shell, which the client fires it from,
     /// the `schema::PropellantGunController` of a gun's charge, which the client
     /// switches its limit through, and its clients show it from, and the
-    /// `schema::AuxiliaryRocketLauncherComponent` and `schema::SecondaryGunComponent` of
-    /// a rocket launcher, which the client launches its rocket through, and its clients
-    /// show it from, and the `schema::LowChargeShotController` and
+    /// `schema::AuxiliaryRocketLauncherComponent` of a rocket launcher, or the
+    /// `schema::SupportWeaponComponent` of a support weapon, and the
+    /// `schema::SecondaryGunComponent` of either, which the client fires it through,
+    /// and its clients show it from, and the `schema::LowChargeShotController` and
     /// `schema::LowChargeShotPublicController` of a gun firing early during its reload,
     /// which the client fires it from, and its clients show it from.
     pub fn enter(&mut self, app: &mut base::App, loadout: &VehicleLoadout) -> io::Result<()> {
@@ -845,14 +852,23 @@ impl BattleVehicle {
             driver.propellant_gun_status = Some(status);
         }
 
-        if let Some(rocket_launcher) = self.gun.rocket_launcher_mut() {
-            rocket_launcher.take_changed();
-            let (status, visual_status) = rocket_launcher_status(rocket_launcher);
-            let mut component = entity.add_component::<schema::AuxiliaryRocketLauncherComponent>(Audience::AllClients)?;
-            component.set_status(Some(status))?;
-            component.set_visualStatus(visual_status)?;
-            component.set_gunInstallationIndex(GunInstallation::Secondary as u8)?;
-            driver.rocket_launcher = Some(component.key());
+        if let Some(secondary_gun) = self.gun.secondary_gun_mut() {
+            secondary_gun.take_changed();
+            match secondary_gun.def().kind {
+                SecondaryGunKind::RocketLauncher => {
+                    let (status, visual_status) = rocket_launcher_status(secondary_gun);
+                    let mut component = entity.add_component::<schema::AuxiliaryRocketLauncherComponent>(Audience::AllClients)?;
+                    component.set_status(Some(status))?;
+                    component.set_visualStatus(visual_status)?;
+                    component.set_gunInstallationIndex(GunInstallation::Secondary as u8)?;
+                    driver.rocket_launcher = Some(component.key());
+                }
+                SecondaryGunKind::SupportWeapon => {
+                    let mut component = entity.add_component::<schema::SupportWeaponComponent>(Audience::AllClients)?;
+                    component.set_status(Some(support_weapon_status(secondary_gun)))?;
+                    driver.support_weapon = Some(component.key());
+                }
+            }
             let mut component = entity.add_component::<schema::SecondaryGunComponent>(Audience::AllClients)?;
             component.set_gunInstallationIndex(GunInstallation::Secondary as u8)?;
             driver.secondary_gun = Some(component.key());
@@ -1275,7 +1291,7 @@ impl BattleVehicle {
     /// Step its gun's parts at game time `now`, `driven` in the world, those it has: its
     /// dual gun's barrels, its automatic gun's trigger, its temperature, its two
     /// accuracies, its burst charged, its shot heating up, its surge's charges, its
-    /// accuracy levels, its stationary reload, its charge, its rocket launcher, its
+    /// accuracy levels, its stationary reload, its charge, its secondary gun, its
     /// low-charge shot.
     pub fn step_gun(&mut self, app: &mut base::App, driven: &mut Vehicle, now: f64) -> io::Result<()> {
         self.step_dual_gun(app, now)?;
@@ -1288,7 +1304,7 @@ impl BattleVehicle {
         self.step_accuracy_stacks(app, driven, now)?;
         self.step_stationary_reload(app, driven, now)?;
         self.step_propellant_gun(app, driven, now)?;
-        self.step_rocket_launcher(app, now)?;
+        self.step_secondary_gun(app, now)?;
         self.step_low_charge_shot(app, driven, now)
     }
 
@@ -1641,30 +1657,41 @@ impl BattleVehicle {
 
     }
 
-    /// Step its gun's rocket launcher, if it has one, at game time `now`: settled, see
-    /// [`GunRocketLauncher::settle`], every client is told it once it changed.
-    fn step_rocket_launcher(&mut self, app: &mut base::App, now: f64) -> io::Result<()> {
-        let Some(rocket_launcher) = self.gun.rocket_launcher_mut() else { return Ok(()) };
-        rocket_launcher.settle(now);
-        self.show_rocket_launcher(app)
+    /// Step its gun's secondary gun, if it has one, at game time `now`: settled, see
+    /// [`SecondaryGun::settle`], every client is told it once it changed.
+    fn step_secondary_gun(&mut self, app: &mut base::App, now: f64) -> io::Result<()> {
+        let Some(secondary_gun) = self.gun.secondary_gun_mut() else { return Ok(()) };
+        secondary_gun.settle(now);
+        self.show_secondary_gun(app)
     }
 
-    /// Tell every client its gun's rocket launcher, if it has one and it changed since
-    /// they were last told: its status and how its prefab shows it.
-    fn show_rocket_launcher(&mut self, app: &mut base::App) -> io::Result<()> {
+    /// Tell every client its gun's secondary gun, if it has one and it changed since
+    /// they were last told: a rocket launcher's status and how its prefab shows it, a
+    /// support weapon's status.
+    fn show_secondary_gun(&mut self, app: &mut base::App) -> io::Result<()> {
 
-        let Some(rocket_launcher) = self.gun.rocket_launcher_mut() else { return Ok(()) };
-        if !rocket_launcher.take_changed() {
+        let Some(secondary_gun) = self.gun.secondary_gun_mut() else { return Ok(()) };
+        if !secondary_gun.take_changed() {
             return Ok(());
         }
         let Driver::Client(driver) = &self.driver else { return Ok(()) };
-        let Some(component) = driver.rocket_launcher else { return Ok(()) };
+        let entity_id = self.entity.id();
 
-        let (status, visual_status) = rocket_launcher_status(rocket_launcher);
-        debug!(entity_id = %self.entity.id(), "Gave the rocket launcher: {status:?}");
-        let mut component = app.component(component)?;
-        component.set_status(Some(status))?;
-        component.set_visualStatus(visual_status)
+        if let Some(component) = driver.rocket_launcher {
+            let (status, visual_status) = rocket_launcher_status(secondary_gun);
+            debug!(%entity_id, "Gave the rocket launcher: {status:?}");
+            let mut component = app.component(component)?;
+            component.set_status(Some(status))?;
+            component.set_visualStatus(visual_status)?;
+        }
+
+        if let Some(component) = driver.support_weapon {
+            let status = support_weapon_status(secondary_gun);
+            debug!(%entity_id, "Gave the support weapon: {status:?}");
+            app.component(component)?.set_status(Some(status))?;
+        }
+
+        Ok(())
 
     }
 
@@ -1723,29 +1750,50 @@ impl BattleVehicle {
 
     }
 
-    /// Its gun's rocket launcher launched this rocket at game time `now`, see
-    /// [`Gun::launch_rocket`]: it is easier to see for a while, see [`Self::camouflage`];
-    /// the rocket meets the vehicles as late as its client shows them; and every client
-    /// is shown the launcher firing, and reloading.
-    pub fn launched_rocket(&mut self, app: &mut base::App, battle: u32, shot: &mut Shot, now: f64) -> io::Result<()> {
+    /// Fire its gun's secondary gun's shells due by game time `now`, `driven` in the
+    /// world, see [`Gun::fire_secondary_due`], each from its barrel: it is easier to
+    /// see for a while, see [`Self::camouflage`]; the shells meet the vehicles as late
+    /// as its client shows them; and every client is shown each barrel firing, and the
+    /// secondary gun firing, and reloading. The shells fired.
+    pub fn fire_secondary_due(&mut self, app: &mut base::App, battle: u32, driven: &Vehicle, now: f64) -> io::Result<Vec<Shot>> {
+
+        let Some(secondary_gun) = self.gun.secondary_gun() else { return Ok(Vec::new()) };
+        let barrel_starts = secondary_gun.def().barrels.iter()
+            .map(|&barrel| driven.turret.barrel_start(&driven.hull, barrel))
+            .collect::<Vec<_>>();
+        let aim = driven.turret.gun_aim(&driven.hull);
+        let mut shots = self.gun.fire_secondary_due(now, &aim, &barrel_starts);
+        if shots.is_empty() {
+            return Ok(shots);
+        }
 
         self.last_shot = Some(now);
-        let Driver::Client(driver) = &self.driver else { return Ok(()) };
-        shot.rewind = view_delay(app, driver.client());
-        info!(
-            battle,
-            entity_id = %self.entity.id(),
-            shot = shot.id,
-            rewind = shot.rewind,
-            "Launched a rocket from {:?} at {:?}",
-            shot.start,
-            shot.start_velocity,
-        );
+        let rewind = match &self.driver {
+            Driver::Client(driver) => view_delay(app, driver.client()),
+            Driver::Bot(_) |
+            Driver::Nobody => 0.0,
+        };
+        let secondary_gun = self.client_driver().and_then(|driver| driver.secondary_gun);
 
-        if let Some(component) = driver.secondary_gun {
-            app.component(component)?.onDiscreteShot(0)?;
+        for shot in &mut shots {
+            shot.rewind = rewind;
+            info!(
+                battle,
+                entity_id = %self.entity.id(),
+                shot = shot.id,
+                barrel = shot.barrel,
+                rewind = shot.rewind,
+                "Fired the secondary gun from {:?} at {:?}",
+                shot.start,
+                shot.start_velocity,
+            );
+            if let Some(component) = secondary_gun {
+                app.component(component)?.onDiscreteShot(shot.barrel)?;
+            }
         }
-        self.show_rocket_launcher(app)
+
+        self.show_secondary_gun(app)?;
+        Ok(shots)
 
     }
 
@@ -3088,12 +3136,12 @@ fn propellant_gun_status(gun: &Gun, now: f64) -> Option<schema::PropellantGunSta
 
 /// A rocket launcher's status, and how its prefab shows it.
 fn rocket_launcher_status(
-    rocket_launcher: &GunRocketLauncher,
+    secondary_gun: &SecondaryGun,
 ) -> (schema::AuxiliaryRocketLauncherStatus, schema::AuxiliaryRocketLauncherVisualStatus) {
 
-    let reload = rocket_launcher.reload();
+    let reload = secondary_gun.reload();
     let status = schema::AuxiliaryRocketLauncherStatus {
-        state: rocket_launcher.state() as u8,
+        state: secondary_gun.state() as u8,
         baseTime: reload.map_or(0.0, |reload| reload.base_time),
         endTime: reload.map_or(-1.0, |reload| reload.end as f32),
     };
@@ -3103,6 +3151,18 @@ fn rocket_launcher_status(
     };
     (status, visual_status)
 
+}
+
+/// The `status` of a gun's support weapon: its burst going on, else its reload, their
+/// length and end.
+fn support_weapon_status(secondary_gun: &SecondaryGun) -> schema::SupportWeaponStatus {
+    let timing = secondary_gun.burst().or(secondary_gun.reload());
+    schema::SupportWeaponStatus {
+        state: secondary_gun.state() as u8,
+        baseTime: timing.map_or(0.0, |timing| timing.base_time),
+        endTime: timing.map_or(-1.0, |timing| timing.end as f32),
+        gunInstallationIndex: GunInstallation::Secondary as u8,
+    }
 }
 
 /// The `stateStatus` of a gun's low-charge shot at game time `now`, its gun's whole

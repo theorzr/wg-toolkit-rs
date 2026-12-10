@@ -50,7 +50,7 @@ use crate::game::account_commands::{
 };
 use crate::game::item_defs::{
     self, AimingDef, BattleFuryDef, MagazineDef, MobilityDef, RechargeableNitroDef, RocketAccelerationDef,
-    RocketLauncherDef, ShotDef, SiegeDef, SightPointerDef, VehicleDef, VisionDef,
+    SecondaryGunDef, ShotDef, SiegeDef, SightPointerDef, VehicleDef, VisionDef,
 };
 use crate::{init_tracing, load_script, AppBaseArgs, BaseArgs, CliResult};
 use crate::game::items::{IntCompactDescr, TankmanDescr, VehicleDescr};
@@ -594,7 +594,7 @@ impl BaseThread {
             rocket_acceleration_def: def.rocket_acceleration_def,
             rechargeable_nitro_def: def.rechargeable_nitro_def,
             battle_fury_def: def.battle_fury_def,
-            rocket_launcher_def: def.rocket_launcher_def,
+            secondary_gun_def: def.secondary_gun_def,
             sight_pointer_def: def.sight_pointer_def,
         })
     }
@@ -1008,6 +1008,8 @@ impl BaseThread {
             battle.propellant_gun_call(client, call);
         } else if let Some((_, call)) = app.decode_component::<schema::AuxiliaryRocketLauncherComponentCell>(component, call) {
             battle.rocket_launcher_call(app, client, call);
+        } else if let Some((_, call)) = app.decode_component::<schema::SupportWeaponComponentCell>(component, call) {
+            battle.support_weapon_call(app, client, call);
         } else {
             debug!(%client, ?component, "Ignored a component's cell method call: {call:?}");
         }
@@ -1092,8 +1094,8 @@ pub struct VehicleLoadout {
     rechargeable_nitro_def: Option<RechargeableNitroDef>,
     /// Its semi-automatic loading, if it has one.
     battle_fury_def: Option<BattleFuryDef>,
-    /// Its gun's coaxial rocket launcher, if it has one.
-    rocket_launcher_def: Option<RocketLauncherDef>,
+    /// Its gun's secondary gun, if it has one.
+    secondary_gun_def: Option<SecondaryGunDef>,
     /// Its infrared scanner, if it has one.
     sight_pointer_def: Option<SightPointerDef>,
 }

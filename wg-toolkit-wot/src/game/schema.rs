@@ -36,6 +36,7 @@ pub fn register(app: &mut base::App) -> Result<(), BindError> {
     app.register_component::<PropellantGunController>()?;
     app.register_component::<SecondaryGunComponent>()?;
     app.register_component::<AuxiliaryRocketLauncherComponent>()?;
+    app.register_component::<SupportWeaponComponent>()?;
     app.register_component::<LowChargeShotController>()?;
     app.register_component::<LowChargeShotPublicController>()?;
     app.register_component::<RocketAccelerationController>()?;
@@ -806,6 +807,35 @@ script_dict! {
         pub isReloaded: bool,
         /// The server time its reload started at, while it reloads, else 0.
         pub reloadStartTime: f32,
+    }
+}
+
+component_schema! {
+    /// The support weapon of a vehicle of `mechanics/supportWeapon`, its secondary gun:
+    /// every client shows it from it, and its own client fires its burst through it.
+    pub SupportWeaponComponent {
+        cell {
+            /// Where it is, see [`SupportWeaponStatus`].
+            status: Option<SupportWeaponStatus>,
+            /// Its burst is to be fired, sent while it is ready.
+            fn tryActivate();
+        }
+    }
+}
+
+script_dict! {
+    /// `SUPPORT_WEAPON_STATUS`: where a support weapon is, its burst's or its reload's
+    /// progress run on by its clients from its end.
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct SupportWeaponStatus {
+        /// Its `SECONDARY_GUN_STATE`.
+        pub state: u8,
+        /// The length of its burst or its reload, in seconds, 0 while ready.
+        pub baseTime: f32,
+        /// The server time its burst or its reload ends at, -1 while ready.
+        pub endTime: f32,
+        /// Its gun installation's index, 1, which its client draws its markers from.
+        pub gunInstallationIndex: u8,
     }
 }
 

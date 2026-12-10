@@ -216,7 +216,7 @@ impl Turret {
 
         // 3. Its gun, where it turned to, in the water or out, and its dispersion, after
         //    how it and the hull moved.
-        self.gun_under_water = under_surface(space, gun_position(hull, self));
+        self.gun_under_water = under_surface(space, self.barrel_start(hull, self.aiming_def.gun_position));
         self.step_dispersion(dt, hull);
 
     }
@@ -411,7 +411,7 @@ impl Turret {
 
         match self.target {
             Aim::Point(point) => {
-                let direction = self.ballistic_direction(point - gun_position(hull, self));
+                let direction = self.ballistic_direction(point - self.barrel_start(hull, self.aiming_def.gun_position));
                 let to = hull.aiming_rotation().inverse() * direction;
                 let horizontal = (to.x * to.x + to.z * to.z).sqrt();
                 (to.x.atan2(to.z), -to.y.atan2(horizontal))
@@ -467,11 +467,19 @@ impl Turret {
         };
 
         GunAim {
-            position: gun_position(hull, self),
+            position: self.barrel_start(hull, self.aiming_def.gun_position),
             velocity: direction * self.shot_speed,
             dispersion,
         }
 
+    }
+
+    /// Where a barrel at `barrel`, in the turret's frame from its joint, fires from:
+    /// turned with the turret, on the hull as it aims, tilted, as the client's
+    /// `__getShotPosition` has it, the gun's pitch aside.
+    pub fn barrel_start(&self, hull: &Hull, barrel: Vec3) -> Vec3 {
+        let turret = self.aiming_def.turret_position + Quat::from_rotation_y(self.yaw) * barrel;
+        hull.position + hull.aiming_rotation() * turret
     }
 
     /// The angles as the `gunAnglesPacked` property carries them, see `encodeGunAngles`:
@@ -491,12 +499,6 @@ fn under_surface(space: &Space, point: Vec3) -> bool {
     space.water.level_at(point.x, point.z).is_some_and(|level| level > point.y)
 }
 
-/// Where the gun fires from: its pivot on the turret, turned with it, on the hull as it
-/// aims, tilted.
-fn gun_position(hull: &Hull, turret: &Turret) -> Vec3 {
-    let aiming = &turret.aiming_def;
-    hull.position + hull.aiming_rotation() * (aiming.turret_position + Quat::from_rotation_y(turret.yaw) * aiming.gun_position)
-}
 
 
 #[cfg(test)]

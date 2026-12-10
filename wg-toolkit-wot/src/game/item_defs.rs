@@ -107,8 +107,9 @@ pub struct VehicleDef {
     pub rechargeable_nitro_def: Option<RechargeableNitroDef>,
     /// Its semi-automatic loading, if it has one, `mechanics/battleFury`: a T803's.
     pub battle_fury_def: Option<BattleFuryDef>,
-    /// Its default gun's coaxial rocket launcher, if it has one: a Ho-Ri Shugo's.
-    pub rocket_launcher_def: Option<RocketLauncherDef>,
+    /// Its default gun's secondary gun, fired on demand, if it has one: a Ho-Ri
+    /// Shugo's rocket launcher, a Taschenratte's support weapon.
+    pub secondary_gun_def: Option<SecondaryGunDef>,
     /// Its infrared scanner, if it has one, `mechanics/sightPointer`: a WZ-219's.
     pub sight_pointer_def: Option<SightPointerDef>,
 }
@@ -155,20 +156,40 @@ pub struct SightPointerStageDef {
     pub turret_rotation_speed: f32,
 }
 
-/// A gun's coaxial rocket launcher, its secondary gun of `mechanics/auxiliaryRocketLauncher`,
-/// as `_readGun` reads it from the turret's `secondaryGuns`: fired on its own, along its
-/// gun, it then reloads.
+/// A gun's secondary gun, its second gun installation, as `_readGun` reads it from the
+/// turret's `secondaryGuns`: fired on demand along its gun, a burst of shells from its
+/// barrels, it then reloads.
 #[derive(Debug, Clone, PartialEq)]
-pub struct RocketLauncherDef {
-    /// Its rocket, its first shot.
+pub struct SecondaryGunDef {
+    /// What it is, which its clients show it as.
+    pub kind: SecondaryGunKind,
+    /// Its shell, its first shot.
     pub shot_def: ShotDef,
-    /// How long it reloads after a rocket, in seconds: `reloadTime`.
+    /// How long it reloads after a burst, in seconds: `reloadTime`.
     pub reload_time: f32,
     /// Its base dispersion angle, in radians: `atan(shotDispersionRadius / 100)`.
     pub dispersion_angle: f32,
-    /// Its CGF prefab, if it has one: its `prefabs/main`, which shows its rocket loaded
-    /// and its launch.
+    /// How many shells a burst fires: `burst/count`, 1 without a burst.
+    pub burst: u32,
+    /// How long between two shells of a burst, in seconds: 60 over `burst/rate`, per
+    /// minute.
+    pub burst_interval: f32,
+    /// Where its barrels' shells start, in its turret's frame from its turret's joint,
+    /// fired in turn: its turret's `multiGun` positions, else its `gunPosition`.
+    pub barrels: Vec<Vec3>,
+    /// Its CGF prefab, if it has one: its `prefabs/main`, which shows it loaded and
+    /// firing.
     pub prefab: Option<String>,
+}
+
+/// What a secondary gun is, which its clients show it as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SecondaryGunKind {
+    /// A coaxial rocket launcher, of its own `mechanics/auxiliaryRocketLauncher`: a
+    /// Ho-Ri Shugo's.
+    RocketLauncher,
+    /// A support weapon, of its vehicle's `mechanics/supportWeapon`: a Taschenratte's.
+    SupportWeapon,
 }
 
 /// A vehicle's semi-automatic loading, its `mechanics/battleFury`, as
@@ -2207,7 +2228,9 @@ impl VehicleDef {
             .map(|section| SightPointerDef::read(section, name))
             .transpose()?;
 
-        let rocket_launcher_def = RocketLauncherDef::read(turret, &guns_components, &shot_files, &gun)?;
+        let support_weapon = vehicle.get_child_element("mechanics")
+            .is_some_and(|mechanics| mechanics.get_child("supportWeapon").is_some());
+        let secondary_gun_def = SecondaryGunDef::read(turret, &guns_components, &shot_files, &gun, support_weapon)?;
 
         let crew_roles = vehicle.get_child_element("crew")
             .into_iter()
@@ -2320,7 +2343,7 @@ impl VehicleDef {
             rocket_acceleration_def,
             rechargeable_nitro_def,
             battle_fury_def,
-            rocket_launcher_def,
+            secondary_gun_def,
             sight_pointer_def,
         })
 
@@ -2596,19 +2619,26 @@ impl BoosterMobilityDef {
 
 }
 
-impl RocketLauncherDef {
+impl SecondaryGunDef {
 
-    /// The rocket launcher of the gun `gun` of `turret`, if it has one: its
-    /// `secondaryGun`, of `mechanics/auxiliaryRocketLauncher`, the turret's own section
-    /// for it, in `secondaryGuns`, over the shared one of the nation's guns, its rocket
-    /// from `shot_files`.
-    fn read(turret: &Element, guns_components: &Element, shot_files: &ShotFiles, gun: &GunSections) -> io::Result<Option<Self>> {
+    /// The secondary gun of the gun `gun` of `turret`, if it has one: its
+    /// `secondaryGun`, the turret's own section for it, in `secondaryGuns`, over the
+    /// shared one of the nation's guns, its shell from `shot_files`. A rocket launcher
+    /// if of `mechanics/auxiliaryRocketLauncher`, else a support weapon if its vehicle
+    /// is of `mechanics/supportWeapon`, `support_weapon`.
+    fn read(
+        turret: &Element,
+        guns_components: &Element,
+        shot_files: &ShotFiles,
+        gun: &GunSections,
+        support_weapon: bool,
+    ) -> io::Result<Option<Self>> {
 
         let Some(name) = gun.value(&["secondaryGun"]).and_then(pxml::Value::as_string) else {
             return Ok(None);
         };
         
-        let launcher = GunSections {
+        let secondary = GunSections {
             name,
             local: turret.get_child_element("secondaryGuns")
                 .and_then(|secondary_guns| secondary_guns.get_child_element(name)),
@@ -2617,27 +2647,45 @@ impl RocketLauncherDef {
                 .ok_or_else(|| invalid(format!("no definition for secondary gun {name}")))?,
         };
         
-        let rocket_launcher = launcher.child("mechanics")
+        let rocket_launcher = secondary.child("mechanics")
             .is_some_and(|mechanics| mechanics.get_child("auxiliaryRocketLauncher").is_some());
-        
-        if !rocket_launcher {
+        let kind = if rocket_launcher {
+            SecondaryGunKind::RocketLauncher
+        } else if support_weapon {
+            SecondaryGunKind::SupportWeapon
+        } else {
             return Ok(None);
-        }
+        };
 
-        let (shell_name, shot) = launcher.shared.get_child_element("shots")
+        let (shell_name, shot) = secondary.shared.get_child_element("shots")
             .and_then(|shots| shots.iter_children_all().next())
             .ok_or_else(|| invalid(format!("secondary gun {name} has no shot")))?;
         
         let shot = shot.as_element()
             .ok_or_else(|| invalid(format!("no shot for shell {shell_name}")))?;
 
-        let dispersion_radius = gun_float(launcher.local, launcher.shared, name, &["shotDispersionRadius"])?;
+        let dispersion_radius = gun_float(secondary.local, secondary.shared, name, &["shotDispersionRadius"])?;
+        let (burst, burst_interval) = secondary.rate("burst")?.unwrap_or((1, 0.0));
+
+        let mut barrels = turret.get_child_element("multiGun")
+            .into_iter()
+            .flat_map(|multi_gun| multi_gun.iter_children("gun"))
+            .filter_map(pxml::Value::as_element)
+            .filter_map(|barrel| barrel.get_child_vec3("position"))
+            .collect::<Vec<_>>();
+        if barrels.is_empty() {
+            barrels.push(turret.get_child_vec3("gunPosition").unwrap_or(Vec3::ZERO));
+        }
         
         Ok(Some(Self {
+            kind,
             shot_def: ShotDef::read(shot_files, shell_name, shot)?,
-            reload_time: gun_float(launcher.local, launcher.shared, name, &["reloadTime"])?,
+            reload_time: gun_float(secondary.local, secondary.shared, name, &["reloadTime"])?,
             dispersion_angle: (dispersion_radius / 100.0).atan(),
-            prefab: launcher.value(&["prefabs", "main"])
+            burst,
+            burst_interval,
+            barrels,
+            prefab: secondary.value(&["prefabs", "main"])
                 .and_then(pxml::Value::as_string)
                 .map(str::to_string),
         }))
@@ -3712,12 +3760,32 @@ mod tests {
         let Ok(res) = std::env::var("WGT_RES_PATH") else { return };
         let fs = ResFilesystem::new(res).unwrap();
         let def = VehicleDef::load(&fs, "japan", "J53_Ho_Ri_Shugo").unwrap();
-        let rocket_launcher = def.rocket_launcher_def.clone().unwrap();
+        let rocket_launcher = def.secondary_gun_def.clone().unwrap();
+        assert_eq!(rocket_launcher.kind, SecondaryGunKind::RocketLauncher);
         assert_eq!(rocket_launcher.reload_time, 60.0);
+        assert_eq!([rocket_launcher.burst as usize, rocket_launcher.barrels.len()], [1, 1]);
         assert_eq!(rocket_launcher.shot_def.kind(), ShellKind::HighExplosive);
         assert_eq!(rocket_launcher.shot_def.caliber, 120.0);
         assert!(rocket_launcher.prefab.unwrap().ends_with("gun_12_cm_Shisei_Funshinhou.prefab"));
-        assert!(VehicleDef::load(&fs, "france", "F143_Fauteur").unwrap().rocket_launcher_def.is_none());
+        assert!(VehicleDef::load(&fs, "france", "F143_Fauteur").unwrap().secondary_gun_def.is_none());
+    }
+
+    /// With the game's `res` directory in `WGT_RES_PATH`: the Taschenratte's support
+    /// weapon, two 81.4 mm HE shells from its two barrels, 0.5 s apart, reloading in
+    /// its turret's 50 s over the shared 30 s.
+    #[test]
+    fn real_support_weapon() {
+        let Ok(res) = std::env::var("WGT_RES_PATH") else { return };
+        let fs = ResFilesystem::new(res).unwrap();
+        let def = VehicleDef::load(&fs, "germany", "G187_Taschenratte").unwrap();
+        let support_weapon = def.secondary_gun_def.unwrap();
+        assert_eq!(support_weapon.kind, SecondaryGunKind::SupportWeapon);
+        assert_eq!([support_weapon.reload_time, support_weapon.burst_interval], [50.0, 0.5]);
+        assert_eq!([support_weapon.burst as usize, support_weapon.barrels.len()], [2, 2]);
+        assert_eq!(support_weapon.shot_def.kind(), ShellKind::HighExplosive);
+        assert!((support_weapon.shot_def.caliber - 81.4).abs() < 1e-4);
+        assert!(support_weapon.barrels[0].x < 0.0 && support_weapon.barrels[1].x > 0.0);
+        assert!(support_weapon.prefab.unwrap().ends_with("gun_8_cm_8H62_2.prefab"));
     }
 
     /// With the game's `res` directory in `WGT_RES_PATH`: the Gorilla's low-charge shot,

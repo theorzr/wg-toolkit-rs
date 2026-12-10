@@ -40,8 +40,9 @@
 //!                  still fires meanwhile, its reload then longer
 //!   propellant_gun  a charge building up over time: each shell deals more the higher
 //!                  it is, and spends some
-//!   rocket_launcher  a second gun, coaxial: its rocket launched on demand, see
-//!                  Gun::launch_rocket, then reloaded
+//!   secondary_gun  a second gun: its burst started on demand, see
+//!                  Gun::activate_secondary, its shells fired as due, see
+//!                  Gun::fire_secondary_due, then reloaded
 //!   low_charge_shot  fire fires a low-charge shot during its reload, past its first
 //!                  share and before its last seconds
 //! ```
@@ -51,14 +52,14 @@ use std::f32::consts::TAU;
 use glam::Vec3;
 use rand::Rng;
 
-use crate::game::item_defs::{MagazineDef, RocketLauncherDef, ShotDef};
+use crate::game::item_defs::{MagazineDef, SecondaryGunDef, ShotDef};
 use crate::base::physics::{GunAim, GunDispersion};
 
 use super::dual::{DualGun, DualGunChargerAction, DualGunChargerStatus};
 use super::chargeable_burst::GunChargeableBurst;
 use super::auto_reload_surge::{self, GunAutoReloadSurge};
 use super::stationary_reload::GunStationaryReload;
-use super::rocket_launcher::GunRocketLauncher;
+use super::secondary_gun::SecondaryGun;
 use super::low_charge_shot::GunLowChargeShot;
 use super::extra_shot_clip::GunExtraShotClip;
 use super::shot::{GunInstallation, Shot};
@@ -153,8 +154,8 @@ pub struct Gun {
     extra_shot_clip: Option<GunExtraShotClip>,
     /// Its charge, for a gun whose charge builds up and boosts its shells' damage.
     propellant_gun: Option<GunPropellant>,
-    /// Its coaxial rocket launcher, for a gun that has one.
-    rocket_launcher: Option<GunRocketLauncher>,
+    /// Its secondary gun, for a gun that has one.
+    secondary_gun: Option<SecondaryGun>,
     /// Its low-charge shot, for a gun firing early during its reload.
     low_charge_shot: Option<GunLowChargeShot>,
     /// The id the next shell fired takes.
@@ -215,7 +216,7 @@ impl Gun {
             stationary_reload: None,
             extra_shot_clip: None,
             propellant_gun: None,
-            rocket_launcher: None,
+            secondary_gun: None,
             low_charge_shot: None,
             next_shot_id: 1,
         }
@@ -264,10 +265,10 @@ impl Gun {
         self
     }
 
-    /// The same gun, of this base dispersion angle, in radians, with this coaxial rocket
-    /// launcher, if any, its rocket loaded.
-    pub fn with_rocket_launcher(mut self, rocket_launcher_def: Option<RocketLauncherDef>, dispersion_angle: f32) -> Self {
-        self.rocket_launcher = rocket_launcher_def.map(|def| GunRocketLauncher::new(def, dispersion_angle));
+    /// The same gun, of this base dispersion angle, in radians, with this secondary
+    /// gun, if any, loaded.
+    pub fn with_secondary_gun(mut self, secondary_gun_def: Option<SecondaryGunDef>, dispersion_angle: f32) -> Self {
+        self.secondary_gun = secondary_gun_def.map(|def| SecondaryGun::new(def, dispersion_angle));
         self
     }
 
@@ -609,30 +610,38 @@ impl Gun {
 
     }
 
-    /// Launch its coaxial rocket launcher's rocket at game time `now`, if it holds one,
-    /// along its gun aimed so, as much more dispersed as the launcher is, see
-    /// [`GunRocketLauncher::launch`]: its reload starts.
-    pub fn launch_rocket(&mut self, now: f64, aim: &GunAim) -> Option<Shot> {
+    /// Start its secondary gun's burst at game time `now`, if it is loaded, see
+    /// [`SecondaryGun::activate`]: its shells are then due, see
+    /// [`Self::fire_secondary_due`]. Whether it started.
+    pub fn activate_secondary(&mut self, now: f64) -> bool {
+        self.secondary_gun.as_mut().is_some_and(|secondary_gun| secondary_gun.activate(now))
+    }
 
-        let rocket_launcher = self.rocket_launcher.as_mut()?;
-        if !rocket_launcher.launch(now) {
-            return None;
-        }
+    /// Fire its secondary gun's shells due by game time `now`, see
+    /// [`SecondaryGun::fire_due`], along its gun aimed so, as much more dispersed as the
+    /// secondary gun is, each from its barrel, starting at `barrel_starts`, by barrel.
+    pub fn fire_secondary_due(&mut self, now: f64, aim: &GunAim, barrel_starts: &[Vec3]) -> Vec<Shot> {
 
-        let def = rocket_launcher.def().shot_def.clone();
+        let Some(secondary_gun) = self.secondary_gun.as_mut() else { return Vec::new() };
+        let barrels = secondary_gun.fire_due(now);
+        let def = &secondary_gun.def().shot_def;
         let dispersion = GunDispersion {
-            angle: aim.dispersion.angle * rocket_launcher.dispersion_factor(),
+            angle: aim.dispersion.angle * secondary_gun.dispersion_factor(),
             focus: aim.dispersion.focus,
         };
-        
-        let id = self.next_shot_id;
-        self.next_shot_id += 1;
 
-        let direction = disperse(aim.velocity.normalize(), dispersion, &mut rand::thread_rng());
-        let velocity = direction * def.speed;
-        let mut shot = Shot::new(id, def, aim.position, velocity);
-        shot.installation = GunInstallation::Secondary;
-        Some(shot)
+        let mut shots = Vec::new();
+        for barrel in barrels {
+            let id = self.next_shot_id;
+            self.next_shot_id += 1;
+            let direction = disperse(aim.velocity.normalize(), dispersion, &mut rand::thread_rng());
+            let start = barrel_starts.get(barrel).copied().unwrap_or(aim.position);
+            let mut shot = Shot::new(id, def.clone(), start, direction * def.speed);
+            shot.installation = GunInstallation::Secondary;
+            shot.barrel = barrel as u8;
+            shots.push(shot);
+        }
+        shots
 
     }
 
@@ -786,9 +795,14 @@ impl Gun {
         self.extra_shot_clip.as_mut()
     }
 
-    /// Its coaxial rocket launcher, if it has one, to step.
-    pub fn rocket_launcher_mut(&mut self) -> Option<&mut GunRocketLauncher> {
-        self.rocket_launcher.as_mut()
+    /// Its secondary gun, if it has one.
+    pub fn secondary_gun(&self) -> Option<&SecondaryGun> {
+        self.secondary_gun.as_ref()
+    }
+
+    /// Its secondary gun, if it has one, to step.
+    pub fn secondary_gun_mut(&mut self) -> Option<&mut SecondaryGun> {
+        self.secondary_gun.as_mut()
     }
 
     /// Its low-charge shot, for a gun firing early during its reload.

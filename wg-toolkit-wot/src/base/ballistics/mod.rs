@@ -61,8 +61,9 @@
 //!                  vehicleClipReloadTime
 //!   extra_shot_clip  ExtraShotClipComponent.reloadState, before its reload's time
 //!   propellant_gun  PropellantGunController: status, switchOvercharge
-//!   rocket_launcher  AuxiliaryRocketLauncherComponent: status, visualStatus,
-//!                  tryActivate; SecondaryGunComponent.onDiscreteShot
+//!   secondary_gun  AuxiliaryRocketLauncherComponent: status, visualStatus,
+//!                  tryActivate; SupportWeaponComponent: status, tryActivate;
+//!                  SecondaryGunComponent.onDiscreteShot
 //!   low_charge_shot  LowChargeShotController.stateStatus,
 //!                  LowChargeShotPublicController.stateStatus, Vehicle.siegeState
 //! ```
@@ -89,8 +90,8 @@
 //!                  fires meanwhile, its reload then longer
 //!   propellant_gun  a charge building up over time, boosting each shell's damage and
 //!                  spent by it, its limit lifted on demand
-//!   rocket_launcher  a coaxial rocket launcher, a second gun firing along the first on
-//!                  demand, then reloading
+//!   secondary_gun  a second gun firing a burst along the first on demand, then
+//!                  reloading: a rocket launcher, a support weapon
 //!   low_charge_shot  a gun firing early during its reload, a low-charge shot
 //!   shot           a shell's flight, step by step as the battle goes, until it lands
 //!   history        the vehicles as they were on the last ticks, which shells fly against
@@ -110,7 +111,7 @@ pub mod accuracy_stacks;
 pub mod stationary_reload;
 pub mod extra_shot_clip;
 pub mod propellant_gun;
-pub mod rocket_launcher;
+pub mod secondary_gun;
 pub mod low_charge_shot;
 pub mod chargeable_burst;
 pub mod charge_shot;

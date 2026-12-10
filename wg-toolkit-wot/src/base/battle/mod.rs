@@ -788,12 +788,12 @@ impl Battle {
     }
 
     /// A cell method of its vehicle's rocket launcher a client called: its rocket is
-    /// launched, see [`Self::launch_rocket`].
+    /// launched, see [`Self::activate_secondary_gun`].
     pub fn rocket_launcher_call(&mut self, app: &mut base::App, client: ClientKey, call: schema::AuxiliaryRocketLauncherComponentCell) {
 
         debug!(%client, "Received a rocket launcher's call: {call:?}");
         let result = match call {
-            schema::AuxiliaryRocketLauncherComponentCell::TryActivate {} => self.launch_rocket(app, client),
+            schema::AuxiliaryRocketLauncherComponentCell::TryActivate {} => self.activate_secondary_gun(app, client),
         };
         if let Err(e) = result {
             warn!(%client, "Failed to launch a rocket: {e}");
@@ -801,35 +801,50 @@ impl Battle {
 
     }
 
-    /// Launch a client's rocket, if its launcher holds one and the battle is on, see
-    /// [`Gun::launch_rocket`](crate::base::ballistics::gun::Gun::launch_rocket): the
-    /// rocket's tracer, and the launcher firing and reloading. Where the rocket lands
-    /// follows with [`Self::land`].
-    fn launch_rocket(&mut self, app: &mut base::App, client: ClientKey) -> io::Result<()> {
+    /// A cell method of its vehicle's support weapon a client called: its burst is
+    /// fired, see [`Self::activate_secondary_gun`].
+    pub fn support_weapon_call(&mut self, app: &mut base::App, client: ClientKey, call: schema::SupportWeaponComponentCell) {
+
+        debug!(%client, "Received a support weapon's call: {call:?}");
+        let result = match call {
+            schema::SupportWeaponComponentCell::TryActivate {} => self.activate_secondary_gun(app, client),
+        };
+        if let Err(e) = result {
+            warn!(%client, "Failed to fire the support weapon: {e}");
+        }
+
+    }
+
+    /// Start a client's secondary gun's burst, if it is loaded and the battle is on, see
+    /// [`Gun::activate_secondary`](crate::base::ballistics::gun::Gun::activate_secondary):
+    /// its shells due now are fired at once, see [`BattleVehicle::fire_secondary_due`],
+    /// each shown its tracer, the others as the battle steps. Where they land follows
+    /// with [`Self::land`].
+    fn activate_secondary_gun(&mut self, app: &mut base::App, client: ClientKey) -> io::Result<()> {
 
         let now = self.game_time();
         if !self.period.fighting() {
-            debug!(%client, "Refused a rocket: the battle is not on");
+            debug!(%client, "Refused a secondary gun: the battle is not on");
             return Ok(());
         }
         let Some(own) = self.own(client).filter(|&own| self.vehicles[own].alive()) else { return Ok(()) };
-        let avatars = self.avatars();
-        let Self { id, vehicles, world, shells, .. } = self;
-        let own = &mut vehicles[own];
-        let driven = world.vehicle(own.id);
-        if !driven.turret.fires() {
-            debug!(%client, "Refused a rocket: its gun is locked or under water");
+        if !self.world.vehicle(self.vehicles[own].id).turret.fires() {
+            debug!(%client, "Refused a secondary gun: its gun is locked or under water");
             return Ok(());
         }
-        
-        let Some(mut shot) = own.gun.launch_rocket(now, &driven.turret.gun_aim(&driven.hull)) else {
-            debug!(%client, "Refused a rocket: none loaded");
-            return Ok(());
-        };
 
-        own.launched_rocket(app, *id, &mut shot, now)?;
-        show_tracer(app, &avatars, own.entity.id(), &shot, false)?;
-        shells.fly(now, own.entity.id(), shot);
+        if !self.vehicles[own].gun.activate_secondary(now) {
+            debug!(%client, "Refused a secondary gun: not loaded");
+            return Ok(());
+        }
+
+        let avatars = self.avatars();
+        let Self { id, vehicles, world, shells, .. } = self;
+        let vehicle = &mut vehicles[own];
+        for shot in vehicle.fire_secondary_due(app, *id, world.vehicle(vehicle.id), now)? {
+            show_tracer(app, &avatars, vehicle.entity.id(), &shot, false)?;
+            shells.fly(now, vehicle.entity.id(), shot);
+        }
         Ok(())
 
     }
@@ -1680,7 +1695,8 @@ impl Battle {
     /// team spots the other's vehicles, see [`Spotting`], each client is shown those
     /// its team spots, and the infrared scanners' sectors and what they revealed, and
     /// each vehicle fires the rest of its burst, a bot as it is
-    /// ordered too, while the battle fights, see [`Bot::fires`], and the clients see
+    /// ordered too, while the battle fights, see [`Bot::fires`], and the rest of its
+    /// secondary gun's, see [`BattleVehicle::fire_secondary_due`], and the clients see
     /// each where it is, see [`BattleVehicle::show`].
     fn step(&mut self, app: &mut base::App) -> io::Result<()> {
 
@@ -1818,6 +1834,10 @@ impl Battle {
             vehicle.fired(app, id, world.vehicle_mut(vehicle.id), &mut shots, now, pulled)?;
             for shot in shots {
                 show_shot(app, &avatars, vehicle.entity, &shot)?;
+                shells.fly(now, vehicle.entity.id(), shot);
+            }
+            for shot in vehicle.fire_secondary_due(app, id, world.vehicle(vehicle.id), now)? {
+                show_tracer(app, &avatars, vehicle.entity.id(), &shot, false)?;
                 shells.fly(now, vehicle.entity.id(), shot);
             }
             vehicle.step_gun(app, world.vehicle_mut(vehicle.id), now)?;
