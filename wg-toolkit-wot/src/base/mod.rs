@@ -50,7 +50,7 @@ use crate::game::account_commands::{
 };
 use crate::game::item_defs::{
     self, AimingDef, BattleFuryDef, MagazineDef, MobilityDef, RechargeableNitroDef, RocketAccelerationDef,
-    SecondaryGunDef, ShotDef, SiegeDef, SightPointerDef, VehicleDef, VisionDef,
+    SecondaryGunDef, ShotDef, SiegeDef, SightPointerDef, TargetDesignatorDef, VehicleDef, VisionDef,
 };
 use crate::{init_tracing, load_script, AppBaseArgs, BaseArgs, CliResult};
 use crate::game::items::{IntCompactDescr, TankmanDescr, VehicleDescr};
@@ -596,6 +596,7 @@ impl BaseThread {
             battle_fury_def: def.battle_fury_def,
             secondary_gun_def: def.secondary_gun_def,
             sight_pointer_def: def.sight_pointer_def,
+            target_designator_def: def.target_designator_def,
         })
     }
 
@@ -1000,6 +1001,8 @@ impl BaseThread {
             battle.nitro_call(app, client, call);
         } else if let Some((_, call)) = app.decode_component::<schema::SightPointerComponentCell>(component, call) {
             battle.scanner_call(app, client, call);
+        } else if let Some((_, call)) = app.decode_component::<schema::TargetDesignatorControllerCell>(component, call) {
+            battle.designator_call(app, client, call);
         } else if let Some((_, call)) = app.decode_component::<schema::ChargeShotComponentCell>(component, call) {
             battle.charge_shot_call(app, client, call);
         } else if let Some((_, call)) = app.decode_component::<schema::AutoreloaderSurgeControllerCell>(component, call) {
@@ -1098,6 +1101,8 @@ pub struct VehicleLoadout {
     secondary_gun_def: Option<SecondaryGunDef>,
     /// Its infrared scanner, if it has one.
     sight_pointer_def: Option<SightPointerDef>,
+    /// Its laser target designator, if it has one.
+    target_designator_def: Option<TargetDesignatorDef>,
 }
 
 /// The client version the server requires, which the client checks against the

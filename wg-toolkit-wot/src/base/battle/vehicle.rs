@@ -38,6 +38,7 @@ use crate::game::items::IntCompactDescr;
 use crate::base::ballistics::gun::Gun;
 use crate::game::schema;
 
+use super::designator::{TargetDesignator, TargetDesignatorMark};
 use super::scanner::{InfraredScanner, ScanSector};
 use super::efficiency::VehicleEfficiency;
 use super::rockets::RocketBoosters;
@@ -262,6 +263,16 @@ pub struct BattleVehicle {
     replicated_rockets: Option<ReplicatedRockets>,
     /// Its infrared scanner, if it has one: a WZ-219's.
     scanner: Option<InfraredScanner>,
+    /// Its laser target designator, if it has one: a Borkenkäfer's.
+    designator: Option<TargetDesignator>,
+    /// Its mark by an enemy designator's shot, which hit it spotted, while it lasts.
+    designator_mark: Option<TargetDesignatorMark>,
+    /// The game time its enemies stop being shown where an enemy designator's shot hit
+    /// it hidden, while they are shown it.
+    unspotted_until: Option<f64>,
+    /// Its component of the enemy designators' shots that hit it, once one did, which
+    /// every client shows its mark from, and its own client its warning.
+    designator_target: Option<ComponentKey<schema::TargetDesignatorTargetController>>,
     /// Its semi-automatic loading, if it has one: a T803's.
     fury: Option<BattleFury>,
     /// The game time it went under water at, its turret's ring under the surface, see
@@ -477,6 +488,9 @@ pub struct ClientDriver {
     /// The vehicle's component of its infrared scanner, for one that has one, which
     /// the client switches it on and off through, and every client shows it from.
     sight_pointer: Option<ComponentKey<schema::SightPointerComponent>>,
+    /// The vehicle's component of its laser target designator, for one that has one,
+    /// which the client switches it on through, and every client shows it from.
+    target_designator: Option<ComponentKey<schema::TargetDesignatorController>>,
     /// Whether the vehicle was within an enemy infrared scanner's sector as its client
     /// was last told.
     scanned: bool,
@@ -587,6 +601,7 @@ impl BattleVehicle {
                 staged_jet_boosters: None,
                 rechargeable_nitro: None,
                 sight_pointer: None,
+                target_designator: None,
                 scanned: false,
                 battle_fury: None,
                 engine_gear: None,
@@ -627,6 +642,10 @@ impl BattleVehicle {
             boosters: loadout.rocket_acceleration_def.clone().map(RocketBoosters::new),
             liquid_boosters: loadout.rechargeable_nitro_def.clone().map(LiquidBoosters::new),
             scanner: loadout.sight_pointer_def.clone().map(InfraredScanner::new),
+            designator: loadout.target_designator_def.clone().map(TargetDesignator::new),
+            designator_mark: None,
+            unspotted_until: None,
+            designator_target: None,
             replicated_rockets,
             fury: loadout.battle_fury_def.clone().map(BattleFury::new),
             under_water: None,
@@ -717,6 +736,10 @@ impl BattleVehicle {
             boosters: def.rocket_acceleration_def.clone().map(RocketBoosters::new),
             liquid_boosters: def.rechargeable_nitro_def.clone().map(LiquidBoosters::new),
             scanner: def.sight_pointer_def.clone().map(InfraredScanner::new),
+            designator: def.target_designator_def.clone().map(TargetDesignator::new),
+            designator_mark: None,
+            unspotted_until: None,
+            designator_target: None,
             replicated_rockets,
             fury: def.battle_fury_def.clone().map(BattleFury::new),
             under_water: None,
@@ -753,7 +776,9 @@ impl BattleVehicle {
     /// `schema::SecondaryGunComponent` of either, which the client fires it through,
     /// and its clients show it from, and the `schema::LowChargeShotController` and
     /// `schema::LowChargeShotPublicController` of a gun firing early during its reload,
-    /// which the client fires it from, and its clients show it from.
+    /// which the client fires it from, and its clients show it from, and the
+    /// `schema::TargetDesignatorController` of a laser target designator, which the
+    /// client switches it on through, and its clients show it from.
     pub fn enter(&mut self, app: &mut base::App, loadout: &VehicleLoadout) -> io::Result<()> {
 
         let Driver::Client(driver) = &mut self.driver else { return Ok(()) };
@@ -934,6 +959,12 @@ impl BattleVehicle {
             let mut component = entity.add_component::<schema::BattleFuryController>(Audience::AllClients)?;
             component.set_abilityState(fury.status())?;
             driver.battle_fury = Some(component.key());
+        }
+
+        if let Some(designator) = &self.designator {
+            let mut component = entity.add_component::<schema::TargetDesignatorController>(Audience::AllClients)?;
+            component.set_abilityState(designator.ability_state())?;
+            driver.target_designator = Some(component.key());
         }
 
         Ok(())
@@ -1184,6 +1215,7 @@ impl BattleVehicle {
             );
         }
 
+        self.fired_designator(app, shots, now)?;
         if self.gun.auto_shoot().is_none() {
             driven.turret.fired(&driven.hull);
         }
@@ -1209,6 +1241,23 @@ impl BattleVehicle {
         };
         let Some(siege) = &self.siege else { return Ok(()) };
         app.component(switcher)?.set_publicStatus(siege.switcher_public_status())
+
+    }
+
+    /// Its gun fired these shells at game time `now`: if its laser target designator was
+    /// on, they mark the enemy they hit, see [`TargetDesignator::fired`], and its clients
+    /// are told it cools down.
+    fn fired_designator(&mut self, app: &mut base::App, shots: &mut [Shot], now: f64) -> io::Result<()> {
+
+        if !self.designator.as_mut().is_some_and(|designator| designator.fired(now)) {
+            return Ok(());
+        }
+
+        for shot in shots.iter_mut() {
+            shot.designating = true;
+        }
+        info!(entity_id = %self.entity.id(), "Fired a designating shell");
+        self.show_designator(app)
 
     }
 
@@ -2524,6 +2573,136 @@ impl BattleVehicle {
         app.component(own_vehicle)?.onSightPointerVehicleDetected()
     }
 
+    // -- Its laser target designator --
+
+    /// Step its laser target designator at game time `now`, while the battle is
+    /// `fighting`, see [`TargetDesignator::step`], its clients told once it changes
+    /// state, and end its marks by enemy designators once over, or once it is destroyed.
+    pub fn step_designator(&mut self, app: &mut base::App, now: f64, fighting: bool) -> io::Result<()> {
+
+        self.end_designator_marks(app, now)?;
+
+        let alive = self.alive();
+        let Some(designator) = self.designator.as_mut().filter(|_| alive) else { return Ok(()) };
+        if !designator.step(now, fighting) {
+            return Ok(());
+        }
+
+        debug!(entity_id = %self.entity.id(), state = ?designator.ability_state(), "Changed the laser target designator's state");
+        self.show_designator(app)
+
+    }
+
+    /// End its marks by enemy designators over at game time `now`, or all of them once
+    /// it is destroyed: its clients are told.
+    fn end_designator_marks(&mut self, app: &mut base::App, now: f64) -> io::Result<()> {
+
+        let alive = self.alive();
+        let Some(component) = self.designator_target else { return Ok(()) };
+
+        if self.designator_mark.is_some_and(|mark| !alive || now >= mark.until) {
+            self.designator_mark = None;
+            app.component(component)?.set_spottedMarker(None)?;
+        }
+
+        if self.unspotted_until.is_some_and(|until| !alive || now >= until) {
+            self.unspotted_until = None;
+            app.component(component)?.set_hasUnspottedIndicator(false)?;
+        }
+
+        Ok(())
+
+    }
+
+    /// Tell the clients where its laser target designator is, if a client drives it.
+    fn show_designator(&self, app: &mut base::App) -> io::Result<()> {
+
+        let Some(designator) = &self.designator else { return Ok(()) };
+        let Some(component) = self.client_driver().and_then(|driver| driver.target_designator) else { return Ok(()) };
+
+        app.component(component)?.set_abilityState(designator.ability_state())
+
+    }
+
+    /// Its client switches its laser target designator on at game time `now`, while
+    /// the battle is `fighting` and it is alive, see [`TargetDesignator::switch_on`]:
+    /// its clients are told.
+    pub fn switch_designator(&mut self, app: &mut base::App, client: ClientKey, now: f64, fighting: bool) -> io::Result<()> {
+
+        let entity_id = self.entity.id();
+        let alive = self.alive();
+
+        let Some(designator) = &mut self.designator else {
+            warn!(%client, "Ignored a laser target designator without any");
+            return Ok(());
+        };
+
+        if !fighting || !alive {
+            debug!(%client, "Refused a laser target designator: the battle is not on, or the vehicle is destroyed");
+            return Ok(());
+        }
+
+        if !designator.switch_on(now) {
+            debug!(%client, state = ?designator.ability_state(), "Refused a laser target designator: not ready");
+            return Ok(());
+        }
+
+        info!(%client, %entity_id, "Switched the laser target designator on");
+        self.show_designator(app)
+
+    }
+
+    /// Whether it has a laser target designator.
+    pub fn has_designator(&self) -> bool {
+        self.designator.is_some()
+    }
+
+    /// The mark its laser target designator's shot leaves at game time `now` on an
+    /// enemy spotted as it hits, if it has one, see [`TargetDesignator::spotted_mark`].
+    pub fn designator_spotted_mark(&self, now: f64) -> Option<TargetDesignatorMark> {
+        self.designator.as_ref().map(|designator| designator.spotted_mark(self.entity.id(), now))
+    }
+
+    /// How long its laser target designator's shot shows its team an enemy it hits
+    /// hidden, in seconds, if it has one.
+    pub fn designator_unspotted_time(&self) -> Option<f32> {
+        self.designator.as_ref().map(|designator| designator.def.unspotted_mark_time)
+    }
+
+    /// An enemy designator's shot hit it spotted: it is marked, its clients told, see
+    /// [`TargetDesignatorMark`].
+    pub fn mark_designated(&mut self, app: &mut base::App, mark: TargetDesignatorMark) -> io::Result<()> {
+        self.designator_mark = Some(mark);
+        let component = self.designator_target(app)?;
+        app.component(component)?.set_spottedMarker(Some(mark.spotted_marker()))
+    }
+
+    /// An enemy designator's shot hit it hidden: its enemies are shown where until
+    /// game time `until`, which its own client warns of.
+    pub fn mark_designated_hidden(&mut self, app: &mut base::App, until: f64) -> io::Result<()> {
+        self.unspotted_until = Some(until);
+        let component = self.designator_target(app)?;
+        app.component(component)?.set_hasUnspottedIndicator(true)
+    }
+
+    /// Its component of the enemy designators' shots that hit it, added the first
+    /// time.
+    fn designator_target(&mut self, app: &mut base::App) -> io::Result<ComponentKey<schema::TargetDesignatorTargetController>> {
+
+        if let Some(component) = self.designator_target {
+            return Ok(component);
+        }
+
+        let mut entity = app.entity(self.entity)?;
+        let mut component = entity.add_component::<schema::TargetDesignatorTargetController>(Audience::AllClients)?;
+        component.set_spottedMarker(None)?;
+        component.set_hasUnspottedIndicator(false)?;
+        let key = component.key();
+        self.designator_target = Some(key);
+        Ok(key)
+
+    }
+
     // -- In water --
 
     /// Whether it drowns at game time `now`, `driven` in the world: once its turret is
@@ -2626,7 +2805,7 @@ impl BattleVehicle {
             _ if !alive => 0,
             _ if ammo_bay_destroyed => old_health,
             Some(damage) => damage.min(old_health - 1).max(0),
-            None => spread_damage(shell_hit.damage).min(old_health),
+            None => spread_damage(shell_hit.damage * self.damage_income_factor(now)).min(old_health),
         };
         self.health = (old_health - amount).max(0);
         let new_health = self.health;
@@ -2676,6 +2855,14 @@ impl BattleVehicle {
         }
         Ok(amount)
 
+    }
+
+    /// What the damage of the shells it takes at game time `now` is multiplied by: its
+    /// designator mark's factor while it lasts, else 1.
+    fn damage_income_factor(&self, now: f64) -> f32 {
+        self.designator_mark
+            .filter(|mark| now < mark.until)
+            .map_or(1.0, |mark| mark.damage_income_factor)
     }
 
     /// A shell left this damage sticker on it, which every client keeps showing: appended

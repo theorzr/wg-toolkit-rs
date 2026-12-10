@@ -17,6 +17,7 @@ pub fn register(app: &mut base::App) -> Result<(), BindError> {
     app.register::<AvatarInfo>()?;
     app.register::<AreaDestructibles>()?;
     app.register::<DebugDrawEntity>()?;
+    app.register::<TeamInfo>()?;
     app.register_component::<AvatarVehiclesInfo>()?;
     app.register_component::<OwnVehicle>()?;
     app.register_component::<GunMarkerComponent>()?;
@@ -44,6 +45,9 @@ pub fn register(app: &mut base::App) -> Result<(), BindError> {
     app.register_component::<RechargeableNitroController>()?;
     app.register_component::<StagedJetBoostersController>()?;
     app.register_component::<SightPointerComponent>()?;
+    app.register_component::<TargetDesignatorController>()?;
+    app.register_component::<TargetDesignatorTargetController>()?;
+    app.register_component::<TargetDesignatorTeamController>()?;
     app.register_component::<NetworkReplicationPointComponent>()?;
     app.register_component::<NetworkVehicleHierarchy>()?;
     Ok(())
@@ -252,6 +256,17 @@ entity_schema! {
     pub AvatarInfo {
         cell {
             avatarID: EntityId,
+        }
+    }
+}
+
+entity_schema! {
+    /// A team's info entity, which only its clients know: the client keeps it as its
+    /// arena's team info, see `ClientArena.registerTeamInfo`.
+    pub TeamInfo {
+        cell {
+            /// Its team, numbered as `Team` is.
+            teamID: i32,
         }
     }
 }
@@ -1095,6 +1110,88 @@ script_dict! {
         pub distance: f32,
         /// The stage it is at, from 0.
         pub stage: u8,
+    }
+}
+
+component_schema! {
+    /// The laser target designator of a vehicle of `mechanics/targetDesignator`: the
+    /// client switches it on through it, and shows it from it.
+    pub TargetDesignatorController {
+        cell {
+            /// Where it is, none before the battle starts, see
+            /// [`TargetDesignatorState`].
+            abilityState: Option<TargetDesignatorState>,
+            /// The designator is to mark the next shot's target, sent while it is
+            /// ready.
+            fn tryActivate();
+        }
+    }
+}
+
+script_dict! {
+    /// `TARGET_DESIGNATOR_STATE`: where a vehicle's laser target designator is.
+    #[derive(Debug, Clone)]
+    pub struct TargetDesignatorState {
+        /// A `TARGET_DESIGNATOR_STATE`.
+        pub state: u8,
+        /// The game time its state started at.
+        pub startTime: f32,
+        /// The game time its state ends at, 0 for one that doesn't.
+        pub endTime: f32,
+    }
+}
+
+component_schema! {
+    /// A vehicle a laser target designator's shot marked: every client shows the
+    /// marker of a spotted one, and the vehicle's own client a hidden one's warning.
+    pub TargetDesignatorTargetController {
+        cell {
+            /// Its mark as a spotted vehicle, none once over, see
+            /// [`TargetDesignatorSpottedMarker`].
+            spottedMarker: Option<TargetDesignatorSpottedMarker>,
+            /// Whether it is shown to its enemies where a shot hit it hidden, which its
+            /// own client warns of, as its `MY_VEHICLE` level of detail.
+            hasUnspottedIndicator: bool,
+        }
+    }
+}
+
+script_dict! {
+    /// `TARGET_DESIGNATOR_SPOTTED_MARKER`: a vehicle's mark as a spotted vehicle.
+    #[derive(Debug, Clone)]
+    pub struct TargetDesignatorSpottedMarker {
+        /// The vehicle whose shot marked it.
+        pub creatorID: EntityId,
+        /// The game time it was marked at.
+        pub startTime: f32,
+        /// The game time its mark ends at.
+        pub endTime: f32,
+    }
+}
+
+component_schema! {
+    /// A team's markers of the enemies its laser target designators' shots hit hidden,
+    /// on its [`TeamInfo`]: its clients show them where they were hit.
+    pub TargetDesignatorTeamController {
+        cell {
+            /// Its markers, see [`TargetDesignatorUnspottedMarker`].
+            unspottedMarkers: Vec<TargetDesignatorUnspottedMarker>,
+        }
+    }
+}
+
+script_dict! {
+    /// `TARGET_DESIGNATOR_UNSPOTTED_MARKER`: where a designator's shot hit an enemy
+    /// hidden.
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct TargetDesignatorUnspottedMarker {
+        /// The vehicle whose shot hit it.
+        pub creatorID: EntityId,
+        /// The enemy it hit.
+        pub targetID: EntityId,
+        /// Where it hit, in the world, then the game time its marker ends at, which the
+        /// client doesn't read.
+        pub point: Vec4,
     }
 }
 

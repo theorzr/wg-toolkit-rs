@@ -23,6 +23,8 @@
 //!   rockets      a vehicle's rocket boosters: deployed, lit, burning, reloading
 //!   nitro        a vehicle's liquid fuel boosters: lit, put out, refilling
 //!   scanner      a vehicle's infrared scanner: deployed, scanning, cooling down
+//!   designator   a vehicle's laser target designator: deployed, on, cooling down
+//!   team_info    each team's info entity, and its designators' markers
 //!   bot          the server driving a vehicle as a dev orders it: where, at what
 //!   shells       its shells in flight, and their tracers
 //!   hit          what a shell does to a vehicle, as the clients are told
@@ -38,6 +40,8 @@ mod vehicle;
 mod rockets;
 mod nitro;
 mod scanner;
+mod designator;
+mod team_info;
 mod fury;
 mod bot;
 mod shells;
@@ -86,6 +90,7 @@ use spotting::{ScannerReveal, Spotting};
 use period::ArenaPeriod;
 pub use team::Team;
 use participant::Participant;
+use team_info::TeamInfos;
 use spawn::TeamStart;
 
 
@@ -162,6 +167,9 @@ pub struct Battle {
     shells: Shells,
     /// The destructibles' entities of its map's chunks, telling the clients what broke.
     areas: DestructibleAreas,
+    /// Each team's info entity, which only its clients know, with its laser target
+    /// designators' markers.
+    team_infos: TeamInfos,
     /// What it draws in its clients' world to be debugged, if its options say so.
     debug: Option<DebugFrame>,
     /// Its vehicles as they were on its last ticks, which shells fly against as their
@@ -356,8 +364,15 @@ impl Battle {
             vehicles.push(bot);
         }
 
+        // Each team's info entity, its own clients' only, with the markers of its laser
+        // target designators, for a team that has some.
+        let designated = Team::ALL.map(|team| {
+            vehicles.iter().any(|vehicle| vehicle.team == team && vehicle.has_designator())
+        });
+        let team_infos = TeamInfos::new(app, space, designated)?;
+
         // Each client's arena info entity, its own only, created right away as entities
-        // without an alias are, with the vehicles.
+        // without an alias are, with the vehicles, and its team's.
         let mut participants = Vec::with_capacity(arrivals.len());
         for (index, Arrival { client, avatar, player, loadout }) in arrivals.into_iter().enumerate() {
             let info = app.create_entity::<schema::AvatarInfo>(space, EntityInit {
@@ -369,13 +384,15 @@ impl Battle {
             entity.set_avatarID(avatar.id())?;
             let mut vehicles_info = entity.add_component::<schema::AvatarVehiclesInfo>(Audience::AllClients)?;
             vehicles_info.set_vehiclesInfo(vehicles.iter().map(|vehicle| vehicle.info.clone()).collect())?;
+            let vehicles_info = vehicles_info.key();
             info!(battle = id, %client, entity_id = %info.id(), "Created the arena info");
+            team_infos.show(app, client, vehicles[index].team)?;
             participants.push(Participant::new(
                 client,
                 avatar,
                 loadout,
                 index,
-                vehicles_info.key(),
+                vehicles_info,
                 vehicles.len(),
                 player.dev,
             ));
@@ -399,6 +416,7 @@ impl Battle {
             world,
             shells: Shells::default(),
             areas,
+            team_infos,
             debug: Some(debug),
             history: ShotTargetHistory::default(),
             running: false,
@@ -748,6 +766,23 @@ impl Battle {
 
         if let Err(e) = vehicle.switch_scanner(app, driven, client, on, now, fighting) {
             warn!(%client, "Failed to switch the infrared scanner: {e}");
+        }
+
+    }
+
+    /// A cell method of its vehicle's laser target designator a client called: it
+    /// switches on, see [`BattleVehicle::switch_designator`].
+    pub fn designator_call(&mut self, app: &mut base::App, client: ClientKey, call: schema::TargetDesignatorControllerCell) {
+
+        let now = self.game_time();
+        let fighting = self.period.fighting();
+        let Some(own) = self.own(client) else { return };
+
+        debug!(%client, "Received a laser target designator's call: {call:?}");
+        let schema::TargetDesignatorControllerCell::TryActivate {} = call;
+
+        if let Err(e) = self.vehicles[own].switch_designator(app, client, now, fighting) {
+            warn!(%client, "Failed to switch the laser target designator: {e}");
         }
 
     }
@@ -1704,7 +1739,7 @@ impl Battle {
         let now = self.game_time();
         let fighting = self.period.fighting();
         let avatars = self.avatars();
-        let Self { participants, vehicles, world, spotting, route, shells, history, .. } = self;
+        let Self { participants, vehicles, world, spotting, route, shells, history, team_infos, .. } = self;
         let vehicles_infos: Vec<_> = participants.iter().map(|participant| participant.vehicles_info).collect();
 
         for vehicle in vehicles.iter_mut() {
@@ -1714,6 +1749,7 @@ impl Battle {
             vehicle.step_boosters(app, driven, now, fighting)?;
             vehicle.step_liquid_boosters(app, driven, now, fighting)?;
             vehicle.step_scanner(app, driven, now, fighting)?;
+            vehicle.step_designator(app, now, fighting)?;
             vehicle.step_fury(app, now)?;
             if let (Some(loaded), _) = vehicle.gun.shells() {
                 driven.turret.load(loaded);
@@ -1746,6 +1782,7 @@ impl Battle {
             }
 
         }
+        team_infos.step(app, now)?;
         world.step(TICK.as_secs_f32());
         history.record(now, vehicles.iter().map(|vehicle| vehicle.shot_target(world)));
 
@@ -2056,7 +2093,39 @@ impl Battle {
             
         }
 
+        // A laser target designator's shell marks the enemy it hits, if it survives.
+        if let Some(enemy) = enemy.filter(|_| shot.designating && !shell_hit.beside && !killed) {
+            self.designate(app, enemy, index, shot.end, now)?;
+        }
+
         Ok(Some(ShellHitResult { entity_id, dealt, flags }))
+
+    }
+
+    /// The `designator`th vehicle's laser target designator's shell hit the `index`th, its
+    /// enemy, at `point` in the world, at game time `now`. Spotted by the designator's
+    /// team, it is marked and kept spotted, see [`BattleVehicle::mark_designated`]; hidden,
+    /// its team is shown where it was hit, which its own client is warned of, see
+    /// [`TeamInfos::mark_unspotted`].
+    fn designate(&mut self, app: &mut base::App, designator: usize, index: usize, point: Vec3, now: f64) -> io::Result<()> {
+
+        let id = self.id;
+        let team = self.vehicles[designator].team;
+        let creator = self.vehicles[designator].entity.id();
+        let target = self.vehicles[index].entity.id();
+
+        if self.spotting.spotted(team, index, now) {
+            let Some(mark) = self.vehicles[designator].designator_spotted_mark(now) else { return Ok(()) };
+            info!(battle = id, entity_id = %target, %creator, "Marked a spotted vehicle by a laser target designator: until {:.1}", mark.until);
+            self.spotting.reveal(index, team, mark.until);
+            return self.vehicles[index].mark_designated(app, mark);
+        }
+
+        let Some(time) = self.vehicles[designator].designator_unspotted_time() else { return Ok(()) };
+        let until = now + f64::from(time);
+        info!(battle = id, entity_id = %target, %creator, "Marked a hidden vehicle by a laser target designator: at {point:?}");
+        self.team_infos.mark_unspotted(app, team, creator, target, point, until)?;
+        self.vehicles[index].mark_designated_hidden(app, until)
 
     }
 

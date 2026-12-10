@@ -125,6 +125,9 @@ pub struct VehicleDef {
     pub secondary_gun_def: Option<SecondaryGunDef>,
     /// Its infrared scanner, if it has one, `mechanics/sightPointer`: a WZ-219's.
     pub sight_pointer_def: Option<SightPointerDef>,
+    /// Its laser target designator, if it has one, `mechanics/targetDesignator`: a
+    /// Borkenkäfer's.
+    pub target_designator_def: Option<TargetDesignatorDef>,
 }
 
 /// A vehicle's infrared scanner, as `SightPointerParams` reads its
@@ -146,6 +149,27 @@ pub struct SightPointerDef {
     /// How long spotting an enemy hidden until then reveals its vehicle, in seconds,
     /// none if it doesn't: `selfRevealVisionTime`, if `selfReveal`.
     pub self_reveal_time: Option<f32>,
+}
+
+/// A vehicle's laser target designator, as `TargetDesignatorParams` reads its
+/// `mechanics/targetDesignator` section: switched on, its next shot marks the enemy it
+/// hits, a spotted one kept spotted a while and taking more damage from shells, a hidden
+/// one shown to its team where it was hit; then it cools down.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TargetDesignatorDef {
+    /// How long it takes to deploy as the battle starts, in seconds: `deployTime`.
+    pub deploy_time: f32,
+    /// How long it takes to cool down after its shot, in seconds: `cooldownTime`.
+    pub cooldown_time: f32,
+    /// How long an enemy spotted as it is hit stays marked and spotted, in seconds:
+    /// `spottedMarkedTime`.
+    pub spotted_mark_time: f32,
+    /// How long an enemy hidden as it is hit is shown where it was hit, in seconds:
+    /// `unspottedMarkedTime`.
+    pub unspotted_mark_time: f32,
+    /// What the damage of the shells a marked enemy takes is multiplied by:
+    /// `damageIncomeFactor`.
+    pub damage_income_factor: f32,
 }
 
 /// A stage of an infrared scanner's scan, of its `sightPointerStages`.
@@ -2333,6 +2357,10 @@ impl VehicleDef {
             .map(|section| SightPointerDef::read(section, name))
             .transpose()?;
 
+        let target_designator_def = vehicle.get_child_element("mechanics")
+            .and_then(|mechanics| mechanics.get_child_element("targetDesignator"))
+            .map(TargetDesignatorDef::read);
+
         let support_weapon = vehicle.get_child_element("mechanics")
             .is_some_and(|mechanics| mechanics.get_child("supportWeapon").is_some());
         let secondary_gun_def = SecondaryGunDef::read(turret, &guns_components, &shot_files, &gun, support_weapon)?;
@@ -2454,6 +2482,7 @@ impl VehicleDef {
             battle_fury_def,
             secondary_gun_def,
             sight_pointer_def,
+            target_designator_def,
         })
 
     }
@@ -2547,6 +2576,28 @@ impl SightPointerDef {
     /// How long a scan lasts, all its stages, in seconds.
     pub fn duration(&self) -> f32 {
         self.stage_defs.iter().map(|stage_def| stage_def.duration).sum()
+    }
+
+}
+
+impl TargetDesignatorDef {
+
+    /// A vehicle's, from its `mechanics/targetDesignator` section, each value missing
+    /// as the client defaults it.
+    fn read(section: &Element) -> Self {
+        Self {
+            deploy_time: Self::read_float(section, "deployTime", 0.0),
+            cooldown_time: Self::read_float(section, "cooldownTime", 1.0),
+            spotted_mark_time: Self::read_float(section, "spottedMarkedTime", 1.0),
+            unspotted_mark_time: Self::read_float(section, "unspottedMarkedTime", 1.0),
+            damage_income_factor: Self::read_float(section, "damageIncomeFactor", 1.0),
+        }
+    }
+
+    /// A float of the section, at `key`, not negative, else `default`, as the client's
+    /// `readNonNegativeFloat` has it.
+    fn read_float(section: &Element, key: &str, default: f32) -> f32 {
+        section.get_child_float(key).unwrap_or(default).max(0.0)
     }
 
 }
@@ -3693,6 +3744,20 @@ mod tests {
         assert!((first.angle.to_degrees() - 15.0).abs() < 1e-4 && (last.angle.to_degrees() - 7.2).abs() < 1e-4);
         assert_eq!([last.view_range_factor, last.foliage_factor, last.moving_factor], [1.26, 0.65, 0.855]);
         assert_eq!(last.turret_rotation_speed, 0.5);
+    }
+
+    /// With the game's `res` directory in `WGT_RES_PATH`: the Borkenkäfer's laser
+    /// target designator, deployed in 60 s, cooling down 25 s, marking a spotted enemy
+    /// 10 s, ×1.1 damage, a hidden one 7 s.
+    #[test]
+    fn real_target_designator() {
+        let Ok(res) = std::env::var("WGT_RES_PATH") else { return };
+        let fs = ResFilesystem::new(res).unwrap();
+        let def = VehicleDef::load(&fs, "germany", "G188_LeKpz_Borkenkafer").unwrap();
+        let designator = def.target_designator_def.unwrap();
+        assert_eq!([designator.deploy_time, designator.cooldown_time], [60.0, 25.0]);
+        assert_eq!([designator.spotted_mark_time, designator.unspotted_mark_time], [10.0, 7.0]);
+        assert!((designator.damage_income_factor - 1.1).abs() < 1e-6);
     }
 
     /// With the game's `res` directory in `WGT_RES_PATH`: the BZ-79's liquid fuel

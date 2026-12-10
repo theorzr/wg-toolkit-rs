@@ -89,6 +89,10 @@ pub struct Shot {
     /// pierces with less health than its damage, before its spread, has its ammo bay
     /// destroyed, and it with it. The same off its ricochets.
     pub decisive: bool,
+    /// Whether it marks the enemy it hits, fired while its vehicle's laser target
+    /// designator was on, see the battle's `designator` module. The same off its
+    /// ricochets.
+    pub designating: bool,
     /// The times it ricocheted.
     pub ricochets: u32,
     /// How long before the battle's time it meets the vehicles, in seconds, see
@@ -436,6 +440,7 @@ impl Shot {
             rewind: self.rewind,
             installation: self.installation,
             decisive: self.decisive,
+            designating: self.designating,
             ..Self::launch(self.id, self.def.clone(), launch, self.ricochets + 1)
         })
 
@@ -451,6 +456,7 @@ impl Shot {
             barrel: 0,
             volley: false,
             decisive: false,
+            designating: false,
             installation: GunInstallation::Main,
             ricochets,
             rewind: 0.0,

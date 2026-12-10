@@ -416,8 +416,9 @@ impl Spotting {
     }
 
     /// Have `team` spot the battle's `index`th vehicle until game time `until`, whatever
-    /// it sees, or longer if it already does.
-    fn reveal(&mut self, index: usize, team: Team, until: f64) {
+    /// it sees, or longer if it already does: an infrared scanner's self reveal, a laser
+    /// target designator's mark.
+    pub fn reveal(&mut self, index: usize, team: Team, until: f64) {
         let reveal = &mut self.reveals[index];
         if reveal.is_none_or(|reveal| reveal.at < until) {
             *reveal = Some(Sighting { by: team, at: until });
