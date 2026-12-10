@@ -45,6 +45,8 @@
 //!                  Gun::fire_secondary_due, then reloaded
 //!   low_charge_shot  fire fires a low-charge shot during its reload, past its first
 //!                  share and before its last seconds
+//!   overheat_stacks  its loaded shot heats up while its vehicle stays slow, dealing
+//!                  more, less dispersed; a shot or a shell change cools it whole
 //! ```
 
 use std::f32::consts::TAU;
@@ -64,6 +66,7 @@ use super::low_charge_shot::GunLowChargeShot;
 use super::extra_shot_clip::GunExtraShotClip;
 use super::shot::{GunInstallation, Shot};
 use super::propellant_gun::GunPropellant;
+use super::overheat_stacks::GunOverheatStacks;
 use super::accuracy_stacks::GunAccuracyStacks;
 use super::charge_shot::GunChargeShot;
 use super::dual_accuracy::GunDualAccuracy;
@@ -158,6 +161,8 @@ pub struct Gun {
     secondary_gun: Option<SecondaryGun>,
     /// Its low-charge shot, for a gun firing early during its reload.
     low_charge_shot: Option<GunLowChargeShot>,
+    /// Its heated shot, for a gun whose shot heats up the longer its vehicle stays slow.
+    overheat_stacks: Option<GunOverheatStacks>,
     /// The id the next shell fired takes.
     next_shot_id: i32,
 }
@@ -218,6 +223,7 @@ impl Gun {
             propellant_gun: None,
             secondary_gun: None,
             low_charge_shot: None,
+            overheat_stacks: None,
             next_shot_id: 1,
         }
 
@@ -245,8 +251,9 @@ impl Gun {
     /// a gun whose shot does, idle, its surge's charges for a magazine whose loading is
     /// hurried on demand, its first ones, its accuracy levels for a gun more accurate
     /// the longer its vehicle stays slow, its initial one, its stationary reload for a
-    /// magazine reloading only with its turret locked, idle, and its low-charge shot for
-    /// a gun firing early during its reload, empty.
+    /// magazine reloading only with its turret locked, idle, its low-charge shot for a
+    /// gun firing early during its reload, empty, and its heated shot for a gun whose
+    /// shot heats up the longer its vehicle stays slow, cold.
     pub fn with_magazine(mut self, magazine_def: MagazineDef) -> Self {
         self.dual_gun = magazine_def.dual_gun_def.clone().map(DualGun::new);
         self.auto_shoot = magazine_def.auto_shoot_def.clone().map(|def| AutoShootGun::new(def, magazine_def.interval));
@@ -261,6 +268,7 @@ impl Gun {
         self.extra_shot_clip = magazine_def.extra_shot_clip_def.clone().map(GunExtraShotClip::new);
         self.propellant_gun = magazine_def.propellant_gun_def.clone().map(GunPropellant::new);
         self.low_charge_shot = magazine_def.low_charge_shot_def.clone().map(GunLowChargeShot::new);
+        self.overheat_stacks = magazine_def.overheat_stacks_def.clone().map(GunOverheatStacks::new);
         self.magazine_def = magazine_def;
         self
     }
@@ -286,7 +294,9 @@ impl Gun {
     /// magazine reloading while it holds its last shell fires it meanwhile, see
     /// [`GunExtraShotClip`]; a gun of a charge fires its shell boosted by it, unless
     /// one it boosts none of, and spends some, see [`GunPropellant`]; a gun firing early
-    /// fires its shell during its reload, loaded at once, see [`GunLowChargeShot`].
+    /// fires its shell during its reload, loaded at once, see [`GunLowChargeShot`]; a
+    /// gun whose shot heats up while its vehicle stays slow fires it with its level's
+    /// damage, decisive at its top level, cooling it whole, see [`GunOverheatStacks`].
     ///
     /// A dual gun fires its active barrel instead, see [`DualGun::fire`].
     pub fn fire(&mut self, now: f64, aim: &GunAim) -> Option<Shot> {
@@ -332,6 +342,13 @@ impl Gun {
                 shot.def.damage_far *= damage_factor;
                 propellant.fired(now);
             }
+        }
+        if let Some(overheat_stacks) = &mut self.overheat_stacks {
+            let damage_factor = overheat_stacks.damage_factor();
+            shot.def.damage_near *= damage_factor;
+            shot.def.damage_far *= damage_factor;
+            shot.decisive = overheat_stacks.at_max_level();
+            overheat_stacks.fired(now);
         }
 
         // The rest of its burst to come, then the magazine's interval, or a whole reload
@@ -755,6 +772,17 @@ impl Gun {
         self.accuracy_stacks.as_mut()
     }
 
+    /// Its heated shot, for a gun whose shot heats up the longer its vehicle stays slow.
+    pub fn overheat_stacks(&self) -> Option<&GunOverheatStacks> {
+        self.overheat_stacks.as_ref()
+    }
+
+    /// Its heated shot, for a gun whose shot heats up the longer its vehicle stays slow,
+    /// to be settled.
+    pub fn overheat_stacks_mut(&mut self) -> Option<&mut GunOverheatStacks> {
+        self.overheat_stacks.as_mut()
+    }
+
     /// Its stationary reload, for a magazine reloading only with its turret locked.
     pub fn stationary_reload(&self) -> Option<&GunStationaryReload> {
         self.stationary_reload.as_ref()
@@ -1090,11 +1118,15 @@ impl Gun {
     /// reloads whole from then, a magazine loading one shell at a time loading its first
     /// one, a dual gun its active barrel, then its other one, see
     /// [`DualGun::start_loading`], a stationary reload's magazine starting it. A surge's
-    /// charges come back from then, accuracy levels are gained, and a charge builds up.
+    /// charges come back from then, accuracy levels are gained, a shot heats up, and a
+    /// charge builds up.
     pub fn start_loading(&mut self, now: f64) {
 
         if let Some(accuracy_stacks) = &mut self.accuracy_stacks {
             accuracy_stacks.start();
+        }
+        if let Some(overheat_stacks) = &mut self.overheat_stacks {
+            overheat_stacks.start(now);
         }
         if let Some(propellant) = &mut self.propellant_gun {
             propellant.start(now);
@@ -1118,11 +1150,14 @@ impl Gun {
 
     /// Load it whole at once at game time `now`, its magazine full, a dual gun both its
     /// barrels, see [`DualGun::fill`]: as its battle starts fighting with its guns
-    /// loaded. A surge's charges come back from then, accuracy levels are gained, and a
-    /// charge builds up.
+    /// loaded. A surge's charges come back from then, accuracy levels are gained, a shot
+    /// heats up, and a charge builds up.
     pub fn fill(&mut self, now: f64) {
         if let Some(accuracy_stacks) = &mut self.accuracy_stacks {
             accuracy_stacks.start();
+        }
+        if let Some(overheat_stacks) = &mut self.overheat_stacks {
+            overheat_stacks.start(now);
         }
         if let Some(propellant) = &mut self.propellant_gun {
             propellant.start(now);

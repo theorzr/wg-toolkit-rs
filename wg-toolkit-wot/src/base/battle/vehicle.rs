@@ -9,7 +9,7 @@ use std::io;
 use tracing::{debug, info, warn};
 use glam::Vec3;
 
-use wgtk::app::entity::{Audience, Bytes, ComponentKey, Entity, EntityId, EntityKey, PathStep, Pickle};
+use wgtk::app::entity::{Audience, Bytes, Component, ComponentKey, Entity, EntityId, EntityKey, PathStep, Pickle};
 use wgtk::app::base::{self, ClientKey, EntityInit, SpaceKey, Visibility};
 use wgtk::pickle::Value as PickleValue;
 
@@ -27,6 +27,7 @@ use crate::base::ballistics::charge_shot::CHARGE_SHOT_PUBLIC_MASK;
 use crate::base::ballistics::stationary_reload::{GunStationaryReload, StationaryReloadState};
 use crate::base::ballistics::shot::{GunInstallation, Shot, ShotTarget};
 use crate::base::ballistics::secondary_gun::SecondaryGun;
+use crate::base::ballistics::overheat_stacks::GunOverheatStacks;
 use crate::base::ballistics::accuracy_stacks::GunAccuracyStacks;
 use crate::base::ballistics::low_charge_shot::GunLowChargeShot;
 use crate::base::ballistics::propellant_gun::GunPropellant;
@@ -115,6 +116,18 @@ const DAMAGE_SPREAD: f32 = 0.25;
 
 /// How long a vehicle burns after its last hit, in seconds.
 const FIRE_DURATION: f64 = 5.0;
+
+/// `SPECIAL_VEHICLE_HEALTH.AMMO_BAY_DESTROYED`: the health a vehicle destroyed by its
+/// ammo bay is shown with, which its clients show it burnt out from.
+const AMMO_BAY_DESTROYED_HEALTH: i16 = -5;
+
+/// `AMMOBAY_DESTRUCTION_MODE.POWDER_EXPLOSION`: an ammo bay's powder exploding.
+const AMMO_BAY_POWDER_EXPLOSION: u8 = 1;
+
+/// The fireball of a vehicle's ammo bay exploding, its `showAmmoBayEffect` volume: under
+/// the common `miscParams/explosionCandleVolumes`' first, the clients play its
+/// `explosion` effect. Our choice.
+const AMMO_BAY_FIREBALL_VOLUME: f32 = 0.0;
 
 /// The most damage stickers a vehicle keeps, see [`BattleVehicle::stick`]: past it, each
 /// new one replaces its oldest. Our choice, for a vehicle hit all over to show it.
@@ -416,6 +429,9 @@ pub struct ClientDriver {
     /// The vehicle's component of its accuracy levels, for one more accurate the longer
     /// it stays slow, which every client shows them from.
     accuracy_stacks: Option<ComponentKey<schema::AccuracyStacksController>>,
+    /// The vehicle's component of its heated shot, for one whose shot heats up the
+    /// longer it stays slow, which every client shows it from.
+    overheat_stacks: Option<ComponentKey<schema::OverheatStacksController>>,
     /// The vehicle's component of its stationary reload, for one whose magazine reloads
     /// only with its turret locked, which every client shows it from.
     stationary_reload: Option<ComponentKey<schema::StationaryReloadController>>,
@@ -556,6 +572,7 @@ impl BattleVehicle {
                 auto_reload_surge: None,
                 auto_reload_surge_state: None,
                 accuracy_stacks: None,
+                overheat_stacks: None,
                 stationary_reload: None,
                 extra_shot_clip: None,
                 propellant_gun: None,
@@ -837,6 +854,12 @@ impl BattleVehicle {
             let mut component = entity.add_component::<schema::AccuracyStacksController>(Audience::AllClients)?;
             component.set_abilityState(accuracy_stacks_state(accuracy_stacks))?;
             driver.accuracy_stacks = Some(component.key());
+        }
+
+        if let Some(overheat_stacks) = self.gun.overheat_stacks() {
+            let mut component = entity.add_component::<schema::OverheatStacksController>(Audience::AllClients)?;
+            show_overheat_stacks(&mut component, overheat_stacks)?;
+            driver.overheat_stacks = Some(component.key());
         }
 
         if let Some(stationary_reload) = self.gun.stationary_reload() {
@@ -1291,8 +1314,8 @@ impl BattleVehicle {
     /// Step its gun's parts at game time `now`, `driven` in the world, those it has: its
     /// dual gun's barrels, its automatic gun's trigger, its temperature, its two
     /// accuracies, its burst charged, its shot heating up, its surge's charges, its
-    /// accuracy levels, its stationary reload, its charge, its secondary gun, its
-    /// low-charge shot.
+    /// accuracy levels, its heated shot, its stationary reload, its charge, its secondary
+    /// gun, its low-charge shot.
     pub fn step_gun(&mut self, app: &mut base::App, driven: &mut Vehicle, now: f64) -> io::Result<()> {
         self.step_dual_gun(app, now)?;
         self.step_auto_shoot(app, driven, now)?;
@@ -1302,6 +1325,7 @@ impl BattleVehicle {
         self.step_charge_shot(app, now)?;
         self.step_auto_reload_surge(app, now)?;
         self.step_accuracy_stacks(app, driven, now)?;
+        self.step_overheat_stacks(app, driven, now)?;
         self.step_stationary_reload(app, driven, now)?;
         self.step_propellant_gun(app, driven, now)?;
         self.step_secondary_gun(app, now)?;
@@ -1577,6 +1601,31 @@ impl BattleVehicle {
         self.apply_modifiers(app, driven)?;
         let Some(component) = self.client_driver().and_then(|driver| driver.accuracy_stacks) else { return Ok(()) };
         app.component(component)?.set_abilityState(state)
+
+    }
+
+    /// Step its gun's heated shot, if it has one, at game time `now`, `driven` in the
+    /// world: heating while slow enough with a shell loaded, see
+    /// [`GunOverheatStacks::settle`], its gun then aiming as its level has it, see
+    /// [`Self::apply_modifiers`], and every client is told once it changed.
+    fn step_overheat_stacks(&mut self, app: &mut base::App, driven: &mut Vehicle, now: f64) -> io::Result<()> {
+
+        let speed_kmh = driven.hull.speed.hypot(driven.hull.slide) * 3.6;
+        let loaded = self.gun.is_loaded(now);
+        let Some(overheat_stacks) = self.gun.overheat_stacks_mut() else { return Ok(()) };
+        overheat_stacks.settle(now, speed_kmh, loaded);
+        if !overheat_stacks.take_changed() {
+            return Ok(());
+        }
+
+        let state = overheat_stacks.state();
+        let level = overheat_stacks.level();
+        debug!(entity_id = %self.entity.id(), ?state, level, "Changed the gun's heated shot");
+        self.apply_modifiers(app, driven)?;
+
+        let Some(component) = self.client_driver().and_then(|driver| driver.overheat_stacks) else { return Ok(()) };
+        let Some(overheat_stacks) = self.gun.overheat_stacks() else { return Ok(()) };
+        show_overheat_stacks(&mut app.component(component)?, overheat_stacks)
 
     }
 
@@ -1921,7 +1970,8 @@ impl BattleVehicle {
     /// [`GunDualAccuracy::dispersion_factor`], its gun aiming as its burst charged has
     /// it, see [`ChargeableBurstDef::aiming`], and as its accuracy level has it, see
     /// [`GunAccuracyStacks::dispersion_factor`] and [`AccuracyStacksDef::stabilized`],
-    /// and as its next shot being a low-charge one has it, see
+    /// and as its heated shot's level has it, see
+    /// [`GunOverheatStacks::dispersion_factor`], and as its next shot being a low-charge one has it, see
     /// [`GunLowChargeShot::dispersion_factor`], and tell its client, if a client drives
     /// it, how it aims and how far it sees now.
     ///
@@ -1968,7 +2018,8 @@ impl BattleVehicle {
         if let Some(chargeable_burst) = self.gun.chargeable_burst().filter(|burst| burst.charged()) {
             driven.turret.aiming_def = chargeable_burst.def().aiming(&driven.turret.aiming_def);
         }
-        let stacks_dispersion = self.gun.accuracy_stacks().map_or(1.0, GunAccuracyStacks::dispersion_factor);
+        let stacks_dispersion = self.gun.accuracy_stacks().map_or(1.0, GunAccuracyStacks::dispersion_factor)
+            * self.gun.overheat_stacks().map_or(1.0, GunOverheatStacks::dispersion_factor);
         if let Some(accuracy_stacks) = self.gun.accuracy_stacks().filter(|stacks| stacks.stabilized()) {
             driven.turret.aiming_def = accuracy_stacks.def().stabilized(&driven.turret.aiming_def);
         }
@@ -2552,8 +2603,10 @@ impl BattleVehicle {
     /// shows one. A damaging hit sets it on fire, which a kill puts out, and counts as
     /// taken, a shell it stopped, alive, as blocked, see [`VehicleEfficiency`]. A wreck
     /// takes none, its clients only see the hit; an invincible vehicle its own, down to
-    /// 1 health point at least, see [`Self::invincible`]. The damage it took, at most
-    /// the health it had, which its shooter counts as dealt.
+    /// 1 health point at least, see [`Self::invincible`]. A decisive shell piercing it
+    /// with less health than its damage, before its spread, destroys its ammo bay, and
+    /// it with it, see [`Shot::decisive`]. The damage it took, at most the health it
+    /// had, which its shooter counts as dealt.
     pub fn take_damage(
         &mut self,
         app: &mut base::App,
@@ -2567,8 +2620,11 @@ impl BattleVehicle {
         let entity_id = self.entity.id();
         let old_health = self.health;
         let alive = self.alive();
+        let decisive = shot.decisive && shell_hit.pierced() && (old_health as f32) < shell_hit.damage;
+        let ammo_bay_destroyed = alive && decisive && self.invincible.is_none();
         let amount = match self.invincible {
             _ if !alive => 0,
+            _ if ammo_bay_destroyed => old_health,
             Some(damage) => damage.min(old_health - 1).max(0),
             None => spread_damage(shell_hit.damage).min(old_health),
         };
@@ -2576,8 +2632,12 @@ impl BattleVehicle {
         let new_health = self.health;
         let killed = new_health == 0;
         let bounds = self.collision.parts[shell_hit.hit.part as usize].bounds;
-        if amount > 0 {
+        if ammo_bay_destroyed {
+            info!(battle, %entity_id, %shooter, "Destroyed a vehicle's ammo bay: {old_health} -> 0");
+        } else if amount > 0 {
             info!(battle, %entity_id, %shooter, "Damaged a vehicle: {amount}, {old_health} -> {new_health}{}", if killed { ", destroyed" } else { "" });
+        }
+        if amount > 0 {
             if let Some(own_vehicle) = self.client_driver().and_then(|driver| driver.own_vehicle) {
                 app.component(own_vehicle)?.set_vehicleHealthInfo(vehicle_health_info(entity_id, new_health))?;
             }
@@ -2594,6 +2654,7 @@ impl BattleVehicle {
             max_health: self.max_health,
             old_health,
             new_health,
+            ammo_bay_destroyed,
         };
         show_damage(&mut app.entity(self.entity)?, shot, shell_hit, bounds, &damage)?;
         if let Some(sticker) = shell_hit.sticker(shot, bounds) {
@@ -3189,6 +3250,22 @@ fn low_charge_shot_public_state(low_charge_shot: &GunLowChargeShot) -> schema::L
     }
 }
 
+/// Set a heated shot's properties to its `component`, as it is now.
+fn show_overheat_stacks(
+    component: &mut Component<'_, schema::OverheatStacksController>,
+    overheat_stacks: &GunOverheatStacks,
+) -> io::Result<()> {
+
+    let start = overheat_stacks.state_start();
+    let end = overheat_stacks.next_change().unwrap_or(0.0);
+    component.set_gainState(overheat_stacks.state() as u8)?;
+    component.set_curLevel(overheat_stacks.level())?;
+    component.set_delayTimerElapsed(overheat_stacks.delay())?;
+    component.set_timeElapsed(overheat_stacks.step_time())?;
+    component.set_timeNextGain(schema::TimeInterval { startTime: start as f32, endTime: end as f32 })
+
+}
+
 /// The `abilityState` of a gun's accuracy levels.
 fn accuracy_stacks_state(accuracy_stacks: &GunAccuracyStacks) -> schema::AccuracyStacksState {
 
@@ -3273,13 +3350,17 @@ struct Damage {
     old_health: i64,
     /// The vehicle's health after it.
     new_health: i64,
+    /// Whether the shell destroyed its ammo bay, see [`Shot::decisive`]: it is shown
+    /// exploding, its health special.
+    ammo_bay_destroyed: bool,
 }
 
 /// Show a vehicle taking a shell's damage: from a shot, one hit point, its segment
 /// encoded over the hit part's `bounds`, its params as `HitParamsEncoder` encodes them,
 /// its hit effect as its context, which the clients play the impact from once, or from
 /// an explosion beside it, its center; and the damage, also as a fraction of its
-/// maximum health out of 255. Then, when it took damage, its new health.
+/// maximum health out of 255. Then, when it took damage, its new health, and its ammo
+/// bay exploding once the shell destroyed it.
 fn show_damage(
     vehicle: &mut Entity<'_, schema::Vehicle>,
     shot: &Shot,
@@ -3317,9 +3398,15 @@ fn show_damage(
         return Ok(());
     }
 
-    vehicle.set_health(damage.new_health as i16)?;
+    let new_health = if damage.ammo_bay_destroyed { AMMO_BAY_DESTROYED_HEALTH } else { damage.new_health as i16 };
+    vehicle.set_health(new_health)?;
     // No extended reason.
-    vehicle.onHealthChanged(damage.new_health as i16, damage.old_health as i16, damage.shooter, ATTACK_REASON_SHOT as u8, -1)
+    vehicle.onHealthChanged(new_health, damage.old_health as i16, damage.shooter, ATTACK_REASON_SHOT as u8, -1)?;
+
+    if damage.ammo_bay_destroyed {
+        vehicle.showAmmoBayEffect(AMMO_BAY_POWDER_EXPLOSION, AMMO_BAY_FIREBALL_VOLUME, 0.0)?;
+    }
+    Ok(())
 
 }
 

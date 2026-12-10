@@ -43,7 +43,8 @@
 //! gun cools, a gun of two accuracies cools down to its own, a burst charged by enemies
 //! pierced aims as it has it, a surge's charges come back, accuracy levels are gained
 //! while slow, a stationary reload locks its turret and goes on, a charge builds up, a
-//! rocket launcher reloads, a gun firing early goes through its reload's stages; and
+//! rocket launcher reloads, a gun firing early goes through its reload's stages, a
+//! shot heats up while slow; and
 //! every client is shown them, and its magazine's shells loading one at a time,
 //! `BattleVehicle::show_loaded`, as the client's components expect:
 //!
@@ -66,6 +67,8 @@
 //!                  SecondaryGunComponent.onDiscreteShot
 //!   low_charge_shot  LowChargeShotController.stateStatus,
 //!                  LowChargeShotPublicController.stateStatus, Vehicle.siegeState
+//!   overheat_stacks  OverheatStacksController: gainState, curLevel,
+//!                  delayTimerElapsed, timeElapsed, timeNextGain
 //! ```
 //!
 //! The modules:
@@ -93,6 +96,8 @@
 //!   secondary_gun  a second gun firing a burst along the first on demand, then
 //!                  reloading: a rocket launcher, a support weapon
 //!   low_charge_shot  a gun firing early during its reload, a low-charge shot
+//!   overheat_stacks  a shot heating up while its vehicle stays slow, dealing more,
+//!                  decisive at its top level, until fired
 //!   shot           a shell's flight, step by step as the battle goes, until it lands
 //!   history        the vehicles as they were on the last ticks, which shells fly against
 //!   speed          a shell's speed, and the armour it pierces at it
@@ -113,6 +118,7 @@ pub mod extra_shot_clip;
 pub mod propellant_gun;
 pub mod secondary_gun;
 pub mod low_charge_shot;
+pub mod overheat_stacks;
 pub mod chargeable_burst;
 pub mod charge_shot;
 pub mod history;

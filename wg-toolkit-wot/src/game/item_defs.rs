@@ -63,6 +63,19 @@ const AXLE_SPREAD: f32 = 0.1;
 /// `siege_mode` section doesn't say: `_readSiegeModeParams`' default.
 const SIEGE_SWITCH_TIME: f32 = 2.0;
 
+/// The top level of a vehicle's heated shot, see [`OverheatStacksDef`]:
+/// `OverheatStacksParams`' fixed `levelMax`.
+const OVERHEAT_MAX_LEVEL: u8 = 255;
+
+/// How long each step of a heated shot's levels takes, gained or lost, in seconds, see
+/// [`OverheatStacksDef`]: `OverheatStacksParams`' fixed `gainTime`.
+const OVERHEAT_GAIN_TIME: f32 = 1.0;
+
+/// The most less a heated shot disperses, a share of its dispersion, see
+/// [`OverheatStacksDef::dispersion_factor`]: `OverheatStacksParams`' clamp of its
+/// `aimLevelBonus`, per level.
+const OVERHEAT_MAX_LEVEL_DISPERSION_BONUS: f32 = 0.99;
+
 
 /// What it takes to give a vehicle to an account: its descriptor with the default
 /// modules, its crew and its default ammunition.
@@ -1155,6 +1168,9 @@ pub struct MagazineDef {
     /// How its gun fires early during its reload, for a gun with the `lowChargeShot`
     /// mechanic: a Gorilla's.
     pub low_charge_shot_def: Option<LowChargeShotDef>,
+    /// How its shot heats up while its vehicle stays slow, for a vehicle with the
+    /// `overheatStacks` mechanic: a Hirschkäfer's.
+    pub overheat_stacks_def: Option<OverheatStacksDef>,
 }
 
 /// How a vehicle's next shot gets more accurate while it stays slow, its
@@ -1182,6 +1198,36 @@ pub struct AccuracyStacksDef {
     /// How much less its gun disperses moving and turning at its top level, a share of
     /// those dispersions: `stabilizeBonus`.
     pub stabilize_bonus: f32,
+}
+
+/// How a vehicle's next shot heats up while it stays slow, its
+/// `mechanics/overheatStacks` section, as `OverheatStacksParams` reads it: past a delay
+/// spent slow enough, its levels climb a step after each gain time, up to its top one,
+/// each dealing more damage, less dispersed; faster, the delay drains, then its levels;
+/// a shot or a shell change drops them all.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OverheatStacksDef {
+    /// Its top level: `levelMax`, always [`OVERHEAT_MAX_LEVEL`].
+    pub max_level: u8,
+    /// How long each step of its levels takes, gained or lost, in seconds: `gainTime`,
+    /// always [`OVERHEAT_GAIN_TIME`].
+    pub gain_time: f32,
+    /// How long its levels take to climb from none to its top one, in seconds:
+    /// `heatingTime`.
+    pub heating_time: f32,
+    /// How long its levels take to drop from its top one to none, in seconds:
+    /// `coolingTime`.
+    pub cooling_time: f32,
+    /// What its shot's damage is multiplied by at its top level: `dmgBonus`.
+    pub damage_bonus: f32,
+    /// One more than how much less its shot disperses at its top level, a share of its
+    /// dispersion: `aimBonus`.
+    pub aim_bonus: f32,
+    /// The fastest it heats at, in km/h: `gainMaxSpd`.
+    pub max_gain_speed: f32,
+    /// How long it stays slow enough before its levels climb, and too fast before they
+    /// drop, in seconds: `delayTimerDuration`.
+    pub delay_time: f32,
 }
 
 /// How a vehicle hurries its magazine's shell loading on demand, its
@@ -1462,6 +1508,7 @@ impl Default for MagazineDef {
             extra_shot_clip_def: None,
             propellant_gun_def: None,
             low_charge_shot_def: None,
+            overheat_stacks_def: None,
         }
     }
 }
@@ -1962,6 +2009,64 @@ impl LowChargeShotDef {
 
 }
 
+impl OverheatStacksDef {
+
+    /// Read a vehicle's `overheatStacks` section, of the vehicle of the given name.
+    fn read(section: &Element, name: &str) -> io::Result<Self> {
+
+        let heating_time = Self::read_float(section, "heatingTime", name)?;
+        let cooling_time = Self::read_float(section, "coolingTime", name)?;
+        if heating_time <= 0.0 || cooling_time <= 0.0 {
+            return Err(invalid(format!("{name} has no valid overheatStacks heating and cooling times")));
+        }
+
+        Ok(Self {
+            max_level: OVERHEAT_MAX_LEVEL,
+            gain_time: OVERHEAT_GAIN_TIME,
+            heating_time,
+            cooling_time,
+            damage_bonus: Self::read_float(section, "dmgBonus", name)?,
+            aim_bonus: Self::read_float(section, "aimBonus", name)?,
+            max_gain_speed: Self::read_float(section, "gainMaxSpd", name)?,
+            delay_time: Self::read_float(section, "delayTimerDuration", name)?,
+        })
+
+    }
+
+    /// A non-negative float of the vehicle `name`'s section, at `key`.
+    fn read_float(section: &Element, key: &str, name: &str) -> io::Result<f32> {
+        section.get_child_float(key)
+            .filter(|&value| value >= 0.0)
+            .ok_or_else(|| invalid(format!("{name} has no valid overheatStacks/{key}")))
+    }
+
+    /// How many levels a step gains: `levelInc`.
+    pub fn level_gain(&self) -> f32 {
+        f32::from(self.max_level) * self.gain_time / self.heating_time
+    }
+
+    /// How many levels a step loses: `levelDec`.
+    pub fn level_loss(&self) -> f32 {
+        f32::from(self.max_level) * self.gain_time / self.cooling_time
+    }
+
+    /// What its shot's damage is multiplied by at this level: one more than its
+    /// `dmgLevelBonus` per level.
+    pub fn damage_factor(&self, level: u8) -> f32 {
+        let level_bonus = (self.damage_bonus - 1.0) / f32::from(self.max_level);
+        1.0 + level_bonus * f32::from(level)
+    }
+
+    /// What its shot's dispersion is multiplied by at this level: one less its
+    /// `aimLevelBonus` per level.
+    pub fn dispersion_factor(&self, level: u8) -> f32 {
+        let level_bonus = ((self.aim_bonus - 1.0) / f32::from(self.max_level))
+            .clamp(0.0, OVERHEAT_MAX_LEVEL_DISPERSION_BONUS);
+        1.0 - level_bonus * f32::from(level)
+    }
+
+}
+
 impl AutoReloadDef {
 
     /// Read a gun's `autoreload` section, of the gun of the given name: a single time
@@ -2306,6 +2411,10 @@ impl VehicleDef {
             low_charge_shot_def: gun.child("mechanics")
                 .and_then(|mechanics| mechanics.get_child_element("lowChargeShot"))
                 .map(|section| LowChargeShotDef::read(section, gun.name))
+                .transpose()?,
+            overheat_stacks_def: vehicle.get_child_element("mechanics")
+                .and_then(|mechanics| mechanics.get_child_element("overheatStacks"))
+                .map(|section| OverheatStacksDef::read(section, name))
                 .transpose()?,
         };
 
@@ -3709,6 +3818,21 @@ mod tests {
         assert_eq!([stacks.max_gain_speed, stacks.gain_time], [20.0, 5.0]);
         assert!((stacks.dispersion_factor(4) - 0.84).abs() < 1e-6);
         assert!((stacks.stabilize_bonus - 0.7).abs() < 1e-6);
+    }
+
+    /// The Hirschkäfer's real heated shot: 2 s slow before 14 s of heating, 10 s of
+    /// cooling, ×1.25 damage and 13.5% less dispersed at its top level.
+    #[test]
+    fn real_overheat_stacks() {
+        let Ok(res) = std::env::var("WGT_RES_PATH") else { return };
+        let fs = ResFilesystem::new(res).unwrap();
+        let def = VehicleDef::load(&fs, "germany", "G189_Hirschkafer").unwrap();
+        let stacks = def.magazine_def.overheat_stacks_def.clone().unwrap();
+        assert_eq!([stacks.heating_time, stacks.cooling_time], [14.0, 10.0]);
+        assert_eq!([stacks.max_gain_speed, stacks.delay_time], [10.0, 2.0]);
+        assert!((stacks.level_gain() - 255.0 / 14.0).abs() < 1e-4);
+        assert!((stacks.damage_factor(255) - 1.25).abs() < 1e-6);
+        assert!((stacks.dispersion_factor(255) - 0.864815).abs() < 1e-5);
     }
 
     /// The AS XX 40 t's real stationary reload: its turret locked straight ahead, 4.5 s

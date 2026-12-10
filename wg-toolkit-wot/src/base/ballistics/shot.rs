@@ -84,6 +84,11 @@ pub struct Shot {
     /// Which of its vehicle's guns fired it: its tracer starts there, and its shooter's
     /// client tells its hits by it. The same off its ricochets.
     pub installation: GunInstallation,
+    /// Whether its damage is decisive, fired at a heated shot's top level, see
+    /// [`GunOverheatStacks`](super::overheat_stacks::GunOverheatStacks): a vehicle it
+    /// pierces with less health than its damage, before its spread, has its ammo bay
+    /// destroyed, and it with it. The same off its ricochets.
+    pub decisive: bool,
     /// The times it ricocheted.
     pub ricochets: u32,
     /// How long before the battle's time it meets the vehicles, in seconds, see
@@ -430,6 +435,7 @@ impl Shot {
         Some(Self {
             rewind: self.rewind,
             installation: self.installation,
+            decisive: self.decisive,
             ..Self::launch(self.id, self.def.clone(), launch, self.ricochets + 1)
         })
 
@@ -444,6 +450,7 @@ impl Shot {
             burst: None,
             barrel: 0,
             volley: false,
+            decisive: false,
             installation: GunInstallation::Main,
             ricochets,
             rewind: 0.0,

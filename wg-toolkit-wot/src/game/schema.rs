@@ -31,6 +31,7 @@ pub fn register(app: &mut base::App) -> Result<(), BindError> {
     app.register_component::<ChargeShotComponent>()?;
     app.register_component::<AutoreloaderSurgeController>()?;
     app.register_component::<AccuracyStacksController>()?;
+    app.register_component::<OverheatStacksController>()?;
     app.register_component::<StationaryReloadController>()?;
     app.register_component::<ExtraShotClipComponent>()?;
     app.register_component::<PropellantGunController>()?;
@@ -203,6 +204,9 @@ entity_schema! {
             // An explosion beside the vehicle, its damage as `showDamageFromShot`'s.
             fn showDamageFromExplosion(attacker: EntityId, center: Vec3, effects_index: u8, damage: i32, damage_factor: u8, gun_installation_index: u8);
             fn onHealthChanged(new_health: i16, old_health: i16, attacker: EntityId, attack_reason: u8, extended_reason: i8);
+            // Its ammo bay burning off or exploding, an `AMMOBAY_DESTRUCTION_MODE`, its
+            // fireball's volume choosing the explosion's effect.
+            fn showAmmoBayEffect(mode: u8, fireball_volume: f32, projected_turret_speed: f32);
         }
         cell {
             fn trackRelativePointWithGun(point: Vec3);
@@ -697,6 +701,27 @@ script_dict! {
         pub gainTime: f32,
         /// How much less its gun disperses per level, a share of its dispersion.
         pub aimLevelBonus: f32,
+    }
+}
+
+component_schema! {
+    /// The heated shot of a vehicle whose shot heats up the longer it stays slow, its
+    /// `mechanics/overheatStacks`: every client shows its state and level from it, and
+    /// its own client runs its delay and step's progress on from it.
+    pub OverheatStacksController {
+        cell {
+            /// Its `OVERHEAT_GAIN_STATE`.
+            gainState: u8,
+            /// Its level, of 255.
+            curLevel: u8,
+            /// How full its delay was at `timeNextGain`'s start, in seconds.
+            delayTimerElapsed: f32,
+            /// Its progress toward its next step at `timeNextGain`'s start, in seconds.
+            timeElapsed: f32,
+            /// When its state started or last stepped, and when its next step or end is
+            /// due, see [`TimeInterval`]: its end 0 while none is.
+            timeNextGain: TimeInterval,
+        }
     }
 }
 
