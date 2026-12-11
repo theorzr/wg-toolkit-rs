@@ -288,7 +288,8 @@ impl Gun {
     /// fired, the gun waits for its magazine's interval while it has some left, else
     /// reloads whole with its next shell, or another one once there is none of it left.
     /// That reload starts now, the burst's other shells in it, for the client to know
-    /// when it can fire again as soon as it fires. A gun whose shot heats up fires it
+    /// when it can fire again as soon as it fires; a charged burst's next shell loads in
+    /// the burst's interval instead, see [`GunChargeableBurst`]. A gun whose shot heats up fires it
     /// with its level's damage, and nothing while blocked, see [`GunChargeShot`]; a gun
     /// of a stationary reload nothing unless idle, see [`GunStationaryReload`]; a
     /// magazine reloading while it holds its last shell fires it meanwhile, see
@@ -300,70 +301,7 @@ impl Gun {
     ///
     /// A dual gun fires its active barrel instead, see [`DualGun::fire`].
     pub fn fire(&mut self, now: f64, aim: &GunAim) -> Option<Shot> {
-
-        if self.dual_gun.is_some() {
-            return self.fire_barrel(now, aim);
-        }
-
-        self.settle_low_charge_shot(now);
-        let fires_early = self.low_charge_shot.as_ref().is_some_and(GunLowChargeShot::fires_early);
-        if fires_early && self.full_magazine() > 0 {
-            self.magazine_shells = self.full_magazine();
-            self.reload = None;
-        }
-        let fires_last = self.extra_shot_clip.as_ref().is_some_and(|extra_shot_clip| extra_shot_clip.fires_last(now));
-        if self.burst_shells.is_some() || !(self.is_loaded(now) || fires_last) || self.magazine_shells == 0 {
-            return None;
-        }
-        if self.stationary_reload.as_ref().is_some_and(|stationary_reload| !stationary_reload.fires()) {
-            return None;
-        }
-        if let Some(charge_shot) = &mut self.charge_shot {
-            charge_shot.settle(now);
-            if !charge_shot.fires() {
-                return None;
-            }
-        }
-
-        let burst = self.burst_size().min(self.magazine_shells);
-        let mut shot = self.shoot(now, aim)?;
-        shot.burst = Some(burst);
-        if let Some(charge_shot) = &mut self.charge_shot {
-            let damage_factor = charge_shot.damage_factor();
-            shot.def.damage_near *= damage_factor;
-            shot.def.damage_far *= damage_factor;
-            charge_shot.fired();
-        }
-        if let Some(propellant) = &mut self.propellant_gun {
-            propellant.settle(now);
-            if !propellant.def().forbidden_shells.contains(&shot.def.compact_descr) {
-                let damage_factor = propellant.damage_factor(now);
-                shot.def.damage_near *= damage_factor;
-                shot.def.damage_far *= damage_factor;
-                propellant.fired(now);
-            }
-        }
-        if let Some(overheat_stacks) = &mut self.overheat_stacks {
-            let damage_factor = overheat_stacks.damage_factor();
-            shot.def.damage_near *= damage_factor;
-            shot.def.damage_far *= damage_factor;
-            shot.decisive = overheat_stacks.at_max_level();
-            overheat_stacks.fired(now);
-        }
-
-        // The rest of its burst to come, then the magazine's interval, or a whole reload
-        // once the burst empties it.
-        if burst > 1 {
-            let burst_time = (burst - 1) as f32 * self.magazine_def.burst_interval;
-            let wait = if self.magazine_shells > burst - 1 { self.interval() } else { self.reload_time() };
-            self.burst_shells = Some((burst - 1, now + f64::from(self.magazine_def.burst_interval)));
-            self.start_reload(now, burst_time + wait);
-        } else {
-            self.after_shots(now);
-        }
-
-        Some(shot)
-
+        if self.dual_gun.is_some() { self.fire_barrel(now, aim) } else { self.fire_magazine(now, aim) }
     }
 
     /// Fire a dual gun's active barrel, if it can, see [`DualGun::fire`]: the shell
@@ -424,19 +362,91 @@ impl Gun {
 
     }
 
+    /// Fire the loaded shell of its magazine at game time `now`, aimed so, the first of
+    /// a burst, its reload starting, as [`Self::fire`] does for a gun of a single barrel.
+    fn fire_magazine(&mut self, now: f64, aim: &GunAim) -> Option<Shot> {
+
+        self.settle_low_charge_shot(now);
+        let fires_early = self.low_charge_shot.as_ref().is_some_and(GunLowChargeShot::fires_early);
+        if fires_early && self.full_magazine() > 0 {
+            self.magazine_shells = self.full_magazine();
+            self.reload = None;
+        }
+        let fires_last = self.extra_shot_clip.as_ref().is_some_and(|extra_shot_clip| extra_shot_clip.fires_last(now));
+        if self.burst_shells.is_some() || !(self.is_loaded(now) || fires_last) || self.magazine_shells == 0 {
+            return None;
+        }
+        if self.stationary_reload.as_ref().is_some_and(|stationary_reload| !stationary_reload.fires()) {
+            return None;
+        }
+        if let Some(charge_shot) = &mut self.charge_shot {
+            charge_shot.settle(now);
+            if !charge_shot.fires() {
+                return None;
+            }
+        }
+
+        let burst = self.burst_size().min(self.magazine_shells);
+        let mut shot = self.shoot(now, aim)?;
+        shot.burst = Some(burst);
+        if let Some(charge_shot) = &mut self.charge_shot {
+            let damage_factor = charge_shot.damage_factor();
+            shot.def.damage_near *= damage_factor;
+            shot.def.damage_far *= damage_factor;
+            charge_shot.fired();
+        }
+        if let Some(propellant) = &mut self.propellant_gun {
+            propellant.settle(now);
+            if !propellant.def().forbidden_shells.contains(&shot.def.compact_descr) {
+                let damage_factor = propellant.damage_factor(now);
+                shot.def.damage_near *= damage_factor;
+                shot.def.damage_far *= damage_factor;
+                propellant.fired(now);
+            }
+        }
+        if let Some(overheat_stacks) = &mut self.overheat_stacks {
+            let damage_factor = overheat_stacks.damage_factor();
+            shot.def.damage_near *= damage_factor;
+            shot.def.damage_far *= damage_factor;
+            shot.decisive = overheat_stacks.at_max_level();
+            overheat_stacks.fired(now);
+        }
+
+        // The rest of its burst to come, then the magazine's interval, or a whole reload
+        // once the burst empties it. A charged burst's next shell loads in the burst's
+        // interval, its reload starting once its last one is fired.
+        if burst > 1 {
+            let burst_interval = self.magazine_def.burst_interval;
+            let burst_time = (burst - 1) as f32 * burst_interval;
+            let wait = if self.magazine_shells > burst - 1 { self.interval() } else { self.reload_time() };
+            self.burst_shells = Some((burst - 1, now + f64::from(burst_interval)));
+            let reload_time = if self.chargeable_burst.is_some() { burst_interval } else { burst_time + wait };
+            self.start_reload(now, reload_time);
+        } else {
+            self.after_shots(now);
+        }
+
+        Some(shot)
+
+    }
+
     /// Fire a shell of the magazine at game time `now`, aimed so, without waiting or
-    /// reloading: it starts flying, one fewer of a charged burst.
+    /// reloading: it starts flying, one fewer of a charged burst, and charging its gun's
+    /// burst only if not fired by one.
     fn shoot(&mut self, now: f64, aim: &GunAim) -> Option<Shot> {
 
         if self.magazine_shells == 0 {
             return None;
         }
 
-        let shot = self.take_shell(now, aim)?;
+        let mut shot = self.take_shell(now, aim)?;
         self.magazine_shells -= 1;
+
         if let Some(chargeable_burst) = &mut self.chargeable_burst {
+            shot.charges_burst = !chargeable_burst.charged();
             chargeable_burst.fired();
         }
+        
         Some(shot)
 
     }
@@ -448,12 +458,11 @@ impl Gun {
     /// its last shell starts its reload once it holds one, and takes longer once that
     /// one is fired, see [`Self::extra_shot_fired`].
     fn after_shots(&mut self, now: f64) {
-        
-        if self.extra_shot_clip.is_some() && self.extra_shot_fired(now) {
-            return;
-        }
 
-        if self.auto_reload.is_some() {
+        let extra_shot_fired = self.extra_shot_clip.is_some() && self.extra_shot_fired(now);
+        if extra_shot_fired {
+            // Its last shell set its reload, see `extra_shot_fired`.
+        } else if self.auto_reload.is_some() {
 
             if self.magazine_shells == 0 {
                 self.load_next();
@@ -534,7 +543,8 @@ impl Gun {
 
     /// Fire the shells of the burst going on due by game time `now`, as [`Self::fire`]
     /// does, whose reload goes on. Once the burst empties the magazine, the gun loads
-    /// its next shell.
+    /// its next shell. A charged burst's shells each load the next one in the burst's
+    /// interval, its last one starting the gun's reload.
     fn fire_burst(&mut self, now: f64, aim: &GunAim) -> Vec<Shot> {
 
         let mut shots = Vec::new();
@@ -549,6 +559,12 @@ impl Gun {
 
             if left > 1 {
                 self.burst_shells = Some((left - 1, at + f64::from(self.magazine_def.burst_interval)));
+                if self.chargeable_burst.is_some() {
+                    self.start_reload(now, self.magazine_def.burst_interval);
+                }
+            } else if self.chargeable_burst.is_some() {
+                self.burst_shells = None;
+                self.after_shots(now);
             } else {
                 self.burst_shells = None;
                 if self.magazine_shells == 0 {
@@ -743,20 +759,23 @@ impl Gun {
 
     }
 
-    /// One of its shells pierced an enemy at game time `now`: a gun firing its bursts
-    /// only once charged charges, see [`GunChargeableBurst::pierced`], and its magazine,
-    /// if loaded, holds its whole burst at once.
-    pub fn pierced(&mut self, now: f64) {
+    /// This shell of its pierced an enemy at game time `now`: a gun firing its bursts
+    /// only once charged charges, by its single shells only, see
+    /// [`GunChargeableBurst::pierced`], and its magazine, if loaded, holds its whole
+    /// burst at once.
+    pub fn pierced(&mut self, shot: &Shot, now: f64) {
 
         let burst_size = self.magazine_def.burst_size;
-        let Some(chargeable_burst) = &mut self.chargeable_burst else { return };
-        if !chargeable_burst.pierced(burst_size) {
-            return;
-        }
-
-        self.settle(now);
-        if self.burst_shells.is_none() && self.magazine_shells > 0 {
-            self.magazine_shells = self.full_magazine();
+        let burst_charged = self.chargeable_burst
+            .as_mut()
+            .filter(|_| shot.charges_burst)
+            .is_some_and(|chargeable_burst| chargeable_burst.pierced(burst_size));
+        
+        if burst_charged {
+            self.settle(now);
+            if self.burst_shells.is_none() && self.magazine_shells > 0 {
+                self.magazine_shells = self.full_magazine();
+            }
         }
 
     }
@@ -979,29 +998,30 @@ impl Gun {
     pub fn reload_magazine(&mut self, now: f64) -> bool {
 
         self.settle(now);
-        if self.stationary_reload.is_some() {
-            return self.toggle_stationary_reload(now);
-        }
-        if self.magazine_size() <= 1 || self.burst_shells.is_some() || self.magazine_shells == 0 {
-            return false;
-        }
-        if self.extra_shot_clip.as_ref().is_some_and(GunExtraShotClip::reloading) {
-            return false;
-        }
 
+        // Not without a magazine, while firing a burst, empty, or reloading whole.
+        let refused = self.magazine_size() <= 1
+            || self.burst_shells.is_some()
+            || self.magazine_shells == 0
+            || self.extra_shot_clip.as_ref().is_some_and(GunExtraShotClip::reloading);
         let other_shell = self.next_shell != self.loaded_shell;
-        if self.extra_shot_clip.is_some() && !other_shell {
-            return self.reload_holding_last(now);
-        }
-        if self.magazine_shells == self.full_magazine() && !other_shell {
-            return false;
-        }
+        let full = self.magazine_shells == self.full_magazine();
 
-        self.magazine_shells = 0;
-        self.load_next();
-        self.start_reload(now, self.reload_time());
-        self.load_first_shell();
-        true
+        if self.stationary_reload.is_some() {
+            self.toggle_stationary_reload(now)
+        } else if refused {
+            false
+        } else if self.extra_shot_clip.is_some() && !other_shell {
+            self.reload_holding_last(now)
+        } else if full && !other_shell {
+            false
+        } else {
+            self.magazine_shells = 0;
+            self.load_next();
+            self.start_reload(now, self.reload_time());
+            self.load_first_shell();
+            true
+        }
 
     }
 
@@ -1131,19 +1151,17 @@ impl Gun {
         if let Some(propellant) = &mut self.propellant_gun {
             propellant.start(now);
         }
-        if let Some(dual_gun) = &mut self.dual_gun {
-            dual_gun.start_loading(now);
-            return;
-        }
-        if let Some(stationary_reload) = &mut self.stationary_reload {
-            stationary_reload.start();
-            return;
-        }
-
-        self.start_reload(now, self.reload_time());
-        self.load_first_shell();
         if let Some(surge) = &mut self.auto_reload_surge {
             surge.start(now, false);
+        }
+
+        if let Some(dual_gun) = &mut self.dual_gun {
+            dual_gun.start_loading(now);
+        } else if let Some(stationary_reload) = &mut self.stationary_reload {
+            stationary_reload.start();
+        } else {
+            self.start_reload(now, self.reload_time());
+            self.load_first_shell();
         }
 
     }
@@ -1277,12 +1295,10 @@ impl Gun {
         let held = self.magazine_shells;
         let full = self.full_magazine();
         let shell_time = self.reload_time() / self.magazine_size() as f32;
+        let reload_over = self.is_loaded(now) && self.reload.is_some();
         if let Some(stationary_reload) = &mut self.stationary_reload {
             self.magazine_shells += stationary_reload.settle(now, held, full, shell_time);
-            return;
-        }
-
-        if self.auto_reload.is_some() {
+        } else if self.auto_reload.is_some() {
             while let Some(loaded) = self.auto_reload.as_mut().and_then(|auto_reload| auto_reload.take_due(now)) {
                 self.magazine_shells += 1;
                 if let Some(surge) = &mut self.auto_reload_surge {
@@ -1294,19 +1310,12 @@ impl Gun {
             if let Some(surge) = &mut self.auto_reload_surge {
                 surge.settle(now, magazine_full);
             }
-            return;
-        }
-
-        let reload_over = self.is_loaded(now) && self.reload.is_some();
-        if let Some(extra_shot_clip) = self.extra_shot_clip.as_mut().filter(|clip| clip.reloading()) {
+        } else if let Some(extra_shot_clip) = self.extra_shot_clip.as_mut().filter(|clip| clip.reloading()) {
             if reload_over {
                 extra_shot_clip.reset();
                 self.magazine_shells = full;
             }
-            return;
-        }
-
-        if self.magazine_shells == 0 && reload_over {
+        } else if self.magazine_shells == 0 && reload_over {
             self.magazine_shells = full;
         }
 
@@ -1826,25 +1835,33 @@ mod tests {
         let mut gun = filled(Gun::new(vec![(shell_of(1), 20)], 10.0).with_magazine(def));
         assert_eq!(magazine_shells(&gun), [1]);
 
-        // Single shells while not charged.
-        assert_eq!(fire(&mut gun, 0.0).unwrap().burst, Some(1));
+        // Single shells while not charged, charging it.
+        let single = fire(&mut gun, 0.0).unwrap();
+        assert!(single.burst == Some(1) && single.charges_burst);
         assert_eq!(gun.reload(), reloading(10.0, 10.0));
-        gun.pierced(1.0);
-        gun.pierced(2.0);
+        gun.pierced(&single, 1.0);
+        gun.pierced(&single, 2.0);
         assert!(gun.chargeable_burst().unwrap().charged());
 
         // Charged while reloading, its magazine fills with its whole burst.
         assert!(gun.take_loaded(10.0));
         assert_eq!(magazine_shells(&gun), [2]);
-        assert_eq!(fire(&mut gun, 10.0).unwrap().burst, Some(2));
-        fire_burst(&mut gun, 10.5).unwrap();
-        assert_eq!(gun.reload(), reloading(10.5, 20.5));
-        assert!(!gun.chargeable_burst().unwrap().charged());
+        // Its burst's shells charge it no more, even landing once it is not charged. Its
+        // next shell loads in the burst's interval, its last one starting its reload.
+        let first = fire(&mut gun, 10.0).unwrap();
+        assert!(first.burst == Some(2) && !first.charges_burst);
+        assert_eq!(gun.reload(), reloading(0.5, 10.5));
+        let last = fire_burst(&mut gun, 10.5).unwrap();
+        assert!(!last.charges_burst);
+        assert_eq!(gun.reload(), reloading(10.0, 20.5));
+        gun.pierced(&last, 11.0);
+        let chargeable_burst = gun.chargeable_burst().unwrap();
+        assert!(!chargeable_burst.charged() && chargeable_burst.charges() == 0);
 
         // Charged loaded, its magazine takes its burst's other shell at once.
         assert!(gun.take_loaded(20.5));
-        gun.pierced(21.0);
-        gun.pierced(21.0);
+        gun.pierced(&single, 21.0);
+        gun.pierced(&single, 21.0);
         assert_eq!(magazine_shells(&gun), [2]);
 
     }

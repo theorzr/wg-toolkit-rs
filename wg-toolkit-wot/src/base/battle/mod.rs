@@ -2086,11 +2086,11 @@ impl Battle {
                 enemy.fury_hit(app, now, killed)?;
             }
 
-            // A gun firing its bursts only once charged counts the enemies it pierces.
+            // Its gun's mechanics counting the enemies it pierces.
             if shell_hit.pierced() {
-                enemy.gun.pierced(now);
+                enemy.gun.pierced(&shot, now);
             }
-            
+
         }
 
         // A laser target designator's shell marks the enemy it hits, if it survives.

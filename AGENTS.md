@@ -149,6 +149,38 @@ match class {
   doc comment, or inline the code. Closures belong where one is needed, as an iterator
   adapter's argument (`map`, `filter`, `find_map`, `map_err`…). A filter closure that only
   one query uses is written inline at the call, not as a named `fn` returning `impl Fn`.
+- A function shared by several mechanics, an event or a step of their owner
+  (`Gun::pierced`, `Gun::settle`, `Gun::start_loading`…), never ends early for one of
+  them: no `let Some(x) = &mut self.x else { return };`, no `return` after one
+  mechanic's part. Each mechanic's part is its own `if let Some(x) = &mut self.x { … }`
+  block, and mechanics replacing each other an `if … else if … else` chain, so that a
+  mechanic added later still runs after them. Give such a function what the mechanics
+  need to decide for themselves (the `Shot` that pierced, not a pre-checked call).
+  Refusing the whole call (the gun can't fire now) may still return early, as a guard
+  at the top; a function of one mechanic's own (`Gun::surge`, `step_scanner`) may
+  return early as it likes.
+
+```rust
+// Not this:
+pub fn pierced(&mut self, now: f64) {
+    let Some(chargeable_burst) = &mut self.chargeable_burst else { return };
+    if !chargeable_burst.pierced(burst_size) {
+        return;
+    }
+    …
+}
+
+// This:
+pub fn pierced(&mut self, shot: &Shot, now: f64) {
+    let burst_charged = self.chargeable_burst
+        .as_mut()
+        .filter(|_| shot.charges_burst)
+        .is_some_and(|chargeable_burst| chargeable_burst.pierced(burst_size));
+    if burst_charged {
+        …
+    }
+}
+```
 
 ### Angles
 

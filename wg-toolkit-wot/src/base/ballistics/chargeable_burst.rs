@@ -6,7 +6,7 @@
 //! ```text
 //!   not charged   single shells, each piercing an enemy a charge
 //!   charged       its next shot fires its burst, aiming as its modifiers have it,
-//!                 its shells piercing no more charges
+//!                 its burst's shells piercing no charges, even landing after it
 //!   burst fired   not charged again, its charges counted from none
 //! ```
 

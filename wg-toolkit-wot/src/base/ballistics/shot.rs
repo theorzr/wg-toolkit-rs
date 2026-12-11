@@ -93,6 +93,11 @@ pub struct Shot {
     /// designator was on, see the battle's `designator` module. The same off its
     /// ricochets.
     pub designating: bool,
+    /// Whether an enemy it pierces charges its gun's burst, fired by a gun firing its
+    /// bursts only once charged while not charged, see
+    /// [`GunChargeableBurst`](super::chargeable_burst::GunChargeableBurst): none of its
+    /// burst's shells. The same off its ricochets.
+    pub charges_burst: bool,
     /// The times it ricocheted.
     pub ricochets: u32,
     /// How long before the battle's time it meets the vehicles, in seconds, see
@@ -441,6 +446,7 @@ impl Shot {
             installation: self.installation,
             decisive: self.decisive,
             designating: self.designating,
+            charges_burst: self.charges_burst,
             ..Self::launch(self.id, self.def.clone(), launch, self.ricochets + 1)
         })
 
@@ -457,6 +463,7 @@ impl Shot {
             volley: false,
             decisive: false,
             designating: false,
+            charges_burst: false,
             installation: GunInstallation::Main,
             ricochets,
             rewind: 0.0,
