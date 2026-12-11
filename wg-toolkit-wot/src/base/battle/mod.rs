@@ -1801,7 +1801,7 @@ impl Battle {
 
         spotting.update(now, vehicles, world, history);
         for participant in participants.iter_mut() {
-            participant.spot(app, vehicles, spotting, now)?;
+            participant.spot(app, vehicles, world, spotting, now)?;
             participant.keep_lock(app, vehicles)?;
             participant.follow(app, vehicles, world)?;
         }

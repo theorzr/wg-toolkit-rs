@@ -148,6 +148,10 @@ const DROWN_TIME: f64 = 10.0;
 const DROWN_SAFE: u8 = 0;
 const DROWN_DANGER: u8 = 2;
 
+/// The `position` of a `vehiclesInfo` entry its client's minimap doesn't show:
+/// `ClientArena.NONE_POSITION`.
+const NONE_POSITION: [i16; 2] = [i16::MIN; 2];
+
 /// `ATTACK_REASON.SHOT`'s and `ATTACK_REASON.DROWNING`'s indexes in `ATTACK_REASONS`.
 pub const ATTACK_REASON_SHOT: i8 = 0;
 const ATTACK_REASON_DROWNING: i8 = 5;
@@ -2958,6 +2962,26 @@ impl BattleVehicle {
 
     }
 
+    /// Show it on the minimap of the client of this `vehiclesInfo`, at this position in
+    /// the world, or no longer: the client shows there the vehicles it knows of beyond
+    /// its view area, which it has no entity of. The entry's change applies once its
+    /// generation is set again, to the same.
+    pub fn show_on_minimap(
+        &self,
+        app: &mut base::App,
+        vehicles_info: ComponentKey<schema::AvatarVehiclesInfo>,
+        position: Option<Vec3>,
+    ) -> io::Result<()> {
+
+        let position = position.map_or(NONE_POSITION, |position| [position.x as i16, position.z as i16]);
+        let index = self.info_index;
+
+        let mut vehicles_info = app.component(vehicles_info)?;
+        vehicles_info.set_vehiclesInfo_at(info_path(index, "position"), position)?;
+        vehicles_info.set_vehiclesInfo_at(info_path(index, "__generation"), self.info.__generation)
+
+    }
+
 }
 
 impl ClientDriver {
@@ -3079,8 +3103,8 @@ fn vehicle_info(id: EntityId, public: &schema::PublicVehicleInfo, account_dbid: 
         activePetID: 0,
         tkills: 0,
         fogOfWar: 0,
-        // Unknown, as captured.
-        position: [i16::MIN; 2],
+        // Not on the minimap, see `BattleVehicle::show_on_minimap`.
+        position: NONE_POSITION,
         __generation: 0,
     }
 }

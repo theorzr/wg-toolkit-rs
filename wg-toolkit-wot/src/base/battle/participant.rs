@@ -1,11 +1,12 @@
 //! A client in a battle: its avatar, its vehicle, its own arena info, what it sees of the
-//! others' vehicles, what its auto-aim is locked on, what it watches once its vehicle is
-//! destroyed, and whether it is done loading.
+//! others' vehicles, within its view area, and on its minimap beyond, what its auto-aim
+//! is locked on, what it watches once its vehicle is destroyed, and whether it is done
+//! loading.
 
 use std::io;
 
+use glam::{Vec2, Vec3};
 use tracing::info;
-use glam::Vec3;
 
 use wgtk::app::entity::{ComponentKey, EntityId, EntityKey};
 use wgtk::app::base::{self, ClientKey};
@@ -30,6 +31,17 @@ const TARGET_LOST_KILLED_BY_OTHERS: u8 = 4;
 /// `TARGET_LOST_FLAGS.UNREACHABLE`: its auto-aim's target is no longer spotted.
 const TARGET_LOST_UNREACHABLE: u8 = 8;
 
+/// How far from its vehicle a client sees the others' vehicles, in metres on the ground
+/// plane, its view area: `AOI.VEHICLE_CIRCULAR_AOI_RADIUS`, the draw range circle its
+/// minimap shows. Beyond, its minimap shows them, see [`Participant::spot`].
+const VIEW_AREA_RADIUS: f32 = 565.0;
+/// How far from its vehicle a vehicle in its view area goes before it leaves it, in
+/// metres on the ground plane: `AOI.VEHICLE_CIRCULAR_AOI_RADIUS_HYSTERESIS_MARGIN`.
+const VIEW_AREA_LEAVE_RADIUS: f32 = 570.0;
+/// How often a client's minimap is told where the vehicles beyond its view area are,
+/// in seconds: `AOI.UPDATE_INTERVAL`.
+const MINIMAP_INTERVAL: f64 = 1.0;
+
 
 /// See the module's documentation.
 #[derive(Debug)]
@@ -44,8 +56,15 @@ pub struct Participant {
     pub vehicle: usize,
     /// The arena's vehicles, on its own info entity.
     pub vehicles_info: ComponentKey<schema::AvatarVehiclesInfo>,
-    /// Whether it sees each of the battle's vehicles, by index, see [`Self::spot`].
-    spotted: Vec<bool>,
+    /// Whether it sees each of the battle's vehicles, by index, in its view area, see
+    /// [`Self::spot`].
+    shown: Vec<bool>,
+    /// Whether its minimap shows each of the battle's vehicles, by index, beyond its
+    /// view area, see [`Self::spot`].
+    on_minimap: Vec<bool>,
+    /// When its minimap is next told where the vehicles beyond its view area are, in
+    /// game time.
+    next_minimap_update: f64,
     /// The vehicle its auto-aim is locked on, by index, see [`Self::auto_aim`].
     locked: Option<usize>,
     /// What it watches once its vehicle is destroyed, see [`Self::watch`]: a vehicle, an
@@ -77,7 +96,9 @@ impl Participant {
             loadout,
             vehicle,
             vehicles_info,
-            spotted: vec![false; vehicles],
+            shown: vec![false; vehicles],
+            on_minimap: vec![false; vehicles],
+            next_minimap_update: 0.0,
             locked: None,
             watched: None,
             ready: false,
@@ -85,42 +106,84 @@ impl Participant {
         }
     }
 
-    /// Show it the battle's vehicles, or hide them, as its team spots them at game time
-    /// `now`, see [`Spotting`]: its allies always, its enemies once spotted, and wrecks
-    /// always, from when they are destroyed. Its own it always sees.
-    pub fn spot(&mut self, app: &mut base::App, vehicles: &[BattleVehicle], spotting: &Spotting, now: f64) -> io::Result<()> {
-        
+    /// Show it the battle's vehicles it knows of at game time `now`, or hide them: its
+    /// allies always, its enemies once its team spots them, see [`Spotting`], and
+    /// wrecks always, from when they are destroyed. It sees those within its view area,
+    /// around its vehicle, or the one it watches, see [`Self::view_center`], and its
+    /// minimap shows those alive beyond, where they are, every [`MINIMAP_INTERVAL`].
+    /// Its own it always sees.
+    pub fn spot(
+        &mut self,
+        app: &mut base::App,
+        vehicles: &[BattleVehicle],
+        world: &World,
+        spotting: &Spotting,
+        now: f64,
+    ) -> io::Result<()> {
+
         let team = vehicles[self.vehicle].team;
+        let view_center = self.view_center(app, vehicles, world);
+        let updates_minimap = now >= self.next_minimap_update;
+        if updates_minimap {
+            self.next_minimap_update = now + MINIMAP_INTERVAL;
+        }
+
         for (index, vehicle) in vehicles.iter().enumerate() {
-            
+
             if index == self.vehicle {
                 continue;
             }
 
-            let spotted = !vehicle.alive() || vehicle.team == team || spotting.spotted(team, index, now);
-            if spotted == self.spotted[index] {
-                continue;
+            let position = world.vehicle(vehicle.id).hull.position;
+            let distance = Vec2::new(position.x - view_center.x, position.z - view_center.z).length();
+            let view_radius = if self.shown[index] { VIEW_AREA_LEAVE_RADIUS } else { VIEW_AREA_RADIUS };
+            let known = !vehicle.alive() || vehicle.team == team || spotting.spotted(team, index, now);
+            let shown = known && distance <= view_radius;
+            let on_minimap = known && !shown && vehicle.alive();
+
+            if shown != self.shown[index] {
+
+                self.shown[index] = shown;
+                if shown {
+                    app.show(self.client, vehicle.entity)?;
+                } else {
+                    app.hide(self.client, vehicle.entity)?;
+                }
+
+                info!(client = %self.client, entity_id = %vehicle.entity.id(), team = ?vehicle.team, distance, "{} a vehicle", if shown { "Showed" } else { "Hid" });
+
             }
 
-            self.spotted[index] = spotted;
-            if spotted {
-                app.show(self.client, vehicle.entity)?;
-            } else {
-                app.hide(self.client, vehicle.entity)?;
+            if on_minimap && updates_minimap {
+                self.on_minimap[index] = true;
+                vehicle.show_on_minimap(app, self.vehicles_info, Some(position))?;
+            } else if !on_minimap && self.on_minimap[index] {
+                self.on_minimap[index] = false;
+                vehicle.show_on_minimap(app, self.vehicles_info, None)?;
             }
-
-            info!(client = %self.client, entity_id = %vehicle.entity.id(), team = ?vehicle.team, "{} a vehicle", if spotted { "Spotted" } else { "Lost" });
 
         }
 
         Ok(())
-        
+
     }
 
-    /// Whether its client sees the battle's `index`th vehicle, as last shown, see
-    /// [`Self::spot`]: its own always.
+    /// The centre of its view area, see [`Self::spot`]: its vehicle, alive, else the
+    /// vehicle it watches, else its free camera, where its avatar is.
+    fn view_center(&self, app: &base::App, vehicles: &[BattleVehicle], world: &World) -> Vec3 {
+
+        let centered = if vehicles[self.vehicle].alive() { Some(self.vehicle) } else { self.watched };
+        match centered {
+            Some(index) => world.vehicle(vehicles[index].id).hull.position,
+            None => app.position(self.avatar).map(|(position, _)| position).unwrap_or_default(),
+        }
+
+    }
+
+    /// Whether its client sees the battle's `index`th vehicle, in its view area, as last
+    /// shown, see [`Self::spot`]: its own always.
     pub fn sees(&self, index: usize) -> bool {
-        index == self.vehicle || self.spotted[index]
+        index == self.vehicle || self.shown[index]
     }
 
     /// Its client locks its auto-aim on the vehicle of this entity id, or unlocks it
@@ -137,7 +200,7 @@ impl Participant {
         let team = vehicles[self.vehicle].team;
         let locked = vehicles.iter()
             .position(|vehicle| vehicle.entity.id() == target)
-            .filter(|&index| self.spotted[index] && vehicles[index].alive() && vehicles[index].team != team);
+            .filter(|&index| self.shown[index] && vehicles[index].alive() && vehicles[index].team != team);
         let Some(index) = locked else {
             info!(client = %self.client, entity_id = %target, "Refused to lock the auto-aim: not an enemy alive in sight");
             return app.entity(self.avatar)?.onAutoAimVehicleLost(TARGET_LOST_INVALID);
@@ -162,7 +225,7 @@ impl Participant {
             TARGET_LOST_KILLED_BY_ME
         } else if !target.alive() {
             TARGET_LOST_KILLED_BY_OTHERS
-        } else if !self.spotted[index] {
+        } else if !self.shown[index] {
             TARGET_LOST_UNREACHABLE
         } else {
             return Ok(());
