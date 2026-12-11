@@ -1,8 +1,9 @@
 # -*- coding: utf-8 -*-
 """The wgtk mod's parts, each hooking into the client on its own, see `hooks`: our
 servers in the login screen's list, see `servers`, its form for them, see `login`, the
-windows editing them, see `ui`, and our servers' debug drawing in battle, see
-`debug_draw`. The mod itself is `mod_wgtk`, its log lines prefixed `LOG_PREFIX`."""
+windows editing them, see `ui`, our servers' debug drawing in battle, see
+`debug_draw`, and the free camera of the dead, see `free_camera`. The mod itself is
+`mod_wgtk`, its log lines prefixed `LOG_PREFIX`."""
 
 from debug_utils import LOG_NOTE, LOG_WARNING
 
