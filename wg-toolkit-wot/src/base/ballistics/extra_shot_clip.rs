@@ -1,7 +1,7 @@
 //! A magazine reloading while it holds its last shell, as the server runs it, see
 //! [`GunExtraShotClip`]: once a shot leaves a single shell in it, or on demand, its whole
-//! reload starts, and its gun still fires that last shell meanwhile, once its
-//! magazine's interval is over; its reload then takes longer.
+//! reload starts, and its gun still fires that last shell meanwhile, at once, as its
+//! client allows; its reload then takes longer.
 //!
 //! ```text
 //!   idle           its magazine fires as any other
@@ -11,8 +11,6 @@
 
 use crate::game::item_defs::ExtraShotClipDef;
 
-use super::gun::GunReload;
-
 
 /// A magazine reloading while it holds its last shell, see the module's documentation.
 #[derive(Debug, Clone)]
@@ -21,9 +19,6 @@ pub struct GunExtraShotClip {
     def: ExtraShotClipDef,
     /// Where it is.
     state: ExtraShotClipState,
-    /// The magazine's interval after the shot before its last shell, while it holds it
-    /// and the interval goes on: its last shell fires only once it is over.
-    last_shell_wait: Option<GunReload>,
     /// Whether its state changed since its client was last told, see
     /// [`Self::take_changed`].
     changed: bool,
@@ -50,26 +45,17 @@ impl GunExtraShotClip {
         Self {
             def,
             state: ExtraShotClipState::Idle,
-            last_shell_wait: None,
             changed: false,
         }
     }
 
-    /// Its whole reload started holding its last shell, which fires once this interval
-    /// going on is over, if any.
-    pub fn hold_last(&mut self, last_shell_wait: Option<GunReload>) {
+    /// Its whole reload started holding its last shell, which fires on demand.
+    pub fn hold_last(&mut self) {
         self.state = ExtraShotClipState::HoldingLast;
-        self.last_shell_wait = last_shell_wait;
         self.changed = true;
     }
 
-    /// Whether it fires its last shell by game time `now`: holding it, its interval
-    /// over.
-    pub fn fires_last(&self, now: f64) -> bool {
-        self.state == ExtraShotClipState::HoldingLast && self.last_shell_wait.is_none_or(|wait| wait.over(now))
-    }
-
-    /// Whether it holds its last shell during its whole reload.
+    /// Whether it holds its last shell during its whole reload, ready to fire it.
     pub fn holds_last(&self) -> bool {
         self.state == ExtraShotClipState::HoldingLast
     }
@@ -82,7 +68,6 @@ impl GunExtraShotClip {
     /// Its last shell fired during its whole reload.
     pub fn last_fired(&mut self) {
         self.state = ExtraShotClipState::LastFired;
-        self.last_shell_wait = None;
         self.changed = true;
     }
 
@@ -95,7 +80,6 @@ impl GunExtraShotClip {
     pub fn reset(&mut self) {
         if self.state != ExtraShotClipState::Idle {
             self.state = ExtraShotClipState::Idle;
-            self.last_shell_wait = None;
             self.changed = true;
         }
     }

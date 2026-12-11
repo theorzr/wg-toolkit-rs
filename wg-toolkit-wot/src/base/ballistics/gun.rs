@@ -372,7 +372,7 @@ impl Gun {
             self.magazine_shells = self.full_magazine();
             self.reload = None;
         }
-        let fires_last = self.extra_shot_clip.as_ref().is_some_and(|extra_shot_clip| extra_shot_clip.fires_last(now));
+        let fires_last = self.extra_shot_clip.as_ref().is_some_and(GunExtraShotClip::holds_last);
         if self.burst_shells.is_some() || !(self.is_loaded(now) || fires_last) || self.magazine_shells == 0 {
             return None;
         }
@@ -492,17 +492,11 @@ impl Gun {
     /// After a shot at game time `now`, for a magazine reloading while it holds its last
     /// shell: its last shell fired during its reload, the reload takes longer, the next
     /// shell loaded; or its shot left it the last one, and more to load, its whole reload
-    /// starts, that last shell firing once the magazine's interval is over. Whether
-    /// either did.
+    /// starts, that last shell firing on demand. Whether either did.
     fn extra_shot_fired(&mut self, now: f64) -> bool {
 
         let holding_last = self.extra_shot_clip.as_ref().is_some_and(GunExtraShotClip::holds_last);
         let starts_reload = self.magazine_shells == 1 && self.full_magazine() > 1;
-        
-        let interval = GunReload {
-            base_time: self.interval(),
-            end: now + f64::from(self.interval()),
-        };
 
         let reload_time = self.reload_time();
         let Some(extra_shot_clip) = &mut self.extra_shot_clip else { return false };
@@ -517,7 +511,7 @@ impl Gun {
             self.load_next();
             true
         } else if starts_reload {
-            extra_shot_clip.hold_last(Some(interval));
+            extra_shot_clip.hold_last();
             self.start_reload(now, reload_time);
             true
         } else {
@@ -1026,19 +1020,18 @@ impl Gun {
     }
 
     /// Reload its magazine whole at game time `now`, holding its last shell, its others
-    /// taken out, if it has more to load: that shell fires once the magazine's interval
-    /// going on is over, if any. Whether it reloads.
+    /// taken out, if it has more to load: that shell fires on demand. Whether it
+    /// reloads.
     fn reload_holding_last(&mut self, now: f64) -> bool {
 
         if self.full_magazine() <= 1 {
             return false;
         }
 
-        let interval = self.reload.filter(|reload| !reload.over(now));
         self.magazine_shells = 1;
         self.start_reload(now, self.reload_time());
         if let Some(extra_shot_clip) = &mut self.extra_shot_clip {
-            extra_shot_clip.hold_last(interval);
+            extra_shot_clip.hold_last();
         }
         true
 
@@ -1675,11 +1668,11 @@ mod tests {
             assert!(fire(&mut gun, f64::from(shot) * 2.0).is_some());
         }
 
-        // Its third shot at 4 s starts its reload, its last shell fired from 6 s.
+        // Its third shot at 4 s starts its reload, its last shell fired at once, as its
+        // client allows it.
         assert_eq!(gun.extra_shot_clip().unwrap().state(), ExtraShotClipState::HoldingLast);
         assert_eq!(gun.reload(), reloading(31.0, 35.0));
-        assert!(fire(&mut gun, 5.0).is_none());
-        assert!(fire(&mut gun, 6.0).is_some());
+        assert!(fire(&mut gun, 4.0).is_some());
 
         // Fired, its reload ends 4.5 s later, full again.
         assert_eq!(gun.extra_shot_clip().unwrap().state(), ExtraShotClipState::LastFired);
