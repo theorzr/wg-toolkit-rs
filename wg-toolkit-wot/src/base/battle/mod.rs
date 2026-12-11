@@ -1963,7 +1963,7 @@ impl Battle {
                 let mut results: Vec<_> = result.into_iter().collect();
                 if impact.outcome == ShellOutcome::Ricochet {
                     let velocity = ricochet::off_armor(shot.end_velocity, impact.hit.normal);
-                    self.ricochet(app, at, shooter, shot, velocity)?;
+                    self.ricochet(app, at, shooter, shot, velocity, Some(entity_id))?;
                 } else {
                     if impact.exploded {
                         self.splash_rubble(shot);
@@ -2016,7 +2016,7 @@ impl Battle {
                 }
                 
                 if let Some(velocity) = skims {
-                    self.ricochet(app, at, shooter, shot, velocity)?;
+                    self.ricochet(app, at, shooter, shot, velocity, None)?;
                 } else if explodes {
                     let mut results = self.splash(app, seen, shooter, shot, None)?;
                     self.stun(app, seen, shot, &mut results)?;
@@ -2081,8 +2081,10 @@ impl Battle {
                 enemy.count_kill(app, &vehicles_infos, entity_id)?;
             }
 
-            // Its semi-automatic loading counts the enemies it sees, a bot's all of them.
-            if shown || enemy.client_driver().is_none() {
+            // Its semi-automatic loading counts the enemies it sees, a bot's all of them,
+            // once a shell: the first vehicle it hits, not those its ricochets hit after.
+            let hit_before = !shot.ricocheted_off.is_empty();
+            if !hit_before && (shown || enemy.client_driver().is_none()) {
                 enemy.fury_hit(app, now, killed)?;
             }
 
@@ -2137,8 +2139,9 @@ impl Battle {
             .is_some_and(|participant| participant.sees(index))
     }
 
-    /// A shell ricochets off what it landed on, at game time `at`, at `velocity`,
-    /// slower than it hit, its penetration following its speed, see [`Shot::ricochet`]:
+    /// A shell ricochets off what it landed on, the vehicle `vehicle` if it was one, at
+    /// game time `at`, at `velocity`, slower than it hit, its penetration following its
+    /// speed, see [`Shot::ricochet`]:
     /// it flies on from there, and the players see it go on, as the server shows it,
     /// with a tracer of the same shot.
     fn ricochet(
@@ -2148,10 +2151,11 @@ impl Battle {
         shooter: EntityId,
         shot: &Shot,
         velocity: Vec3,
+        vehicle: Option<EntityId>,
     ) -> io::Result<()> {
 
         let id = self.id;
-        let Some(next) = shot.ricochet(velocity) else {
+        let Some(next) = shot.ricochet(velocity, vehicle) else {
             debug!(battle = id, shot = shot.id, ricochets = shot.ricochets, "Stopped a shell's ricochets: too many, or out of range");
             return Ok(());
         };

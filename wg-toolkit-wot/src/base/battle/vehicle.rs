@@ -2790,12 +2790,13 @@ impl BattleVehicle {
     /// [`DAMAGE_SPREAD`] either way: its health drops, in its `schema::OwnVehicle` too
     /// when a client drives it, and the clients see the hit, as the captured server
     /// shows one. A damaging hit sets it on fire, which a kill puts out, and counts as
-    /// taken, a shell it stopped, alive, as blocked, see [`VehicleEfficiency`]. A wreck
-    /// takes none, its clients only see the hit; an invincible vehicle its own, down to
-    /// 1 health point at least, see [`Self::invincible`]. A decisive shell piercing it
-    /// with less health than its damage, before its spread, destroys its ammo bay, and
-    /// it with it, see [`Shot::decisive`]. The damage it took, at most the health it
-    /// had, which its shooter counts as dealt.
+    /// taken, a shell it stopped, alive, as blocked, once a shell, see
+    /// [`VehicleEfficiency`]. A wreck takes none, its clients only see the hit; an
+    /// invincible vehicle its own, down to 1 health point at least, see
+    /// [`Self::invincible`]. A decisive shell piercing it with less health than its
+    /// damage, before its spread, destroys its ammo bay, and it with it, see
+    /// [`Shot::decisive`]. The damage it took, at most the health it had, which its
+    /// shooter counts as dealt.
     pub fn take_damage(
         &mut self,
         app: &mut base::App,
@@ -2831,8 +2832,9 @@ impl BattleVehicle {
                 app.component(own_vehicle)?.set_vehicleHealthInfo(vehicle_health_info(entity_id, new_health))?;
             }
             self.efficiency.took(shooter, amount, &shot.def);
-        } else if alive && !shell_hit.beside && !shell_hit.pierced() {
-            // Its armour stopped the shell, all its damage.
+        } else if alive && !shell_hit.beside && !shell_hit.pierced() && !shot.ricocheted_off.contains(&entity_id) {
+            // Its armour stopped the shell, all its damage, counted once: not again as it
+            // ricochets off it into it.
             let blocked = shot.def.damage_at(shot.distance()).round() as i64;
             self.efficiency.blocked(shooter, blocked, &shot.def);
         }

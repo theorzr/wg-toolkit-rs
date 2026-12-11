@@ -100,6 +100,10 @@ pub struct Shot {
     pub charges_burst: bool,
     /// The times it ricocheted.
     pub ricochets: u32,
+    /// The vehicles it ricocheted off, by their entity id: it is one hit on each vehicle,
+    /// so hitting one of them again counts for nothing more than its damage, and one
+    /// shell, so a hit after any of them charges no hit mechanic.
+    pub ricocheted_off: Vec<EntityId>,
     /// How long before the battle's time it meets the vehicles, in seconds, see
     /// [`ShotTargetHistory`]: as late as its shooter's client shows them, 0 for a bot's.
     /// The same off its ricochets.
@@ -414,11 +418,11 @@ impl Shot {
 
     }
 
-    /// The shell going on off what it hit at `end`, ricocheting at `velocity`, as the
-    /// server shows ricochets, for the rest of its range: it starts flying again, as
-    /// much slower as `velocity` is than the one it hit at. None once it ricocheted
-    /// [`MAX_RICOCHETS`] times, or out of range.
-    pub fn ricochet(&self, velocity: Vec3) -> Option<Shot> {
+    /// The shell going on off what it hit at `end`, the vehicle `vehicle` if it was one,
+    /// ricocheting at `velocity`, as the server shows ricochets, for the rest of its
+    /// range: it starts flying again, as much slower as `velocity` is than the one it hit
+    /// at. None once it ricocheted [`MAX_RICOCHETS`] times, or out of range.
+    pub fn ricochet(&self, velocity: Vec3, vehicle: Option<EntityId>) -> Option<Shot> {
 
         if self.ricochets >= MAX_RICOCHETS {
             return None;
@@ -441,8 +445,12 @@ impl Shot {
             drag: self.drag,
         };
 
+        let mut ricocheted_off = self.ricocheted_off.clone();
+        ricocheted_off.extend(vehicle.filter(|vehicle| !self.ricocheted_off.contains(vehicle)));
+
         Some(Self {
             rewind: self.rewind,
+            ricocheted_off,
             installation: self.installation,
             decisive: self.decisive,
             designating: self.designating,
@@ -466,6 +474,7 @@ impl Shot {
             charges_burst: false,
             installation: GunInstallation::Main,
             ricochets,
+            ricocheted_off: Vec::new(),
             rewind: 0.0,
             start,
             start_velocity: velocity,
@@ -702,7 +711,7 @@ mod tests {
         shot.end_velocity = Vec3::Z * 800.0;
         shot.rewind = 0.25;
 
-        let mut off = shot.ricochet(Vec3::X * 600.0).unwrap();
+        let mut off = shot.ricochet(Vec3::X * 600.0, None).unwrap();
         assert_eq!((off.id, off.ricochets, off.flown, off.rewind), (shot.id, 1, 100.0, 0.25));
         assert!(off.start.distance(shot.end) < 0.01 && off.start.z < 100.0, "{}", off.start);
         assert!((off.start_velocity - Vec3::X * 600.0).length() < 1e-3, "{}", off.start_velocity);
@@ -711,14 +720,25 @@ mod tests {
         assert_eq!(off.fly(f32::INFINITY, 0.0, None, &ShotTargetHistory::default(), EntityId(0)), Some(ShotLanding::Range));
 
         // Out of range where it ends, else at most `MAX_RICOCHETS` times.
-        assert!(off.ricochet(-Vec3::X * 600.0).is_none());
+        assert!(off.ricochet(-Vec3::X * 600.0, None).is_none());
         let mut last = off;
         loop {
             last.end = last.start + Vec3::X;
-            let Some(next) = last.ricochet(-Vec3::X * 600.0) else { break };
+            let Some(next) = last.ricochet(-Vec3::X * 600.0, None) else { break };
             last = next;
         }
         assert_eq!(last.ricochets, MAX_RICOCHETS);
+
+        // Off vehicles, it keeps each it ricocheted off, once.
+        let mut shot = fired(shell());
+        shot.end = Vec3::Z * 100.0;
+        shot.end_velocity = Vec3::Z * 800.0;
+        let mut off = shot.ricochet(Vec3::X * 600.0, Some(EntityId(7))).unwrap();
+        off.end = off.start + Vec3::X;
+        let again = off.ricochet(-Vec3::X * 600.0, Some(EntityId(7))).unwrap();
+        assert_eq!(again.ricocheted_off, [EntityId(7)]);
+        let other = off.ricochet(-Vec3::X * 600.0, Some(EntityId(8))).unwrap();
+        assert_eq!(other.ricocheted_off, [EntityId(7), EntityId(8)]);
 
     }
 
