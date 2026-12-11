@@ -116,6 +116,10 @@ pub struct Gun {
     /// The burst going on: its shells left to fire, and the game time the next one fires
     /// at, see [`Self::fire_burst`].
     burst_shells: Option<(u32, f64)>,
+    /// Whether a shell of its burst, fired on its own, started a reload since last
+    /// asked, see [`Self::take_burst_reload_started`]: its client is told of a reload
+    /// only as its trigger fires.
+    burst_reload_started: bool,
     /// The length of a whole reload: of the magazine, for a gun with one, see
     /// [`Self::reload_time`].
     reload_time: f32,
@@ -204,6 +208,7 @@ impl Gun {
             magazine_def: MagazineDef::default(),
             magazine_shells: 0,
             burst_shells: None,
+            burst_reload_started: false,
             reload_time,
             reload_factor: 1.0,
             forced_reload: None,
@@ -547,6 +552,7 @@ impl Gun {
             let Some(shot) = self.shoot(now, aim) else {
                 self.burst_shells = None;
                 self.after_shots(now);
+                self.burst_reload_started = true;
                 break;
             };
             shots.push(shot);
@@ -555,10 +561,12 @@ impl Gun {
                 self.burst_shells = Some((left - 1, at + f64::from(self.magazine_def.burst_interval)));
                 if self.chargeable_burst.is_some() {
                     self.start_reload(now, self.magazine_def.burst_interval);
+                    self.burst_reload_started = true;
                 }
             } else if self.chargeable_burst.is_some() {
                 self.burst_shells = None;
                 self.after_shots(now);
+                self.burst_reload_started = true;
             } else {
                 self.burst_shells = None;
                 if self.magazine_shells == 0 {
@@ -1187,6 +1195,12 @@ impl Gun {
     pub fn take_loaded(&mut self, now: f64) -> bool {
         self.settle(now);
         self.reload.take_if(|reload| reload.over(now)).is_some()
+    }
+
+    /// Whether a shell of its burst, fired on its own, started a reload since last
+    /// asked, which its client must be told of: a charged burst's.
+    pub fn take_burst_reload_started(&mut self) -> bool {
+        std::mem::take(&mut self.burst_reload_started)
     }
 
     /// The reload going on.
@@ -1840,13 +1854,16 @@ mod tests {
         assert!(gun.take_loaded(10.0));
         assert_eq!(magazine_shells(&gun), [2]);
         // Its burst's shells charge it no more, even landing once it is not charged. Its
-        // next shell loads in the burst's interval, its last one starting its reload.
+        // next shell loads in the burst's interval, its last one starting its reload,
+        // which its client is told of.
         let first = fire(&mut gun, 10.0).unwrap();
         assert!(first.burst == Some(2) && !first.charges_burst);
         assert_eq!(gun.reload(), reloading(0.5, 10.5));
+        assert!(!gun.take_burst_reload_started());
         let last = fire_burst(&mut gun, 10.5).unwrap();
         assert!(!last.charges_burst);
         assert_eq!(gun.reload(), reloading(10.0, 20.5));
+        assert!(gun.take_burst_reload_started());
         gun.pierced(&last, 11.0);
         let chargeable_burst = gun.chargeable_burst().unwrap();
         assert!(!chargeable_burst.charged() && chargeable_burst.charges() == 0);

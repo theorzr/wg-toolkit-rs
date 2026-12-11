@@ -1311,12 +1311,14 @@ impl BattleVehicle {
     /// Its client, if a client drives it, is told its gun after it fired at game time
     /// `now`: all of it, its reload included, when its trigger was pulled or an
     /// automatic gun's magazine emptied; else only its shells and their settings, its
-    /// reload having started with its burst, see [`Gun::fire`]. An automatic gun's
+    /// reload having started with its burst, see [`Gun::fire`], and the reload a charged
+    /// burst's shell started, see [`Gun::take_burst_reload_started`]. An automatic gun's
     /// interval between two shells is no reload to its client: it would take its gun as
     /// reloading, and stop confirming its trigger.
-    fn show_shells(&self, app: &mut base::App, now: f64, pulled: bool) -> io::Result<()> {
+    fn show_shells(&mut self, app: &mut base::App, now: f64, pulled: bool) -> io::Result<()> {
 
         let emptied = self.gun.auto_shoot().is_some() && self.gun.magazine_empty();
+        let burst_reload_started = self.gun.take_burst_reload_started();
         if pulled || emptied {
             return self.show_gun(app, now);
         }
@@ -1326,7 +1328,11 @@ impl BattleVehicle {
         };
         let mut own_vehicle = app.component(own_vehicle)?;
         own_vehicle.set_vehicleAmmoList(gun_ammo_list(&self.gun))?;
-        own_vehicle.set_vehicleSettings(vehicle_settings(self.entity.id(), &self.gun))
+        own_vehicle.set_vehicleSettings(vehicle_settings(self.entity.id(), &self.gun))?;
+        if burst_reload_started {
+            own_vehicle.set_vehicleGunReloadTime(reload_time(&self.gun, now))?;
+        }
+        Ok(())
 
     }
 
