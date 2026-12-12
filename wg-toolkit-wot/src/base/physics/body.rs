@@ -213,6 +213,8 @@
 //! to a stop there. Where nothing is under it at all, off the terrain, its tracks drive
 //! it as if they gripped without slipping.
 
+use std::f32::consts::SQRT_2;
+
 use glam::{Mat3, Quat, Vec3, Vec4};
 use smallvec::SmallVec;
 
@@ -328,6 +330,7 @@ const FRICTION_HEIGHT: f32 = 0.7;
 /// takes; that it means this is our reading. A debris pile's ramp on Ruinberg, its foot
 /// 26 to 32° steep, stopped the T110E4 dead from 8 m/s, where the real one climbed it.
 const ROLLER_FLAT: f32 = 35.0f32.to_radians();
+
 /// How much a track's end climbs what it meets head on, as a share of how hard it is
 /// held off it: its belt, gripping the face, pulls it up. From the game:
 /// `ROLLER_FRICTION_GAIN_MAX` in `physics_shared.py`, read as this share. At 1, a Type 64
@@ -341,16 +344,17 @@ const CLIMB_GRIP: f32 = 0.25;
 const WATER_DENSITY: f32 = 1000.0;
 const WATER_DRAG: f32 = 1.0;
 /// How a hull's contacts are drawn to be debugged, in [`DebugChannel::Contacts`], see
-/// [`debug_spring`] and [`debug_touch`]: a spring from its top down to where it touches,
-/// as long as it is, green, cyan past its travel; a track's end or a box as a line along
-/// its normal, this long, in metres, yellow or red, darker by this shade where it doesn't
-/// push. Of 255.
+/// [`debug_spring`], [`debug_touch`] and [`debug_box`]: a spring from its top down to
+/// where it touches, as long as it is, green, cyan past its travel; a track's end or a
+/// box as a line along its normal, this long, in metres, yellow or red, darker by this
+/// shade where it doesn't push; and its boxes' outlines, grey. Of 255.
 pub const DEBUG_NORMAL_LENGTH: f32 = 0.5;
 pub const DEBUG_IDLE_SHADE: f32 = 0.4;
 const DEBUG_SPRING: Vec4 = Vec4::new(90.0, 230.0, 90.0, 255.0);
 const DEBUG_SPRING_STOPPED: Vec4 = Vec4::new(60.0, 220.0, 255.0, 255.0);
 const DEBUG_TRACK: Vec4 = Vec4::new(250.0, 220.0, 60.0, 255.0);
 const DEBUG_BOX: Vec4 = Vec4::new(255.0, 70.0, 70.0, 255.0);
+const DEBUG_BOX_OUTLINE: Vec4 = Vec4::new(170.0, 170.0, 170.0, 255.0);
 
 impl Hull {
 
@@ -687,7 +691,8 @@ impl Hull {
                     let center = center + Vec3::Y * risen(follows, &self.depths, suspension);
                     space.sphere(self.position + self.orientation * center, radius, CONTACT_MARGIN, keep)
                 }
-                HullContactShape::Box { center, half } => {
+                HullContactShape::Box { center, half, chamfers } => {
+                    debug_box(self.position, self.orientation, center, half, chamfers);
                     let cuboid = SpaceCuboid {
                         center: self.position + self.orientation * center,
                         rotation: self.orientation,
@@ -704,10 +709,18 @@ impl Hull {
 
                 // A track's end on what is flat enough takes it as flat, as the game's
                 // rollers do: it is lifted up it, not held back, as deep as it is in it
-                // straight down.
+                // straight down. A box's lower front or rear edge is cut: what is under
+                // the cut is held off it, up its slope, see `chamfer_hold`.
                 let arm = touch.point - mass_center;
                 let (normal, depth) = match contact.shape {
                     HullContactShape::Sphere { .. } if touch.normal.y >= ROLLER_FLAT.cos() => (Vec3::Y, touch.depth / touch.normal.y),
+                    HullContactShape::Box { center, half, chamfers } => {
+                        let point = self.orientation.inverse() * (touch.point - self.position) - center;
+                        match chamfer_hold(point, half, chamfers) {
+                            Some((way, depth)) => (self.orientation * way, depth),
+                            None => (touch.normal, touch.depth),
+                        }
+                    }
                     _ => (touch.normal, touch.depth),
                 };
 
@@ -1426,6 +1439,26 @@ fn risen(follows: Option<(usize, f32)>, depths: &[f32], suspension: &Suspension)
     share * (depth - suspension.sag).clamp(0.0, suspension.stop - suspension.sag)
 }
 
+/// How a box's touch at this `point`, in the box's frame from its centre, is held off
+/// the cut of its lower front or rear edge, see [`HullContactShape::Box`], if it is under
+/// it: the way the cut's slope holds it, up and back off the front's, up and forward off
+/// the rear's, in the box's frame, and how deep the point is past the slope, negative
+/// short of it.
+fn chamfer_hold(point: Vec3, half: Vec3, chamfers: [f32; 2]) -> Option<(Vec3, f32)> {
+
+    let above = point.y + half.y;
+    let front = (half.z - point.z, -1.0, chamfers[0]);
+    let rear = (point.z + half.z, 1.0, chamfers[1]);
+    let (from_end, back, cut) = if front.0 < rear.0 { front } else { rear };
+    if from_end >= cut || above >= cut {
+        return None;
+    }
+
+    let way = Vec3::new(0.0, 1.0, back) / SQRT_2;
+    Some((way, (from_end + above - cut) / SQRT_2))
+
+}
+
 /// The axes of the ground's plane, its `normal`'s, along a track running `heading` and
 /// across it, to its right.
 fn ground_axes(heading: Vec3, normal: Vec3) -> (Vec3, Vec3) {
@@ -1462,6 +1495,34 @@ fn debug_touch(point: Vec3, normal: Vec3, track: bool, pushed: bool) {
     let color = if track { DEBUG_TRACK } else { DEBUG_BOX };
     let shade = if pushed { 1.0 } else { DEBUG_IDLE_SHADE };
     debug::line(DebugChannel::Contacts, point + normal * DEBUG_NORMAL_LENGTH, point, color * shade);
+}
+
+/// Draw the outline of a hull's box to be debugged, see [`DEBUG_BOX_OUTLINE`], its hull
+/// at `position`, turned by `orientation`: its box at `center` in its hull's frame, half
+/// as large as `half`, its lower front and rear edges cut by `chamfers`, see
+/// [`HullContactShape::Box`]. Its side, seen across, then the edges across.
+fn debug_box(position: Vec3, orientation: Quat, center: Vec3, half: Vec3, chamfers: [f32; 2]) {
+
+    let [front, rear] = chamfers;
+    let side = [
+        (-half.z + rear, -half.y),
+        (-half.z, -half.y + rear),
+        (-half.z, half.y),
+        (half.z, half.y),
+        (half.z, -half.y + front),
+        (half.z - front, -half.y),
+    ];
+    let corners = side.map(|(z, y)| {
+        [-half.x, half.x].map(|x| position + orientation * (center + Vec3::new(x, y, z)))
+    });
+
+    for (index, &[left, right]) in corners.iter().enumerate() {
+        let [next_left, next_right] = corners[(index + 1) % corners.len()];
+        debug::line(DebugChannel::Contacts, left, next_left, DEBUG_BOX_OUTLINE);
+        debug::line(DebugChannel::Contacts, right, next_right, DEBUG_BOX_OUTLINE);
+        debug::line(DebugChannel::Contacts, left, right, DEBUG_BOX_OUTLINE);
+    }
+
 }
 
 
@@ -1733,7 +1794,7 @@ mod tests {
             .map(|contact| match contact.shape {
                 HullContactShape::Spring { point, .. } => place(point).y,
                 HullContactShape::Sphere { center, radius, .. } => place(center).y - radius,
-                HullContactShape::Box { center, half } => {
+                HullContactShape::Box { center, half, .. } => {
                     let axes = Mat3::from_quat(hull.orientation);
                     let reach = half.x * axes.x_axis.y.abs() + half.y * axes.y_axis.y.abs() + half.z * axes.z_axis.y.abs();
                     place(center).y - reach

@@ -56,6 +56,14 @@ const END_SPHERES: usize = 3;
 /// bottom is as high over the ground, so that it meets what is higher, a step, a kerb,
 /// leaving the ground under it to its spring. Our choice.
 const WHEEL_SPHERE_GAP: f32 = 0.1;
+/// How high the cuts off a tracked hull's belly's front and rear lower edges are, as a
+/// share of its height, see [`HullContactShape::Box`]: the game's defaults,
+/// `terrFrontChamferFraction` and `terrAftChamferFraction` of
+/// `getDefaultVehicleXPhysicsShapeCfg` in `physics_shared.py`, its hull's shape against
+/// the terrain and the static models. That they are cut at 45°, as deep as high, and no
+/// higher than its nose and its tail, over its tracks' ends, is our reading: higher, a
+/// heavy tank would climb steps over its idlers.
+const BELLY_CHAMFERS: [f32; 2] = [0.5, 0.5];
 /// The most contacts a hull has, a size `SmallVec` takes: a spring under each road
 /// wheel, [`END_SPHERES`] at each of its tracks' ends, and its three boxes; or a spring
 /// and a sphere for each of its general wheels, and its boxes.
@@ -84,23 +92,29 @@ pub fn contacts_of(mobility_def: &MobilityDef) -> HullContacts {
         even_wheel_contacts(mobility_def, &mut contacts)
     };
 
-    // Its hull: its belly between its road wheels, from its clearance up, then all its
-    // length over its tracks' ends; and its turret, as it faces ahead.
+    // Its hull: its belly between its road wheels, from its clearance up, its lower
+    // front and rear edges cut up to its nose and its tail, then all its length over
+    // its tracks' ends; and its turret, as it faces ahead.
     let top = max.y - 0.1;
+    let clearance = hull.clearance.clamp(min.y, top);
+    let ends = hull.ends.clamp(min.y, top);
+    let belly_chamfers = BELLY_CHAMFERS.map(|share| (share * (max.y - clearance)).min(ends - clearance));
     let boxes = [
         (
-            Vec3::new(min.x, hull.clearance.clamp(min.y, top), hull.belly[0].max(min.z)),
+            Vec3::new(min.x, clearance, hull.belly[0].max(min.z)),
             Vec3::new(max.x, max.y, hull.belly[1].min(max.z)),
+            belly_chamfers,
         ),
-        (min.with_y(hull.ends.clamp(min.y, top)), max),
-        (mobility_def.turret_bounds[0], mobility_def.turret_bounds[1]),
+        (min.with_y(ends), max, [0.0; 2]),
+        (mobility_def.turret_bounds[0], mobility_def.turret_bounds[1], [0.0; 2]),
     ];
-    
-    for (low, high) in boxes {
+
+    for (low, high, chamfers) in boxes {
         contacts.push(HullContact {
             shape: HullContactShape::Box {
                 center: (low + high) / 2.0,
                 half: (high - low) / 2.0,
+                chamfers,
             },
             side: None,
         });
@@ -302,10 +316,26 @@ pub enum HullContactShape {
         radius: f32,
         follows: Option<(usize, f32)>,
     },
-    /// Rigid: its hull's or its turret's.
+    /// Rigid: its hull's or its turret's. A tracked hull's belly has its lower front
+    /// and rear edges cut at 45°, as the game's hull shape has, so that what is low
+    /// between its tracks lifts it, as a slope would, rather than stopping it.
+    ///
+    /// ```text
+    ///   seen from the side, front to the right:
+    ///
+    ///     ┌─────────────────┐
+    ///     │                 │
+    ///      ╲               ╱   ┬ chamfers
+    ///       └─────────────┘    ┴
+    /// ```
     Box {
+        /// Its centre, in its hull's frame.
         center: Vec3,
+        /// Half its size along each axis of its hull's frame.
         half: Vec3,
+        /// How high the cuts off its lower front and rear edges are, in that order, in
+        /// metres, each as deep as high: 0 for none.
+        chamfers: [f32; 2],
     },
 }
 

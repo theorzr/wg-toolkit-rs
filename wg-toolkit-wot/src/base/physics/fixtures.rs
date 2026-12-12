@@ -342,7 +342,7 @@ pub fn quad(triangles: &mut Vec<StaticTriangle>, near: f32, far: f32, near_y: f3
 pub fn nose(hull: &Hull) -> f32 {
     hull.contacts.iter()
         .filter_map(|contact| match contact.shape {
-            HullContactShape::Box { center, half } => Some((center, half)),
+            HullContactShape::Box { center, half, .. } => Some((center, half)),
             _ => None,
         })
         .take(2)

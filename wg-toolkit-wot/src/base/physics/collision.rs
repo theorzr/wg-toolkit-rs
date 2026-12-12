@@ -109,7 +109,7 @@ impl HullSolid {
             match contact.shape {
                 HullContactShape::Spring { .. } => {}
                 HullContactShape::Sphere { center, radius, .. } => spheres.push((hull.position + axes * center, radius)),
-                HullContactShape::Box { center, half } => boxes.push(HullObb {
+                HullContactShape::Box { center, half, .. } => boxes.push(HullObb {
                     center: hull.position + axes * center,
                     axes,
                     half,
@@ -295,7 +295,7 @@ impl Hull {
     pub fn reach(&self) -> (Vec3, f32) {
         let (low, high) = self.contacts.iter()
             .filter_map(|contact| match contact.shape {
-                HullContactShape::Box { center, half } => Some((center - half, center + half)),
+                HullContactShape::Box { center, half, .. } => Some((center - half, center + half)),
                 HullContactShape::Sphere { center, radius, .. } => {
                     Some((center - radius, center + radius))
                 }

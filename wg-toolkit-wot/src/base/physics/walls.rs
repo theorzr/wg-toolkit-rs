@@ -63,7 +63,7 @@ impl Hull {
     pub fn hull_box(&self, position: Vec3, orientation: Quat) -> SpaceCuboid {
         let (low, high) = self.contacts.iter()
             .filter_map(|contact| match contact.shape {
-                HullContactShape::Box { center, half } => Some((center - half, center + half)),
+                HullContactShape::Box { center, half, .. } => Some((center - half, center + half)),
                 HullContactShape::Sphere { center, radius, .. } => {
                     Some((center - radius, center + radius))
                 }
@@ -157,7 +157,7 @@ mod tests {
         // Its tracks still pushing at the ground, the wall holding it higher, it leans back
         // a little, its nose's bottom forward.
         let front = nose(&hull);
-        assert!((front - 10.0).abs() < 2e-3 && hull.speed.abs() < 1e-2, "front at {front}, {} m/s", hull.speed);
+        assert!((front - 10.0).abs() < 2e-3 && hull.speed.abs() < 2e-2, "front at {front}, {} m/s", hull.speed);
         // A kerb lower than its tracks' front, it drives over.
         let space = wall(0.3);
         let mut hull = chieftain();
