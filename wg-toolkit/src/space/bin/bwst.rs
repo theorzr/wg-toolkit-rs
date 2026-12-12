@@ -3,12 +3,13 @@ use std::collections::HashMap;
 
 use crate::util::io::WgReadExt;
 
-use super::{get_hash, invalid, SpaceSection};
+use super::{get_hash, SpaceSection};
 
 
 /// `Bwst`: the strings the other sections reference, by their [`get_hash`].
 #[derive(Debug)]
 pub struct Bwst {
+    /// Each string by the hash of its bytes, those that aren't UTF-8 replaced.
     pub strings: HashMap<u32, String>,
 }
 
@@ -39,8 +40,8 @@ impl SpaceSection for Bwst {
             read.seek(SeekFrom::Start(strings_offset + offset))?;
             let mut bytes = vec![0; len];
             read.read_exact(&mut bytes)?;
-            let string = String::from_utf8(bytes).map_err(|_| invalid("a string isn't UTF-8"))?;
-            strings.insert(get_hash(string.as_bytes()), string);
+            let string = String::from_utf8_lossy(&bytes).into_owned();
+            strings.insert(get_hash(&bytes), string);
         }
 
         read.seek(SeekFrom::Start(strings_offset + strings_len))?;

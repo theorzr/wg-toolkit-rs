@@ -21,12 +21,12 @@ use crate::game::item_defs::DualGunDef;
 pub struct DualGun {
     /// Its barrels' reloads, the switch between them, and its volley's charge.
     def: DualGunDef,
-    /// The barrel that fires next, 0 the left one, 1 the right one.
-    active: usize,
+    /// The barrel that fires next.
+    active: DualGunBarrel,
     /// What each barrel is doing, as last settled.
     states: [DualGunBarrelState; 2],
     /// The reload going on, of one barrel at a time.
-    reload: Option<(usize, DualGunCooldown)>,
+    reload: Option<(DualGunBarrel, DualGunCooldown)>,
     /// The switch to the active barrel going on, after a single shot.
     switch: Option<DualGunCooldown>,
     /// The wait after a volley before both barrels reload.
@@ -49,6 +49,28 @@ pub struct DualGunCooldown {
     pub base_time: f32,
     /// The game time it ends at, 0 when not going on.
     pub end: f64,
+}
+
+/// One of a dual gun's two barrels, numbered as the clients know them, its `gun_index`
+/// in `showTracer`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum DualGunBarrel {
+    /// The left one, which fires first.
+    Left = 0,
+    /// The right one.
+    Right = 1,
+}
+
+impl DualGunBarrel {
+
+    /// The other barrel.
+    pub fn opposite(self) -> Self {
+        match self {
+            DualGunBarrel::Left => DualGunBarrel::Right,
+            DualGunBarrel::Right => DualGunBarrel::Left,
+        }
+    }
+
 }
 
 /// Where a dual gun is in charging its volley.
@@ -140,7 +162,7 @@ impl DualGun {
     pub fn new(def: DualGunDef) -> Self {
         Self {
             def,
-            active: 0,
+            active: DualGunBarrel::Left,
             states: [DualGunBarrelState::Empty; 2],
             reload: None,
             switch: None,
@@ -177,24 +199,25 @@ impl DualGun {
 
     /// Fire its active barrel at game time `now`, if loaded, switched to, and no volley
     /// charging: it reloads, and the other one becomes active, see the module's
-    /// documentation. The barrel fired, 0 the left one, 1 the right one.
-    pub fn fire(&mut self, now: f64) -> Option<u8> {
+    /// documentation. The barrel fired.
+    pub fn fire(&mut self, now: f64) -> Option<DualGunBarrel> {
 
         self.settle(now);
         let switched = self.switch.is_none_or(|switch| now >= switch.end);
-        if self.charge != DualGunCharge::Idle || !switched || self.states[self.active] != DualGunBarrelState::Ready {
+        if self.charge != DualGunCharge::Idle || !switched || self.states[self.active as usize] != DualGunBarrelState::Ready {
             return None;
         }
 
         let fired = self.active;
-        self.states[fired] = DualGunBarrelState::Empty;
+        self.states[fired as usize] = DualGunBarrelState::Empty;
         if self.reload.is_none() {
             self.reload_next(now);
         }
-        self.active = 1 - fired;
+
+        self.active = fired.opposite();
         self.switch = Some(DualGunCooldown::new(now, self.forced_reload.unwrap_or(self.def.rate_time)));
         self.changed = true;
-        Some(fired as u8)
+        Some(fired)
 
     }
 
@@ -285,8 +308,8 @@ impl DualGun {
     /// they would.
     pub fn cooldowns(&self) -> [DualGunCooldown; 4] {
         [
-            self.barrel_reload(0),
-            self.barrel_reload(1),
+            self.barrel_reload(DualGunBarrel::Left),
+            self.barrel_reload(DualGunBarrel::Right),
             self.switch.unwrap_or(DualGunCooldown::idle(self.def.rate_time)),
             self.lock.unwrap_or(DualGunCooldown::idle(self.def.reload_lock_time)),
         ]
@@ -307,7 +330,7 @@ impl DualGun {
     }
 
     /// A barrel's reload, going on or not.
-    fn barrel_reload(&self, barrel: usize) -> DualGunCooldown {
+    fn barrel_reload(&self, barrel: DualGunBarrel) -> DualGunCooldown {
         match self.reload {
             Some((reloading, reload)) if reloading == barrel => reload,
             _ => DualGunCooldown::idle(self.reload_time(barrel)),
@@ -326,7 +349,7 @@ impl DualGun {
         }
 
         while let Some((barrel, reload)) = self.reload.filter(|(_, reload)| now >= reload.end) {
-            self.states[barrel] = DualGunBarrelState::Ready;
+            self.states[barrel as usize] = DualGunBarrelState::Ready;
             self.reload = None;
             self.reload_next(reload.end);
             self.changed = true;
@@ -342,10 +365,13 @@ impl DualGun {
     /// Start reloading an empty barrel at game time `at`, if one is: the active one
     /// first.
     fn reload_next(&mut self, at: f64) {
-        let Some(barrel) = [self.active, 1 - self.active].into_iter()
-            .find(|&barrel| self.states[barrel] == DualGunBarrelState::Empty) else { return };
-        self.states[barrel] = DualGunBarrelState::Reloading;
+
+        let Some(barrel) = [self.active, self.active.opposite()].into_iter()
+            .find(|&barrel| self.states[barrel as usize] == DualGunBarrelState::Empty) else { return };
+
+        self.states[barrel as usize] = DualGunBarrelState::Reloading;
         self.reload = Some((barrel, DualGunCooldown::new(at, self.reload_time(barrel))));
+
     }
 
     /// Whether both barrels are loaded, as last settled.
@@ -355,8 +381,8 @@ impl DualGun {
 
     /// The length of a barrel's reload, in seconds, as long as its factor has it, unless
     /// forced.
-    fn reload_time(&self, barrel: usize) -> f32 {
-        self.forced_reload.unwrap_or(self.def.reload_times[barrel] * self.reload_factor)
+    fn reload_time(&self, barrel: DualGunBarrel) -> f32 {
+        self.forced_reload.unwrap_or(self.def.reload_times[barrel as usize] * self.reload_factor)
     }
 
 }
@@ -408,18 +434,18 @@ mod tests {
     fn fires_its_barrels_in_turn() {
 
         let mut gun = st_ii();
-        assert_eq!(gun.fire(0.0), Some(0));
+        assert_eq!(gun.fire(0.0), Some(DualGunBarrel::Left));
         assert_eq!(gun.active(), 1);
         assert_eq!(gun.barrel_states(), [DualGunBarrelState::Reloading, DualGunBarrelState::Ready]);
 
         // The other barrel once switched to, which waits for the first one's reload.
         assert_eq!(gun.fire(3.9), None);
-        assert_eq!(gun.fire(4.0), Some(1));
+        assert_eq!(gun.fire(4.0), Some(DualGunBarrel::Right));
         assert_eq!(gun.barrel_states(), [DualGunBarrelState::Reloading, DualGunBarrelState::Empty]);
 
         // The first one once reloaded, the other one reloading from then on.
         assert_eq!(gun.fire(11.1), None);
-        assert_eq!(gun.fire(11.2), Some(0));
+        assert_eq!(gun.fire(11.2), Some(DualGunBarrel::Left));
         assert_eq!(gun.barrel_states(), [DualGunBarrelState::Empty, DualGunBarrelState::Reloading]);
         assert!((gun.cooldowns()[1].end - 22.4).abs() < 1e-3);
 
@@ -444,7 +470,7 @@ mod tests {
         assert!(gun.take_changed(6.0));
         assert_eq!(gun.barrel_states(), [DualGunBarrelState::Reloading, DualGunBarrelState::Empty]);
         assert_eq!(gun.fire(17.1), None);
-        assert_eq!(gun.fire(17.2), Some(0));
+        assert_eq!(gun.fire(17.2), Some(DualGunBarrel::Left));
         assert_eq!(gun.barrel_states(), [DualGunBarrelState::Empty, DualGunBarrelState::Reloading]);
 
     }
@@ -460,7 +486,7 @@ mod tests {
         // Let go before charging, it fires a single barrel.
         assert_eq!(gun.charge(5.0, DualGunChargerAction::StartWithDelay), None);
         assert_eq!(gun.charge(5.2, DualGunChargerAction::Cancel), None);
-        assert_eq!(gun.fire(5.2), Some(0));
+        assert_eq!(gun.fire(5.2), Some(DualGunBarrel::Left));
         assert_eq!(gun.charge(5.3, DualGunChargerAction::StartWithDelay), Some(DualGunChargerStatus::Unavailable));
 
     }

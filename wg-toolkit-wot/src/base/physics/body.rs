@@ -1474,7 +1474,7 @@ mod tests {
     use wgtk::space::Space;
 
     use super::super::fixtures::{blocks, chieftain, ebr, ground_under, maus_mobility, pond, quad};
-    use super::super::{movement_flag, Rubble};
+    use super::super::{MovementFlags, Rubble};
     use super::*;
 
     #[test]
@@ -1485,7 +1485,7 @@ mod tests {
         let space = ground_under(Some(step), 0.0);
         let mut hull = chieftain();
         hull.position.z = -6.0;
-        hull.flags = movement_flag::FORWARD;
+        hull.flags = MovementFlags::FORWARD;
         let mut steepest: f32 = 0.0;
         for _ in 0..40 {
             hull.advance(0.1, &space, None, &mut Rubble::default());
@@ -1497,7 +1497,7 @@ mod tests {
         let space = ground_under(Some(3.8), 0.0);
         let mut hull = chieftain();
         hull.position.z = -6.0;
-        hull.flags = movement_flag::FORWARD;
+        hull.flags = MovementFlags::FORWARD;
         for _ in 0..40 {
             hull.advance(0.1, &space, None, &mut Rubble::default());
         }
@@ -1516,7 +1516,7 @@ mod tests {
             ..Space::default()
         };
         let mut hull = chieftain();
-        hull.flags = movement_flag::FORWARD;
+        hull.flags = MovementFlags::FORWARD;
         let mut pitch_before_wheels = None;
         for _ in 0..60 {
             hull.advance(0.1, &space, None, &mut Rubble::default());
@@ -1541,7 +1541,7 @@ mod tests {
                 let mut hull = Hull::new(Vec3::new(0.0, 0.0, 2.0), Vec3::new(0.0, 0.0, yaw), maus_mobility());
                 hull.speed = speed;
                 hull.match_tracks();
-                hull.flags = movement_flag::FORWARD;
+                hull.flags = MovementFlags::FORWARD;
                 let mut on_top = false;
                 for _ in 0..100 {
                     hull.advance(0.1, &space, None, &mut Rubble::default());
@@ -1574,7 +1574,7 @@ mod tests {
         assert!(lowest_contact(&hull) > -0.05, "{}", lowest_contact(&hull));
         // Driven at a kerb 0.3 m high, its front wheels meet it and climb it, then the
         // others, and it rests on it.
-        hull.flags = movement_flag::FORWARD;
+        hull.flags = MovementFlags::FORWARD;
         let mut steepest: f32 = 0.0;
         for _ in 0..60 {
             hull.advance(0.1, &space, None, &mut Rubble::default());
@@ -1600,7 +1600,7 @@ mod tests {
         hull.set_direction(Vec3::new(std::f32::consts::PI, 0.0, 0.0));
         hull.slide = 3.0;
         hull.yaw_rate = 0.5;
-        hull.flags = movement_flag::FORWARD;
+        hull.flags = MovementFlags::FORWARD;
         for _ in 0..60 {
             hull.advance(0.1, &space, None, &mut Rubble::default());
             let deepest = -lowest_contact(&hull);
@@ -1633,7 +1633,7 @@ mod tests {
         let mut hull = chieftain();
         hull.position = Vec3::new(0.0, 5.0, 14.0);
         hull.speed = hull.mobility_def.speed_forward;
-        hull.flags = movement_flag::FORWARD;
+        hull.flags = MovementFlags::FORWARD;
         let mut ticks_in_air = 0;
         let mut height = hull.position.y;
         for _ in 0..30 {
@@ -1684,7 +1684,7 @@ mod tests {
         let mut hull = chieftain();
         hull.position.z = -10.0;
         hull.speed = hull.mobility_def.speed_forward;
-        hull.flags = movement_flag::FORWARD;
+        hull.flags = MovementFlags::FORWARD;
         let mut ticks_in_air = 0;
         for _ in 0..50 {
             hull.advance(0.1, &space, None, &mut Rubble::default());
@@ -1710,7 +1710,7 @@ mod tests {
         let speeds: Vec<f32> = [ground_under(None, 0.0), pond(1.0), pond(3.0)].iter()
             .map(|space| {
                 let mut hull = chieftain();
-                hull.flags = movement_flag::FORWARD;
+                hull.flags = MovementFlags::FORWARD;
                 for _ in 0..150 {
                     hull.advance(0.1, space, None, &mut Rubble::default());
                 }

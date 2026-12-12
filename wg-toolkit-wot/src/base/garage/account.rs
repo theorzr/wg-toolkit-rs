@@ -18,7 +18,7 @@ use wgtk::res::fs::ResFilesystem;
 use wgtk::pickle::{self, Value};
 use wgtk::pxml::Element;
 
-use crate::game::items::{item_type, IntCompactDescr, TankmanDescr, VehicleDescr};
+use crate::game::items::{IntCompactDescr, ItemType, TankmanDescr, VehicleDescr};
 use crate::game::item_defs::{self, VehicleDef, NATIONS};
 
 
@@ -148,15 +148,30 @@ impl Garage {
             Value::dict(tables.into_iter().map(|(name, table)| (name, Value::Dict(table))))
         };
         let mut inventory = BTreeMap::from([
-            (Value::from(item_type::VEHICLE as i64), tables(vehicles)),
-            (Value::from(item_type::TANKMAN as i64), tables(tankmen)),
+            (Value::from(ItemType::Vehicle as i64), tables(vehicles)),
+            (Value::from(ItemType::Tankman as i64), tables(tankmen)),
             // `SkinInvData`: the skins by id, and those worn by tankman, which the
             // client reads without a default.
-            (Value::from(item_type::CREW_SKIN as i64), wgtk::pickle!({1: {}, 2: {}})),
+            (Value::from(ItemType::CrewSkin as i64), wgtk::pickle!({1: {}, 2: {}})),
             (Value::from("enhancements"), wgtk::pickle!({})),
             (Value::from("telecomOrders"), wgtk::pickle!({})),
         ]);
-        for item_type in item_type::CHASSIS..=item_type::CREW_BOOK {
+        let item_types = [
+            ItemType::Chassis,
+            ItemType::Turret,
+            ItemType::Gun,
+            ItemType::Engine,
+            ItemType::FuelTank,
+            ItemType::Radio,
+            ItemType::Tankman,
+            ItemType::OptionalDevice,
+            ItemType::Shell,
+            ItemType::Equipment,
+            ItemType::Customization,
+            ItemType::CrewSkin,
+            ItemType::CrewBook,
+        ];
+        for item_type in item_types {
             inventory.entry(Value::from(item_type as i64)).or_insert_with(|| wgtk::pickle!({}));
         }
         Value::Dict(inventory)

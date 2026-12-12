@@ -10,56 +10,101 @@
 use std::fmt;
 
 
-/// The item type ids, `ITEM_TYPE_NAMES` order.
-pub mod item_type {
-    pub const VEHICLE: u8 = 1;
-    pub const CHASSIS: u8 = 2;
-    pub const TURRET: u8 = 3;
-    pub const GUN: u8 = 4;
-    pub const ENGINE: u8 = 5;
-    pub const FUEL_TANK: u8 = 6;
-    pub const RADIO: u8 = 7;
-    pub const TANKMAN: u8 = 8;
-    pub const OPTIONAL_DEVICE: u8 = 9;
-    pub const SHELL: u8 = 10;
-    pub const EQUIPMENT: u8 = 11;
-    pub const CUSTOMIZATION: u8 = 12;
-    pub const CREW_SKIN: u8 = 13;
-    pub const CREW_BOOK: u8 = 14;
-    pub const PET: u8 = 15;
+/// An item's type, numbered as the clients know it, its index in `ITEM_TYPE_NAMES`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ItemType {
+    /// A vehicle.
+    Vehicle = 1,
+    /// A vehicle's chassis.
+    Chassis = 2,
+    /// A vehicle's turret.
+    Turret = 3,
+    /// A vehicle's gun.
+    Gun = 4,
+    /// A vehicle's engine.
+    Engine = 5,
+    /// A vehicle's fuel tank.
+    FuelTank = 6,
+    /// A vehicle's radio.
+    Radio = 7,
+    /// A crew member.
+    Tankman = 8,
+    /// An optional device, equipment mounted in a slot.
+    OptionalDevice = 9,
+    /// A shell.
+    Shell = 10,
+    /// Equipment, consumables.
+    Equipment = 11,
+    /// A customization item.
+    Customization = 12,
+    /// A crew member's skin.
+    CrewSkin = 13,
+    /// A crew book.
+    CrewBook = 14,
+    /// A pet.
+    Pet = 15,
+}
+
+impl ItemType {
+
+    /// The type of this `ITEM_TYPE_NAMES` index, if one.
+    pub fn from_wire(index: u8) -> Option<Self> {
+        match index {
+            1 => Some(Self::Vehicle),
+            2 => Some(Self::Chassis),
+            3 => Some(Self::Turret),
+            4 => Some(Self::Gun),
+            5 => Some(Self::Engine),
+            6 => Some(Self::FuelTank),
+            7 => Some(Self::Radio),
+            8 => Some(Self::Tankman),
+            9 => Some(Self::OptionalDevice),
+            10 => Some(Self::Shell),
+            11 => Some(Self::Equipment),
+            12 => Some(Self::Customization),
+            13 => Some(Self::CrewSkin),
+            14 => Some(Self::CrewBook),
+            15 => Some(Self::Pet),
+            _ => None,
+        }
+    }
+
 }
 
 /// An item's integer compact descriptor: its type, nation and id within both.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct IntCompactDescr {
-    pub item_type: u8,
+    /// Its type.
+    pub item_type: ItemType,
+    /// Its nation's index.
     pub nation: u8,
+    /// Its id among the items of its type and nation.
     pub id: u16,
 }
 
 impl IntCompactDescr {
 
-    /// Types above 15 don't fit the low nibble and move to the high byte, leaving 0
+    /// The item of this integer, if of a known type, as `parseIntCompactDescr` reads
+    /// it: types above 15 don't fit the low nibble and move to the high byte, leaving 0
     /// in the nibble.
-    pub fn from_int(cd: i64) -> Self {
+    pub fn from_int(cd: i64) -> Option<Self> {
+
         let mut item_type = (cd & 15) as u8;
         if item_type == 0 {
             item_type = (cd >> 24 & 255) as u8;
         }
-        Self {
-            item_type,
+
+        Some(Self {
+            item_type: ItemType::from_wire(item_type)?,
             nation: (cd >> 4 & 15) as u8,
             id: (cd >> 8 & 0xFFFF) as u16,
-        }
+        })
+
     }
 
+    /// Its integer, as `makeIntCompactDescrByID` makes it, its type in the low nibble.
     pub fn to_int(self) -> i64 {
-        let base = (i64::from(self.id) << 8) + (i64::from(self.nation) << 4);
-        if self.item_type <= 15 {
-            base + i64::from(self.item_type)
-        } else {
-            base + (i64::from(self.item_type) << 24)
-        }
+        (i64::from(self.id) << 8) + (i64::from(self.nation) << 4) + self.item_type as i64
     }
 
 }
@@ -147,7 +192,7 @@ impl VehicleDescr {
 
     pub fn int_descr(&self) -> IntCompactDescr {
         IntCompactDescr {
-            item_type: item_type::VEHICLE,
+            item_type: ItemType::Vehicle,
             nation: self.nation,
             id: self.type_id,
         }
@@ -155,7 +200,7 @@ impl VehicleDescr {
 
     pub fn turret_int_descr(&self) -> IntCompactDescr {
         IntCompactDescr {
-            item_type: item_type::TURRET,
+            item_type: ItemType::Turret,
             nation: self.nation,
             id: self.turret,
         }
@@ -163,7 +208,7 @@ impl VehicleDescr {
 
     pub fn gun_int_descr(&self) -> IntCompactDescr {
         IntCompactDescr {
-            item_type: item_type::GUN,
+            item_type: ItemType::Gun,
             nation: self.nation,
             id: self.gun,
         }
@@ -172,12 +217,12 @@ impl VehicleDescr {
     /// The mounted modules: chassis, engine, fuel tank, radio, turret and gun.
     pub fn module_int_descrs(&self) -> [IntCompactDescr; 6] {
         [
-            (item_type::CHASSIS, self.chassis),
-            (item_type::ENGINE, self.engine),
-            (item_type::FUEL_TANK, self.fuel_tank),
-            (item_type::RADIO, self.radio),
-            (item_type::TURRET, self.turret),
-            (item_type::GUN, self.gun),
+            (ItemType::Chassis, self.chassis),
+            (ItemType::Engine, self.engine),
+            (ItemType::FuelTank, self.fuel_tank),
+            (ItemType::Radio, self.radio),
+            (ItemType::Turret, self.turret),
+            (ItemType::Gun, self.gun),
         ].map(|(item_type, id)| IntCompactDescr { item_type, nation: self.nation, id })
     }
 
@@ -185,7 +230,7 @@ impl VehicleDescr {
 
         let mut cur = Cursor(cd);
         let header = cur.u8()?;
-        if header & 15 & !VEHICLE_EXTENDED_TYPE_ID != item_type::VEHICLE {
+        if header & 15 & !VEHICLE_EXTENDED_TYPE_ID != ItemType::Vehicle as u8 {
             return Err(DescrError("not a vehicle descriptor"));
         }
 
@@ -232,7 +277,7 @@ impl VehicleDescr {
     pub fn encode(&self) -> Vec<u8> {
 
         let extended = self.type_id > 255;
-        let mut cd = vec![(self.nation << 4) | item_type::VEHICLE | if extended { VEHICLE_EXTENDED_TYPE_ID } else { 0 }];
+        let mut cd = vec![(self.nation << 4) | ItemType::Vehicle as u8 | if extended { VEHICLE_EXTENDED_TYPE_ID } else { 0 }];
         cd.extend_from_slice(&self.type_id.to_le_bytes()[..if extended { 2 } else { 1 }]);
         for id in [self.chassis, self.engine, self.fuel_tank, self.radio, self.turret, self.gun] {
             cd.extend_from_slice(&id.to_le_bytes());
@@ -297,7 +342,7 @@ impl TankmanDescr {
 
     pub fn vehicle_int_descr(&self) -> IntCompactDescr {
         IntCompactDescr {
-            item_type: item_type::VEHICLE,
+            item_type: ItemType::Vehicle,
             nation: self.nation,
             id: self.vehicle_type_id,
         }
@@ -309,7 +354,7 @@ impl TankmanDescr {
 
         let mut cur = Cursor(cd);
         let header = cur.u8()?;
-        if header & 15 != item_type::TANKMAN {
+        if header & 15 != ItemType::Tankman as u8 {
             return Err(DescrError("not a tankman descriptor"));
         }
 
@@ -377,7 +422,7 @@ impl TankmanDescr {
         if self.free_skills > 0 { flags[0] |= HAS_FREE_SKILLS; }
         if !self.bonus_skills.is_empty() { flags[0] |= HAS_BONUS_SKILLS; }
 
-        let mut cd = vec![(self.nation << 4) | item_type::TANKMAN];
+        let mut cd = vec![(self.nation << 4) | ItemType::Tankman as u8];
         cd.extend_from_slice(&flags);
         if self.vehicle_type_id > 255 {
             cd.extend_from_slice(&self.vehicle_type_id.to_be_bytes());
@@ -418,14 +463,14 @@ mod tests {
     fn int_descr() {
         // The T110E4 sent with the vehicle commands.
         let cd = IntCompactDescr::from_int(13089);
-        assert_eq!(cd, IntCompactDescr {
-            item_type: item_type::VEHICLE,
+        assert_eq!(cd, Some(IntCompactDescr {
+            item_type: ItemType::Vehicle,
             nation: 2,
             id: 51,
-        });
-        assert_eq!(cd.to_int(), 13089);
-        let big = IntCompactDescr { item_type: 20, nation: 3, id: 7 };
-        assert_eq!(IntCompactDescr::from_int(big.to_int()), big);
+        }));
+        assert_eq!(cd.unwrap().to_int(), 13089);
+        // A type of the high byte, unknown.
+        assert_eq!(IntCompactDescr::from_int(20 << 24 | 7 << 8 | 3 << 4), None);
     }
 
     #[test]

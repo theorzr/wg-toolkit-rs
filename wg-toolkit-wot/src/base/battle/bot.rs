@@ -30,7 +30,7 @@ use std::fmt;
 
 use glam::{Vec3, Vec4};
 
-use crate::base::physics::{movement_flag, wrap_angle, GunAim, GunDispersion, Vehicle, VehicleId, World};
+use crate::base::physics::{wrap_angle, GunAim, GunDispersion, MovementFlags, Vehicle, VehicleId, World};
 use crate::base::debug::{self, DebugChannel, DebugPlace};
 use crate::game::collision::VehiclePart;
 use crate::base::TICK;
@@ -125,7 +125,7 @@ impl Bot {
         let order = if self.stopped || !fighting { None } else { self.order(world.vehicle(id), aim) };
         let flags = match &order {
             Some(order) => self.motor.controls(world, id, order, allies),
-            None => 0,
+            None => MovementFlags::empty(),
         };
         world.vehicle_mut(id).hull.flags = flags;
 
@@ -543,7 +543,7 @@ pub struct BotMotor {
     /// How many ticks it still backs off for, and the way it does: back if it was
     /// driving forward, else forward.
     backing: u32,
-    escape: u8,
+    escape: MovementFlags,
 }
 
 impl BotMotor {
@@ -552,7 +552,7 @@ impl BotMotor {
     /// way to its goal until within its range of it, driving forward only under its
     /// speed limit, then turning its hull to what it faces, if anything. Limited slower
     /// than [`STUCK_SPEED`], it is stuck under half its limit.
-    pub fn controls(&mut self, world: &mut World, id: VehicleId, order: &DriveOrder, allies: &[BotAlly]) -> u8 {
+    pub fn controls(&mut self, world: &mut World, id: VehicleId, order: &DriveOrder, allies: &[BotAlly]) -> MovementFlags {
 
         let hull = &world.vehicle(id).hull;
         let (position, yaw) = (hull.position, hull.yaw());
@@ -566,9 +566,9 @@ impl BotMotor {
             self.backing -= 1;
             return self.escape;
         }
-        let driving = hull.flags & (movement_flag::FORWARD | movement_flag::BACKWARD);
+        let driving = hull.flags & (MovementFlags::FORWARD | MovementFlags::BACKWARD);
         let stuck_speed = order.speed.map_or(STUCK_SPEED, |speed| STUCK_SPEED.min(speed / 2.0));
-        if driving != 0 && moved < stuck_speed {
+        if !driving.is_empty() && moved < stuck_speed {
             self.stuck += 1;
         } else {
             self.stuck = 0;
@@ -576,10 +576,10 @@ impl BotMotor {
         if self.stuck >= STUCK_TICKS {
             self.stuck = 0;
             self.backing = BACK_OFF_TICKS;
-            self.escape = if driving & movement_flag::FORWARD != 0 {
-                movement_flag::BACKWARD
+            self.escape = if driving.contains(MovementFlags::FORWARD) {
+                MovementFlags::BACKWARD
             } else {
-                movement_flag::FORWARD
+                MovementFlags::FORWARD
             };
             self.way.clear();
             return self.escape;
@@ -588,7 +588,7 @@ impl BotMotor {
         // 1. Close, it stops, turned to what it faces.
         if order.reached(position) {
             self.way.clear();
-            let Some(face) = order.face else { return 0 };
+            let Some(face) = order.face else { return MovementFlags::empty() };
             let to = (face - position).with_y(0.0);
             return steer(wrap_angle(to.x.atan2(to.z) - yaw), false);
         }
@@ -623,15 +623,15 @@ impl BotMotor {
 
 /// The controls turning toward a way `off` the heading, in radians, positive to the
 /// right, driving forward if `forward`.
-fn steer(off: f32, forward: bool) -> u8 {
-    let mut flags = 0;
+fn steer(off: f32, forward: bool) -> MovementFlags {
+    let mut flags = MovementFlags::empty();
     if off > HEADING_TOLERANCE {
-        flags |= movement_flag::ROTATE_RIGHT;
+        flags |= MovementFlags::ROTATE_RIGHT;
     } else if off < -HEADING_TOLERANCE {
-        flags |= movement_flag::ROTATE_LEFT;
+        flags |= MovementFlags::ROTATE_LEFT;
     }
     if forward {
-        flags |= movement_flag::FORWARD;
+        flags |= MovementFlags::FORWARD;
     }
     flags
 }

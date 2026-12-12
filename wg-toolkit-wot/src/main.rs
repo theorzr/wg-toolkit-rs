@@ -5,6 +5,7 @@ mod base;
 mod proxy;
 mod cluster;
 mod replay;
+mod drive;
 mod link;
 mod game;
 
@@ -58,6 +59,7 @@ pub enum Command {
     Server(ServerArgs),
     Proxy(ProxyArgs),
     Replay(ReplayArgs),
+    Drive(DriveArgs),
 }
 
 /// Run a single app.
@@ -191,6 +193,23 @@ pub struct ReplayArgs {
     pub round_trip: bool,
 }
 
+/// Extract a vehicle's drive from a battle replay of the game's, a `.wotreplay` file, as
+/// the physics' drive harness takes it.
+///
+/// It lists the replay's vehicles, then writes the drive of the one asked for, its
+/// player's without.
+#[derive(Debug, Args)]
+pub struct DriveArgs {
+    /// The battle replay.
+    pub replay: PathBuf,
+    /// The entity id of the vehicle whose drive to extract, its player's without.
+    #[arg(long)]
+    pub vehicle: Option<u32>,
+    /// Where to write the drive, the standard output without.
+    #[arg(long, short)]
+    pub output: Option<PathBuf>,
+}
+
 #[derive(Debug, Args)]
 pub struct AppsArgs {
     /// The address where the login app should be bound.
@@ -310,6 +329,7 @@ fn main() -> ExitCode {
         Command::Server(args) => game_dir.and_then(|dir| cluster::server::run(args, dir)),
         Command::Proxy(args) => game_dir.and_then(|dir| cluster::proxy::run(args, dir)),
         Command::Replay(args) => game_dir.and_then(|dir| replay::run(args, dir)),
+        Command::Drive(args) => game_dir.and_then(|dir| drive::run(args, dir)),
     };
 
     if let Err(message) = res {

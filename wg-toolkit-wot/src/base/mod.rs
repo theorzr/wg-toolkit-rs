@@ -100,16 +100,6 @@ const UPDATE_FREQUENCY_UNKNOWN: u16 = 1;
 /// tick it comes with.
 const TICK: Duration = Duration::from_millis(100);
 
-/// `VEHICLE_SETTING`: the shell loaded, the shell loaded after it, whether the hull
-/// turns with the turret in sniper mode, its siege mode on or off, reloading a magazine that is not full, and
-/// emptying a full one for the mechanics that do.
-const SETTING_CURRENT_SHELLS: u8 = 0;
-const SETTING_NEXT_SHELLS: u8 = 1;
-const SETTING_AUTOROTATION: u8 = 2;
-const SETTING_SIEGE_MODE: u8 = 3;
-const SETTING_RELOAD_PARTIAL_CLIP: u8 = 17;
-const SETTING_RESET_FULL_CLIP: u8 = 18;
-
 /// `INVALID_EFFECT_INDEX`: no prefab effects for a shot, the client then only playing
 /// its legacy shot effects.
 const NO_PREFAB_EFFECTS: u8 = 255;
@@ -1057,6 +1047,41 @@ impl BattleMap {
 
 }
 
+/// A setting of a vehicle its client changes, numbered as it knows it,
+/// `VEHICLE_SETTING`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VehicleSettingCode {
+    /// The shell loaded.
+    CurrentShells = 0,
+    /// The shell loaded after it.
+    NextShells = 1,
+    /// Whether the hull turns with the turret in sniper mode, `AUTOROTATION_ENABLED`.
+    Autorotation = 2,
+    /// Its siege mode on or off, `SIEGE_MODE_ENABLED`.
+    SiegeMode = 3,
+    /// Reloading a magazine that is not full.
+    ReloadPartialClip = 17,
+    /// Emptying a full magazine, for the mechanics that do.
+    ResetFullClip = 18,
+}
+
+impl VehicleSettingCode {
+
+    /// The setting of this `VEHICLE_SETTING` code, if one.
+    fn from_wire(code: u8) -> Option<Self> {
+        match code {
+            0 => Some(Self::CurrentShells),
+            1 => Some(Self::NextShells),
+            2 => Some(Self::Autorotation),
+            3 => Some(Self::SiegeMode),
+            17 => Some(Self::ReloadPartialClip),
+            18 => Some(Self::ResetFullClip),
+            _ => None,
+        }
+    }
+
+}
+
 /// The configuration of the vehicle a client went to battle with: what the battle tells
 /// about it, and what the server simulates it with.
 #[derive(Debug, Clone)]
@@ -1373,9 +1398,9 @@ fn targeting_info(aiming_def: &AimingDef, dispersion_factor: f32, yaw: f32, pitc
 /// The `vehicleSettings` of a vehicle with this gun: its shell loaded, then the next one.
 fn vehicle_settings(entity_id: EntityId, gun: &Gun) -> Vec<schema::VehicleSetting> {
     let (loaded, next) = gun.shells();
-    [(SETTING_CURRENT_SHELLS, loaded), (SETTING_NEXT_SHELLS, next)].into_iter()
+    [(VehicleSettingCode::CurrentShells, loaded), (VehicleSettingCode::NextShells, next)].into_iter()
         .map(|(code, shell)| schema::VehicleSetting {
-            code,
+            code: code as u8,
             value: shell.map_or(0, |def| def.compact_descr.to_int() as i32),
             vehicleID: entity_id,
         })

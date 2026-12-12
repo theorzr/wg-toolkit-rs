@@ -1,7 +1,7 @@
 //! A vehicle's rocket boosters, see [`RocketBoosters`].
 
 use crate::game::item_defs::RocketAccelerationDef;
-use crate::base::physics::movement_flag;
+use crate::base::physics::MovementFlags;
 use crate::game::schema;
 
 
@@ -147,15 +147,15 @@ impl RocketBoosters {
     /// the right one as it turns left, the left one as it turns right, both as it goes
     /// forward, none as it backs or stands, nor while they don't burn. Whether that
     /// changed.
-    pub fn steer(&mut self, flags: u8) -> bool {
+    pub fn steer(&mut self, flags: MovementFlags) -> bool {
 
-        let sides = if !self.def.staged || !self.burning() || flags & movement_flag::BACKWARD != 0 {
+        let sides = if !self.def.staged || !self.burning() || flags.contains(MovementFlags::BACKWARD) {
             JetBoostersSides::None
-        } else if flags & movement_flag::ROTATE_LEFT != 0 {
+        } else if flags.contains(MovementFlags::ROTATE_LEFT) {
             JetBoostersSides::Right
-        } else if flags & movement_flag::ROTATE_RIGHT != 0 {
+        } else if flags.contains(MovementFlags::ROTATE_RIGHT) {
             JetBoostersSides::Left
-        } else if flags & movement_flag::FORWARD != 0 {
+        } else if flags.contains(MovementFlags::FORWARD) {
             JetBoostersSides::Both
         } else {
             JetBoostersSides::None
@@ -267,23 +267,23 @@ mod tests {
         let mut boosters = boosters();
         boosters.def.staged = true;
         assert!(boosters.step(10.0, true) && boosters.step(15.0, true));
-        assert!(!boosters.steer(movement_flag::FORWARD));
+        assert!(!boosters.steer(MovementFlags::FORWARD));
 
         // Burning: forward both, turning the other side, backing none.
         assert!(boosters.light(20.0));
-        assert!(boosters.steer(movement_flag::FORWARD));
+        assert!(boosters.steer(MovementFlags::FORWARD));
         assert_eq!(boosters.sides(), JetBoostersSides::Both);
-        assert!(boosters.steer(movement_flag::FORWARD | movement_flag::ROTATE_LEFT));
+        assert!(boosters.steer(MovementFlags::FORWARD | MovementFlags::ROTATE_LEFT));
         assert_eq!(boosters.sides(), JetBoostersSides::Right);
-        assert!(boosters.steer(movement_flag::ROTATE_RIGHT));
+        assert!(boosters.steer(MovementFlags::ROTATE_RIGHT));
         assert_eq!(boosters.sides(), JetBoostersSides::Left);
-        assert!(boosters.steer(movement_flag::BACKWARD | movement_flag::ROTATE_RIGHT));
+        assert!(boosters.steer(MovementFlags::BACKWARD | MovementFlags::ROTATE_RIGHT));
         assert_eq!(boosters.sides(), JetBoostersSides::None);
 
         // Burnt out, none.
-        assert!(boosters.steer(movement_flag::FORWARD));
+        assert!(boosters.steer(MovementFlags::FORWARD));
         assert!(boosters.step(30.0, true));
-        assert!(boosters.steer(movement_flag::FORWARD));
+        assert!(boosters.steer(MovementFlags::FORWARD));
         assert_eq!(boosters.sides(), JetBoostersSides::None);
 
     }

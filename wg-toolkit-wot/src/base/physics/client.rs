@@ -2,7 +2,7 @@
 //! RPM, which its engine sound and its tracks' scroll follow, and the aux physics data
 //! its own client aims from and animates its tracks with.
 
-use super::{movement_flag, Hull};
+use super::{Hull, MovementFlags};
 
 
 /// The engine's relative RPM at idle, and just after shifting up. Captured: the RPM
@@ -26,11 +26,11 @@ impl Hull {
     pub fn engine_mode(&self) -> [u8; 2] {
 
         let flags = match self.aim_turn() {
-            Some(aim) if aim > 0.0 => movement_flag::ROTATE_RIGHT,
-            Some(_) => movement_flag::ROTATE_LEFT,
+            Some(aim) if aim > 0.0 => MovementFlags::ROTATE_RIGHT,
+            Some(_) => MovementFlags::ROTATE_LEFT,
             None => self.drive_flags(),
         };
-        let mode = if flags == 0 {
+        let mode = if flags.is_empty() {
             1
         } else if (self.target_speed() - self.track_speed()).abs() > 0.01 {
             3
@@ -38,7 +38,7 @@ impl Hull {
             2
         };
 
-        [mode, flags]
+        [mode, flags.bits()]
 
     }
 

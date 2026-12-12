@@ -7,15 +7,22 @@
 //! A drive is extracted from a capture's trace by `wot replay`, whose trace gives each
 //! record's capture time. Its lines are its capture time in seconds, then either
 //! `flags,<vehicle_moveWith flags>` the client sent, `pos,x,y,z,roll,pitch,yaw` the
-//! server gave the vehicle, or `siege,<0|1>` as the server switched its siege mode off
-//! or on, in which it moves as its siege mode's definition says. Its header, lines starting with `#`, gives:
+//! server gave the vehicle, `siege,<0|1>` as the server switched its siege mode off or
+//! on, in which it moves as its siege mode's definition says, or `nitro,<state>` as its
+//! liquid fuel boosters' `RECHARGEABLE_NITRO_STATE` changed, which move it and push it
+//! as its definition says while they burn, from as long after as its controls, see
+//! [`CapturedDrive::mobility_at`]. Its header, lines starting with `#`, gives:
 //! - `# descr,<bytes>`: the vehicle's compact descriptor;
 //! - `# space,<name>`: the map it drove on, whose grounds the hull is given, firm
 //!   without;
-//! - `# setup,<equipment kg>,<driver>,<medium ground>,<top speed m/s>`: how the vehicle
-//!   was set up, see [`CapturedSetup`], stock without;
+//! - `# setup,<equipment kg>,<driver>,<medium ground>,<forward m/s>,<backward m/s>,<engine
+//!   power>,<rotation>`: how the vehicle was set up, see [`CapturedSetup`], stock
+//!   without;
 //! - `# max_median_error,<1 s>,<3 s>`: the median errors over 1 s and 3 s windows the
 //!   hull must stay under, in metres, a guard against regressions, none without;
+//! - `# controls,engine_mode`: its flags are the vehicle's `engineMode` the server gave,
+//!   from a battle replay by `wot drive`, see [`ENGINE_MODE_DELAY`], instead of those
+//!   its client sent;
 //! - `# other,<vehicle>,<bytes>`: another vehicle near it, by its entity id, and its
 //!   compact descriptor, whose positions are `other,<vehicle>,x,y,z,yaw` lines: the hull
 //!   collides with it where the real server had it, see [`Other`].
@@ -28,13 +35,13 @@ use glam::{EulerRot, Quat, Vec2, Vec3};
 use wgtk::res::fs::ResFilesystem;
 use wgtk::space::Space;
 
-use crate::game::item_defs::{self, AimingDef, MobilityDef, VehicleDef};
+use crate::game::item_defs::{self, AimingDef, MobilityDef, RechargeableNitroDef, VehicleDef};
 use crate::game::arena_defs::{self, STANDARD_GAMEPLAY};
 use crate::game::items::VehicleDescr;
 
 use crate::base::TICK;
 
-use super::{wrap_angle, Hull, Rubble, Vehicle, World};
+use super::{wrap_angle, Hull, HullThrust, MovementFlags, Rubble, Vehicle, World};
 
 
 /// How long after the client sends its controls the server's positions follow them, in
@@ -45,6 +52,18 @@ use super::{wrap_angle, Hull, Rubble, Vehicle, World};
 /// finds best on every drive, −0.06 s; at +0.05 s, the turns started and stopped a tick
 /// late, and the median errors over 1 s were half as large again.
 const CONTROL_DELAY: f64 = -0.06;
+
+/// How long after the server gives a vehicle's `engineMode` its positions follow its
+/// flags, as [`CONTROL_DELAY`] is for the flags its client sent: the flags show in the
+/// tick the server starts driving by them, so its first position already moves by them.
+/// Fitted: on the EBR 105 drive a replay and a capture both have, the delays from −0.15
+/// to −0.1 s did best, and the replay's flags came 0.07 to 0.22 s after the capture's
+/// (median 0.14 s).
+const ENGINE_MODE_DELAY: f64 = -0.15;
+
+/// The `RECHARGEABLE_NITRO_STATE`s of liquid fuel boosters burning: `ACTIVE`, then
+/// `DEPLETING` under their threshold.
+const NITRO_BURNING: [u8; 2] = [4, 8];
 
 /// How far the real vehicle must move over a window for it to count, in metres. Our
 /// choice: standing windows would count as perfect and hide the errors.
@@ -73,8 +92,16 @@ struct CapturedSetup {
     /// What off-road driving divides medium ground's friction by, its
     /// `mediumGroundFactor` in `tankmen.xml`.
     medium_ground: f32,
-    /// The top speed its driver's `driver_motorExpert` adds, in m/s.
-    top_speed: f32,
+    /// The top speed forward its equipment and its driver's `driver_motorExpert` add, in
+    /// m/s: the equipment's `forwardMaxSpeedKMHTerm`.
+    forward_speed: f32,
+    /// The top speed backward they add, in m/s: the equipment's `backwardMaxSpeedKMHTerm`.
+    backward_speed: f32,
+    /// The factor its equipment multiplies its engine's power by, its `enginePowerFactor`.
+    engine_power: f32,
+    /// The factor its equipment multiplies its turning speed by, its
+    /// `trackRotateSpeedFactor`.
+    rotation: f32,
 }
 
 impl CapturedSetup {
@@ -85,21 +112,25 @@ impl CapturedSetup {
         equipment_weight: 0.0,
         driver: 1.0,
         medium_ground: 1.0,
-        top_speed: 0.0,
+        forward_speed: 0.0,
+        backward_speed: 0.0,
+        engine_power: 1.0,
+        rotation: 1.0,
     };
 
     /// A stock vehicle's mobility, set up as the drive's was.
     fn apply(&self, mobility_def: MobilityDef) -> MobilityDef {
         let [firm, medium, soft] = mobility_def.rolling_friction;
         MobilityDef {
-            speed_forward: mobility_def.speed_forward + self.top_speed,
-            speed_backward: mobility_def.speed_backward + self.top_speed,
+            speed_forward: mobility_def.speed_forward + self.forward_speed,
+            speed_backward: mobility_def.speed_backward + self.backward_speed,
             // The driver divides every resistance, and the weight slows the turn.
             rotation_speed: {
-                let factor = self.driver * mobility_def.weight / (mobility_def.weight + self.equipment_weight);
+                let factor = self.rotation * self.driver * mobility_def.weight / (mobility_def.weight + self.equipment_weight);
                 let [firm, medium, soft] = mobility_def.rotation_speed.map(|speed| speed * factor);
                 [firm, medium * self.medium_ground, soft]
             },
+            engine_power: mobility_def.engine_power * self.engine_power,
             weight: mobility_def.weight + self.equipment_weight,
             rolling_friction: [firm / self.driver, medium / (self.driver * self.medium_ground), soft / self.driver],
             ..mobility_def
@@ -130,20 +161,69 @@ struct CapturedDrive {
     space: Option<String>,
     setup: CapturedSetup,
     max_median_error: Vec<(f64, f32)>,
-    controls: Vec<(f64, u8)>,
+    controls: Vec<(f64, MovementFlags)>,
     updates: Vec<Update>,
     others: Vec<OtherTrack>,
     /// When the server switched its siege mode on or off.
     siege: Vec<(f64, bool)>,
+    /// When its liquid fuel boosters started or stopped burning, as the server gave
+    /// their state.
+    nitro: Vec<(f64, bool)>,
+    /// How long after its controls its positions follow them, in seconds: [`CONTROL_DELAY`]
+    /// for the flags its client sent, [`ENGINE_MODE_DELAY`] for its `engineMode`'s.
+    control_delay: f64,
 }
 
 impl CapturedDrive {
 
+    /// The controls its vehicle is driven by at `t`, from `delay` after they were given.
+    fn controls_at(&self, t: f64, delay: f64) -> MovementFlags {
+        self.controls.iter()
+            .rev()
+            .find(|&&(at, _)| at + delay <= t)
+            .map_or(MovementFlags::empty(), |&(_, flags)| flags)
+    }
+
     /// How its vehicle moves at `t`: as `siege_mobility_def` says in its siege mode,
-    /// else as `mobility_def` does.
-    fn mobility_at(&self, t: f64, mobility_def: &MobilityDef, siege_mobility_def: Option<&MobilityDef>) -> MobilityDef {
+    /// else as `mobility_def` does, boosted as `nitro_def` has it while its liquid fuel
+    /// boosters burn, from `delay` after the server said so, as its controls.
+    fn mobility_at(
+        &self,
+        t: f64,
+        mobility_def: &MobilityDef,
+        siege_mobility_def: Option<&MobilityDef>,
+        nitro_def: Option<&RechargeableNitroDef>,
+        delay: f64,
+    ) -> MobilityDef {
+
         let on = self.siege.iter().rev().find(|&&(at, _)| at <= t).is_some_and(|&(_, on)| on);
-        siege_mobility_def.filter(|_| on).unwrap_or(mobility_def).clone()
+        let mobility_def = siege_mobility_def.filter(|_| on).unwrap_or(mobility_def);
+
+        match nitro_def.filter(|_| self.nitro_lit_at(t - delay).is_some()) {
+            Some(nitro_def) => nitro_def.boost_def.boosted(mobility_def),
+            None => mobility_def.clone(),
+        }
+
+    }
+
+    /// When its liquid fuel boosters burning at `t` lit, if they burn then.
+    fn nitro_lit_at(&self, t: f64) -> Option<f64> {
+        let index = self.nitro.partition_point(|&(at, _)| at <= t);
+        let (lit, burning) = *self.nitro.get(index.checked_sub(1)?)?;
+        burning.then_some(lit)
+    }
+
+    /// How its liquid fuel boosters push its vehicle at `t`, as `nitro_def` says, if
+    /// they do: for their push's duration from as they light, from `delay` after the
+    /// server said so, as its controls.
+    fn thrust_at(&self, t: f64, nitro_def: Option<&RechargeableNitroDef>, delay: f64) -> Option<HullThrust> {
+        let nitro_def = nitro_def?;
+        let lit = self.nitro_lit_at(t - delay)?;
+        let pushing = t - delay < lit + f64::from(nitro_def.push_def.duration);
+        pushing.then(|| HullThrust {
+            force: Vec3::Z * nitro_def.push_def.force,
+            point: nitro_def.push_def.point,
+        })
     }
 
 }
@@ -196,6 +276,8 @@ fn parse(csv: &str) -> CapturedDrive {
         updates: Vec::new(),
         others: Vec::new(),
         siege: Vec::new(),
+        nitro: Vec::new(),
+        control_delay: CONTROL_DELAY,
     };
     let floats = |values: &str| values.split(',').map(|value| value.parse::<f32>().unwrap()).collect::<Vec<_>>();
     for line in csv.lines() {
@@ -208,13 +290,22 @@ fn parse(csv: &str) -> CapturedDrive {
             continue;
         }
         if let Some(setup) = line.strip_prefix("# setup,") {
-            let [equipment_weight, driver, medium_ground, top_speed] = floats(setup)[..] else { panic!("bad setup: {line}") };
+            let [equipment_weight, driver, medium_ground, forward_speed, backward_speed, engine_power, rotation] = floats(setup)[..] else {
+                panic!("bad setup: {line}")
+            };
             drive.setup = CapturedSetup {
                 equipment_weight,
                 driver,
                 medium_ground,
-                top_speed,
+                forward_speed,
+                backward_speed,
+                engine_power,
+                rotation,
             };
+            continue;
+        }
+        if line == "# controls,engine_mode" {
+            drive.control_delay = ENGINE_MODE_DELAY;
             continue;
         }
         if let Some(max) = line.strip_prefix("# max_median_error,") {
@@ -238,8 +329,14 @@ fn parse(csv: &str) -> CapturedDrive {
         let t = fields[0].parse().unwrap();
         let float = |index: usize| fields[index].parse::<f32>().unwrap();
         match fields[1] {
-            "flags" => drive.controls.push((t, fields[2].parse().unwrap())),
+            "flags" => drive.controls.push((t, MovementFlags::from_bits_retain(fields[2].parse().unwrap()))),
             "siege" => drive.siege.push((t, fields[2] == "1")),
+            "nitro" => {
+                let burning = NITRO_BURNING.contains(&fields[2].parse().unwrap());
+                if drive.nitro.last().is_none_or(|&(_, last)| last != burning) {
+                    drive.nitro.push((t, burning));
+                }
+            }
             "pos" => drive.updates.push(Update {
                 t,
                 position: Vec3::new(float(2), float(3), float(4)),
@@ -335,6 +432,7 @@ impl Errors {
 fn replay(
     drive: &CapturedDrive,
     (mobility_def, siege_mobility_def): (&MobilityDef, Option<&MobilityDef>),
+    nitro_def: Option<&RechargeableNitroDef>,
     aiming_def: &AimingDef,
     others: &[Other],
     space: &Arc<Space>,
@@ -361,7 +459,8 @@ fn replay(
         // The real state: where it is, and how fast it moves and turns.
         let dt = ticks_between(before.t, from.t);
         let mut world = World::new(space.clone(), bounds);
-        let me = world.add(Vehicle::new(from.position, from.direction, drive.mobility_at(from.t, mobility_def, siege_mobility_def), aiming_def.clone()));
+        let mobility_at_start = drive.mobility_at(from.t, mobility_def, siege_mobility_def, nitro_def, delay);
+        let me = world.add(Vehicle::new(from.position, from.direction, mobility_at_start, aiming_def.clone()));
         let hull = &mut world.vehicle_mut(me).hull;
         let heading = Vec3::new(from.direction.z.sin(), 0.0, from.direction.z.cos());
         let right = Vec3::new(from.direction.z.cos(), 0.0, -from.direction.z.sin());
@@ -377,10 +476,7 @@ fn replay(
         // It rolls and pitches as it did over its last tick: without, a hull starting as
         // it rears up onto a rise comes up late, and its belly meets it.
         hull.angular_velocity = (rotation_of(from.direction) * rotation_of(before.direction).inverse()).to_scaled_axis() / dt;
-        let controls_at = |t: f64| drive.controls.iter().rev()
-            .find(|&&(at, _)| at + delay <= t)
-            .map_or(0, |&(_, flags)| flags);
-        hull.flags = controls_at(from.t);
+        hull.flags = drive.controls_at(from.t, delay);
 
         // The other vehicles that are there, by their place in `others`.
         let mut present = vec![None; others.len()];
@@ -388,8 +484,9 @@ fn replay(
         std::mem::swap(world.rubble_mut(), &mut rubble);
         for pair in updates[start..=end].windows(2) {
             let dt = ticks_between(pair[0].t, pair[1].t);
-            world.vehicle_mut(me).hull.flags = controls_at(pair[0].t);
-            world.vehicle_mut(me).hull.mobility_def = drive.mobility_at(pair[0].t, mobility_def, siege_mobility_def);
+            world.vehicle_mut(me).hull.flags = drive.controls_at(pair[0].t, delay);
+            world.vehicle_mut(me).hull.mobility_def = drive.mobility_at(pair[0].t, mobility_def, siege_mobility_def, nitro_def, delay);
+            world.vehicle_mut(me).hull.thrust = drive.thrust_at(pair[0].t, nitro_def, delay);
             for (other, id) in others.iter().zip(&mut present) {
                 match (other.at(pair[0].t), *id) {
                     (Some(vehicle), Some(known)) => *world.vehicle_mut(known) = vehicle,
@@ -475,6 +572,7 @@ fn hull_follows_the_real_server() {
         let mobility = drive.setup.apply(def.mobility_def.clone());
         let siege = def.siege_def.clone().map(|siege| drive.setup.apply(siege.mobility_def));
         let mobilities = (&mobility, siege.as_ref());
+        let nitro_def = def.rechargeable_nitro_def.as_ref();
         let space = drive.space.as_ref()
             .map(|space| Space::load(&res, &format!("spaces/{space}"), STANDARD_GAMEPLAY).unwrap())
             .unwrap_or_default();
@@ -499,13 +597,13 @@ fn hull_follows_the_real_server() {
                 }
             })
             .collect::<Vec<_>>();
-        for delay in [-0.1, -0.08, -0.06, -0.04, -0.02, 0.0] {
-            replay(&drive, mobilities, &def.aiming_def, &others, &space, bounds, 1.0, delay).report(&format!("  delay {delay}"));
+        for delay in [-0.04, -0.02, 0.0, 0.02, 0.04, 0.06].map(|offset| drive.control_delay + offset) {
+            replay(&drive, mobilities, nitro_def, &def.aiming_def, &others, &space, bounds, 1.0, delay).report(&format!("  delay {delay}"));
         }
         if !others.is_empty() {
             for window in [1.0, 3.0] {
-                let (alone, with) = (replay(&drive, mobilities, &def.aiming_def, &[], &space, bounds, window, CONTROL_DELAY),
-                    replay(&drive, mobilities, &def.aiming_def, &others, &space, bounds, window, CONTROL_DELAY));
+                let (alone, with) = (replay(&drive, mobilities, nitro_def, &def.aiming_def, &[], &space, bounds, window, drive.control_delay),
+                    replay(&drive, mobilities, nitro_def, &def.aiming_def, &others, &space, bounds, window, drive.control_delay));
                 for (from, to) in [(254.0, 258.0), (267.0, 271.0), (272.0, 282.0)] {
                     let ((alone, alone_yaw, count), (with, with_yaw, _)) = (alone.median_between(from, to), with.median_between(from, to));
                     println!("  {window} s windows from {from} to {to} s: {alone:.2} m {alone_yaw:.1}° alone, {with:.2} m {with_yaw:.1}° with the others ({count})");
@@ -513,7 +611,7 @@ fn hull_follows_the_real_server() {
             }
         }
         for &(window, max) in &drive.max_median_error {
-            let errors = replay(&drive, mobilities, &def.aiming_def, &others, &space, bounds, window, CONTROL_DELAY);
+            let errors = replay(&drive, mobilities, nitro_def, &def.aiming_def, &others, &space, bounds, window, drive.control_delay);
             errors.report(&format!("  {window} s windows"));
             errors.report_worst(6);
             assert!(errors.median_distance() <= max, "{name}: median error over {window} s windows: {} m", errors.median_distance());

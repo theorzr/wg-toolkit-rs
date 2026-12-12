@@ -186,6 +186,7 @@ use std::sync::Arc;
 
 use glam::{Affine3A, EulerRot, Quat, Vec2, Vec3, Vec3Swizzles, Vec4};
 use tracing::{info, warn};
+use bitflags::bitflags;
 use smallvec::SmallVec;
 
 use wgtk::space::foliage::{FoliageCrossing, FoliagePlant};
@@ -209,17 +210,6 @@ pub use self::fall::DestructibleFall;
 pub use self::ground::ground_at;
 
 
-/// The `vehicle_moveWith` flags, `MOVEMENT_FLAGS` in the client's `Avatar.py`.
-pub mod movement_flag {
-    pub const FORWARD: u8 = 1;
-    pub const BACKWARD: u8 = 2;
-    pub const ROTATE_LEFT: u8 = 4;
-    pub const ROTATE_RIGHT: u8 = 8;
-    pub const CRUISE_CONTROL50: u8 = 16;
-    pub const CRUISE_CONTROL25: u8 = 32;
-    /// The handbrake.
-    pub const BLOCK_TRACKS: u8 = 64;
-}
 
 /// Gravity, in m/s². From the game: `G` in `physics_shared.py`, which the server's
 /// physics multiplies by the vehicle's `gravityFactor`, 1 when its definitions don't set
@@ -847,16 +837,16 @@ impl Vehicle {
         let mobility = &hull.mobility_def;
 
         // Its controls: which way it goes along its aim, which way it turns.
-        let speed = if flags & movement_flag::FORWARD != 0 {
+        let speed = if flags.contains(MovementFlags::FORWARD) {
             mobility.speed_forward
-        } else if flags & movement_flag::BACKWARD != 0 {
+        } else if flags.contains(MovementFlags::BACKWARD) {
             -mobility.speed_backward
         } else {
             0.0
         };
-        let turn = if flags & movement_flag::ROTATE_RIGHT != 0 {
+        let turn = if flags.contains(MovementFlags::ROTATE_RIGHT) {
             1.0
-        } else if flags & movement_flag::ROTATE_LEFT != 0 {
+        } else if flags.contains(MovementFlags::ROTATE_LEFT) {
             -1.0
         } else {
             0.0
@@ -918,6 +908,30 @@ pub struct HullThrust {
     pub point: Vec3,
 }
 
+bitflags! {
+
+    /// The controls a hull is driven by, as a client sends them in `vehicle_moveWith`,
+    /// numbered as it knows them, `MOVEMENT_FLAGS` in its `Avatar.py`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    pub struct MovementFlags: u8 {
+        /// Forward.
+        const FORWARD = 1;
+        /// Backward.
+        const BACKWARD = 2;
+        /// Turning left.
+        const ROTATE_LEFT = 4;
+        /// Turning right.
+        const ROTATE_RIGHT = 8;
+        /// At half its top speed, its cruise control's first step.
+        const CRUISE_CONTROL50 = 16;
+        /// At a quarter of its top speed, its cruise control's second step.
+        const CRUISE_CONTROL25 = 32;
+        /// The handbrake.
+        const BLOCK_TRACKS = 64;
+    }
+
+}
+
 /// A vehicle's hull, moving as the client drives it: a rigid body, held up by its
 /// suspension, see [`Self::begin_step`]. Its motion is kept both on the ground plane and
 /// in 3D, see "Two views of the same motion" in the module's documentation.
@@ -970,7 +984,7 @@ pub struct Hull {
     wrecks: Vec<DestructiblePiece>,
     /// The latest `vehicle_moveWith` flags, which it drives by unless its engine is
     /// stopped, see [`Self::drive_flags`].
-    pub flags: u8,
+    pub flags: MovementFlags,
     /// Whether its engine is stopped, as while it switches its siege mode: its flags
     /// ask nothing of it, and it stops.
     pub engine_stopped: bool,
@@ -1022,7 +1036,7 @@ impl Hull {
             depths: [f32::NAN; MAX_CONTACTS],
             contacts: contacts_of(&mobility_def),
             wrecks: Vec::new(),
-            flags: 0,
+            flags: MovementFlags::empty(),
             engine_stopped: false,
             aim: None,
             tilt: 0.0,
@@ -1097,7 +1111,7 @@ impl Hull {
     /// to speak of, on the ground plane or in 3D, see [`REST_SPEED`] and [`REST_SPIN`].
     fn is_still(&self) -> bool {
         self.touching
-            && self.drive_flags() == 0
+            && self.drive_flags().is_empty()
             && self.aim_turn().is_none()
             && self.thrust.is_none()
             && self.speed.abs() < REST_SPEED
@@ -1395,7 +1409,7 @@ mod tests {
         let mut vehicle = Vehicle::new(Vec3::ZERO, Vec3::ZERO, chieftain_mobility(), chieftain_aiming());
         vehicle.hull.set_noclip(true);
         vehicle.turret.pitch = -30f32.to_radians();
-        vehicle.hull.flags = movement_flag::FORWARD;
+        vehicle.hull.flags = MovementFlags::FORWARD;
 
         vehicle.fly(1.0, None);
         let top = vehicle.hull.mobility_def.speed_forward;
@@ -1438,7 +1452,7 @@ mod tests {
         // Driven, its hull is the driver's, its gun straight.
         let vehicle = world.vehicle_mut(id);
         vehicle.turret.aiming_def.static_yaw = Some(0.0);
-        vehicle.hull.flags = movement_flag::FORWARD;
+        vehicle.hull.flags = MovementFlags::FORWARD;
         world.step(0.1);
         assert_eq!(world.vehicle(id).turret.yaw, 0.0);
 
@@ -1454,7 +1468,7 @@ mod tests {
         let pushed = world.add(Vehicle::new(Vec3::ZERO, Vec3::ZERO, chieftain_mobility(), chieftain_aiming()));
         let other = world.add(Vehicle::new(Vec3::X * 20.0, Vec3::ZERO, chieftain_mobility(), chieftain_aiming()));
         for id in [pushed, other] {
-            world.vehicle_mut(id).hull.flags = movement_flag::FORWARD;
+            world.vehicle_mut(id).hull.flags = MovementFlags::FORWARD;
         }
         world.vehicle_mut(pushed).hull.thrust = Some(HullThrust {
             force: Vec3::Z * 70_000.0,

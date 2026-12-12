@@ -65,12 +65,12 @@ use wgtk::app::entity::{AnyEntity, Audience, EntityId, EntityKey};
 use wgtk::space::Space;
 
 use crate::base::{
-    avatar_cell_data, VehicleLoadout, EXPLOSION_STEP, GROUND_EFFECT_MATERIAL, NO_PREFAB_EFFECTS, SETTING_AUTOROTATION,
-    SETTING_SIEGE_MODE, TICK,
+    avatar_cell_data, VehicleLoadout, VehicleSettingCode, EXPLOSION_STEP, GROUND_EFFECT_MATERIAL, NO_PREFAB_EFFECTS,
+    TICK,
 };
 use crate::base::ballistics::shot::{Shot, ShotLanding, ShotObstacles, ShotTarget, DEBUG_SHOT_SECONDS};
+use crate::base::physics::{ground_at, MovementFlags, Vehicle, VehicleId, World};
 use crate::base::debug::{self, DebugChannel, DebugChannels, DebugFrame};
-use crate::base::physics::{ground_at, Vehicle, VehicleId, World};
 use crate::game::collision::{VehicleIntersection, VehiclePart};
 use crate::base::ballistics::ricochet::{self, GroundMaterial};
 use crate::base::ballistics::impact::{self, ShellOutcome};
@@ -81,9 +81,9 @@ use crate::game::arena_defs::ArenaTypeDef;
 use crate::base::garage::player::Player;
 use crate::game::schema;
 
-use hit::{ShellHit, ShellHitResult, HIT_FLAG_STUN_STARTED, HIT_FLAG_VEHICLE_KILLED};
 use bot::{Bot, BotAlly, BotFire, BotFireMode, BotRoute, BotSpot, BotTravel};
 use vehicle::{hold_gun, BattleVehicle, Driver, MobilityFactors};
+use hit::{ShellHit, ShellHitResult, VehicleHitFlags};
 use areas::{explosion_obstacle, DestructibleAreas};
 use shells::{show_shot, show_tracer, Shells};
 use spotting::{ScannerReveal, Spotting};
@@ -515,7 +515,7 @@ impl Battle {
         let participant = self.participants.remove(at);
         let vehicle = &mut self.vehicles[participant.vehicle];
         vehicle.driver = Driver::Nobody;
-        self.world.vehicle_mut(vehicle.id).hull.flags = 0;
+        self.world.vehicle_mut(vehicle.id).hull.flags = MovementFlags::empty();
         info!(battle = self.id, %client, left = self.participants.len(), "Left a battle");
     }
 
@@ -587,7 +587,7 @@ impl Battle {
             schema::AvatarCell::MoveTo { .. } => unreachable!(),
             schema::AvatarCell::VehicleMoveWith { flags } => {
                 info!(%client, "Changed the movement flags: {flags:#04x}");
-                driven.hull.flags = flags;
+                driven.hull.flags = MovementFlags::from_bits_retain(flags);
             }
             schema::AvatarCell::VehicleStopTrackingWithGun { yaw, pitch } => hold_gun(client, driven, yaw, pitch),
         }
@@ -904,31 +904,39 @@ impl Battle {
 
     }
 
-    /// A client changes one of its vehicle's settings, see
-    /// [`BattleVehicle::change_setting`], switches its siege mode, see
+    /// A client changes one of its vehicle's settings, by its `VEHICLE_SETTING` code,
+    /// see [`BattleVehicle::change_setting`], switches its siege mode, see
     /// [`BattleVehicle::switch_siege`], or its hull auto-rotation, see
     /// `Turret::hull_auto_rotate`.
     fn change_setting(&mut self, app: &mut base::App, client: ClientKey, code: u8, value: i32) -> io::Result<()> {
-        
+
         let now = self.game_time();
+        let Some(setting) = VehicleSettingCode::from_wire(code) else {
+            debug!(%client, "Ignored a setting: {code} = {value}");
+            return Ok(());
+        };
         let Some(own) = self.own(client) else {
-            warn!(%client, "Ignored a setting without a vehicle: {code} = {value}");
+            warn!(%client, "Ignored a setting without a vehicle: {setting:?} = {value}");
             return Ok(());
         };
 
         let vehicle = &mut self.vehicles[own];
-        if code == SETTING_SIEGE_MODE {
-            let driven = self.world.vehicle_mut(vehicle.id);
-            return vehicle.switch_siege(app, driven, client, now, value != 0);
-        }
-        if code == SETTING_AUTOROTATION {
-            self.world.vehicle_mut(vehicle.id).turret.hull_auto_rotate = value != 0;
-            info!(%client, on = value != 0, "Switched the hull auto-rotation");
-            return Ok(());
+        match setting {
+            VehicleSettingCode::SiegeMode => {
+                let driven = self.world.vehicle_mut(vehicle.id);
+                vehicle.switch_siege(app, driven, client, now, value != 0)
+            }
+            VehicleSettingCode::Autorotation => {
+                self.world.vehicle_mut(vehicle.id).turret.hull_auto_rotate = value != 0;
+                info!(%client, on = value != 0, "Switched the hull auto-rotation");
+                Ok(())
+            }
+            VehicleSettingCode::CurrentShells |
+            VehicleSettingCode::NextShells |
+            VehicleSettingCode::ReloadPartialClip |
+            VehicleSettingCode::ResetFullClip => vehicle.change_setting(app, client, now, setting, value),
         }
 
-        vehicle.change_setting(app, client, now, code, value)
-        
     }
 
     /// A client, its vehicle destroyed, watches another vehicle, see
@@ -1760,7 +1768,7 @@ impl Battle {
         for index in 0..vehicles.len() {
 
             if !vehicles[index].alive() {
-                world.vehicle_mut(vehicles[index].id).hull.flags = 0;
+                world.vehicle_mut(vehicles[index].id).hull.flags = MovementFlags::empty();
                 continue;
             }
             if !matches!(vehicles[index].driver, Driver::Bot(_)) {
@@ -2063,7 +2071,7 @@ impl Battle {
         let killed = !vehicle.alive();
         if killed {
             vehicle.mark_killed(app, &vehicles_infos, shooter)?;
-            flags |= HIT_FLAG_VEHICLE_KILLED;
+            flags |= VehicleHitFlags::VEHICLE_KILLED;
         }
 
         // An enemy shooter counts what it dealt and destroyed, its client shown the
@@ -2203,7 +2211,7 @@ impl Battle {
             }
 
             match result {
-                Some(result) => result.flags |= HIT_FLAG_STUN_STARTED,
+                Some(result) => result.flags |= VehicleHitFlags::STUN_STARTED,
                 None => results.push(ShellHitResult::stunned(target.entity_id)),
             }
 
@@ -2225,13 +2233,13 @@ impl Battle {
 
         let results: Vec<_> = results.iter()
             .filter(|result| {
-                result.flags & HIT_FLAG_VEHICLE_KILLED != 0 || self.vehicles.iter()
+                result.flags.contains(VehicleHitFlags::VEHICLE_KILLED) || self.vehicles.iter()
                     .position(|vehicle| vehicle.entity.id() == result.entity_id)
                     .is_some_and(|index| participant.sees(index))
             })
             .map(|result| schema::ShotResult {
                 gunInstallationIndex: shot.installation as u8,
-                hitFlags: result.flags,
+                hitFlags: result.flags.bits(),
                 vehicleID: result.entity_id,
             })
             .collect();

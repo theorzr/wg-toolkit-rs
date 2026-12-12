@@ -82,19 +82,23 @@ impl SecondaryGun {
     }
 
     /// Fire the shells of its burst due by game time `now`, a burst interval apart:
-    /// which barrel fires each, in turn. Its reload starts with its last one.
-    pub fn fire_due(&mut self, now: f64) -> Vec<usize> {
+    /// which barrel fires each, in turn, by its index, the [`Shot::barrel`] of its shell.
+    /// Its reload starts with its last one.
+    ///
+    /// [`Shot::barrel`]: super::shot::Shot::barrel
+    pub fn fire_due(&mut self, now: f64) -> Vec<u8> {
 
         let mut barrels = Vec::new();
         let Some(burst) = &mut self.burst else { return barrels };
         let interval = f64::from(self.def.burst_interval);
+        let barrel_count = self.def.barrels.len().max(1) as u32;
 
         while burst.fired < self.def.burst {
             let at = burst.start + f64::from(burst.fired) * interval;
             if at > now {
                 break;
             }
-            barrels.push(burst.fired as usize % self.def.barrels.len().max(1));
+            barrels.push((burst.fired % barrel_count) as u8);
             burst.fired += 1;
         }
 
@@ -107,6 +111,7 @@ impl SecondaryGun {
             });
             self.changed = true;
         }
+
         barrels
 
     }

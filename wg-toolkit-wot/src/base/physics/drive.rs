@@ -158,7 +158,7 @@ use wgtk::space::terrain::GroundKind;
 
 use crate::game::item_defs::GeneralWheels;
 
-use super::{approach, movement_flag, Hull, GRAVITY, REST_SPEED};
+use super::{approach, Hull, MovementFlags, GRAVITY, REST_SPEED};
 
 
 /// How many times its engine's power over its weight drives the vehicle, against its
@@ -335,24 +335,22 @@ impl Hull {
     /// What its flags ask of it, see [`Controls`].
     fn controls(&self) -> Controls {
 
-        use movement_flag::*;
-
         let flags = self.drive_flags();
-        let handbrake = flags & BLOCK_TRACKS != 0;
-        let keys = match flags & (ROTATE_LEFT | ROTATE_RIGHT) {
-            ROTATE_LEFT => -1.0,
-            ROTATE_RIGHT => 1.0,
+        let handbrake = flags.contains(MovementFlags::BLOCK_TRACKS);
+        let keys = match flags & (MovementFlags::ROTATE_LEFT | MovementFlags::ROTATE_RIGHT) {
+            MovementFlags::ROTATE_LEFT => -1.0,
+            MovementFlags::ROTATE_RIGHT => 1.0,
             _ => 0.0,
         };
         // On its handbrake, sliding, it backs up as it goes, whatever it is asked.
         let backing = if handbrake && self.speed.abs() >= ON_SPOT_SPEED {
             self.speed < 0.0
         } else {
-            flags & BACKWARD != 0
+            flags.contains(MovementFlags::BACKWARD)
         };
-        let way = match flags & (FORWARD | BACKWARD) {
-            FORWARD => 1.0,
-            BACKWARD => -1.0,
+        let way = match flags & (MovementFlags::FORWARD | MovementFlags::BACKWARD) {
+            MovementFlags::FORWARD => 1.0,
+            MovementFlags::BACKWARD => -1.0,
             _ => 0.0,
         };
 
@@ -362,15 +360,15 @@ impl Hull {
             keys,
             backing,
             way,
-            turning: flags & (ROTATE_LEFT | ROTATE_RIGHT) != 0,
+            turning: flags.intersects(MovementFlags::ROTATE_LEFT | MovementFlags::ROTATE_RIGHT),
             target: if handbrake { 0.0 } else { self.target_speed() },
         }
 
     }
 
     /// The flags it drives by: its latest ones, none while its engine is stopped.
-    pub fn drive_flags(&self) -> u8 {
-        if self.engine_stopped { 0 } else { self.flags }
+    pub fn drive_flags(&self) -> MovementFlags {
+        if self.engine_stopped { MovementFlags::empty() } else { self.flags }
     }
 
     /// The speed the flags ask for: the top speed in their direction, reduced by cruise
@@ -378,27 +376,25 @@ impl Hull {
     /// with no way asked, [`CENTER_ROTATION_SPEED`] forward, see "On wheels".
     pub fn target_speed(&self) -> f32 {
 
-        use movement_flag::*;
-
         let flags = self.drive_flags();
-        let turning = flags & (ROTATE_LEFT | ROTATE_RIGHT) != 0;
-        let no_way = flags & (FORWARD | BACKWARD) == 0;
+        let turning = flags.intersects(MovementFlags::ROTATE_LEFT | MovementFlags::ROTATE_RIGHT);
+        let no_way = !flags.intersects(MovementFlags::FORWARD | MovementFlags::BACKWARD);
         if turning && no_way && self.mobility_def.general_wheels.is_some_and(|wheels| !wheels.turns_on_spot) {
             return CENTER_ROTATION_SPEED.min(self.mobility_def.speed_forward);
         }
 
-        let share = if flags & CRUISE_CONTROL25 != 0 {
+        let share = if flags.contains(MovementFlags::CRUISE_CONTROL25) {
             0.25
-        } else if flags & CRUISE_CONTROL50 != 0 {
+        } else if flags.contains(MovementFlags::CRUISE_CONTROL50) {
             0.5
         } else {
             1.0
         };
 
         let share = if turning && self.mobility_def.general_wheels.is_none() { share * SPEED_WHILE_TURNING } else { share };
-        if flags & FORWARD != 0 {
+        if flags.contains(MovementFlags::FORWARD) {
             self.mobility_def.speed_forward * share
-        } else if flags & BACKWARD != 0 {
+        } else if flags.contains(MovementFlags::BACKWARD) {
             -self.mobility_def.speed_backward * share
         } else {
             0.0
@@ -454,7 +450,7 @@ impl Hull {
     /// rightward: while it stands with no flags and its engine on, and is off by more
     /// than [`HULL_AIM_PRECISION`].
     pub fn aim_turn(&self) -> Option<f32> {
-        self.aim.filter(|aim| aim.abs() > HULL_AIM_PRECISION && self.drive_flags() == 0 && !self.engine_stopped)
+        self.aim.filter(|aim| aim.abs() > HULL_AIM_PRECISION && self.drive_flags().is_empty() && !self.engine_stopped)
     }
 
 
@@ -675,7 +671,7 @@ mod tests {
     fn drives_forward_along_heading() {
         let mut hull = chieftain();
         hull.set_direction(Vec3::new(0.0, 0.0, 2.771));
-        hull.flags = movement_flag::FORWARD;
+        hull.flags = MovementFlags::FORWARD;
         // Quickly at first, its torque's cap, slower as the engine's power spreads over
         // the speed, step by step of its body: the ground's rolling friction holds it back
         // once it rolls, from its second step.
@@ -710,9 +706,9 @@ mod tests {
     #[test]
     fn stops_and_turns() {
         let mut hull = chieftain();
-        hull.flags = movement_flag::FORWARD;
+        hull.flags = MovementFlags::FORWARD;
         tick(&mut hull, 1.0, GroundKind::Firm);
-        hull.flags = movement_flag::ROTATE_RIGHT;
+        hull.flags = MovementFlags::ROTATE_RIGHT;
         for _ in 0..20 {
             tick(&mut hull, 0.1, GroundKind::Firm);
         }
@@ -722,19 +718,19 @@ mod tests {
         assert!(hull.tracks[0] > 0.0 && hull.tracks[1] < 0.0, "{:?}", hull.tracks);
         // Slower while driving, once at its speed: accelerating, its faster outer track has
         // less of its engine's power, and it turns less.
-        hull.flags = movement_flag::FORWARD | movement_flag::ROTATE_RIGHT;
+        hull.flags = MovementFlags::FORWARD | MovementFlags::ROTATE_RIGHT;
         for _ in 0..40 {
             tick(&mut hull, 0.1, GroundKind::Firm);
         }
         assert!((hull.yaw_rate - 28f32.to_radians() * ROTATION_ON_MOVE).abs() < 1e-4, "{}", hull.yaw_rate);
         // Backing up while steering right turns the hull the other way, soon.
-        hull.flags = movement_flag::BACKWARD | movement_flag::ROTATE_RIGHT;
+        hull.flags = MovementFlags::BACKWARD | MovementFlags::ROTATE_RIGHT;
         for _ in 0..5 {
             tick(&mut hull, 0.1, GroundKind::Firm);
         }
         assert!(hull.yaw_rate < 0.0);
         // Standing still with no input, it soon rests.
-        hull.flags = 0;
+        hull.flags = MovementFlags::empty();
         hull.speed = 0.0;
         hull.yaw_rate = 0.0;
         let space = Space::default();
@@ -752,7 +748,7 @@ mod tests {
         let space = slope(0.0);
         let mut hull = ebr();
         let wheels = hull.mobility_def.general_wheels.unwrap();
-        hull.flags = movement_flag::ROTATE_RIGHT;
+        hull.flags = MovementFlags::ROTATE_RIGHT;
         for _ in 0..30 {
             hull.advance(0.1, &space, None, &mut Rubble::default());
         }
@@ -762,7 +758,7 @@ mod tests {
 
         // Driving, its wheels steer less, at any speed, and it keeps to their line, as on
         // rails, without sliding out.
-        hull.flags = movement_flag::FORWARD | movement_flag::ROTATE_RIGHT;
+        hull.flags = MovementFlags::FORWARD | MovementFlags::ROTATE_RIGHT;
         let mut widest: f32 = 0.0;
         for _ in 0..60 {
             hull.advance(0.1, &space, None, &mut Rubble::default());
@@ -775,7 +771,7 @@ mod tests {
 
         // Stopped, asked to turn while held still on the handbrake, it doesn't.
         let mut hull = ebr();
-        hull.flags = movement_flag::BLOCK_TRACKS | movement_flag::ROTATE_RIGHT;
+        hull.flags = MovementFlags::BLOCK_TRACKS | MovementFlags::ROTATE_RIGHT;
         for _ in 0..20 {
             hull.advance(0.1, &space, None, &mut Rubble::default());
         }
@@ -794,7 +790,7 @@ mod tests {
         hull.speed = 18.0;
         hull.match_tracks();
         let heading = hull.yaw();
-        hull.flags = movement_flag::BLOCK_TRACKS | movement_flag::FORWARD | movement_flag::ROTATE_LEFT;
+        hull.flags = MovementFlags::BLOCK_TRACKS | MovementFlags::FORWARD | MovementFlags::ROTATE_LEFT;
         let mut swing: f32 = 0.0;
         let mut widest: f32 = 0.0;
         let mut stopped = None;
@@ -823,7 +819,7 @@ mod tests {
         let mut hull = chieftain();
         hull.speed = 10.0;
         hull.match_tracks();
-        hull.flags = movement_flag::BLOCK_TRACKS;
+        hull.flags = MovementFlags::BLOCK_TRACKS;
         let mut speeds = Vec::new();
         for _ in 0..50 {
             hull.advance(0.1, &space, None, &mut Rubble::default());
@@ -839,7 +835,7 @@ mod tests {
         let mut hull = chieftain();
         hull.speed = 10.0;
         hull.match_tracks();
-        hull.flags = movement_flag::BLOCK_TRACKS | movement_flag::ROTATE_LEFT;
+        hull.flags = MovementFlags::BLOCK_TRACKS | MovementFlags::ROTATE_LEFT;
         for _ in 0..20 {
             hull.advance(0.1, &space, None, &mut Rubble::default());
         }
@@ -860,14 +856,14 @@ mod tests {
         let mut hull = Hull::new(Vec3::ZERO, Vec3::ZERO, mobility.clone());
         hull.speed = 15.0;
         hull.match_tracks();
-        hull.flags = movement_flag::BLOCK_TRACKS | movement_flag::ROTATE_LEFT;
+        hull.flags = MovementFlags::BLOCK_TRACKS | MovementFlags::ROTATE_LEFT;
         for _ in 0..20 {
             hull.advance(0.1, &space, None, &mut Rubble::default());
         }
         let drift = hull.slide.atan2(hull.speed);
         assert!(drift > 15f32.to_radians(), "{}°", drift.to_degrees());
         // Let off, its tracks grip at once, and its slide is gone within half a second.
-        hull.flags = movement_flag::FORWARD;
+        hull.flags = MovementFlags::FORWARD;
         for _ in 0..5 {
             hull.advance(0.1, &space, None, &mut Rubble::default());
         }
@@ -877,12 +873,12 @@ mod tests {
         let mut hull = Hull::new(Vec3::ZERO, Vec3::ZERO, mobility);
         hull.speed = 15.0;
         hull.match_tracks();
-        hull.flags = movement_flag::BLOCK_TRACKS | movement_flag::ROTATE_LEFT;
+        hull.flags = MovementFlags::BLOCK_TRACKS | MovementFlags::ROTATE_LEFT;
         for _ in 0..5 {
             hull.advance(0.1, &space, None, &mut Rubble::default());
         }
         let speed = hull.velocity().length();
-        hull.flags = movement_flag::BLOCK_TRACKS | movement_flag::ROTATE_LEFT | movement_flag::BACKWARD;
+        hull.flags = MovementFlags::BLOCK_TRACKS | MovementFlags::ROTATE_LEFT | MovementFlags::BACKWARD;
         for _ in 0..3 {
             hull.advance(0.1, &space, None, &mut Rubble::default());
         }
@@ -895,17 +891,17 @@ mod tests {
     fn holds_on_slopes_it_grips() {
         // Parked nose down, it holds on 20°, and slides down 35°, its tracks blocked by
         // their brakes but its grip too little.
-        assert!(speed_after_3s(20.0, 0).abs() < 0.05);
-        assert!(speed_after_3s(35.0, 0) > 1.0);
+        assert!(speed_after_3s(20.0, MovementFlags::empty()).abs() < 0.05);
+        assert!(speed_after_3s(35.0, MovementFlags::empty()) > 1.0);
         // Driving up 20°, it crawls as fast as its power holds it against the slope; up
         // 35°, it slides back, its tracks spinning.
         let mobility = chieftain_mobility();
         let angle = 20f32.to_radians();
         let held = POWER_FACTOR * mobility.engine_power / mobility.weight
             / (mobility.rolling_friction[1] * GRAVITY * angle.cos() + GRAVITY * angle.sin());
-        let up = speed_after_3s(-20.0, movement_flag::FORWARD);
+        let up = speed_after_3s(-20.0, MovementFlags::FORWARD);
         assert!((up - held).abs() < 0.2, "{up} for {held}");
-        assert!(speed_after_3s(-35.0, movement_flag::FORWARD) < -1.0);
+        assert!(speed_after_3s(-35.0, MovementFlags::FORWARD) < -1.0);
         // Across 35°, its right side up, it slides down to its left.
         let space = slope(35.0);
         let mut hull = chieftain();
@@ -917,7 +913,7 @@ mod tests {
     }
 
     /// Its speed after 3 s on a slope pitching it this many degrees, on these flags.
-    fn speed_after_3s(pitch: f32, flags: u8) -> f32 {
+    fn speed_after_3s(pitch: f32, flags: MovementFlags) -> f32 {
         let space = slope(pitch);
         let mut hull = chieftain();
         hull.set_direction(Vec3::new(0.0, pitch.to_radians(), 0.0));

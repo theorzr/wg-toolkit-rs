@@ -248,6 +248,10 @@ pub team: u8,
 pub team: Team,
 ```
 
+A set of bit flags is a `bitflags!` type the same way, each flag documented, and its
+`.bits()` only at the wire: `VehicleHitFlags`, `MovementFlags`. Counts, limits, timings
+and lone values always sent the same stay plain constants.
+
 ### Ids
 
 An id with a wrapper type travels as it: `EntityId`, `VehicleId`… in fields, arguments

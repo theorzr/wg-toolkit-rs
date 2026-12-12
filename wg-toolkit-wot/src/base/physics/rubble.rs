@@ -483,7 +483,7 @@ mod tests {
     use wgtk::space::Space;
 
     use super::super::fixtures::{blocks, chieftain, ebr, nose, quad, wall};
-    use super::super::movement_flag;
+    use super::super::MovementFlags;
     use super::*;
 
     /// A fence across the way at z = 10, 3 m high, destructible whole with this health,
@@ -522,7 +522,7 @@ mod tests {
         let mut rubble = Rubble::default();
         let mut hull = chieftain();
         hull.speed = 20.0 / 3.6;
-        hull.flags = movement_flag::FORWARD;
+        hull.flags = MovementFlags::FORWARD;
         // Its speed before the tick it broke it, and after.
         let mut broke = None;
         for _ in 0..30 {
@@ -548,7 +548,7 @@ mod tests {
         let mut rubble = Rubble::default();
         let mut hull = chieftain();
         hull.position.z = 10.0 - hull.mobility_def.bounds[1].z - 0.05;
-        hull.flags = movement_flag::ROTATE_LEFT;
+        hull.flags = MovementFlags::ROTATE_LEFT;
         for _ in 0..30 {
             hull.advance(0.1, &space, None, &mut rubble);
         }
@@ -558,7 +558,7 @@ mod tests {
         let mut rubble = Rubble::default();
         let mut hull = chieftain();
         hull.speed = 20.0 / 3.6;
-        hull.flags = movement_flag::FORWARD;
+        hull.flags = MovementFlags::FORWARD;
         for _ in 0..30 {
             hull.advance(0.1, &space, None, &mut rubble);
         }
@@ -569,7 +569,7 @@ mod tests {
         let mut rubble = Rubble::default();
         let mut hull = chieftain();
         hull.position.z = 10.0 - hull.mobility_def.bounds[1].z - 0.01;
-        hull.flags = movement_flag::FORWARD;
+        hull.flags = MovementFlags::FORWARD;
         for _ in 0..40 {
             hull.advance(0.1, &space, None, &mut rubble);
         }
@@ -590,7 +590,7 @@ mod tests {
             hull.mobility_def.weight = weight;
             hull.mobility_def.engine_power = horsepower * 735.5;
             hull.position.z = 9.4 - hull.mobility_def.bounds[1].z;
-            hull.flags = movement_flag::FORWARD;
+            hull.flags = MovementFlags::FORWARD;
             let broken = (0..60).position(|_| {
                 hull.advance(0.1, &space, None, &mut rubble);
                 !rubble.fresh.is_empty()
@@ -613,7 +613,7 @@ mod tests {
         let mut rubble = Rubble::default();
         let mut hull = ebr();
         hull.speed = 20.0 / 3.6;
-        hull.flags = movement_flag::FORWARD;
+        hull.flags = MovementFlags::FORWARD;
         let broken = (0..40).position(|_| {
             hull.advance(0.1, &space, None, &mut rubble);
             !rubble.fresh.is_empty()
@@ -629,7 +629,7 @@ mod tests {
         let mut rubble = Rubble::default();
         let mut hull = ebr();
         hull.speed = 40.0 / 3.6;
-        hull.flags = movement_flag::FORWARD;
+        hull.flags = MovementFlags::FORWARD;
         for _ in 0..20 {
             hull.advance(0.1, &space, None, &mut rubble);
         }
@@ -669,7 +669,7 @@ mod tests {
         let mut rubble = Rubble::default();
         let mut hull = chieftain();
         hull.speed = 20.0 / 3.6;
-        hull.flags = movement_flag::FORWARD;
+        hull.flags = MovementFlags::FORWARD;
         for _ in 0..30 {
             hull.advance(0.1, &space, None, &mut rubble);
         }
@@ -681,7 +681,7 @@ mod tests {
         let mut rubble = Rubble::default();
         let mut hull = chieftain();
         hull.speed = 20.0 / 3.6;
-        hull.flags = movement_flag::FORWARD;
+        hull.flags = MovementFlags::FORWARD;
         for _ in 0..30 {
             hull.advance(0.1, &space, None, &mut rubble);
         }
@@ -737,7 +737,7 @@ mod tests {
         let mut rubble = Rubble::default();
         let mut hull = chieftain();
         hull.speed = 20.0 / 3.6;
-        hull.flags = movement_flag::FORWARD;
+        hull.flags = MovementFlags::FORWARD;
         let mut highest = 0.0f32;
         for _ in 0..50 {
             hull.advance(0.1, &space, None, &mut rubble);
@@ -792,7 +792,7 @@ mod tests {
         let mut rubble = Rubble::default();
         let mut hull = chieftain();
         hull.speed = 20.0 / 3.6;
-        hull.flags = movement_flag::FORWARD;
+        hull.flags = MovementFlags::FORWARD;
         for _ in 0..50 {
             hull.advance(0.1, &space, None, &mut rubble);
         }
@@ -803,7 +803,7 @@ mod tests {
         // Another driving into the wreck after is stopped by it.
         let mut other = chieftain();
         other.speed = 20.0 / 3.6;
-        other.flags = movement_flag::FORWARD;
+        other.flags = MovementFlags::FORWARD;
         for _ in 0..50 {
             other.advance(0.1, &space, None, &mut rubble);
         }

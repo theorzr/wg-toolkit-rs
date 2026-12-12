@@ -75,8 +75,11 @@ pub struct Shot {
     /// client shows them all from the first one, see `showShooting`. None for the others
     /// of a burst.
     pub burst: Option<u32>,
-    /// Which of its gun's barrels fired it, for a dual gun, 0 the left one: its tracer
-    /// starts there. 0 for other guns.
+    /// Which barrel of its gun installation fired it, by its index, its tracer starting
+    /// there: a dual gun's [`DualGunBarrel`], or the index of its secondary gun's
+    /// barrel. 0 for other guns.
+    ///
+    /// [`DualGunBarrel`]: super::dual::DualGunBarrel
     pub barrel: u8,
     /// Whether it is the first of a dual gun's volley: the client shows both barrels
     /// firing.

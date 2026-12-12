@@ -57,19 +57,19 @@ use rand::Rng;
 use crate::game::item_defs::{MagazineDef, SecondaryGunDef, ShotDef};
 use crate::base::physics::{GunAim, GunDispersion};
 
-use super::dual::{DualGun, DualGunChargerAction, DualGunChargerStatus};
-use super::chargeable_burst::GunChargeableBurst;
-use super::auto_reload_surge::{self, GunAutoReloadSurge};
+use super::dual::{DualGun, DualGunBarrel, DualGunChargerAction, DualGunChargerStatus};
+use super::auto_reload_surge::{AutoReloadSurgeRestrictions, GunAutoReloadSurge};
 use super::stationary_reload::GunStationaryReload;
-use super::secondary_gun::SecondaryGun;
-use super::low_charge_shot::GunLowChargeShot;
-use super::extra_shot_clip::GunExtraShotClip;
-use super::shot::{GunInstallation, Shot};
-use super::propellant_gun::GunPropellant;
+use super::chargeable_burst::GunChargeableBurst;
 use super::overheat_stacks::GunOverheatStacks;
 use super::accuracy_stacks::GunAccuracyStacks;
-use super::charge_shot::GunChargeShot;
+use super::low_charge_shot::GunLowChargeShot;
+use super::extra_shot_clip::GunExtraShotClip;
 use super::dual_accuracy::GunDualAccuracy;
+use super::shot::{GunInstallation, Shot};
+use super::propellant_gun::GunPropellant;
+use super::secondary_gun::SecondaryGun;
+use super::charge_shot::GunChargeShot;
 use super::auto_reload::GunAutoReload;
 use super::auto_shoot::AutoShootGun;
 use super::heat::GunHeat;
@@ -320,7 +320,7 @@ impl Gun {
 
         let mut shot = self.take_shell(now, aim)?;
         shot.burst = Some(1);
-        shot.barrel = barrel;
+        shot.barrel = barrel as u8;
         Some(shot)
 
     }
@@ -451,7 +451,7 @@ impl Gun {
             shot.charges_burst = !chargeable_burst.charged();
             chargeable_burst.fired();
         }
-        
+
         Some(shot)
 
     }
@@ -575,6 +575,7 @@ impl Gun {
             }
 
         }
+
         shots
 
     }
@@ -595,10 +596,11 @@ impl Gun {
             dispersion: GunDispersion::NONE,
             ..*aim
         };
+
         let mut shots = Vec::new();
-        for barrel in 0..2 {
+        for barrel in [DualGunBarrel::Left, DualGunBarrel::Right] {
             let Some(mut shot) = self.take_shell(now, &dispersed) else { break };
-            shot.barrel = barrel;
+            shot.barrel = barrel as u8;
             shots.push(shot);
         }
 
@@ -606,6 +608,7 @@ impl Gun {
             first.burst = Some(1);
             first.volley = true;
         }
+
         shots
 
     }
@@ -670,12 +673,13 @@ impl Gun {
             let id = self.next_shot_id;
             self.next_shot_id += 1;
             let direction = disperse(aim.velocity.normalize(), dispersion, &mut rand::thread_rng());
-            let start = barrel_starts.get(barrel).copied().unwrap_or(aim.position);
+            let start = barrel_starts.get(usize::from(barrel)).copied().unwrap_or(aim.position);
             let mut shot = Shot::new(id, def.clone(), start, direction * def.speed);
             shot.installation = GunInstallation::Secondary;
-            shot.barrel = barrel as u8;
+            shot.barrel = barrel;
             shots.push(shot);
         }
+
         shots
 
     }
@@ -772,7 +776,7 @@ impl Gun {
             .as_mut()
             .filter(|_| shot.charges_burst)
             .is_some_and(|chargeable_burst| chargeable_burst.pierced(burst_size));
-        
+
         if burst_charged {
             self.settle(now);
             if self.burst_shells.is_none() && self.magazine_shells > 0 {
@@ -887,7 +891,7 @@ impl Gun {
     pub fn surge(&mut self, now: f64) -> bool {
 
         self.settle(now);
-        if self.surge_restrictions(now) != 0 {
+        if !self.surge_restrictions(now).is_empty() {
             return false;
         }
         let Some(surge) = &mut self.auto_reload_surge else { return false };
@@ -905,23 +909,23 @@ impl Gun {
 
     }
 
-    /// What keeps a surge from being spent at game time `now`, as
-    /// `AUTORELOADER_SURGE_RESTRICTION` flags, see [`GunAutoReloadSurge::restrictions`]:
+    /// What keeps a surge from being spent at game time `now`, see
+    /// [`GunAutoReloadSurge::restrictions`]:
     /// its magazine full, its shell loading ending sooner than the surge's time, or no
     /// shell left to load too. Unavailable without a surge.
-    pub fn surge_restrictions(&self, now: f64) -> u16 {
+    pub fn surge_restrictions(&self, now: f64) -> AutoReloadSurgeRestrictions {
 
         let Some(surge) = &self.auto_reload_surge else {
-            return auto_reload_surge::AUTO_RELOAD_SURGE_UNAVAILABLE;
+            return AutoReloadSurgeRestrictions::UNAVAILABLE;
         };
         let mut restrictions = surge.restrictions();
 
         let left = self.ammo.get(self.loaded_shell).map_or(0, |&(_, count)| count);
         match self.shell_loading() {
-            None if left <= self.magazine_shells => restrictions |= auto_reload_surge::AUTO_RELOAD_SURGE_NO_AMMO,
-            None => restrictions |= auto_reload_surge::AUTO_RELOAD_SURGE_CLIP_FULL,
+            None if left <= self.magazine_shells => restrictions |= AutoReloadSurgeRestrictions::NO_AMMO,
+            None => restrictions |= AutoReloadSurgeRestrictions::MAGAZINE_FULL,
             Some(loading) if loading.end - now <= f64::from(surge.reload_time()) => {
-                restrictions |= auto_reload_surge::AUTO_RELOAD_SURGE_SHORT_RELOAD_TIME;
+                restrictions |= AutoReloadSurgeRestrictions::SHORT_RELOAD_TIME;
             }
             Some(_) => {}
         }
@@ -1443,7 +1447,7 @@ mod tests {
     use rand::rngs::StdRng;
     use rand::SeedableRng;
 
-    use crate::game::items::{item_type, IntCompactDescr};
+    use crate::game::items::{IntCompactDescr, ItemType};
     use crate::game::item_defs::{
         AutoReloadDef, AutoShootDef, ChargeableBurstDef, DualGunDef, ExtraShotClipDef, ShellKind,
         LowChargeShotDef, StationaryReloadDef,
@@ -1458,7 +1462,7 @@ mod tests {
     fn shell_of(id: u16) -> ShotDef {
         ShotDef {
             compact_descr: IntCompactDescr {
-                item_type: item_type::SHELL,
+                item_type: ItemType::Shell,
                 nation: 5,
                 id,
             },

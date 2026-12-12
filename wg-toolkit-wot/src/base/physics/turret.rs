@@ -31,7 +31,7 @@ use wgtk::space::Space;
 
 use crate::game::item_defs::{AimingDef, ShotDef};
 
-use super::{movement_flag, wrap_angle, Hull, HullTilt};
+use super::{wrap_angle, Hull, HullTilt, MovementFlags};
 
 
 /// How upright its hull must be for its turret and its gun to turn, as its up axis'
@@ -248,7 +248,7 @@ impl Turret {
     /// siege mode, if it has one, else its definition's.
     fn yaw_limits(&self, hull: &Hull) -> Option<(f32, f32)> {
 
-        let driving = hull.drive_flags() & (movement_flag::FORWARD | movement_flag::BACKWARD) != 0;
+        let driving = hull.drive_flags().intersects(MovementFlags::FORWARD | MovementFlags::BACKWARD);
         if let Some(yaw) = self.aiming_def.static_yaw.filter(|_| driving || self.switching) {
             return Some((yaw, yaw));
         }

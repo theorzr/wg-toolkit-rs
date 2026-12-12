@@ -12,7 +12,7 @@ use std::io;
 use wgtk::res::fs::ResFilesystem;
 use wgtk::pxml::{self, Element};
 
-use super::items::{item_type, IntCompactDescr};
+use super::items::{IntCompactDescr, ItemType};
 use super::item_defs::{self, NATIONS};
 
 
@@ -21,12 +21,12 @@ const CURRENCIES: &[&str] = &["gold", "crystal", "xp", "freeXP", "equipCoin"];
 
 /// The module sections of a vehicle, with the components defining them and their type.
 /// Guns are in their turret.
-const MODULES: &[(&str, &str, u8)] = &[
-    ("chassis", "chassis", item_type::CHASSIS),
-    ("engines", "engines", item_type::ENGINE),
-    ("fuelTanks", "fuelTanks", item_type::FUEL_TANK),
-    ("radios", "radios", item_type::RADIO),
-    ("turrets0", "turrets", item_type::TURRET),
+const MODULES: &[(&str, &str, ItemType)] = &[
+    ("chassis", "chassis", ItemType::Chassis),
+    ("engines", "engines", ItemType::Engine),
+    ("fuelTanks", "fuelTanks", ItemType::FuelTank),
+    ("radios", "radios", ItemType::Radio),
+    ("turrets0", "turrets", ItemType::Turret),
 ];
 
 /// The nation of optional devices and equipment, `nations.NONE_INDEX`.
@@ -61,7 +61,7 @@ impl ItemPrices {
 
             // Each kind's ids by module name, guns included, and its shared modules.
             let mut ids = HashMap::new();
-            for kind in MODULES.iter().map(|&(_, kind, item_type)| (kind, item_type)).chain([("guns", item_type::GUN)]) {
+            for kind in MODULES.iter().map(|&(_, kind, item_type)| (kind, item_type)).chain([("guns", ItemType::Gun)]) {
                 let components = item_defs::read_xml(fs, &format!("{dir}/components/{}.xml", kind.0))?;
                 let kind_ids = components.get_child_element("ids").into_iter()
                     .flat_map(|ids| ids.iter_children_all())
@@ -87,7 +87,7 @@ impl ItemPrices {
                 let id = vehicle.get_child_integer("id")
                     .ok_or_else(|| item_defs::invalid(format!("no id for vehicle {name} in {nation_name}")))?;
                 prices.add(IntCompactDescr {
-                    item_type: item_type::VEHICLE,
+                    item_type: ItemType::Vehicle,
                     nation,
                     id: id as u16,
                 }, vehicle);
@@ -99,7 +99,7 @@ impl ItemPrices {
                 }
                 for (_, turret) in elements(vehicle.get_child_element("turrets0")) {
                     for (gun_name, gun) in local(turret.get_child_element("guns")) {
-                        prices.add(module("guns", gun_name, item_type::GUN)?, gun);
+                        prices.add(module("guns", gun_name, ItemType::Gun)?, gun);
                     }
                 }
             }
@@ -108,7 +108,7 @@ impl ItemPrices {
             for (_, shell) in elements(Some(&shells)) {
                 if let Some(id) = shell.get_child_integer("id") {
                     prices.add(IntCompactDescr {
-                        item_type: item_type::SHELL,
+                        item_type: ItemType::Shell,
                         nation,
                         id: id as u16,
                     }, shell);
@@ -117,7 +117,7 @@ impl ItemPrices {
 
         }
 
-        for (file, item_type) in [("optional_devices", item_type::OPTIONAL_DEVICE), ("equipments", item_type::EQUIPMENT)] {
+        for (file, item_type) in [("optional_devices", ItemType::OptionalDevice), ("equipments", ItemType::Equipment)] {
             let artefacts = item_defs::read_xml(fs, &format!("scripts/item_defs/vehicles/common/{file}.xml"))?;
             for (_, artefact) in elements(Some(&artefacts)) {
                 if let Some(id) = artefact.get_child_integer("id") {

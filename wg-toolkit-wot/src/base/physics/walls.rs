@@ -141,7 +141,7 @@ mod tests {
     use glam::Vec3;
 
     use super::super::fixtures::{chieftain, nose, slope, wall};
-    use super::super::movement_flag;
+    use super::super::MovementFlags;
     use super::*;
 
     #[test]
@@ -150,7 +150,7 @@ mod tests {
         let space = wall(3.0);
         let mut hull = chieftain();
         hull.speed = 40.0 / 3.6;
-        hull.flags = movement_flag::FORWARD;
+        hull.flags = MovementFlags::FORWARD;
         for _ in 0..30 {
             hull.advance(0.1, &space, None, &mut Rubble::default());
         }
@@ -161,7 +161,7 @@ mod tests {
         // A kerb lower than its tracks' front, it drives over.
         let space = wall(0.3);
         let mut hull = chieftain();
-        hull.flags = movement_flag::FORWARD;
+        hull.flags = MovementFlags::FORWARD;
         for _ in 0..30 {
             hull.advance(0.1, &space, None, &mut Rubble::default());
         }
@@ -178,7 +178,7 @@ mod tests {
         hull.position.z = 90.0;
         hull.speed = 40.0 / 3.6;
         hull.match_tracks();
-        hull.flags = movement_flag::FORWARD;
+        hull.flags = MovementFlags::FORWARD;
         for _ in 0..20 {
             hull.advance(0.1, &space, bounds, &mut Rubble::default());
         }
@@ -192,7 +192,7 @@ mod tests {
         hull.set_direction(Vec3::new(0.0, 0.0, -30f32.to_radians()));
         hull.speed = 40.0 / 3.6;
         hull.match_tracks();
-        hull.flags = movement_flag::FORWARD;
+        hull.flags = MovementFlags::FORWARD;
         let mut along = Vec::new();
         for _ in 0..6 {
             let x = hull.position.x;

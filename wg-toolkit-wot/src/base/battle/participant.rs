@@ -20,17 +20,6 @@ use super::vehicle::BattleVehicle;
 use super::spotting::Spotting;
 
 
-/// `TARGET_LOST_FLAGS.INVALID` in the client's constants.py: its auto-aim can't lock
-/// on that vehicle.
-const TARGET_LOST_INVALID: u8 = 1;
-/// `TARGET_LOST_FLAGS.KILLED_BY_ME`: its auto-aim's target was destroyed by its own
-/// vehicle.
-const TARGET_LOST_KILLED_BY_ME: u8 = 2;
-/// `TARGET_LOST_FLAGS.KILLED_BY_OTHERS`: its auto-aim's target was destroyed by another.
-const TARGET_LOST_KILLED_BY_OTHERS: u8 = 4;
-/// `TARGET_LOST_FLAGS.UNREACHABLE`: its auto-aim's target is no longer spotted.
-const TARGET_LOST_UNREACHABLE: u8 = 8;
-
 /// How far from its vehicle a client sees the others' vehicles, in metres on the ground
 /// plane, its view area: `AOI.VEHICLE_CIRCULAR_AOI_RADIUS`, the draw range circle its
 /// minimap shows. Beyond, its minimap shows them, see [`Participant::spot`].
@@ -42,6 +31,20 @@ const VIEW_AREA_LEAVE_RADIUS: f32 = 570.0;
 /// in seconds: `AOI.UPDATE_INTERVAL`.
 const MINIMAP_INTERVAL: f64 = 1.0;
 
+
+/// Why a client's auto-aim lost its target, numbered as it knows it, one of the
+/// `TARGET_LOST_FLAGS` of the client's constants.py.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AutoAimLostReason {
+    /// It can't lock on that vehicle.
+    Invalid = 1,
+    /// Its target was destroyed by its own vehicle.
+    KilledByMe = 2,
+    /// Its target was destroyed by another.
+    KilledByOthers = 4,
+    /// Its target is no longer spotted.
+    Unreachable = 8,
+}
 
 /// See the module's documentation.
 #[derive(Debug)]
@@ -203,7 +206,7 @@ impl Participant {
             .filter(|&index| self.shown[index] && vehicles[index].alive() && vehicles[index].team != team);
         let Some(index) = locked else {
             info!(client = %self.client, entity_id = %target, "Refused to lock the auto-aim: not an enemy alive in sight");
-            return app.entity(self.avatar)?.onAutoAimVehicleLost(TARGET_LOST_INVALID);
+            return app.entity(self.avatar)?.onAutoAimVehicleLost(AutoAimLostReason::Invalid as u8);
         };
 
         self.locked = Some(index);
@@ -221,19 +224,19 @@ impl Participant {
         let own = vehicles[self.vehicle].entity.id();
         let killer = target.info.deathInfo.as_ref().map(|death| death.killerID);
 
-        let flags = if !target.alive() && killer == Some(own) {
-            TARGET_LOST_KILLED_BY_ME
+        let reason = if !target.alive() && killer == Some(own) {
+            AutoAimLostReason::KilledByMe
         } else if !target.alive() {
-            TARGET_LOST_KILLED_BY_OTHERS
+            AutoAimLostReason::KilledByOthers
         } else if !self.shown[index] {
-            TARGET_LOST_UNREACHABLE
+            AutoAimLostReason::Unreachable
         } else {
             return Ok(());
         };
 
         self.locked = None;
-        app.entity(self.avatar)?.onAutoAimVehicleLost(flags)?;
-        info!(client = %self.client, entity_id = %target.entity.id(), flags, "Lost the auto-aim's target");
+        app.entity(self.avatar)?.onAutoAimVehicleLost(reason as u8)?;
+        info!(client = %self.client, entity_id = %target.entity.id(), ?reason, "Lost the auto-aim's target");
         Ok(())
 
     }
@@ -332,8 +335,8 @@ impl Participant {
     pub fn show_period(&self, app: &mut base::App, period: ArenaPeriod) -> io::Result<()> {
 
         if let ArenaPeriod::AfterBattle { winner, reason, .. } = period {
-            app.entity(self.avatar)?.onRoundFinished(winner_wire(winner) as i8, reason)?;
-            info!(client = %self.client, ?winner, reason, "Told the battle's end");
+            app.entity(self.avatar)?.onRoundFinished(winner_wire(winner) as i8, reason as u8)?;
+            info!(client = %self.client, ?winner, ?reason, "Told the battle's end");
         }
 
         let game_time = f64::from(app.ticks(self.client).unwrap_or(0)) * TICK.as_secs_f64();

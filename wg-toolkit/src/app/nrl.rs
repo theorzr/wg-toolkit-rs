@@ -177,6 +177,13 @@ impl NrlTree {
         self.buffer.extend_from_slice(fragment);
     }
 
+    /// Drop what the buffer holds still, which no flag will read when each fragment holds
+    /// whole records, as a replay's do: what an update decoded with other scripts than
+    /// its own left of its record.
+    pub fn clear_data(&mut self) {
+        self.buffer.clear();
+    }
+
     /// Consume one record from the buffer, for an `NrlUpdateNodeFlag`: `[node_id: u16
     /// big-endian]` and that node's update. On error the buffer is dropped, since a
     /// record of unknown length leaves nothing after it readable.

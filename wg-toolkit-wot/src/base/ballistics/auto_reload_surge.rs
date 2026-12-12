@@ -10,23 +10,32 @@
 //!   in use        a charge spent, its shell loading hurried until loaded
 //! ```
 
+use bitflags::bitflags;
+
 use crate::game::item_defs::AutoReloadSurgeDef;
 
 
-/// `AUTORELOADER_SURGE_RESTRICTION.UNAVAILABLE`: before its battle fights.
-pub const AUTO_RELOAD_SURGE_UNAVAILABLE: u16 = 1;
-/// `AUTORELOADER_SURGE_RESTRICTION.NO_CHARGES`: no charge held.
-pub const AUTO_RELOAD_SURGE_NO_CHARGES: u16 = 2;
-/// `AUTORELOADER_SURGE_RESTRICTION.CLIP_FULL`: its magazine full, loading nothing.
-pub const AUTO_RELOAD_SURGE_CLIP_FULL: u16 = 4;
-/// `AUTORELOADER_SURGE_RESTRICTION.SHORT_RELOAD_TIME`: its shell loading ends sooner
-/// than a hurried one would.
-pub const AUTO_RELOAD_SURGE_SHORT_RELOAD_TIME: u16 = 8;
-/// `AUTORELOADER_SURGE_RESTRICTION.NO_AMMO`: no shell left to load.
-pub const AUTO_RELOAD_SURGE_NO_AMMO: u16 = 16;
-/// `AUTORELOADER_SURGE_RESTRICTION.ALREADY_ACTIVE`: a charge spent already hurries its
-/// shell loading.
-pub const AUTO_RELOAD_SURGE_ALREADY_ACTIVE: u16 = 32;
+bitflags! {
+
+    /// What keeps a surge from being spent, numbered as the clients know it,
+    /// `AUTORELOADER_SURGE_RESTRICTION`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct AutoReloadSurgeRestrictions: u16 {
+        /// Before its battle fights.
+        const UNAVAILABLE = 1;
+        /// No charge held.
+        const NO_CHARGES = 2;
+        /// Its magazine full, loading nothing, `CLIP_FULL`.
+        const MAGAZINE_FULL = 4;
+        /// Its shell loading ends sooner than a hurried one would.
+        const SHORT_RELOAD_TIME = 8;
+        /// No shell left to load.
+        const NO_AMMO = 16;
+        /// A charge spent already hurries its shell loading.
+        const ALREADY_ACTIVE = 32;
+    }
+
+}
 
 
 /// A magazine's shell loading hurried on demand, see the module's documentation.
@@ -157,19 +166,18 @@ impl GunAutoReloadSurge {
         self.def.reload_time
     }
 
-    /// What keeps it from being spent, of its own, as `AUTORELOADER_SURGE_RESTRICTION`
-    /// flags: its gun adds its magazine's.
-    pub fn restrictions(&self) -> u16 {
+    /// What keeps it from being spent, of its own: its gun adds its magazine's.
+    pub fn restrictions(&self) -> AutoReloadSurgeRestrictions {
 
-        let mut restrictions = 0;
+        let mut restrictions = AutoReloadSurgeRestrictions::empty();
         if self.recharge == SurgeRecharge::Waiting {
-            restrictions |= AUTO_RELOAD_SURGE_UNAVAILABLE;
+            restrictions |= AutoReloadSurgeRestrictions::UNAVAILABLE;
         }
         if self.charges == 0 {
-            restrictions |= AUTO_RELOAD_SURGE_NO_CHARGES;
+            restrictions |= AutoReloadSurgeRestrictions::NO_CHARGES;
         }
         if self.in_use {
-            restrictions |= AUTO_RELOAD_SURGE_ALREADY_ACTIVE;
+            restrictions |= AutoReloadSurgeRestrictions::ALREADY_ACTIVE;
         }
         restrictions
 
@@ -224,7 +232,7 @@ mod tests {
 
         let mut surge = surge();
         assert_eq!(surge.state(), AutoReloadSurgeState::Unavailable);
-        assert_eq!(surge.restrictions(), AUTO_RELOAD_SURGE_UNAVAILABLE);
+        assert_eq!(surge.restrictions(), AutoReloadSurgeRestrictions::UNAVAILABLE);
 
         // Not full: 50 s a charge.
         surge.start(0.0, false);
@@ -248,11 +256,11 @@ mod tests {
         surge.start(0.0, true);
         surge.spend(1.0);
         assert_eq!(surge.state(), AutoReloadSurgeState::InUse);
-        assert_eq!(surge.restrictions(), AUTO_RELOAD_SURGE_NO_CHARGES | AUTO_RELOAD_SURGE_ALREADY_ACTIVE);
+        assert_eq!(surge.restrictions(), AutoReloadSurgeRestrictions::NO_CHARGES | AutoReloadSurgeRestrictions::ALREADY_ACTIVE);
 
         surge.loaded();
         assert_eq!(surge.state(), AutoReloadSurgeState::Charging);
-        assert_eq!(surge.restrictions(), AUTO_RELOAD_SURGE_NO_CHARGES);
+        assert_eq!(surge.restrictions(), AutoReloadSurgeRestrictions::NO_CHARGES);
 
     }
 

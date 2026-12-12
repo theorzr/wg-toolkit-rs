@@ -16,7 +16,7 @@ use wgtk::res::fs::ResFilesystem;
 use wgtk::pxml::{self, Element};
 
 use super::collision::{ArmorMaterial, CollisionModel, VehicleCollision};
-use super::items::{item_type, IntCompactDescr, VehicleDescr};
+use super::items::{IntCompactDescr, ItemType, VehicleDescr};
 
 
 /// `HP_TO_WATTS`: an engine's power is given in horsepower.
@@ -759,7 +759,7 @@ impl ShotDef {
         let shell_id = shell.get_child_integer("id")
             .ok_or_else(|| invalid(format!("no id for shell {shell_name}")))?;
         let compact_descr = IntCompactDescr {
-            item_type: item_type::SHELL,
+            item_type: ItemType::Shell,
             nation: files.nation_id,
             id: shell_id as u16,
         };
@@ -1940,7 +1940,7 @@ impl PropellantGunDef {
             .and_then(|(_, name)| files.shells.get_child_element(name))
             .and_then(|shell| shell.get_child_integer("id"))
             .ok_or_else(|| invalid(format!("gun {gun_name} forbids an unknown shell: {shell}")))?;
-        Ok(IntCompactDescr { item_type: item_type::SHELL, nation: files.nation_id, id: id as u16 })
+        Ok(IntCompactDescr { item_type: ItemType::Shell, nation: files.nation_id, id: id as u16 })
     }
 
     /// Read a value of a gun's `propellantAfterburnerGun` section, not negative, of the

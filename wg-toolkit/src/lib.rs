@@ -17,6 +17,7 @@ pub mod speedtree;
 pub mod res;
 pub mod script;
 pub mod pickle;
+pub mod replay;
 
 pub mod net;
 

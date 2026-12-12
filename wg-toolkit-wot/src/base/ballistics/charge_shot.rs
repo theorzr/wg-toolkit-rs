@@ -11,20 +11,37 @@
 //!   top level  held for its time, the gun is blocked: it fires nothing for a while
 //! ```
 
+use bitflags::bitflags;
+
 use crate::game::item_defs::ChargeShotDef;
 
 
-/// `CHARGE_SHOT_FLAGS.CHARGING`: its shot heats up.
-pub const CHARGE_SHOT_CHARGING: u16 = 1;
-/// `CHARGE_SHOT_FLAGS.SHOT_BLOCK`: its gun is blocked.
-pub const CHARGE_SHOT_BLOCKED: u16 = 2;
-/// `CHARGE_SHOT_FLAGS.RELOADING`: its gun reloads, it can't start charging.
-pub const CHARGE_SHOT_RELOADING: u16 = 64;
-/// `CHARGE_SHOT_FLAGS.LAST_SHELL_FIRED`: its gun has no shell left.
-pub const CHARGE_SHOT_LAST_SHELL_FIRED: u16 = 256;
 /// `CHARGE_SHOT_FLAGS.PUBLIC_MASK`: the flags every client is told, the others only
 /// its own client.
-pub const CHARGE_SHOT_PUBLIC_MASK: u16 = CHARGE_SHOT_CHARGING | CHARGE_SHOT_BLOCKED | 128;
+pub const CHARGE_SHOT_PUBLIC_FLAGS: ChargeShotFlags = ChargeShotFlags::CHARGING
+    .union(ChargeShotFlags::BLOCKED)
+    .union(ChargeShotFlags::GUN_DESTROYED);
+
+
+bitflags! {
+
+    /// Where a gun's charge shot is, as its clients show it, numbered as they know it,
+    /// `CHARGE_SHOT_FLAGS`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct ChargeShotFlags: u16 {
+        /// Its shot heats up.
+        const CHARGING = 1;
+        /// Its gun is blocked, `SHOT_BLOCK`.
+        const BLOCKED = 2;
+        /// Its gun reloads, it can't start charging.
+        const RELOADING = 64;
+        /// Its gun is destroyed.
+        const GUN_DESTROYED = 128;
+        /// Its gun has no shell left.
+        const LAST_SHELL_FIRED = 256;
+    }
+
+}
 
 
 /// Where a gun's charge shot is.
@@ -132,19 +149,19 @@ impl GunChargeShot {
         }
     }
 
-    /// Its `CHARGE_SHOT_FLAGS`, its gun `loaded` or not, and with shells `left` or not.
-    pub fn flags(&self, loaded: bool, left: bool) -> u16 {
+    /// Its flags, its gun `loaded` or not, and with shells `left` or not.
+    pub fn flags(&self, loaded: bool, left: bool) -> ChargeShotFlags {
 
         let mut flags = match self.phase {
-            ChargeShotPhase::Idle => 0,
-            ChargeShotPhase::Charging { .. } => CHARGE_SHOT_CHARGING,
-            ChargeShotPhase::Blocked { .. } => CHARGE_SHOT_BLOCKED,
+            ChargeShotPhase::Idle => ChargeShotFlags::empty(),
+            ChargeShotPhase::Charging { .. } => ChargeShotFlags::CHARGING,
+            ChargeShotPhase::Blocked { .. } => ChargeShotFlags::BLOCKED,
         };
         if !loaded {
-            flags |= CHARGE_SHOT_RELOADING;
+            flags |= ChargeShotFlags::RELOADING;
         }
         if !left {
-            flags |= CHARGE_SHOT_LAST_SHELL_FIRED;
+            flags |= ChargeShotFlags::LAST_SHELL_FIRED;
         }
         flags
 
@@ -192,7 +209,7 @@ mod tests {
         assert_eq!((gun.level(), gun.end()), (3, 13.0));
         gun.settle(13.0);
         assert!(!gun.fires() && gun.end() == 17.0 && !gun.start(14.0));
-        assert_eq!(gun.flags(true, true), CHARGE_SHOT_BLOCKED);
+        assert_eq!(gun.flags(true, true), ChargeShotFlags::BLOCKED);
         gun.settle(17.0);
         assert!(gun.fires() && gun.start(17.0));
 

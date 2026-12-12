@@ -570,7 +570,7 @@ mod tests {
     use crate::game::item_defs::MobilityDef;
 
     use super::super::fixtures::{chieftain, chieftain_aiming, chieftain_mobility, slope};
-    use super::super::{movement_flag, rotation_of, Rubble, Vehicle, World};
+    use super::super::{rotation_of, MovementFlags, Rubble, Vehicle, World};
     use super::*;
 
     /// How deep two hulls are in each other at their deepest, none if they don't touch.
@@ -586,7 +586,7 @@ mod tests {
         let space = if height == 0.0 { slope(0.0) } else { Space::default() };
         let mut world = World::new(Arc::new(space), None);
         let mut pusher = Vehicle::new(Vec3::ZERO, Vec3::ZERO, chieftain_mobility(), chieftain_aiming());
-        pusher.hull.flags = movement_flag::FORWARD;
+        pusher.hull.flags = MovementFlags::FORWARD;
         let pusher = world.add(pusher);
         let mobility = MobilityDef {
             weight,
@@ -602,7 +602,7 @@ mod tests {
     #[test]
     fn pushes_vehicles_it_drives_into() {
         let mut alone = chieftain();
-        alone.flags = movement_flag::FORWARD;
+        alone.flags = MovementFlags::FORWARD;
         let flat = slope(0.0);
         for _ in 0..60 {
             alone.advance(0.1, &flat, None, &mut Rubble::default());
@@ -621,7 +621,7 @@ mod tests {
         assert!(light.position.z > parked.position.z + 1.0, "{} {}", light.position.z, parked.position.z);
         // Above it, on a bridge, it drives under, as it would alone.
         let mut alone = chieftain();
-        alone.flags = movement_flag::FORWARD;
+        alone.flags = MovementFlags::FORWARD;
         for _ in 0..60 {
             alone.advance(0.1, &Space::default(), None, &mut Rubble::default());
         }
@@ -686,7 +686,7 @@ mod tests {
         let mut pusher = Vehicle::new(Vec3::new(0.0, 0.0, -15.0), Vec3::ZERO, chieftain_mobility(), chieftain_aiming());
         pusher.hull.speed = 80.0 / 3.6;
         pusher.hull.match_tracks();
-        pusher.hull.flags = movement_flag::FORWARD;
+        pusher.hull.flags = MovementFlags::FORWARD;
         let pusher = world.add(pusher);
         let parked = world.add(Vehicle::new(Vec3::new(1.5, 0.0, 0.0), Vec3::ZERO, chieftain_mobility(), chieftain_aiming()));
         for _ in 0..30 {
@@ -725,11 +725,11 @@ mod tests {
         // nose to nose, neither rearing up onto the other, nor getting into it.
         let mut world = World::new(Arc::new(slope(0.0)), None);
         let mut first = Vehicle::new(Vec3::ZERO, Vec3::ZERO, chieftain_mobility(), chieftain_aiming());
-        first.hull.flags = movement_flag::FORWARD;
+        first.hull.flags = MovementFlags::FORWARD;
         let first = world.add(first);
         let facing = Vec3::new(0.0, 0.0, std::f32::consts::PI);
         let mut second = Vehicle::new(Vec3::new(-0.5, 0.0, 12.0), facing, chieftain_mobility(), chieftain_aiming());
-        second.hull.flags = movement_flag::FORWARD;
+        second.hull.flags = MovementFlags::FORWARD;
         let second = world.add(second);
         for _ in 0..60 {
             world.step(0.1);

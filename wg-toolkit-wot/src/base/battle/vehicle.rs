@@ -15,23 +15,22 @@ use wgtk::pickle::Value as PickleValue;
 
 use crate::base::{
     ammo_list, gun_reload_time, targeting_info, vehicle_health_info, vehicle_settings, VehicleLoadout,
-    NO_PREFAB_EFFECTS, SETTING_CURRENT_SHELLS, SETTING_NEXT_SHELLS, SETTING_RELOAD_PARTIAL_CLIP,
-    SETTING_RESET_FULL_CLIP,
+    VehicleSettingCode, NO_PREFAB_EFFECTS,
 };
 use crate::game::item_defs::{
     AimingDef, GeneralWheels, MobilityDef, SecondaryGunKind, ShotDef, SiegeDef, StunEffects, VehicleDef, VisionDef,
 };
-use crate::base::physics::{GunAim, Hull, HullThrust, Vehicle, VehicleId, World};
-use crate::base::ballistics::dual::{DualGun, DualGunChargerStatus};
-use crate::base::ballistics::charge_shot::CHARGE_SHOT_PUBLIC_MASK;
 use crate::base::ballistics::stationary_reload::{GunStationaryReload, StationaryReloadState};
+use crate::base::ballistics::charge_shot::{ChargeShotFlags, CHARGE_SHOT_PUBLIC_FLAGS};
+use crate::base::physics::{GunAim, Hull, HullThrust, Vehicle, VehicleId, World};
 use crate::base::ballistics::shot::{GunInstallation, Shot, ShotTarget};
-use crate::base::ballistics::secondary_gun::SecondaryGun;
+use crate::base::ballistics::dual::{DualGun, DualGunChargerStatus};
 use crate::base::ballistics::overheat_stacks::GunOverheatStacks;
 use crate::base::ballistics::accuracy_stacks::GunAccuracyStacks;
 use crate::base::ballistics::low_charge_shot::GunLowChargeShot;
-use crate::base::ballistics::propellant_gun::GunPropellant;
 use crate::game::collision::{VehicleCollision, VehiclePart};
+use crate::base::ballistics::propellant_gun::GunPropellant;
+use crate::base::ballistics::secondary_gun::SecondaryGun;
 use crate::base::ballistics::heat::GunHeat;
 use crate::base::garage::player::Player;
 use crate::game::items::IntCompactDescr;
@@ -39,8 +38,8 @@ use crate::base::ballistics::gun::Gun;
 use crate::game::schema;
 
 use super::designator::{TargetDesignator, TargetDesignatorMark};
+use super::efficiency::{AttackReason, VehicleEfficiency};
 use super::scanner::{InfraredScanner, ScanSector};
-use super::efficiency::VehicleEfficiency;
 use super::rockets::RocketBoosters;
 use super::nitro::LiquidBoosters;
 use super::spawn::TeamStart;
@@ -57,11 +56,6 @@ const GUN_INSTALLATIONS: usize = 2;
 /// The slots of a vehicle that its guns' prefabs go into, by gun installation: the
 /// client's `getPartSlotNameByIndex`, its main gun's then its secondary one's.
 const GUN_SLOTS: [&str; GUN_INSTALLATIONS] = ["gun", "gun1"];
-
-/// `cgf_network.RecreateMethod`: a replicated game object created as the root of its
-/// prefab, and one found among its parent's prefab's objects.
-const RECREATE_PREFAB_ROOT: u8 = 1;
-const RECREATE_PREFAB_CHILD: u8 = 2;
 
 /// How many network ids a vehicle's gun prefab takes: its gun slot's, its root's, and its
 /// `normal` child's, the root's next one, as the client numbers a prefab's replicable
@@ -144,17 +138,10 @@ const DETECTION_RAYTRACE: i16 = 0;
 /// How long a vehicle lasts under water, its turret's ring under the surface, before it
 /// drowns, in seconds. Our choice, as the game is said to: no capture has one drowning.
 const DROWN_TIME: f64 = 10.0;
-/// `DROWN_WARNING_LEVEL`: no countdown, and its countdown to drowning.
-const DROWN_SAFE: u8 = 0;
-const DROWN_DANGER: u8 = 2;
 
 /// The `position` of a `vehiclesInfo` entry its client's minimap doesn't show:
 /// `ClientArena.NONE_POSITION`.
 const NONE_POSITION: [i16; 2] = [i16::MIN; 2];
-
-/// `ATTACK_REASON.SHOT`'s and `ATTACK_REASON.DROWNING`'s indexes in `ATTACK_REASONS`.
-pub const ATTACK_REASON_SHOT: i8 = 0;
-const ATTACK_REASON_DROWNING: i8 = 5;
 
 /// The first shot id of the first bot, of the next one twice that, and so on, apart from
 /// the player's.
@@ -172,11 +159,39 @@ const STATIONARY_FIX_TOLERANCE: f32 = 0.5f32.to_radians();
 /// The default dog tag's components, as captured: their ids and grades.
 const DEFAULT_DOG_TAG: [(i32, i8); 2] = [(300, 9), (66, 0)];
 
-/// `VEHICLE_SIEGE_STATE`: out of its siege mode, switching to it, in it, switching back.
-const SIEGE_DISABLED: u8 = 0;
-const SIEGE_SWITCHING_ON: u8 = 1;
-const SIEGE_ENABLED: u8 = 2;
-const SIEGE_SWITCHING_OFF: u8 = 3;
+/// Where a vehicle is in switching its siege mode, numbered as the clients know it,
+/// `VEHICLE_SIEGE_STATE`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SiegeState {
+    /// Out of its siege mode.
+    Disabled = 0,
+    /// Switching to its siege mode.
+    SwitchingOn = 1,
+    /// In its siege mode.
+    Enabled = 2,
+    /// Switching out of its siege mode.
+    SwitchingOff = 3,
+}
+
+/// How near a vehicle is to drowning, numbered as the clients know it,
+/// `DROWN_WARNING_LEVEL`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DrownLevel {
+    /// Out of water: no countdown.
+    Safe = 0,
+    /// Under water: its countdown to drowning.
+    Danger = 2,
+}
+
+/// How a client creates a replicated game object, numbered as it knows it,
+/// `cgf_network.RecreateMethod`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PrefabRecreateMethod {
+    /// Created as the root of its prefab.
+    Root = 1,
+    /// Found among its parent's prefab's objects.
+    Child = 2,
+}
 
 /// `SHELL_PARAMS_SWITCHER_STATE`: where a shell switcher is, its shells as its siege
 /// mode has them, whose state it follows.
@@ -329,8 +344,8 @@ struct Siege {
     default_mobility_def: MobilityDef,
     /// How it aims out of siege mode.
     default_aiming_def: AimingDef,
-    /// Where it is in switching, as `VEHICLE_SIEGE_STATE`.
-    state: u8,
+    /// Where it is in switching.
+    state: SiegeState,
     /// The game time it ends switching at.
     until: f64,
     /// Its gun's shells out of siege mode.
@@ -354,7 +369,7 @@ impl Siege {
             def,
             default_mobility_def,
             default_aiming_def,
-            state: SIEGE_DISABLED,
+            state: SiegeState::Disabled,
             until: 0.0,
             default_shot_defs,
             last_siege_shot: 0.0,
@@ -367,10 +382,10 @@ impl Siege {
     fn switcher_status(&self) -> schema::ShellParamsSwitcherStatus {
 
         let (state, switching) = match self.state {
-            SIEGE_SWITCHING_ON => (ShellSwitcherState::SwitchingOn, true),
-            SIEGE_ENABLED => (ShellSwitcherState::Charged, false),
-            SIEGE_SWITCHING_OFF => (ShellSwitcherState::SwitchingOff, true),
-            _ => (ShellSwitcherState::NotCharged, false),
+            SiegeState::SwitchingOn => (ShellSwitcherState::SwitchingOn, true),
+            SiegeState::Enabled => (ShellSwitcherState::Charged, false),
+            SiegeState::SwitchingOff => (ShellSwitcherState::SwitchingOff, true),
+            SiegeState::Disabled => (ShellSwitcherState::NotCharged, false),
         };
 
         schema::ShellParamsSwitcherStatus {
@@ -384,7 +399,7 @@ impl Siege {
     /// all clients show its gun.
     fn switcher_public_status(&self) -> schema::ShellParamsSwitcherPublicStatus {
         schema::ShellParamsSwitcherPublicStatus {
-            isActive: self.state == SIEGE_ENABLED,
+            isActive: self.state == SiegeState::Enabled,
             lastActiveShotTimestamp: self.last_siege_shot as f32,
         }
     }
@@ -434,7 +449,7 @@ pub struct ClientDriver {
     /// the client starts it through, and every client shows it from.
     charge_shot: Option<ComponentKey<schema::ChargeShotComponent>>,
     /// Its charge shot's private state last sent, sent again only once it changes.
-    charge_shot_state: Option<(u16, u8)>,
+    charge_shot_state: Option<(ChargeShotFlags, u8)>,
     /// The vehicle's component of its surge, for one hurrying its magazine's shell
     /// loading on demand, which the client spends its charges through, and every client
     /// shows them from.
@@ -547,7 +562,7 @@ impl BattleVehicle {
         let info = vehicle_info(vehicle.id(), &public, player.id);
         let mut entity = app.entity(vehicle)?;
         init_vehicle(&mut entity, avatar.id(), public, driven.turret.gun_angles_packed())?;
-        
+
         let gun_prefabs = [
             loadout.gun_prefab.as_deref(),
             loadout.secondary_gun_def.as_ref().and_then(|def| def.prefab.as_deref()),
@@ -682,7 +697,7 @@ impl BattleVehicle {
             .with_magazine(def.magazine_def.clone())
             .with_secondary_gun(def.secondary_gun_def.clone(), def.aiming_def.dispersion_angle)
             .with_shot_ids_from(BOT_FIRST_SHOT_ID * (index + 1));
-        
+
         let driven = Vehicle::new(position, direction, def.mobility_def.clone(), def.aiming_def.clone());
         let gun_angles = driven.turret.gun_angles_packed();
 
@@ -700,14 +715,14 @@ impl BattleVehicle {
         let info = vehicle_info(vehicle.id(), &public, 0);
         let mut entity = app.entity(vehicle)?;
         init_vehicle(&mut entity, EntityId(0), public, gun_angles)?;
-        
+
         let gun_prefabs = [
             def.gun_prefab.as_deref(),
             def.secondary_gun_def.as_ref().and_then(|def| def.prefab.as_deref()),
         ];
         let rockets_prefab = def.rocket_acceleration_def.as_ref().and_then(|def| def.prefab.as_deref());
         let replicated_rockets = replicate_prefabs(&mut entity, info_index, def.descr.int_descr(), gun_prefabs, rockets_prefab)?;
-        
+
         Ok(Self {
             entity: vehicle,
             team,
@@ -1235,7 +1250,7 @@ impl BattleVehicle {
     /// told it fired a calibrated shell.
     fn fired_in_siege(&mut self, app: &mut base::App, now: f64) -> io::Result<()> {
 
-        let Some(siege) = self.siege.as_mut().filter(|siege| siege.state == SIEGE_ENABLED) else {
+        let Some(siege) = self.siege.as_mut().filter(|siege| siege.state == SiegeState::Enabled) else {
             return Ok(());
         };
         siege.last_siege_shot = now;
@@ -1597,13 +1612,17 @@ impl BattleVehicle {
         }
         driver.charge_shot_state = Some((flags, level));
 
-        debug!(%entity_id, flags, level, end, "Gave the charge shot's state");
+        debug!(%entity_id, ?flags, level, end, "Gave the charge shot's state");
         let mut component = app.component(component)?;
         component.set_publicState(Some(schema::ChargeShotPublicState {
-            flags: (flags & CHARGE_SHOT_PUBLIC_MASK) as u8,
+            flags: (flags & CHARGE_SHOT_PUBLIC_FLAGS).bits() as u8,
             level,
         }))?;
-        component.set_privateState(Some(schema::ChargeShotPrivateState { flags, level, endTime: end as f32 }))
+        component.set_privateState(Some(schema::ChargeShotPrivateState {
+            flags: flags.bits(),
+            level,
+            endTime: end as f32,
+        }))
 
     }
 
@@ -1618,7 +1637,7 @@ impl BattleVehicle {
             self.show_gun(app, now)?;
         } else {
             let restrictions = self.gun.surge_restrictions(now);
-            debug!(entity_id = %self.entity.id(), "Refused a surge: restricted: {restrictions}");
+            debug!(entity_id = %self.entity.id(), "Refused a surge: restricted: {restrictions:?}");
         }
         self.step_auto_reload_surge(app, now)
 
@@ -1816,7 +1835,7 @@ impl BattleVehicle {
         }
 
         let low_charged = low_charge_shot.low_charged();
-        let in_siege = self.siege.as_ref().is_some_and(|siege| siege.state == SIEGE_ENABLED);
+        let in_siege = self.siege.as_ref().is_some_and(|siege| siege.state == SiegeState::Enabled);
         if low_charged != in_siege {
             self.start_switching(app, driven, now, low_charged)?;
         }
@@ -1869,6 +1888,7 @@ impl BattleVehicle {
         let barrel_starts = secondary_gun.def().barrels.iter()
             .map(|&barrel| driven.turret.barrel_start(&driven.hull, barrel))
             .collect::<Vec<_>>();
+
         let aim = driven.turret.gun_aim(&driven.hull);
         let mut shots = self.gun.fire_secondary_due(now, &aim, &barrel_starts);
         if shots.is_empty() {
@@ -1920,34 +1940,43 @@ impl BattleVehicle {
 
     }
 
-    /// Its client changes one of its settings, by `VEHICLE_SETTING` code, at game time
-    /// `now`: the shell its gun loads next, or the one it is loaded with, which the gun
-    /// then reloads, or it reloads its magazine, or resets it full, see
-    /// [`Gun::reload_magazine`]. The client predicts the change, so it is
-    /// given the gun back even when it doesn't change, to undo what it predicted then.
-    pub fn change_setting(&mut self, app: &mut base::App, client: ClientKey, now: f64, code: u8, value: i32) -> io::Result<()> {
+    /// Its client changes one of its settings at game time `now`: the shell its gun loads
+    /// next, or the one it is loaded with, which the gun then reloads, or it reloads its
+    /// magazine, or resets it full, see [`Gun::reload_magazine`]. The client predicts the
+    /// change, so it is given the gun back even when it doesn't change, to undo what it
+    /// predicted then. Its battle switches the others, its siege mode and its hull
+    /// auto-rotation.
+    pub fn change_setting(
+        &mut self,
+        app: &mut base::App,
+        client: ClientKey,
+        now: f64,
+        setting: VehicleSettingCode,
+        value: i32,
+    ) -> io::Result<()> {
 
         let gun = &mut self.gun;
-        let reloads = match code {
-            SETTING_NEXT_SHELLS => {
+        let reloads = match setting {
+            VehicleSettingCode::NextShells => {
                 if !gun.select_next(value.into()) {
                     warn!(%client, "Refused the next shell: none left of {value}");
                 }
                 false
             }
-            SETTING_CURRENT_SHELLS => {
+            VehicleSettingCode::CurrentShells => {
                 let reloads = gun.change_loaded(now, value.into());
                 info!(%client, reloads, "Changed the loaded shell: {value}");
                 reloads
             }
-            SETTING_RELOAD_PARTIAL_CLIP |
-            SETTING_RESET_FULL_CLIP => {
+            VehicleSettingCode::ReloadPartialClip |
+            VehicleSettingCode::ResetFullClip => {
                 let reloads = gun.reload_magazine(now);
                 info!(%client, reloads, "Reloaded the magazine");
                 reloads
             }
-            _ => {
-                debug!(%client, "Ignored a setting: {code} = {value}");
+            VehicleSettingCode::Autorotation |
+            VehicleSettingCode::SiegeMode => {
+                debug!(%client, "Ignored a setting: {setting:?} = {value}");
                 return Ok(());
             }
         };
@@ -2044,7 +2073,7 @@ impl BattleVehicle {
             Some(effects) => effects.mobility(&self.mobility_def),
             None => self.mobility_def.clone(),
         };
-        
+
         let factors = self.mobility_factors;
         let mobility = &mut driven.hull.mobility_def;
         mobility.engine_power *= factors.engine_power;
@@ -2102,7 +2131,7 @@ impl BattleVehicle {
             * stacks_dispersion
             * propellant_dispersion
             * low_charge_dispersion;
-        
+
         let mut own_vehicle = app.component(own_vehicle)?;
         own_vehicle.set_targetingInfo(Some(targeting_info(&turret.aiming_def, dispersion_factor, turret.yaw, turret.pitch)))?;
         own_vehicle.set_syncVehicleAttrs(schema::VehicleSyncAttrs {
@@ -2123,12 +2152,12 @@ impl BattleVehicle {
 
         let auto = self.siege.as_ref()
             .and_then(|siege| siege.def.auto_siege_def.as_ref().map(|auto| (siege.state, auto.on_below, auto.off_above)));
-        
+
         if let Some((state, on_below, off_above)) = auto {
             let speed = driven.hull.speed.abs();
-            if state == SIEGE_DISABLED && speed < on_below {
+            if state == SiegeState::Disabled && speed < on_below {
                 self.start_switching(app, driven, now, true)?;
-            } else if state == SIEGE_ENABLED && speed > off_above {
+            } else if state == SiegeState::Enabled && speed > off_above {
                 self.start_switching(app, driven, now, false)?;
             }
         }
@@ -2163,12 +2192,12 @@ impl BattleVehicle {
         let Some(siege) = &mut self.siege else { return Ok(()) };
 
         let (state, time) = if on {
-            (SIEGE_SWITCHING_ON, siege.def.switch_on)
+            (SiegeState::SwitchingOn, siege.def.switch_on)
         } else {
-            (SIEGE_SWITCHING_OFF, siege.def.switch_off)
+            (SiegeState::SwitchingOff, siege.def.switch_off)
         };
 
-        let done = if on { SIEGE_ENABLED } else { SIEGE_DISABLED };
+        let done = if on { SiegeState::Enabled } else { SiegeState::Disabled };
         if siege.state != done {
             siege.state = state;
             siege.until = now + f64::from(time);
@@ -2190,7 +2219,7 @@ impl BattleVehicle {
     fn show_siege(&self, app: &mut base::App, now: f64) -> io::Result<()> {
 
         let Some(siege) = &self.siege else { return Ok(()) };
-        app.entity(self.entity)?.set_siegeState(siege.state)?;
+        app.entity(self.entity)?.set_siegeState(siege.state as u8)?;
 
         if let Some(switcher) = self.client_driver().and_then(|driver| driver.shell_switcher) {
             let mut switcher = app.component(switcher)?;
@@ -2200,9 +2229,9 @@ impl BattleVehicle {
 
         let Some(own_vehicle) = self.client_driver()
             .and_then(|driver| driver.own_vehicle) else { return Ok(()) };
-        
+
         app.component(own_vehicle)?.set_siegeStateStatus(Some(schema::SiegeStateStatus {
-            status: siege.state,
+            status: siege.state as u8,
             endTime: siege.until as f32,
             timeLeft: (siege.until - now).max(0.0) as f32,
         }))
@@ -2221,12 +2250,13 @@ impl BattleVehicle {
         }
 
         let (state, mobility_def, aiming_def) = match siege.state {
-            SIEGE_SWITCHING_ON => (SIEGE_ENABLED, &siege.def.mobility_def, &siege.def.aiming_def),
-            SIEGE_SWITCHING_OFF => (SIEGE_DISABLED, &siege.default_mobility_def, &siege.default_aiming_def),
-            _ => return Ok(()),
+            SiegeState::SwitchingOn => (SiegeState::Enabled, &siege.def.mobility_def, &siege.def.aiming_def),
+            SiegeState::SwitchingOff => (SiegeState::Disabled, &siege.default_mobility_def, &siege.default_aiming_def),
+            SiegeState::Disabled |
+            SiegeState::Enabled => return Ok(()),
         };
         siege.state = state;
-        if state == SIEGE_ENABLED {
+        if state == SiegeState::Enabled {
             self.gun.set_shot_defs(&siege.def.shot_defs);
         }
         self.mobility_def = mobility_def.clone();
@@ -2739,8 +2769,11 @@ impl BattleVehicle {
     fn show_water(&self, app: &mut base::App, now: f64) -> io::Result<()> {
         let Some(own_vehicle) = self.client_driver().and_then(|driver| driver.own_vehicle) else { return Ok(()) };
         let under = self.under_water.is_some();
-        let (level, end) = if under { (DROWN_DANGER, now + DROWN_TIME) } else { (DROWN_SAFE, now) };
-        app.component(own_vehicle)?.set_drownLevel(Some(schema::DrownLevel { level, times: vec![now, end] }))
+        let (level, end) = if under { (DrownLevel::Danger, now + DROWN_TIME) } else { (DrownLevel::Safe, now) };
+        app.component(own_vehicle)?.set_drownLevel(Some(schema::DrownLevel {
+            level: level as u8,
+            times: vec![now, end],
+        }))
     }
 
     /// It drowns at game time `now`, in this battle: its health drops to none, by its own
@@ -2763,7 +2796,7 @@ impl BattleVehicle {
 
         let mut entity = app.entity(self.entity)?;
         entity.set_health(0)?;
-        entity.onHealthChanged(0, old_health as i16, entity_id, ATTACK_REASON_DROWNING as u8, -1)?;
+        entity.onHealthChanged(0, old_health as i16, entity_id, AttackReason::Drowning as u8, -1)?;
         if let Some((fire, _)) = self.fire.take() {
             app.remove_component(fire)?;
         }
@@ -2771,7 +2804,7 @@ impl BattleVehicle {
 
         self.under_water = None;
         self.show_water(app, now)?;
-        self.mark_destroyed(app, vehicles_infos, entity_id, ATTACK_REASON_DROWNING)
+        self.mark_destroyed(app, vehicles_infos, entity_id, AttackReason::Drowning)
 
     }
 
@@ -2898,19 +2931,18 @@ impl BattleVehicle {
 
     /// Every client lists it destroyed by a shot, by whom, see [`Self::mark_destroyed`].
     pub fn mark_killed(&mut self, app: &mut base::App, vehicles_infos: &[ComponentKey<schema::AvatarVehiclesInfo>], killer: EntityId) -> io::Result<()> {
-        self.mark_destroyed(app, vehicles_infos, killer, ATTACK_REASON_SHOT)
+        self.mark_destroyed(app, vehicles_infos, killer, AttackReason::Shot)
     }
 
-    /// Every client lists it destroyed, by whom and why, an `ATTACK_REASONS` index, in its
-    /// `vehiclesInfo` entry, on each of these: the entry's changes apply once its
-    /// generation changes too. Its own client's postmortem tells it too, see
+    /// Every client lists it destroyed, by whom and why, in its `vehiclesInfo` entry, on
+    /// each of these: the entry's changes apply once its generation changes too. Its own client's postmortem tells it too, see
     /// [`VehicleEfficiency::destroyed`].
     fn mark_destroyed(
         &mut self,
         app: &mut base::App,
         vehicles_infos: &[ComponentKey<schema::AvatarVehiclesInfo>],
         killer: EntityId,
-        reason: i8,
+        reason: AttackReason,
     ) -> io::Result<()> {
 
         self.efficiency.destroyed(killer, reason);
@@ -2918,7 +2950,7 @@ impl BattleVehicle {
         let death = schema::DeathInfo {
             victimID: info.vehicleID,
             killerID: killer,
-            reasonID: reason,
+            reasonID: reason as i8,
             equipmentID: 0,
             numVehiclesAffected: 0,
         };
@@ -3194,14 +3226,14 @@ fn replicate_prefabs(
 
         objects.push(schema::GameObjectStateInfo {
             prefabPath: prefab.to_string(),
-            recreateMethod: RECREATE_PREFAB_ROOT,
+            recreateMethod: PrefabRecreateMethod::Root as u8,
             networkID: root_id,
             parentID: slot_id,
             active: true,
         });
         objects.push(schema::GameObjectStateInfo {
             prefabPath: String::new(),
-            recreateMethod: RECREATE_PREFAB_CHILD,
+            recreateMethod: PrefabRecreateMethod::Child as u8,
             networkID: root_id + 1,
             parentID: root_id,
             active: true,
@@ -3221,7 +3253,7 @@ fn replicate_prefabs(
 
         objects.push(schema::GameObjectStateInfo {
             prefabPath: prefab.to_string(),
-            recreateMethod: RECREATE_PREFAB_ROOT,
+            recreateMethod: PrefabRecreateMethod::Root as u8,
             networkID: root_id,
             parentID: slot_id,
             active: true,
@@ -3230,7 +3262,7 @@ fn replicate_prefabs(
         for (child_id, active) in [(root_id + 1, true), (root_id + 2, false), (root_id + 3, false)] {
             objects.push(schema::GameObjectStateInfo {
                 prefabPath: String::new(),
-                recreateMethod: RECREATE_PREFAB_CHILD,
+                recreateMethod: PrefabRecreateMethod::Child as u8,
                 networkID: child_id,
                 parentID: root_id,
                 active,
@@ -3512,7 +3544,7 @@ fn auto_reload_surge_state(gun: &Gun, now: f64) -> Option<schema::AutoreloaderSu
     Some(schema::AutoreloaderSurgeState {
         state: surge.state() as u8,
         charges: surge.charges(),
-        restrictions,
+        restrictions: restrictions.bits(),
         chargeTimeInterval: schema::TimeInterval { startTime: start as f32, endTime: end as f32 },
     })
 
@@ -3602,7 +3634,7 @@ fn show_damage(
     } else {
         vehicle.showDamageFromShot(
             damage.shooter,
-            vec![shell_hit.point(shot, bounds, shell_hit.effect)],
+            vec![shell_hit.point(shot, bounds, shell_hit.effect as u8)],
             def.effects_index,
             def.prefab_effects_index.unwrap_or(NO_PREFAB_EFFECTS),
             damage.amount as i32,
@@ -3620,7 +3652,7 @@ fn show_damage(
     let new_health = if damage.ammo_bay_destroyed { AMMO_BAY_DESTROYED_HEALTH } else { damage.new_health as i16 };
     vehicle.set_health(new_health)?;
     // No extended reason.
-    vehicle.onHealthChanged(new_health, damage.old_health as i16, damage.shooter, ATTACK_REASON_SHOT as u8, -1)?;
+    vehicle.onHealthChanged(new_health, damage.old_health as i16, damage.shooter, AttackReason::Shot as u8, -1)?;
 
     if damage.ammo_bay_destroyed {
         vehicle.showAmmoBayEffect(AMMO_BAY_POWDER_EXPLOSION, AMMO_BAY_FIREBALL_VOLUME, 0.0)?;

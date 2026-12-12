@@ -3,7 +3,7 @@
 use glam::{Affine3A, Vec3};
 
 use crate::game::collision::{ArmorGroup, ArmorMaterial, CollisionModel, VehicleCollision};
-use crate::game::items::{item_type, IntCompactDescr};
+use crate::game::items::{IntCompactDescr, ItemType};
 use crate::game::item_defs::{ShellKind, ShotDef};
 
 
@@ -24,7 +24,7 @@ pub fn shot(kind: ShellKind, caliber: f32, pen: f32) -> ShotDef {
 
     ShotDef {
         compact_descr: IntCompactDescr {
-            item_type: item_type::SHELL,
+            item_type: ItemType::Shell,
             nation: 5,
             id: 1,
         },

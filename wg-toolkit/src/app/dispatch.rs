@@ -43,6 +43,9 @@ pub struct ScriptDispatch {
     /// The type id of each dynamic component that has an NRL component type id, in NRL
     /// order, see [`Self::component_from_nrl_id`].
     nrl_components: Vec<u16>,
+    /// How much the NRL component type ids it is given exceed those of its script, see
+    /// [`Self::set_nrl_id_offset`].
+    nrl_id_offset: i32,
 }
 
 impl ScriptDispatch {
@@ -87,7 +90,7 @@ impl ScriptDispatch {
             .map(|(index, _)| (script.entities.len() + 1 + index) as u16)
             .collect();
 
-        Self { script, entities, nrl_components }
+        Self { script, entities, nrl_components, nrl_id_offset: 0 }
 
     }
 
@@ -102,7 +105,8 @@ impl ScriptDispatch {
     /// fits the node's children (see `NrlNode::DynComponent`), and the two named
     /// instances (`ShotsReceiver_*`, `SequenceNetworkSync_*`) resolve to their own name.
     pub fn component_from_nrl_id(&self, component_type_id: u16) -> Option<(u16, &EntityDispatch)> {
-        let index = usize::from(component_type_id).checked_sub(self.script.entities.len() + 1)?;
+        let component_type_id = usize::try_from(i32::from(component_type_id) - self.nrl_id_offset).ok()?;
+        let index = component_type_id.checked_sub(self.script.entities.len() + 1)?;
         let type_id = *self.nrl_components.get(index)?;
         Some((type_id, self.entity_from_id(type_id)?))
     }
@@ -111,7 +115,14 @@ impl ScriptDispatch {
     /// the given type id, the reverse of [`Self::component_from_nrl_id`].
     pub fn component_nrl_id(&self, type_id: u16) -> Option<u16> {
         let index = self.nrl_components.iter().position(|&t| t == type_id)?;
-        Some((self.script.entities.len() + 1 + index) as u16)
+        u16::try_from((self.script.entities.len() + 1 + index) as i32 + self.nrl_id_offset).ok()
+    }
+
+    /// Read the NRL component type ids it is given `offset` above those of its script,
+    /// and give them so, for NRL streams of other scripts, as an older replay's are,
+    /// which numbered their components after more or fewer entities and components.
+    pub fn set_nrl_id_offset(&mut self, offset: i32) {
+        self.nrl_id_offset = offset;
     }
 
     /// Look up an entity's dispatch tables by its wire type id (1-based -- see
