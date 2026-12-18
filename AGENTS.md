@@ -194,6 +194,10 @@ touches.push(Touch::new(…));
 
 - Never `match` on a bool: write `if condition { a } else { b }`, on one line when short.
   A match on an `Option` or an enum is fine.
+- A match arm's `if` guard stays short and readable at a glance: `None if loaded =>`,
+  `Some(before) if before.shapes == shapes =>`. A longer condition, a closure or a call
+  chain, goes in the arm's body, or in a function the arm calls, which may return early
+  at its top.
 - No helper closures bound to a name (`let point = |v| …;`): write a private `fn` with a
   doc comment, or inline the code. Closures belong where one is needed, as an iterator
   adapter's argument (`map`, `filter`, `find_map`, `map_err`…). A filter closure that only
