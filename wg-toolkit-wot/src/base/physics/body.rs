@@ -980,7 +980,9 @@ impl Hull {
                 push * step,
                 hold,
             ));
-            debug_spring(hit.point - down * hit.distance, hit.point, past > 0.0);
+
+            debug_spring(hit.point - down * (hit.distance + suspension.wheel_rise(depth)), hit.point, past > 0.0);
+
             if let Some(other) = hit.on {
                 reactions.push(HullReaction {
                     other,
@@ -1004,6 +1006,7 @@ impl Hull {
         //    its normal, its tracks' gripping it too. Other vehicles are the world's to
         //    hold them off, see the `collision` module.
         for contact in &self.contacts {
+
             let touched = match contact.shape {
                 HullContactShape::Spring { .. } |
                 HullContactShape::Tyre { .. } => continue,
@@ -1021,10 +1024,12 @@ impl Hull {
                     space.cuboid(&cuboid, CONTACT_MARGIN, keep)
                 }
             };
+
             let deepest = touched.iter()
                 .enumerate()
                 .max_by(|(_, a), (_, b)| a.depth.total_cmp(&b.depth))
                 .map(|(index, _)| index);
+
             for (index, touch) in touched.iter().enumerate() {
 
                 // A track's end on what is flat enough takes it as flat, as the game's
@@ -1073,6 +1078,7 @@ impl Hull {
                     }
                     _ => 0.0,
                 };
+
                 let give = travel * facing_up.max(0.0);
                 let mut load = 0.0;
                 if Some(index) == deepest && depth > 0.0 && give > 0.0 {
@@ -1092,18 +1098,21 @@ impl Hull {
                     ),
                     SpaceSurface::Terrain => true,
                 };
+
                 let sinks = matches!(contact.shape, HullContactShape::Box { .. }) && yielding;
-                let hold = if sinks && depth <= BOX_SINK_MOST {
-                    Hold::Sink {
-                        depth,
-                        facing_up: facing_up.max(normal.y).max(0.0),
-                        room: BOX_SINK_MOST - depth,
-                    }
-                } else if sinks {
-                    Hold::Out { depth: depth - BOX_SINK_MOST }
-                } else {
-                    Hold::Out { depth: depth - give }
-                };
+                let hold =
+                    if sinks && depth <= BOX_SINK_MOST {
+                        Hold::Sink {
+                            depth,
+                            facing_up: facing_up.max(normal.y).max(0.0),
+                            room: BOX_SINK_MOST - depth,
+                        }
+                    } else if sinks {
+                        Hold::Out { depth: depth - BOX_SINK_MOST }
+                    } else {
+                        Hold::Out { depth: depth - give }
+                    };
+
                 touches.push(Touch::new(
                     arm,
                     normal,
@@ -1112,6 +1121,7 @@ impl Hull {
                     load,
                     hold,
                 ));
+
                 debug_touch(touch.point, normal, contact.side.is_some(), load > 0.0 || depth > give);
 
             }
@@ -1541,7 +1551,7 @@ impl Hull {
         };
         let steered = if rolling { steering.cross(under).dot(across) } else { 0.0 };
         let slip = (self.linear_velocity + self.angular_velocity.cross(under)).dot(across) - steered;
-        
+
         let side_grip = if wheeled && blocked {
             WHEEL_LOCKED_GRIP
         } else if wheeled {
@@ -1564,7 +1574,7 @@ impl Hull {
 
         self.linear_velocity += impulse / body.mass;
         self.angular_velocity += body.inverse_inertia * under.cross(impulse);
-        
+
     }
 
     /// How much its blocked tracks hold the ground along them, sliding on it, as a share
@@ -1886,6 +1896,12 @@ impl Suspension {
             stop: sag + SUSPENSION_TRAVEL,
             tyre_stop: sag + SUSPENSION_TRAVEL + BUMP_STOP_TRAVEL,
         }
+    }
+
+    /// How far up its hull a road wheel has risen on its spring, in metres, the spring
+    /// `depth` metres deep: as far as it is past its sag, no further than its travel.
+    fn wheel_rise(&self, depth: f32) -> f32 {
+        (depth - self.sag).clamp(0.0, self.stop - self.sag)
     }
 
     /// How hard one of its springs pushes, in N, `compressed` metres, sinking at
@@ -2234,7 +2250,7 @@ fn risen(follows: Option<(usize, f32)>, depths: &[f32], suspension: &Suspension)
     if !depth.is_finite() {
         return 0.0;
     }
-    share * (depth - suspension.sag).clamp(0.0, suspension.stop - suspension.sag)
+    share * suspension.wheel_rise(depth)
 }
 
 /// How a box's touch at this `point`, of this `normal` and `depth`, all in the box's
