@@ -129,6 +129,8 @@ impl LoginLinkListener {
                     info!(?link, load, "Registered a base app");
                 }
             }
+            // A base app stopping may keep its link while it drains, but is no longer
+            // picked.
             LinkEvent::Message(link, Message::BaseStop) |
             LinkEvent::Unlinked(link) => {
                 self.unregister(link);
@@ -230,6 +232,29 @@ mod tests {
         let hosted = hosted.unwrap();
         assert_eq!((hosted.client, hosted.base_app), (client(2), base_app));
         assert!(login.poll().is_none());
+
+    }
+
+    #[test]
+    fn drained_base_app() {
+
+        let listener = LinkListener::local();
+        let draining = LinkStream::connect_local(&listener);
+        let free = LinkStream::connect_local(&listener);
+        let mut login = LoginLinkListener::new(listener);
+
+        draining.send(&Message::BaseStatus { load: 0 }).unwrap();
+        free.send(&Message::BaseStatus { load: 0 }).unwrap();
+        draining.send(&Message::BaseStop).unwrap();
+        assert!(login.poll().is_none());
+
+        // Only the other one is asked, the draining one would answer any request.
+        let base_app = Some("127.0.0.1:20018".parse().unwrap());
+        login.host_client(client(3));
+        answer(&draining, Some("127.0.0.1:20017".parse().unwrap()));
+        answer(&free, base_app);
+        let hosted = login.poll().unwrap();
+        assert_eq!((hosted.client, hosted.base_app), (client(3), base_app));
 
     }
 

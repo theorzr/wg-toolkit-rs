@@ -213,7 +213,7 @@ impl App {
 
             let (packet, addr) = match self.socket.recv() {
                 Ok(ret) => ret,
-                Err(error) if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
+                Err(error) if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted) => {
                     return Event::Timeout;
                 }
                 Err(error) => return Event::IoError(IoErrorEvent { error, addr: None }),
@@ -2140,7 +2140,8 @@ pub enum Event {
     IoError(IoErrorEvent),
     Login(LoginEvent),
     EnableEntities(EnableEntitiesEvent),
-    /// No event came before the deadline, see [`App::poll_until`].
+    /// No event came before the deadline, or a signal interrupted the wait, see
+    /// [`App::poll_until`].
     Timeout,
     BaseMethod(BaseMethodEvent),
     CellMethod(CellMethodEvent),

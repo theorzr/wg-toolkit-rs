@@ -102,7 +102,8 @@ pub struct AppLoginArgs {
 
 /// Run a base app.
 ///
-/// It takes the clients the login app it links with hands over.
+/// It takes the clients the login app it links with hands over. On SIGTERM, it drains:
+/// it takes no more clients, and stops once those it has left.
 #[derive(Debug, Args)]
 pub struct AppBaseArgs {
     /// The address where the base app should be bound.
@@ -138,7 +139,8 @@ pub struct AppProxyArgs {
 
 /// Run a simple WoT server: a login app and a base app.
 ///
-/// This is used as a proof of concept server implementation.
+/// This is used as a proof of concept server implementation. On SIGTERM, its base app
+/// drains, see `app base`, and the server stops with it.
 #[derive(Debug, Args)]
 pub struct ServerArgs {
     #[command(flatten)]

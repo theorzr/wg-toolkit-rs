@@ -1,4 +1,4 @@
-//! The server's login app and base app, in this process.
+//! The server's login app and base app, in this process, which ends with its base app.
 
 use std::path::Path;
 use std::thread;
@@ -21,12 +21,14 @@ pub fn run(args: ServerArgs, game_dir: &Path) -> CliResult<()> {
     let base = BaseThread::new(args.apps.bind_base_app, script, game_dir, &args.base, link)?;
     let login = LoginThread::new(args.apps.bind_login_app, encryption_key, link_listener, &args.name)?;
 
-    thread::scope(move |scope| {
-        thread::Builder::new().name("login".to_string()).spawn_scoped(scope, move || login.run())
-            .map_err(|e| format!("Failed to start the login app: {e}"))?;
-        thread::Builder::new().name("base".to_string()).spawn_scoped(scope, move || base.run())
-            .map_err(|e| format!("Failed to start the base app: {e}"))?;
-        Ok(())
-    })
+    // The login app's thread ends with the process, the base app's.
+    thread::Builder::new().name("login".to_string()).spawn(move || login.run())
+        .map_err(|e| format!("Failed to start the login app: {e}"))?;
+    thread::Builder::new().name("base".to_string()).spawn(move || base.run())
+        .map_err(|e| format!("Failed to start the base app: {e}"))?
+        .join()
+        .map_err(|_| "The base app panicked".to_string())?;
+
+    Ok(())
 
 }

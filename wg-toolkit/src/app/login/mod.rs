@@ -131,7 +131,7 @@ impl App {
 
             let (packet, addr) = match self.socket.recv() {
                 Ok(ret) => ret,
-                Err(error) if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
+                Err(error) if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted) => {
                     return Event::Timeout;
                 }
                 Err(error) => return Event::IoError(IoErrorEvent { error, addr: None }),
@@ -400,7 +400,8 @@ struct PendingChallenge {
 /// An event that happened in the login app regarding the login process.
 #[derive(Debug)]
 pub enum Event {
-    /// The deadline given to [`App::poll_until`] passed with no event.
+    /// The deadline given to [`App::poll_until`] passed with no event, or a signal
+    /// interrupted the wait.
     Timeout,
     IoError(IoErrorEvent),
     Ping(PingEvent),

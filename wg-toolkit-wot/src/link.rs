@@ -33,19 +33,22 @@
 //! among its base apps at random, a manager balances by their load.
 //!
 //! The apps above also control the base apps, the manager typically when scaling the
-//! cluster down, and so the login app too since a manager looks like one. Draining a
-//! base app needs no message: the app above just stops picking it, and its load tells
-//! when it has no client left, which is when it can be stopped:
+//! cluster down, and so the login app too since a manager looks like one. The app above
+//! drains a base app by no longer picking it, its load telling when it has no client
+//! left, which is when it can be stopped. A base app also drains itself, on SIGTERM:
+//! it unregisters with `BaseStop`, keeping its link, turns away the clients it is still
+//! asked to host, and exits once it has no client left:
 //!
-//! | Message      | Direction | Meaning  |
-//! |--------------|-----------|----------|
-//! | `BaseStatus` | to login  | its load |
-//! | `BaseStop`   | both      | exit     |
+//! | Message      | Direction | Meaning                         |
+//! |--------------|-----------|---------------------------------|
+//! | `BaseStatus` | to login  | its load                        |
+//! | `BaseStop`   | to login  | unregister, no more clients     |
+//! | `BaseStop`   | to base   | exit                            |
 //!
 //! A base app registers with a first `BaseStatus` once linked, and sends a new one
-//! whenever its load changes. `BaseStop` goes both ways: a base app sends it to
-//! unregister, and a link closing is an implicit one. A manager stopped by a
-//! login app stops all of its base apps.
+//! whenever its load changes, until it unregisters. A link closing is an implicit
+//! `BaseStop`, a base app killed included. A manager stopped by a login app stops all of
+//! its base apps.
 //!
 //! A client logging in, coming to a base app:
 //!
@@ -160,8 +163,12 @@ pub struct ClientHost {
 /// A message on a link, see the module's documentation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Message {
+    /// A base app's load, its number of players, registering it with the first one.
     BaseStatus { load: u32 },
+    /// From a base app, it unregisters, taking no more clients, its link kept for those it
+    /// has until it exits; to one, it should exit.
     BaseStop,
+    /// A request to host a client.
     ClientHost { request_id: u32, client: ClientHost },
     /// The address of the base app hosting the client, none if nothing is available.
     ClientHosted { request_id: u32, base_app: Option<SocketAddrV4> },

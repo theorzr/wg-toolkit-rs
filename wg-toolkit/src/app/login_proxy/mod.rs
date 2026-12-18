@@ -223,7 +223,7 @@ impl App {
 
         let (packet, addr) = match socket_poll_ret.res {
             Ok(ret) => ret,
-            Err(e) if matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) => return Ok(()),
+            Err(e) if matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => return Ok(()),
             Err(e) => return Err(e),
         };
         

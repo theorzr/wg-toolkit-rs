@@ -27,6 +27,7 @@ mod debug;
 
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::net::{IpAddr, SocketAddr, SocketAddrV4};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
@@ -34,6 +35,7 @@ use std::io;
 
 use tracing::{debug, info, instrument, warn};
 use rsa::rand_core::{OsRng, RngCore};
+use signal_hook::consts::SIGTERM;
 use blowfish::cipher::KeyInit;
 use blowfish::Blowfish;
 use glam::Vec2;
@@ -160,6 +162,11 @@ pub struct BaseThread {
     link: LinkStream,
     /// The load last told to the login app, none when it should be told again.
     load: Option<u32>,
+    /// Set on SIGTERM, which has it drain, see [`Self::drain`].
+    drain_requested: Arc<AtomicBool>,
+    /// Whether it drains: it told the login app it takes no more clients, and stops once
+    /// it has none left, see [`Self::drained`].
+    draining: bool,
     /// Clients the login app handed over, by the login key they will log in with.
     login_clients: HashMap<u32, LoginClient>,
     /// Each player name's account id, until accounts are stored.
@@ -245,6 +252,10 @@ impl BaseThread {
         schema::register(&mut app)
             .map_err(|e| format!("Failed to bind the entity schemas: {e}"))?;
 
+        let drain_requested = Arc::new(AtomicBool::new(false));
+        signal_hook::flag::register(SIGTERM, Arc::clone(&drain_requested))
+            .map_err(|e| format!("Failed to handle SIGTERM: {e}"))?;
+
         // The battles' maps, their spaces loaded as battles need them.
         let fs = ResFilesystem::new(game_dir.join("res"))
             .map_err(|e| format!("Failed to open resource filesystem: {e}"))?;
@@ -306,6 +317,8 @@ impl BaseThread {
             advertise: args.advertise.clone(),
             link,
             load: None,
+            drain_requested,
+            draining: false,
             login_clients: HashMap::new(),
             account_ids: AccountIds::default(),
             garage,
@@ -344,6 +357,15 @@ impl BaseThread {
 
             if !self.link_events() {
                 info!("Stopped by the login app");
+                return;
+            }
+
+            if self.drain_requested.load(Ordering::Relaxed) && !self.draining {
+                self.drain();
+            }
+
+            if self.draining && self.drained() {
+                info!("Stopped once drained");
                 return;
             }
 
@@ -491,29 +513,55 @@ impl BaseThread {
                 LinkEvent::Linked(()) |
                 LinkEvent::Unlinked(()) => self.load = None,
                 LinkEvent::Message((), Message::ClientHost { request_id, client }) => {
+                    
                     let player = self.account_ids.player(&client.name);
-                    let hosted = login_client(&client, player).map(|login_client| self.login_clients.insert(client.login_key, login_client)).is_some();
+                    let hosted = !self.draining && login_client(&client, player)
+                        .map(|login_client| self.login_clients.insert(client.login_key, login_client))
+                        .is_some();
+
                     let base_app = advertise::advertised(&self.advertise, self.addr, client.addr);
                     let message = Message::ClientHosted {
                         request_id,
                         base_app: hosted.then_some(base_app),
                     };
+                    
                     if let Err(e) = self.link.send(&message) {
                         warn!(addr = %client.addr, "Failed to answer the login app: {e}");
                     }
+
                 }
                 LinkEvent::Message((), Message::BaseStop) => return false,
                 LinkEvent::Message((), message) => warn!("Received an unexpected message from the login app: {message:?}"),
             }
         }
 
+        // Draining, it no longer tells its load, which would register it again once it
+        // links again.
         let load = self.players.len() as u32;
-        if self.load != Some(load) && self.link.send(&Message::BaseStatus { load }).is_ok() {
+        if !self.draining && self.load != Some(load) && self.link.send(&Message::BaseStatus { load }).is_ok() {
             self.load = Some(load);
         }
 
         true
 
+    }
+
+    /// Take no more clients, keeping those it has: it unregisters from the login app, which
+    /// no longer hands it any, and stops once they all left, see [`Self::drained`].
+    fn drain(&mut self) {
+
+        self.draining = true;
+        if let Err(e) = self.link.send(&Message::BaseStop) {
+            warn!("Failed to unregister from the login app: {e}");
+        }
+
+        info!(players = self.players.len(), "Started draining, on SIGTERM");
+
+    }
+
+    /// Whether it has no client left, nor any switching to it.
+    fn drained(&self) -> bool {
+        self.players.is_empty() && self.pending_switches.is_empty() && self.pending_returns.is_empty()
     }
 
     /// Launch a battle for the clients in the queue once due: [`Self::queue_wait`] after

@@ -275,7 +275,7 @@ impl App {
 
                     let (cipher_packet, addr) = match socket_poll_ret.res {
                         Ok(ret) => ret,
-                        Err(e) if matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) => {
+                        Err(e) if matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => {
                             self.flush_capture();
                             continue;
                         }
