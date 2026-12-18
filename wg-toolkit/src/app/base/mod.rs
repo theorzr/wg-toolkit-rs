@@ -90,9 +90,8 @@ pub struct App {
     /// Every entity this app has created, and the key of each by its id.
     entities: Slots<EntityState>,
     entity_keys: HashMap<u32, EntityKey<AnyEntity>>,
-    /// The next id for entities, this is wrapping around and we ensure that the same id
-    /// isn't used twice! Ids are positive signed integers, negative ones being the
-    /// client's own entities.
+    /// The next id for entities, wrapping around, never giving an id in use. Ids stay
+    /// below [`FIRST_LOCAL_ENTITY_ID`], those above being the client's own entities.
     entities_next_id: Wrapping<u32>,
     /// The spaces, and the key of each by its id.
     spaces: Slots<SpaceState>,
@@ -492,6 +491,10 @@ const RESEND_GIVE_UP: Duration = Duration::from_secs(20);
 /// [`Disconnection::Timeout`]. Our choice: a client sends something every few seconds,
 /// even idle in its garage.
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(60);
+/// The first id of the client's own client-only entities: an entity of ours must have a
+/// lower one, or the client takes it for one of its own and never sends its base
+/// method calls. BigWorld's `FIRST_LOCAL_ENTITY_ID`.
+const FIRST_LOCAL_ENTITY_ID: u32 = 0x7F00_0000;
 
 /// Resolves a client-to-cell call's method table from the entity it names, for
 /// [`element::CellEntityMethod`].
@@ -1030,7 +1033,7 @@ impl App {
     /// A new unique entity id.
     fn new_entity_id(&mut self) -> u32 {
         loop {
-            let id = self.entities_next_id.0 & i32::MAX as u32;
+            let id = self.entities_next_id.0 % FIRST_LOCAL_ENTITY_ID;
             self.entities_next_id += 1;
             if id != 0 && !self.entity_keys.contains_key(&id) {
                 break id;
