@@ -19,7 +19,7 @@ use glam::Vec2;
 use wgtk::replay::{Replay, ReplayRecord};
 use wgtk::res::fs::ResFilesystem;
 
-use crate::game::arena_defs::STANDARD_GAMEPLAY;
+use crate::game::arena_defs::ArenaGameplay;
 use crate::game::item_defs::VehicleClass;
 use crate::{CliResult, ToolSpawnsArgs};
 
@@ -174,7 +174,7 @@ impl ReplayedTeamStart {
             description["clientVersionFromExe"].as_str().is_some_and(|client| client.starts_with(version))
         });
         let random_standard = description["battleType"].as_u64() == Some(RANDOM_BATTLE)
-            && description["gameplayID"].as_str() == Some(STANDARD_GAMEPLAY);
+            && description["gameplayID"].as_str() == Some(ArenaGameplay::Ctf.name());
         if !real_server || !wanted_version || !random_standard {
             return None;
         }

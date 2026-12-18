@@ -63,6 +63,7 @@ use crate::{init_tracing, load_script, AppBaseArgs, BaseArgs, CliResult};
 use crate::game::items::{IntCompactDescr, TankmanDescr, VehicleDescr};
 use crate::link::{ClientHost, LinkEvent, LinkStream, Message};
 use crate::game::collision::VehicleCollision;
+use crate::game::arena_defs::ArenaGameplay;
 use crate::game::item_prices::ItemPrices;
 use crate::game::schema;
 
@@ -76,7 +77,7 @@ use battle::{
 use garage::contacts::{self, REQUEST_USERS_ROSTER_COMMAND};
 use garage::player::{AccountIds, Player};
 use garage::account::{self, Garage};
-use map::{MapModes, MapRegistry};
+use map::{MapId, MapModes, MapRegistry};
 use ballistics::gun::Gun;
 use debug::DebugChannels;
 use garage::shop::Shop;
@@ -534,11 +535,13 @@ impl BaseThread {
             let gathering = Gathering::new(
                 switched,
                 map,
+                ArenaGameplay::Ctf,
                 Lineup::Queue,
                 ArenaBonusType::Regular,
                 ArenaGuiType::Random,
             );
             self.gatherings.insert(id, gathering);
+            self.maps.load_space(map, ArenaGameplay::Ctf);
             info!(battle = id, clients = switched, "Launched a battle on {}", self.maps.def(map).name);
         }
 
@@ -632,30 +635,46 @@ impl BaseThread {
 
     }
 
-    /// Make the battles due, see [`Gathering::due`]: each in a space of its own with the
-    /// map, see [`Battle::new`].
+    /// Make the battles due, see [`Gathering::due`], with the maps' spaces loaded since
+    /// last time: each in a space of its own with the map, see [`Battle::new`].
     fn make_battles(&mut self) {
+
+        self.maps.join_loaded_spaces();
+
         let due: Vec<u32> = self.gatherings.iter()
-            .filter(|(_, gathering)| gathering.due())
+            .filter(|(_, gathering)| gathering.due(self.maps.is_space_loading(gathering.map, gathering.gameplay)))
             .map(|(&id, _)| id)
             .collect();
+
         for id in due {
+            
             let Some(gathering) = self.gatherings.remove(&id) else { continue };
             if gathering.arrivals.is_empty() {
                 warn!(battle = id, expected = gathering.expected, "Dropped a battle: none of its clients entered it");
                 continue;
             }
-            if let Err(e) = self.make_battle(id, gathering.map, gathering.arrivals, gathering.lineup) {
+            
+            if let Err(e) = self.make_battle(id, gathering.map, gathering.gameplay, gathering.arrivals, gathering.lineup) {
                 warn!(battle = id, "Failed to make a battle: {e}");
             }
+
         }
+
     }
 
-    /// Make a battle for these clients, in a space of its own with its map, of this index
-    /// in [`Self::maps`], its space loaded if it isn't yet, with this lineup.
-    fn make_battle(&mut self, id: u32, map: usize, arrivals: Vec<Arrival>, lineup: Lineup) -> io::Result<()> {
+    /// Make a battle for these clients, in a space of its own with its map of
+    /// [`Self::maps`], its space of this gameplay loaded, with this lineup.
+    fn make_battle(
+        &mut self,
+        id: u32,
+        map: MapId,
+        gameplay: ArenaGameplay,
+        arrivals: Vec<Arrival>,
+        lineup: Lineup,
+    ) -> io::Result<()> {
 
-        let map_space = self.maps.space(&self.fs, map)?;
+        let map_space = self.maps.space(map, gameplay)
+            .ok_or_else(|| invalid_data("its map's space failed to load"))?;
         let map_def = self.maps.def(map);
 
         // No `SetCellAppExtAddress`, which the captured server sends: given one, the
@@ -853,11 +872,11 @@ impl BaseThread {
 
         let Some(player) = self.players.get(&client).cloned() else { return Ok(()) };
 
-        // Its battle's map and kind, those of the first map's random battle if it was
+        // Its battle's map and kind, those of a random battle on a drawn map if it was
         // made already, which sends it back to its account, see [`Self::gather`].
         let gathering = self.battle_clients.get(&client)
             .and_then(|battle_client| self.gatherings.get(&battle_client.battle));
-        let map = gathering.map_or(0, |gathering| gathering.map);
+        let map = gathering.map_or_else(|| self.maps.draw(MapModes::RANDOM), |gathering| gathering.map);
         let bonus_type = gathering.map_or(ArenaBonusType::Regular, |gathering| gathering.bonus_type);
         let gui_type = gathering.map_or(ArenaGuiType::Random, |gathering| gathering.gui_type);
         let data = avatar_data(player.name.clone(), self.maps.def(map).type_id, bonus_type, gui_type);
@@ -1307,8 +1326,9 @@ impl BaseThread {
 
     /// Start the battle of the prebattle of this id, both its teams ready: its members
     /// assigned and ready go into it, see [`Prebattle::lineup`], on its map, or on one
-    /// drawn at random if it isn't played in training rooms, which its players are told. The prebattle stays,
-    /// its players in the battle away from it, see [`Prebattle::battle_started`].
+    /// drawn at random if that map or its gameplay isn't played in training rooms, which
+    /// its players are told. The prebattle stays, its players in the battle away from it,
+    /// see [`Prebattle::battle_started`].
     fn start_prebattle_battle(&mut self, id: EntityId) {
 
         let Some(prebattle) = self.prebattles.get(&id) else { return };
@@ -1316,10 +1336,11 @@ impl BaseThread {
         let (players, lineup) = prebattle.lineup();
 
         let arena_type_id = prebattle.settings.arena_type_id;
-        let played = self.maps.played(arena_type_id, MapModes::TRAINING);
+        let gameplay_played = ArenaGameplay::of_arena_type(arena_type_id) == Some(ArenaGameplay::Ctf);
+        let played = self.maps.played(arena_type_id, MapModes::TRAINING).filter(|_| gameplay_played);
         let map = played.unwrap_or_else(|| self.maps.draw(MapModes::TRAINING));
         if played.is_none() {
-            let text = format!("The room's map isn't played in training rooms here: the battle is on {}", self.maps.def(map).name);
+            let text = format!("The room's map or gameplay isn't played in training rooms here: the battle is on {}", self.maps.def(map).name);
             if let Err(e) = prebattle.tell_server_message(&mut self.app, &text, true) {
                 warn!(prebattle = %id, "Failed to tell a prebattle its map: {e}");
             }
@@ -1353,11 +1374,13 @@ impl BaseThread {
         let gathering = Gathering::new(
             clients,
             map,
+            ArenaGameplay::Ctf,
             lineup,
             prebattle_type.arena_bonus_type(),
             prebattle_type.arena_gui_type(),
         );
         self.gatherings.insert(battle, gathering);
+        self.maps.load_space(map, ArenaGameplay::Ctf);
         info!(prebattle = %id, battle, clients, "Launched a battle on {}", self.maps.def(map).name);
 
     }

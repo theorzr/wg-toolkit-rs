@@ -12,8 +12,25 @@ use wgtk::pxml::Element;
 use super::item_defs::{invalid, read_xml};
 
 
-/// The gameplay type of standard battles, capture the flag.
-pub const STANDARD_GAMEPLAY: &str = "ctf";
+/// How far an arena type id's gameplay id is shifted above its map's geometry id, as the
+/// client's `ArenaType.parseTypeID` reads it.
+const ARENA_TYPE_GAMEPLAY_SHIFT: i32 = 16;
+
+/// A gameplay of the game's battles, among those its client offers in training rooms
+/// (`ENABLED_ARENA_GAMEPLAY_NAMES`), its id in the client's `ARENA_GAMEPLAY_NAMES` as its
+/// discriminant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum ArenaGameplay {
+    /// Standard battles, each team capturing the other's base: `ctf`.
+    Ctf = 0,
+    /// Encounter battles, both teams capturing one base: `domination`.
+    Domination = 1,
+    /// Assault battles, one team defending its base from the other: `assault`.
+    Assault = 2,
+    /// Assault battles on the maps of their second layout: `assault2`.
+    Assault2 = 6,
+}
 
 
 /// A map, with what standard battles on it need, as the game defines it.
@@ -43,10 +60,35 @@ pub enum Spawn {
     Base(Vec2),
 }
 
+impl ArenaGameplay {
+
+    /// The gameplay of an arena type id, if one of these.
+    pub fn of_arena_type(arena_type_id: i32) -> Option<Self> {
+        match arena_type_id >> ARENA_TYPE_GAMEPLAY_SHIFT {
+            0 => Some(Self::Ctf),
+            1 => Some(Self::Domination),
+            2 => Some(Self::Assault),
+            6 => Some(Self::Assault2),
+            _ => None,
+        }
+    }
+
+    /// Its name in the game's files, `gameplayTypes`' and the spaces' visibility masks.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Ctf => "ctf",
+            Self::Domination => "domination",
+            Self::Assault => "assault",
+            Self::Assault2 => "assault2",
+        }
+    }
+
+}
+
 impl ArenaTypeDef {
 
     /// Load every map of the arena list with standard battles, in its order: those whose
-    /// definition lists the [`STANDARD_GAMEPLAY`], with each team's spawn.
+    /// definition lists [`ArenaGameplay::Ctf`], with each team's spawn.
     pub fn load_all(fs: &ResFilesystem) -> io::Result<Vec<Self>> {
 
         let list = read_xml(fs, "scripts/arena_defs/_list_.xml")?;
@@ -74,7 +116,7 @@ impl ArenaTypeDef {
 
         let def = read_xml(fs, &format!("scripts/arena_defs/{name}.xml"))?;
         let standard = def.get_child_element("gameplayTypes")
-            .and_then(|gameplays| gameplays.get_child_element(STANDARD_GAMEPLAY));
+            .and_then(|gameplays| gameplays.get_child_element(ArenaGameplay::Ctf.name()));
         if standard.is_none() {
             return Ok(None);
         }
@@ -117,10 +159,10 @@ pub fn read_bounds(def: &Element, name: &str) -> io::Result<(Vec2, Vec2)> {
 /// that has neither.
 fn read_spawn(def: &Element, team: &str) -> Option<Spawn> {
 
-    let point = def.get_child_value_at(&["gameplayTypes", STANDARD_GAMEPLAY, "teamSpawnPoints", team, "position"])
+    let point = def.get_child_value_at(&["gameplayTypes", ArenaGameplay::Ctf.name(), "teamSpawnPoints", team, "position"])
         .and_then(|value| value.as_vec2());
     let base = def.get_child_element("gameplayTypes")
-        .and_then(|gameplays| gameplays.get_child_element(STANDARD_GAMEPLAY))
+        .and_then(|gameplays| gameplays.get_child_element(ArenaGameplay::Ctf.name()))
         .and_then(|standard| standard.get_child_element("teamBasePositions"))
         .and_then(|bases| bases.get_child_element(team))
         .and_then(|positions| {

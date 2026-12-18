@@ -1,6 +1,6 @@
 //! The maps battles are on: every map of the game with standard battles, its definition
 //! read once as the base app starts, the modes it is played in, its spawn slots, and its
-//! space loaded once a battle is on it.
+//! spaces, each gameplay's loaded on a thread of its own once a battle gathers on it.
 //!
 //! A map is played in a mode if its [`MapModes`] say so. By the game's own data, a map
 //! is played in random battles and in training rooms unless battles are only on it when
@@ -8,19 +8,21 @@
 //! ([`ArenaTypeDef::explicit_request_only`]), which its client doesn't offer for
 //! training rooms either. Given `--map`, random battles are on those maps only.
 
+use std::thread::{self, JoinHandle};
+use std::collections::HashMap;
 use std::time::Instant;
 use std::sync::Arc;
 use std::io;
 
+use tracing::{info, warn};
 use bitflags::bitflags;
-use tracing::info;
 use glam::Vec2;
 use rand::Rng;
 
 use wgtk::res::fs::ResFilesystem;
 use wgtk::space::Space;
 
-use crate::game::arena_defs::{ArenaTypeDef, STANDARD_GAMEPLAY};
+use crate::game::arena_defs::{ArenaGameplay, ArenaTypeDef};
 use crate::game::item_defs::{invalid, VehicleClass};
 use crate::CliResult;
 
@@ -31,15 +33,22 @@ use crate::CliResult;
 /// in the order of [`VehicleClass::ALL`].
 const SPAWN_SLOTS: &str = include_str!("../../data/spawn_slots.csv");
 
-/// Every map with standard battles, by its index.
+/// Every map with standard battles, by its [`MapId`].
 #[derive(Debug)]
 pub struct MapRegistry {
-    /// Every map with standard battles, in the order of the game's arena list.
+    /// Every map with standard battles, in the order of the game's arena list, by the
+    /// index of its [`MapId`].
     maps: Vec<Map>,
+    /// The game's resources, the spaces' files.
+    fs: ResFilesystem,
 }
 
+/// A map of the [`MapRegistry`], its index in it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct MapId(usize);
+
 /// A map of the registry: its definition, the modes it is played in, its spawn slots,
-/// and its space once a battle needed it.
+/// and its spaces once battles needed them.
 #[derive(Debug)]
 pub struct Map {
     /// Its definition, as the game has it.
@@ -49,8 +58,18 @@ pub struct Map {
     pub spawn_slots: [Vec<SpawnSlot>; 2],
     /// The modes it is played in.
     modes: MapModes,
-    /// Its space, loaded by [`MapRegistry::space`].
-    space: Option<Arc<Space>>,
+    /// Its spaces, each gameplay's, loading or loaded once asked for, see
+    /// [`MapRegistry::load_space`].
+    spaces: HashMap<ArenaGameplay, MapSpace>,
+}
+
+/// Where the loading of a map's space is at, see [`MapRegistry::load_space`].
+#[derive(Debug)]
+enum MapSpace {
+    /// Being loaded on this thread of its own.
+    Loading(JoinHandle<io::Result<Space>>),
+    /// Loaded.
+    Loaded(Arc<Space>),
 }
 
 /// A spot where the real server starts one of a team's vehicles, of the classes it
@@ -98,7 +117,7 @@ impl MapRegistry {
                 def,
                 spawn_slots,
                 modes,
-                space: None,
+                spaces: HashMap::new(),
             });
         }
 
@@ -128,17 +147,20 @@ impl MapRegistry {
             start.elapsed(),
         );
 
-        Ok(Self { maps })
+        Ok(Self {
+            maps,
+            fs: fs.clone(),
+        })
 
     }
 
     /// A map drawn at random among those played in this mode, for a battle.
-    pub fn draw(&self, mode: MapModes) -> usize {
+    pub fn draw(&self, mode: MapModes) -> MapId {
 
         let played = self.maps.iter()
             .enumerate()
             .filter(|(_, map)| map.modes.contains(mode))
-            .map(|(index, _)| index)
+            .map(|(index, _)| MapId(index))
             .collect::<Vec<_>>();
 
         played[rand::thread_rng().gen_range(0..played.len())]
@@ -147,46 +169,80 @@ impl MapRegistry {
 
     /// The map of this arena type id, of its standard battles, if it is played in this
     /// mode.
-    pub fn played(&self, type_id: i32, mode: MapModes) -> Option<usize> {
-        self.maps.iter().position(|map| map.def.type_id == type_id && map.modes.contains(mode))
+    pub fn played(&self, type_id: i32, mode: MapModes) -> Option<MapId> {
+        self.maps.iter()
+            .position(|map| map.def.type_id == type_id && map.modes.contains(mode))
+            .map(MapId)
     }
 
-    /// The map of this index.
-    pub fn map(&self, map: usize) -> &Map {
-        &self.maps[map]
+    /// This map.
+    pub fn map(&self, map: MapId) -> &Map {
+        &self.maps[map.0]
     }
 
-    /// The definition of the map of this index.
-    pub fn def(&self, map: usize) -> &ArenaTypeDef {
-        &self.maps[map].def
+    /// The definition of this map.
+    pub fn def(&self, map: MapId) -> &ArenaTypeDef {
+        &self.maps[map.0].def
     }
 
-    /// The space of the map of this index, loaded from the game's resources if it isn't
-    /// yet, with its terrain for vehicles to rest on and its static models to collide
-    /// with.
-    pub fn space(&mut self, fs: &ResFilesystem, map: usize) -> io::Result<Arc<Space>> {
+    /// Have the space of this map, of this gameplay, loaded on a thread of its own, unless
+    /// it is loaded or loading, until [`Self::join_loaded_spaces`] joins it.
+    pub fn load_space(&mut self, map: MapId, gameplay: ArenaGameplay) {
 
-        let registered = &mut self.maps[map];
-        if let Some(space) = &registered.space {
-            return Ok(space.clone());
+        let registered = &mut self.maps[map.0];
+        if registered.spaces.contains_key(&gameplay) {
+            return;
         }
 
-        let start = Instant::now();
-        let loaded = Arc::new(Space::load(fs, &registered.def.geometry, STANDARD_GAMEPLAY)?);
-        info!(
-            map = %registered.def.name,
-            triangles = loaded.statics.len(),
-            trees = loaded.statics.trees().len(),
-            plants = loaded.foliage.plants().len(),
-            waters = loaded.water.bodies(),
-            shoreline = loaded.water.shoreline().len(),
-            "Loaded a map's space in {:.1?}",
-            start.elapsed(),
-        );
+        let fs = self.fs.clone();
+        let name = registered.def.name.clone();
+        let geometry = registered.def.geometry.clone();
+        let thread = thread::spawn(move || {
+            let start = Instant::now();
+            let space = Space::load(&fs, &geometry, gameplay.name())?;
+            info!(map = %name, ?gameplay, "Loaded a map's space in {:.1?}", start.elapsed());
+            Ok(space)
+        });
 
-        registered.space = Some(loaded.clone());
-        Ok(loaded)
+        registered.spaces.insert(gameplay, MapSpace::Loading(thread));
 
+    }
+
+    /// Whether the space of this map, of this gameplay, is loading.
+    pub fn is_space_loading(&self, map: MapId, gameplay: ArenaGameplay) -> bool {
+        matches!(self.maps[map.0].spaces.get(&gameplay), Some(MapSpace::Loading(_)))
+    }
+
+    /// The space of this map, of this gameplay, if loaded.
+    pub fn space(&self, map: MapId, gameplay: ArenaGameplay) -> Option<Arc<Space>> {
+        match self.maps[map.0].spaces.get(&gameplay) {
+            Some(MapSpace::Loaded(space)) => Some(space.clone()),
+            _ => None,
+        }
+    }
+
+    /// Join the threads done loading their map's space.
+    pub fn join_loaded_spaces(&mut self) {
+        for registered in &mut self.maps {
+
+            let finished = registered.spaces.iter()
+                .filter(|(_, space)| matches!(space, MapSpace::Loading(thread) if thread.is_finished()))
+                .map(|(&gameplay, _)| gameplay)
+                .collect::<Vec<_>>();
+
+            for gameplay in finished {
+                let Some(MapSpace::Loading(thread)) = registered.spaces.remove(&gameplay) else { continue };
+                let loaded = thread.join()
+                    .unwrap_or_else(|_| Err(io::Error::other("its thread panicked")));
+                match loaded {
+                    Ok(space) => {
+                        registered.spaces.insert(gameplay, MapSpace::Loaded(Arc::new(space)));
+                    }
+                    Err(e) => warn!(map = %registered.def.name, ?gameplay, "Failed to load a map's space: {e}"),
+                }
+            }
+
+        }
     }
 
 }

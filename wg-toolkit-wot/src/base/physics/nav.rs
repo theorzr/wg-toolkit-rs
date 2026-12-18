@@ -384,7 +384,7 @@ mod tests {
 
     use wgtk::res::fs::ResFilesystem;
 
-    use crate::game::arena_defs::{self, ArenaTypeDef, Spawn, STANDARD_GAMEPLAY};
+    use crate::game::arena_defs::{self, ArenaGameplay, ArenaTypeDef, Spawn};
     use crate::game::item_defs;
 
     use super::super::body::blocking;
@@ -395,7 +395,7 @@ mod tests {
     fn finds_its_way_across_malinovka() {
         let Ok(res) = std::env::var("WGT_RES_PATH") else { return };
         let res = ResFilesystem::new(res).unwrap();
-        let space = Space::load(&res, "spaces/02_malinovka", STANDARD_GAMEPLAY).unwrap();
+        let space = Space::load(&res, "spaces/02_malinovka", ArenaGameplay::Ctf.name()).unwrap();
         let bounds = arena_defs::read_bounds(&*item_defs::read_xml(&res, "scripts/arena_defs/02_malinovka.xml").unwrap(), "02_malinovka").unwrap();
         let arena = ArenaTypeDef::load_all(&res).unwrap()
             .into_iter()

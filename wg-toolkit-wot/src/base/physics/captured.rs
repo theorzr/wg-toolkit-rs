@@ -38,7 +38,7 @@ use wgtk::res::fs::ResFilesystem;
 use wgtk::space::Space;
 
 use crate::game::item_defs::{self, AimingDef, MobilityDef, RechargeableNitroDef, VehicleDef};
-use crate::game::arena_defs::{self, STANDARD_GAMEPLAY};
+use crate::game::arena_defs::{self, ArenaGameplay};
 use crate::game::items::VehicleDescr;
 
 use crate::base::TICK;
@@ -557,7 +557,7 @@ impl<'a> CapturedReplay<'a> {
 
         // The map it drove on, flat and boundless without, and the vehicles around it.
         let space = match &drive.space {
-            Some(space) => Space::load(res, &format!("spaces/{space}"), STANDARD_GAMEPLAY)?,
+            Some(space) => Space::load(res, &format!("spaces/{space}"), ArenaGameplay::Ctf.name())?,
             None => Space::default(),
         };
         let bounds = match &drive.space {

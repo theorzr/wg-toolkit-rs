@@ -81,10 +81,11 @@ use crate::base::ballistics::ricochet::{self, GroundMaterial};
 use crate::base::ballistics::impact::{self, ShellOutcome};
 use crate::base::ballistics::dual::DualGunChargerAction;
 use crate::base::ballistics::history::ShotTargetHistory;
-use crate::game::item_defs::{ShellKind, VehicleDef};
 use crate::base::messenger::{self, BattleChannel, ChatReceiver};
+use crate::game::item_defs::{ShellKind, VehicleDef};
+use crate::game::arena_defs::ArenaGameplay;
 use crate::base::garage::player::Player;
-use crate::base::map::Map;
+use crate::base::map::{Map, MapId};
 use crate::game::schema;
 
 use bot::{Bot, BotAlly, BotFire, BotFireMode, BotRoute, BotSpot, BotTravel};
@@ -263,8 +264,10 @@ pub struct Gathering {
     pub expected: usize,
     /// Those that entered so far, in the order they did.
     pub arrivals: Vec<Arrival>,
-    /// Its map's index among the base app's.
-    pub map: usize,
+    /// Its map among the base app's.
+    pub map: MapId,
+    /// The gameplay it is of, its map's space loaded for it.
+    pub gameplay: ArenaGameplay,
     /// Who fights it besides its clients, and on which team.
     pub lineup: Lineup,
     /// Its bonus type, as its clients know it.
@@ -277,11 +280,13 @@ pub struct Gathering {
 
 impl Gathering {
 
-    /// A battle's gathering, for this many clients switched into it, on the map of this
-    /// index among the base app's, with this lineup, of these bonus and GUI types.
+    /// A battle's gathering, for this many clients switched into it, on this map of the
+    /// base app's, of this gameplay, with this lineup, of these bonus and
+    /// GUI types.
     pub fn new(
         expected: usize,
-        map: usize,
+        map: MapId,
+        gameplay: ArenaGameplay,
         lineup: Lineup,
         bonus_type: ArenaBonusType,
         gui_type: ArenaGuiType,
@@ -290,6 +295,7 @@ impl Gathering {
             expected,
             arrivals: Vec::new(),
             map,
+            gameplay,
             lineup,
             bonus_type,
             gui_type,
@@ -297,10 +303,10 @@ impl Gathering {
         }
     }
 
-    /// Whether the battle is made now: all its clients entered, or those that did after
-    /// [`GATHER_WAIT`].
-    pub fn due(&self) -> bool {
-        self.arrivals.len() >= self.expected || self.since.elapsed() >= GATHER_WAIT
+    /// Whether the battle is made now, once its map's space is no longer loading: all its
+    /// clients entered, or those that did after [`GATHER_WAIT`].
+    pub fn due(&self, space_loading: bool) -> bool {
+        !space_loading && (self.arrivals.len() >= self.expected || self.since.elapsed() >= GATHER_WAIT)
     }
 
 }
