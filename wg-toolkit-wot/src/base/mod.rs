@@ -781,11 +781,14 @@ impl BaseThread {
     }
 
     /// Forget a client gone: its player, its account or its battle, its place in the
-    /// queue.
+    /// queue, and its prebattle, quitting from its garage or its prebattle's battle. A
+    /// client switching between them is no longer its player's then.
     fn forget(&mut self, client: ClientKey) {
-        self.players.remove(&client);
+        let player = self.players.remove(&client);
         if let Some(account) = self.accounts.remove(&client) {
             self.drop_prebattle_member(client, account);
+        } else if let Some(player) = player.filter(|_| self.battle_clients.contains_key(&client)) {
+            self.drop_prebattle_fighter(player.id);
         }
         self.dequeue(client);
         self.quit_battle(client);
@@ -800,6 +803,23 @@ impl BaseThread {
         let Some(prebattle) = self.prebattles.get_mut(&id) else { return };
         let creator_left = prebattle.remove(&mut self.app, account).unwrap_or_else(|e| {
             warn!(%client, prebattle = %id, "Failed to tell a prebattle a member left: {e}");
+            false
+        });
+
+        if creator_left {
+            self.close_prebattle(id);
+        }
+
+    }
+
+    /// Take a player gone from its prebattle's battle out of the prebattle, closing it if
+    /// it was its creator, see [`Prebattle::remove_away`].
+    fn drop_prebattle_fighter(&mut self, player_id: u64) {
+
+        let away = self.prebattles.iter_mut().find(|(_, prebattle)| prebattle.is_away(player_id));
+        let Some((&id, prebattle)) = away else { return };
+        let creator_left = prebattle.remove_away(&mut self.app, player_id).unwrap_or_else(|e| {
+            warn!(prebattle = %id, player_id, "Failed to tell a prebattle a member left: {e}");
             false
         });
 
@@ -897,6 +917,22 @@ impl BaseThread {
         info!(%client, %account, "Created the account");
 
         self.app.entity(account)?.showGUI(show_gui_ctx(id))?;
+        self.rejoin_prebattle(client, account, id)
+
+    }
+
+    /// Bring the player of this account id, back from its prebattle's battle to its new
+    /// account of this client, back to the prebattle, if still in it, see
+    /// [`Prebattle::rejoin`].
+    fn rejoin_prebattle(&mut self, client: ClientKey, account: EntityKey<schema::Account>, player_id: u64) -> io::Result<()> {
+
+        let away = self.prebattles.iter_mut().find(|(_, prebattle)| prebattle.is_away(player_id));
+        let Some((&id, prebattle)) = away else { return Ok(()) };
+
+        if prebattle.rejoin(&mut self.app, client, account, player_id)? {
+            self.prebattle_of.insert(client, id);
+            info!(%client, prebattle = %id, "Rejoined a prebattle after its battle");
+        }
 
         Ok(())
 
@@ -1275,14 +1311,13 @@ impl BaseThread {
 
     /// Start the battle of the prebattle of this id, both its teams ready: its members
     /// assigned and ready go into it, see [`Prebattle::lineup`], on its map, or on one
-    /// drawn at random if not loaded, which its players are told. The prebattle is done
-    /// then, see [`Prebattle::dissolve`].
+    /// drawn at random if not loaded, which its players are told. The prebattle stays,
+    /// its players in the battle away from it, see [`Prebattle::battle_started`].
     fn start_prebattle_battle(&mut self, id: EntityId) {
 
-        let Some(prebattle) = self.prebattles.remove(&id) else { return };
-        for client in prebattle.members.iter().filter_map(PrebattleMember::client) {
-            self.prebattle_of.remove(&client);
-        }
+        let Some(prebattle) = self.prebattles.get(&id) else { return };
+        let prebattle_type = prebattle.prebattle_type;
+        let (players, lineup) = prebattle.lineup();
 
         let arena_type_id = prebattle.settings.arena_type_id;
         let loaded = self.maps.iter().position(|map| map.def.type_id == arena_type_id);
@@ -1296,8 +1331,6 @@ impl BaseThread {
 
         let battle = self.next_battle;
         self.next_battle += 1;
-        let prebattle_type = prebattle.prebattle_type;
-        let (players, lineup) = prebattle.lineup();
         let mut fighters = Vec::new();
         for (client, vehicle_id) in players {
             match self.start_battle(client, vehicle_id, battle) {
@@ -1307,8 +1340,13 @@ impl BaseThread {
             }
         }
 
-        if let Err(e) = prebattle.dissolve(&mut self.app, &fighters) {
-            warn!(prebattle = %id, "Failed to dissolve a prebattle: {e}");
+        for client in &fighters {
+            self.prebattle_of.remove(client);
+        }
+        if let Some(prebattle) = self.prebattles.get_mut(&id) {
+            if let Err(e) = prebattle.battle_started(&mut self.app, &fighters) {
+                warn!(prebattle = %id, "Failed to tell a prebattle its battle started: {e}");
+            }
         }
 
         if fighters.is_empty() {

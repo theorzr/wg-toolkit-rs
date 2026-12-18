@@ -477,10 +477,16 @@ impl Battle {
     }
 
     /// Its winner once a team has no vehicle left alive: the other team, or nobody, a
-    /// draw, if neither has.
+    /// draw, if neither has. A draw too once none of its clients' vehicles is alive, only
+    /// bots left to fight.
     fn exterminated(&self) -> Option<Option<Team>> {
         let [first, second] = Team::ALL.map(|team| self.vehicles.iter().any(|vehicle| vehicle.team == team && vehicle.alive()));
-        if first && second {
+        let players_alive = self.participants
+            .iter()
+            .any(|participant| self.vehicles[participant.vehicle].alive());
+        if !players_alive {
+            Some(None)
+        } else if first && second {
             None
         } else if first {
             Some(Some(Team::One))

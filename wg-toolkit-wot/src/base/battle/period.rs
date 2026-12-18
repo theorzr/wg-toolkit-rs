@@ -5,7 +5,8 @@
 //! ```text
 //!   Waiting ── all ready, or READY_WAIT ──▶ Countdown ── PREBATTLE_LENGTH ──▶ Battle
 //!   Battle ── a team exterminated ──▶ Exterminated ── EXTERMINATION_DELAY ──▶ AfterBattle
-//!                                       (that team's enemy wins, or a draw)
+//!             or no client's vehicle    (that team's enemy wins, or a draw)
+//!             left alive
 //!   Battle ── BATTLE_LENGTH ────────▶ AfterBattle (a draw, timed out)
 //!   AfterBattle ── AFTER_BATTLE_LENGTH ──▶ done: its clients go back to their garage
 //! ```

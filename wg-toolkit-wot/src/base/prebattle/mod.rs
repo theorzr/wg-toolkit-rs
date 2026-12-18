@@ -14,7 +14,9 @@
 //!
 //! Its members are players, or bots of ours that the battle gets as they are. Once its
 //! creator sets both teams ready, its battle starts with the members assigned and
-//! ready, see [`Prebattle::lineup`].
+//! ready, see [`Prebattle::lineup`]. It stays while they fight: its players in the
+//! battle are away from it, and come back to it with their new account, see
+//! [`Prebattle::rejoin`].
 
 mod chat;
 
@@ -214,6 +216,9 @@ pub enum PrebattleMemberControl {
         /// Its account, whose id is the member's.
         account: EntityKey<schema::Account>,
     },
+    /// A player away in the prebattle's battle, its account gone with its switch to it,
+    /// until it comes back, see [`Prebattle::rejoin`].
+    InBattle,
     /// A bot of ours, ready in its vehicle.
     Bot {
         /// Its vehicle.
@@ -290,6 +295,8 @@ bitflags! {
         const NOT_READY = 1;
         /// Ready to fight, with its vehicle.
         const READY = 4;
+        /// Away in the prebattle's battle.
+        const IN_BATTLE = 8;
     }
 
     /// What a member may do in a prebattle, numbered as the client's `PREBATTLE_ROLE`.
@@ -703,6 +710,7 @@ impl Prebattle {
                 PrebattleChat::deinit(app, account)?;
                 Ok(PrebattleCommandOutcome::Kicked(client))
             }
+            PrebattleMemberControl::InBattle |
             PrebattleMemberControl::Bot { .. } => Ok(PrebattleCommandOutcome::Done),
         }
 
@@ -1004,6 +1012,7 @@ impl Prebattle {
                         teams.insert(member.player.id, member.roster.team);
                     }
                 }
+                PrebattleMemberControl::InBattle => {}
                 PrebattleMemberControl::Bot { vehicle_def } => {
                     bots.push(LineupBot {
                         team: member.roster.team,
@@ -1030,23 +1039,71 @@ impl Prebattle {
 
     }
 
-    /// Done with the prebattle as its battle starts: its players not switched into the
-    /// battle, of clients other than these, leave it.
-    pub fn dissolve(self, app: &mut base::App, fighters: &[ClientKey]) -> io::Result<()> {
+    /// Its battle started with the players of these clients, switched into it: they are
+    /// away in it, their accounts gone, which the others are told, until they come back,
+    /// see [`Self::rejoin`]. Both teams are not ready again.
+    pub fn battle_started(&mut self, app: &mut base::App, fighters: &[ClientKey]) -> io::Result<()> {
 
-        let left = self.members
-            .iter()
-            .filter_map(|member| match member.control {
-                PrebattleMemberControl::Player { client, account } => Some((client, account)),
-                PrebattleMemberControl::Bot { .. } => None,
-            })
-            .filter(|(client, _)| !fighters.contains(client));
-        for (_, account) in left {
-            app.entity(account)?.onPrebattleLeft()?;
-            PrebattleChat::deinit(app, account)?;
+        for member in &mut self.members {
+            let fighting = member.client().is_some_and(|client| fighters.contains(&client));
+            if fighting {
+                member.control = PrebattleMemberControl::InBattle;
+                member.state = PrebattleAccountState::IN_BATTLE;
+            }
         }
+        self.team_states = [PrebattleTeamState::NotReady; 2];
 
-        Ok(())
+        self.tell(app, PrebattleUpdate::Roster, &self.roster_entry())?;
+        self.tell(app, PrebattleUpdate::TeamStates, &self.team_states_entry())
+
+    }
+
+    /// Whether the player of this account id is away in its battle.
+    pub fn is_away(&self, player_id: u64) -> bool {
+        self.members
+            .iter()
+            .any(|member| member.player.id == player_id && matches!(member.control, PrebattleMemberControl::InBattle))
+    }
+
+    /// The player of this account id, away in its battle, comes back to its new account,
+    /// of this client: it is a player of it again, not ready, its vehicle kept, and the
+    /// member of its new account's id, which every member is told, and it is shown the
+    /// prebattle. Whether it was away.
+    pub fn rejoin(
+        &mut self,
+        app: &mut base::App,
+        client: ClientKey,
+        account: EntityKey<schema::Account>,
+        player_id: u64,
+    ) -> io::Result<bool> {
+
+        let away = self.members
+            .iter_mut()
+            .find(|member| member.player.id == player_id && matches!(member.control, PrebattleMemberControl::InBattle));
+        let Some(member) = away else { return Ok(false) };
+        member.id = account.id();
+        member.control = PrebattleMemberControl::Player { client, account };
+        member.state = PrebattleAccountState::NOT_READY;
+
+        self.tell(app, PrebattleUpdate::Roster, &self.roster_entry())?;
+        self.show(app, account)?;
+        Ok(true)
+
+    }
+
+    /// The player of this account id, away in its battle, quit: it is taken out of the
+    /// prebattle, see [`Self::remove_member`]. Whether it was its creator, the prebattle
+    /// then to be closed, see [`Self::close`].
+    pub fn remove_away(&mut self, app: &mut base::App, player_id: u64) -> io::Result<bool> {
+
+        let away = self.members
+            .iter()
+            .find(|member| member.player.id == player_id && matches!(member.control, PrebattleMemberControl::InBattle))
+            .map(|member| member.id);
+        let Some(member_id) = away else { return Ok(false) };
+
+        let removed = self.remove_member(app, member_id)?;
+        Ok(removed.is_some_and(|member| member.player.id == self.creator.id))
 
     }
 
@@ -1172,6 +1229,7 @@ impl PrebattleMember {
     pub fn account(&self) -> Option<EntityKey<schema::Account>> {
         match self.control {
             PrebattleMemberControl::Player { account, .. } => Some(account),
+            PrebattleMemberControl::InBattle |
             PrebattleMemberControl::Bot { .. } => None,
         }
     }
@@ -1180,6 +1238,7 @@ impl PrebattleMember {
     pub fn client(&self) -> Option<ClientKey> {
         match self.control {
             PrebattleMemberControl::Player { client, .. } => Some(client),
+            PrebattleMemberControl::InBattle |
             PrebattleMemberControl::Bot { .. } => None,
         }
     }
