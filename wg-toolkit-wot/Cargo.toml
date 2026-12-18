@@ -30,6 +30,9 @@ clap = { version = "4.5", features = ["derive", "wrap_help", "env"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 signal-hook = "0.3"
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [[bin]]
 name = "wot"
 path = "src/main.rs"

@@ -4,6 +4,7 @@ mod login;
 mod base;
 mod proxy;
 mod cluster;
+mod dev;
 mod tool;
 mod link;
 mod game;
@@ -11,6 +12,7 @@ mod game;
 use std::net::{SocketAddr, SocketAddrV4};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::ffi::OsString;
 use std::sync::Arc;
 use std::fs::File;
 use std::fs;
@@ -32,8 +34,9 @@ use crate::base::{AdvertiseRule, DebugChannel};
 /// World of Tanks server tools.
 ///
 /// Each app runs on its own with `app`, base apps linking to a login app which hands
-/// its clients over to them. `server` and `proxy` run the apps usually run together, in
-/// this process. `tool` works on files offline, without running any app.
+/// its clients over to them, `app dev` running base apps from every new build. `server`,
+/// `proxy` and `dev` run the apps usually run together, from this process. `tool` works on
+/// files offline, without running any app.
 ///
 /// The client should be modified to register the login app into
 /// `res/scripts_config.xml`, with the login app's public key when given its private
@@ -57,6 +60,7 @@ pub enum Command {
     App(AppArgs),
     Server(ServerArgs),
     Proxy(ProxyArgs),
+    Dev(DevArgs),
     Tool(ToolArgs),
 }
 
@@ -72,6 +76,7 @@ pub enum AppCommand {
     Login(AppLoginArgs),
     Base(AppBaseArgs),
     Proxy(AppProxyArgs),
+    Dev(AppDevArgs),
 }
 
 /// Run a login app.
@@ -137,6 +142,31 @@ pub struct AppProxyArgs {
     pub capture: CaptureArgs,
 }
 
+/// Run base apps for development, from every new build.
+///
+/// Like a manager, it starts the base apps linking with a login app (`app login`) itself:
+/// `app base`, given the arguments after `--`, each in a child process, from this
+/// program's file. Once that file is replaced, by a
+/// new build say, it starts a new base app from it, on the next of its `--ports`, then
+/// has the old one drain, see `app base`: its garage's players switch to the new one at
+/// once, the others as they leave their battle. Ctrl-C stops it all at once; SIGTERM
+/// drains its base apps first.
+#[derive(Debug, Args)]
+pub struct AppDevArgs {
+    /// The address where its first base app should be bound, the next ones on the next
+    /// ports.
+    #[arg(long, default_value = "127.0.0.1:20017")]
+    pub bind: SocketAddrV4,
+    /// How many ports its base apps take, from `--bind`'s on, one each: as many base apps
+    /// may run at once, the newest and those still draining.
+    #[arg(long, default_value_t = 4, value_parser = clap::value_parser!(u16).range(1..))]
+    pub ports: u16,
+    /// The arguments of its base apps after `--`, as `app base` takes them but its
+    /// `--bind`: `--login-link`, `--give-vehicle`…
+    #[arg(last = true)]
+    pub base_args: Vec<OsString>,
+}
+
 /// Run a simple WoT server: a login app and a base app.
 ///
 /// This is used as a proof of concept server implementation. On SIGTERM, its base app
@@ -174,6 +204,32 @@ pub struct ProxyArgs {
     pub real: RealLoginArgs,
     #[command(flatten)]
     pub capture: CaptureArgs,
+}
+
+/// Run a WoT server for development: a login app, and base apps from every new build.
+///
+/// It runs the login app, and the development manager of its base apps, see `app dev`:
+/// they are `app base`, given the arguments after `--` and linking with this login app,
+/// each in a child process. Ctrl-C stops it all at once; SIGTERM drains its base apps
+/// first, and it stops with them.
+#[derive(Debug, Args)]
+pub struct DevArgs {
+    #[command(flatten)]
+    pub apps: AppsArgs,
+    #[command(flatten)]
+    pub login: LoginArgs,
+    /// The name of the players logging in without a username, by token, until
+    /// accounts are stored.
+    #[arg(long, default_value = "Player")]
+    pub name: String,
+    /// How many ports its base apps take, from `--bind-base-app`'s on, one each: as many
+    /// base apps may run at once, the newest and those still draining.
+    #[arg(long, default_value_t = 4, value_parser = clap::value_parser!(u16).range(1..))]
+    pub ports: u16,
+    /// The arguments of its base apps after `--`, as `app base` takes them but its
+    /// `--bind` and `--login-link`: `--give-vehicle`…
+    #[arg(last = true)]
+    pub base_args: Vec<OsString>,
 }
 
 /// Work on files offline, without running any app.
@@ -510,9 +566,11 @@ fn main() -> ExitCode {
             AppCommand::Login(args) => login::run(args),
             AppCommand::Base(args) => game_dir.and_then(|dir| base::run(args, dir)),
             AppCommand::Proxy(args) => game_dir.and_then(|dir| proxy::run(args, dir)),
+            AppCommand::Dev(args) => game_dir.and_then(|dir| dev::run(args, dir)),
         },
         Command::Server(args) => game_dir.and_then(|dir| cluster::server::run(args, dir)),
         Command::Proxy(args) => game_dir.and_then(|dir| cluster::proxy::run(args, dir)),
+        Command::Dev(args) => game_dir.and_then(|dir| cluster::dev::run(args, dir)),
         Command::Tool(args) => game_dir.and_then(|dir| tool::run(args, dir)),
     };
 

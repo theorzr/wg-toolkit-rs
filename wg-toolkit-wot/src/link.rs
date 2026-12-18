@@ -209,6 +209,8 @@ pub enum LinkEvent<L = ()> {
 /// Listening for the links of the apps below.
 #[derive(Debug)]
 pub struct LinkListener {
+    /// Where it listens, none for the apps of this process only.
+    addr: Option<SocketAddr>,
     /// What it shares with its threads and the local link streams.
     shared: Arc<ListenerShared>,
     /// Its links' events.
@@ -223,7 +225,7 @@ impl LinkListener {
 
         let listener = TcpListener::bind(addr)?;
         let addr = listener.local_addr()?;
-        let link_listener = Self::new();
+        let link_listener = Self::new(Some(addr));
         info!("Linked on: {addr}");
 
         let shared = Arc::clone(&link_listener.shared);
@@ -239,18 +241,24 @@ impl LinkListener {
     /// [`LinkStream::connect_local`].
     pub fn local() -> Self {
         info!("Linked on: process");
-        Self::new()
+        Self::new(None)
     }
 
-    /// A link listener with no link yet.
-    fn new() -> Self {
+    /// A link listener listening there, with no link yet.
+    fn new(addr: Option<SocketAddr>) -> Self {
         let (sender, events) = crossbeam_channel::unbounded();
         let shared = Arc::new(ListenerShared {
             next_id: AtomicU64::new(0),
             links: Mutex::new(HashMap::new()),
             sender,
         });
-        Self { shared, events }
+        Self { addr, shared, events }
+    }
+
+    /// Where it listens, the port it was given if any, none for the apps of this process
+    /// only.
+    pub fn addr(&self) -> Option<SocketAddr> {
+        self.addr
     }
 
     /// Send a message on this link.

@@ -144,7 +144,7 @@ const PREBATTLE_LIST_INTERVAL: Duration = Duration::from_secs(1);
 
 pub fn run(args: AppBaseArgs, game_dir: &Path) -> CliResult<()> {
 
-    init_tracing("base-trace.jsonl")?;
+    init_tracing(&format!("base-{}-trace.jsonl", args.bind.port()))?;
 
     let script = load_script(game_dir)?;
     let link = LinkStream::connect(args.login_link)
