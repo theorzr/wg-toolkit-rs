@@ -1,0 +1,143 @@
+//! A prebattle's chat, the unit chat of the client's `bw_chat2` messenger, see
+//! [`messenger`], through its account:
+//!
+//! ```text
+//!   client                              server
+//!                                 <-    INIT_UNIT_CHAT           as it joins:
+//!                                         int32Arg1 the prebattle's type
+//!                                         strArg1   its history
+//!   BROADCAST_UNIT_MESSAGE        ->                             strArg1   its text
+//!     (request id)
+//!                                 <-    RESPONSE_SUCCESS         (that request id)
+//!                                 <-    ON_UNIT_MESSAGE_BROADCAST, to every member:
+//!                                         floatArg1 when, in seconds since the epoch
+//!                                         int64Arg1 the account id of who sent it
+//!                                         strArg1   its text
+//!                                         strArg2   the name of who sent it
+//!                                 <-    DEINIT_UNIT_CHAT         as it leaves
+//! ```
+//!
+//! Its history holds its last messages, each `(sent, account id, name, text)`. The
+//! client shows the messages once it has its contacts, see `garage::contacts`.
+
+use std::collections::VecDeque;
+use std::io;
+
+use wgtk::pickle::Value as PickleValue;
+use wgtk::app::entity::{Bytes, EntityKey};
+use wgtk::app::base;
+
+use crate::base::messenger::{
+    self, ChatReceiver, BROADCAST_UNIT_MESSAGE, DEINIT_UNIT_CHAT, INIT_UNIT_CHAT,
+    ON_UNIT_MESSAGE_BROADCAST,
+};
+use crate::base::garage::player::Player;
+use crate::game::schema;
+
+use super::{unix_now, PrebattleType};
+
+
+/// How many messages a prebattle's chat keeps for those joining it, the client's
+/// `UNIT_CHAT_HISTORY_ON_SERVER_MAX_LEN`.
+const HISTORY_LEN: usize = 20;
+
+/// A prebattle's chat: its last messages.
+#[derive(Debug, Default)]
+pub struct PrebattleChat {
+    /// Its last messages, oldest first.
+    history: VecDeque<PrebattleChatMessage>,
+}
+
+/// A message in a prebattle's chat.
+#[derive(Debug, Clone)]
+struct PrebattleChatMessage {
+    /// When it was sent, in seconds since the Unix epoch.
+    sent: f64,
+    /// The account id of who sent it.
+    sender_id: u64,
+    /// The name of who sent it.
+    sender_name: String,
+    /// Its text.
+    text: String,
+}
+
+impl PrebattleChat {
+
+    /// Set up the chat of a prebattle of this type for an account joining it, with the
+    /// chat's history.
+    pub fn init(&self, app: &mut base::App, account: EntityKey<schema::Account>, prebattle_type: PrebattleType) -> io::Result<()> {
+
+        let history = self.history.iter().map(PrebattleChatMessage::history_entry).collect();
+
+        ChatReceiver::Account(account).send(app, INIT_UNIT_CHAT, 0, schema::ChatArgs {
+            int32Arg1: prebattle_type as i32,
+            strArg1: messenger::compressed_history(history)?,
+            ..schema::ChatArgs::default()
+        })
+
+    }
+
+    /// Take down the chat for an account leaving the prebattle.
+    pub fn deinit(app: &mut base::App, account: EntityKey<schema::Account>) -> io::Result<()> {
+        ChatReceiver::Account(account).send(app, DEINIT_UNIT_CHAT, 0, schema::ChatArgs::default())
+    }
+
+    /// A message a member sends, as its request of this id: it is answered, and every
+    /// member, by its account, shown the message.
+    pub fn broadcast(
+        &mut self,
+        app: &mut base::App,
+        sender: EntityKey<schema::Account>,
+        sender_player: &Player,
+        request_id: u16,
+        text: String,
+        accounts: impl IntoIterator<Item = EntityKey<schema::Account>>,
+    ) -> io::Result<()> {
+
+        ChatReceiver::Account(sender).answer(app, request_id, BROADCAST_UNIT_MESSAGE)?;
+
+        let message = PrebattleChatMessage {
+            sent: unix_now(),
+            sender_id: sender_player.id,
+            sender_name: sender_player.name.clone(),
+            text,
+        };
+        for account in accounts {
+            ChatReceiver::Account(account).send(app, ON_UNIT_MESSAGE_BROADCAST, 0, message.broadcast_args())?;
+        }
+
+        if self.history.len() == HISTORY_LEN {
+            self.history.pop_front();
+        }
+        self.history.push_back(message);
+
+        Ok(())
+
+    }
+
+}
+
+impl PrebattleChatMessage {
+
+    /// Its entry in a chat's history: `(sent, account id, name, text)`.
+    fn history_entry(&self) -> PickleValue {
+        PickleValue::Tuple(vec![
+            PickleValue::F64(self.sent),
+            PickleValue::I64(self.sender_id as i64),
+            PickleValue::from(self.sender_name.as_str()),
+            PickleValue::from(self.text.as_str()),
+        ])
+    }
+
+    /// The arguments showing it to a member, see the module's documentation.
+    fn broadcast_args(&self) -> schema::ChatArgs {
+        schema::ChatArgs {
+            floatArg1: self.sent,
+            int64Arg1: self.sender_id as i64,
+            strArg1: Bytes(self.text.as_bytes().to_vec()),
+            strArg2: Bytes(self.sender_name.as_bytes().to_vec()),
+            ..schema::ChatArgs::default()
+        }
+    }
+
+}

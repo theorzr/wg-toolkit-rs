@@ -67,6 +67,18 @@ entity_schema! {
             fn onDequeued(queue_type: u8);
             fn onTokenReceived(request_id: u16, token_type: u8, data: Pickle);
             fn onKickedFromServer(reason: String, kick_reason_type: u8, expiry_time: u32);
+            fn onPrebattleJoined(prebattle_id: EntityId);
+            /// It could not join a prebattle, why as `JOIN_FAILURE`.
+            fn onPrebattleJoinFailure(reason: u8);
+            fn onPrebattleLeft();
+            fn onKickedFromPrebattle(reason: u8);
+            fn updatePrebattle(update_type: u8, data: Bytes);
+            /// An action of the old chat (`chat_shared`), answering one of its
+            /// requests.
+            fn onChatAction(data: ChatActionData);
+            /// A chat action of the server, `MESSENGER_ACTION_IDS`, for the client's
+            /// request of this id, 0 for none, see the prebattle's `chat` module.
+            fn messenger_onActionByServer_chat2(action_id: i16, request_id: u16, args: ChatArgs);
         }
         base {
             fn doCmdStr(request_id: i16, cmd: i16, arg: String);
@@ -76,6 +88,7 @@ entity_schema! {
             fn doCmdIntArr(request_id: i16, cmd: i16, args: Vec<i32>);
             fn doCmdIntArrStrArr(request_id: i16, cmd: i16, ints: Vec<i64>, strings: Vec<String>);
             fn requestToken(request_id: u16, token_type: u8);
+            fn accountPrebattle_createTraining(arena_type_id: i32, round_length: i32, opened: bool, comment: String);
             fn chatCommandFromClient(
                 request_id: i64,
                 action: u8,
@@ -85,7 +98,39 @@ entity_schema! {
                 str_arg: String,
                 str_arg2: String,
             );
+            /// A chat action of the client, `MESSENGER_ACTION_IDS`, as its request of
+            /// this id, see the prebattle's `chat` module.
+            fn messenger_onActionByClient_chat2(action_id: i16, request_id: u16, args: ChatArgs);
         }
+    }
+}
+
+script_dict! {
+    /// `CHAT_ACTION_DATA`: an action of the old chat, as `chat_shared` builds it.
+    #[derive(Debug, Clone)]
+    pub struct ChatActionData {
+        /// The request it answers, -1 for none.
+        pub requestID: i64,
+        /// The action, by `CHAT_ACTIONS` index.
+        pub action: u8,
+        /// How it went, by `CHAT_RESPONSES` index, 0 for success.
+        pub actionResponse: u8,
+        /// When it happened, in seconds since the epoch.
+        pub time: f64,
+        /// When it was sent, in seconds since the epoch.
+        pub sentTime: f64,
+        /// Its channel, 0 for none.
+        pub channel: EntityId,
+        /// The account it is from, -1 for none.
+        pub originator: i64,
+        /// The name of the account it is from.
+        pub originatorNickName: String,
+        /// Its originator's group in the channel, by `CHAT_MEMBER_GROUP` index.
+        pub group: u8,
+        /// What the action carries.
+        pub data: Pickle,
+        /// The action's flags.
+        pub flags: u8,
     }
 }
 

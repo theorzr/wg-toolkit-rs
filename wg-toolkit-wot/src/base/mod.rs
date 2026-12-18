@@ -6,6 +6,8 @@
 //!   (here)      its clients, in their garage or in a battle, and the queue
 //!   advertise   the address each client is told to reach it at
 //!   garage      who a player is, their account and its vehicles, the shop
+//!   prebattle   the rooms players gather in before a battle: training rooms
+//!   messenger   the chat protocol of battles and prebattles
 //!   battle      its battles, each with its vehicles and bots
 //!   physics     how vehicles move in a battle's world
 //!   ballistics  what shells do: guns, flights, armour
@@ -14,6 +16,8 @@
 
 mod advertise;
 mod garage;
+mod prebattle;
+mod messenger;
 mod battle;
 pub mod physics;
 mod ballistics;
@@ -45,8 +49,10 @@ use wgtk::pxml;
 
 use crate::game::account_commands::{
     token_type, CMD_ADD_INT_USER_SETTINGS, CMD_DEQUEUE_FROM_BATTLE_QUEUE, CMD_ENQUEUE_IN_BATTLE_QUEUE, CMD_LOG_CLIENT_XMPP_EVENTS,
-    CMD_REQ_QUEUE_INFO, CMD_REQ_SERVER_STATS, CMD_RESET_SESSION_STAT, CMD_SET_ACTIVE_VEH_SEASON, CMD_SYNC_DATA, CMD_SYNC_DOSSIERS,
-    CMD_SYNC_SHOP, REQUEST_ID_NO_RESPONSE, RES_CACHE, RES_STREAM, RES_SUCCESS,
+    CMD_PRB_ASSIGN, CMD_PRB_CH_ARENA, CMD_PRB_CH_ARENAVOIP, CMD_PRB_CH_COMMENT, CMD_PRB_CH_ROUND, CMD_PRB_JOIN, CMD_PRB_KICK,
+    CMD_PRB_LEAVE, CMD_PRB_NOT_READY, CMD_PRB_OPEN, CMD_PRB_READY, CMD_PRB_SWAP_TEAM, CMD_REQ_PREBATTLES, CMD_REQ_QUEUE_INFO,
+    CMD_REQ_SERVER_STATS, CMD_RESET_SESSION_STAT, CMD_SET_ACTIVE_VEH_SEASON, CMD_SYNC_DATA, CMD_SYNC_DOSSIERS, CMD_SYNC_SHOP,
+    REQUEST_ID_NO_RESPONSE, RES_CACHE, RES_FAILURE, RES_STREAM, RES_SUCCESS,
 };
 use crate::game::item_defs::{
     self, AimingDef, BattleFuryDef, MagazineDef, MobilityDef, RechargeableNitroDef, RocketAccelerationDef,
@@ -61,7 +67,12 @@ use crate::game::collision::VehicleCollision;
 use crate::game::item_prices::ItemPrices;
 use crate::game::schema;
 
+use prebattle::{
+    Prebattle, PrebattleArenaVoip, PrebattleCommand, PrebattleCommandOutcome, PrebattleJoinFailure,
+    PrebattleRoster, PrebattleSettingChange, PrebattleSettings, PrebattleType,
+};
 use battle::{Arrival, Battle, BattleOptions, BattleSetup, Gathering, Team};
+use garage::contacts::{self, REQUEST_USERS_ROSTER_COMMAND};
 use garage::player::{AccountIds, Player};
 use garage::account::{self, Garage};
 use ballistics::gun::Gun;
@@ -183,6 +194,11 @@ pub struct BaseThread {
     gatherings: HashMap<u32, Gathering>,
     battles: HashMap<u32, Battle>,
     next_battle: u32,
+    /// The prebattles, by id, and the next prebattle's id.
+    prebattles: HashMap<EntityId, Prebattle>,
+    next_prebattle: u32,
+    /// The prebattle each client in one is in.
+    prebattle_of: HashMap<ClientKey, EntityId>,
 }
 
 /// A map battles are on, and its space.
@@ -310,6 +326,9 @@ impl BaseThread {
             gatherings: HashMap::new(),
             battles: HashMap::new(),
             next_battle: 1,
+            prebattles: HashMap::new(),
+            next_prebattle: 1,
+            prebattle_of: HashMap::new(),
         })
 
     }
@@ -758,10 +777,44 @@ impl BaseThread {
     /// queue.
     fn forget(&mut self, client: ClientKey) {
         self.players.remove(&client);
-        self.accounts.remove(&client);
+        if let Some(account) = self.accounts.remove(&client) {
+            self.drop_prebattle_member(client, account);
+        }
         self.dequeue(client);
         self.quit_battle(client);
         self.battle_clients.remove(&client);
+    }
+
+    /// Take a client gone out of its prebattle, closing the prebattle if it was its
+    /// creator's, see [`Prebattle::close`].
+    fn drop_prebattle_member(&mut self, client: ClientKey, account: EntityKey<schema::Account>) {
+
+        let Some(id) = self.prebattle_of.remove(&client) else { return };
+        let Some(prebattle) = self.prebattles.get_mut(&id) else { return };
+        let creator_left = prebattle.remove(&mut self.app, account).unwrap_or_else(|e| {
+            warn!(%client, prebattle = %id, "Failed to tell a prebattle a member left: {e}");
+            false
+        });
+
+        if creator_left {
+            self.close_prebattle(id);
+        }
+
+    }
+
+    /// Close the prebattle of this id, its members out of it, see [`Prebattle::close`].
+    fn close_prebattle(&mut self, id: EntityId) {
+
+        let Some(prebattle) = self.prebattles.remove(&id) else { return };
+        for member in &prebattle.members {
+            self.prebattle_of.remove(&member.client);
+        }
+
+        if let Err(e) = prebattle.close(&mut self.app) {
+            warn!(prebattle = %id, "Failed to close the prebattle: {e}");
+        }
+        info!(prebattle = %id, "Closed a prebattle");
+
     }
 
     /// Take a client out of the battle queue, which waits no more once empty.
@@ -933,9 +986,101 @@ impl BaseThread {
                     .id;
                 self.app.entity(account)?.onTokenReceived(request_id, token_type, token_data(token_type, id))?;
             }
-            // No chat yet, and the captured server answered nothing.
+            // The old chat's request for the player's contacts, which the client
+            // awaits to show a prebattle's chat, see `garage::contacts`.
+            schema::AccountBase::ChatCommandFromClient { request_id, action: REQUEST_USERS_ROSTER_COMMAND, .. } => {
+                contacts::answer_users_roster(&mut self.app, account, request_id)?;
+            }
             schema::AccountBase::ChatCommandFromClient { action, .. } => {
                 debug!(%client, "Ignored a chat action: {action}");
+            }
+            schema::AccountBase::MessengerOnActionByClientChat2 { action_id, request_id, args } => {
+                self.prebattle_chat(client, account, action_id, request_id, args)?;
+            }
+            // `[prebattle type, sort key, idle only, first, last]`: the list of the
+            // prebattles of that kind.
+            schema::AccountBase::DoCmdIntArr { request_id, cmd: CMD_REQ_PREBATTLES, args, .. } => {
+                let prebattle_type = args.first().copied().unwrap_or_default();
+                let wanted_type = PrebattleType::from_wire(prebattle_type.into());
+                let prebattles = self.prebattles.values()
+                    .filter(|prebattle| Some(prebattle.prebattle_type) == wanted_type)
+                    .map(Prebattle::list_entry)
+                    .collect::<Vec<_>>();
+                let list = PickleValue::Tuple(vec![
+                    PickleValue::from(prebattle_type),
+                    PickleValue::I64(prebattles.len() as i64),
+                    PickleValue::List(prebattles),
+                ]);
+                let data = account::compress(&list)?;
+                self.stream(client, account, request_id, &data)?;
+            }
+            schema::AccountBase::AccountPrebattleCreateTraining { arena_type_id, round_length, opened, comment } => {
+                let settings = PrebattleSettings {
+                    arena_type_id,
+                    round_length,
+                    opened,
+                    comment,
+                    arena_voip: PrebattleArenaVoip::default(),
+                };
+                self.create_prebattle(client, account, PrebattleType::Training, settings)?;
+            }
+            // `[prebattle id, cluster id, 0]`, never answered: the client is shown the
+            // prebattle, or told why not.
+            schema::AccountBase::DoCmdInt3 { cmd: CMD_PRB_JOIN, arg0: prebattle_id, .. } => {
+                self.join_prebattle(client, account, EntityId(prebattle_id as u32))?;
+            }
+            // `[vehicle inventory id]`, the vehicle the client readies with in its room.
+            schema::AccountBase::DoCmdInt3 { request_id, cmd: CMD_PRB_READY, arg0: vehicle_id, .. } => {
+                let vehicle_descr = self.garage.vehicle(vehicle_id)
+                    .ok_or_else(|| invalid_data("Readying with no such vehicle"))?
+                    .descr
+                    .encode();
+                let command = PrebattleCommand::Ready { vehicle_id, vehicle_descr };
+                self.prebattle_command(client, account, request_id, command)?;
+            }
+            schema::AccountBase::DoCmdInt3 { request_id, cmd: CMD_PRB_NOT_READY, .. } => {
+                self.prebattle_command(client, account, request_id, PrebattleCommand::NotReady)?;
+            }
+            // `[member's account id, roster, group]`.
+            schema::AccountBase::DoCmdInt3 { request_id, cmd: CMD_PRB_ASSIGN, arg0: member, arg1: roster, .. } => {
+                let roster = PrebattleRoster::from_wire(roster)
+                    .ok_or_else(|| invalid_data("Assigning to no such roster"))?;
+                let command = PrebattleCommand::Assign { member: EntityId(member as u32), roster };
+                self.prebattle_command(client, account, request_id, command)?;
+            }
+            schema::AccountBase::DoCmdInt3 { request_id, cmd: CMD_PRB_SWAP_TEAM, .. } => {
+                self.prebattle_command(client, account, request_id, PrebattleCommand::SwapTeams)?;
+            }
+            // `[member's account id]`.
+            schema::AccountBase::DoCmdInt3 { request_id, cmd: CMD_PRB_KICK, arg0: member, .. } => {
+                let command = PrebattleCommand::Kick { member: EntityId(member as u32) };
+                self.prebattle_command(client, account, request_id, command)?;
+            }
+            schema::AccountBase::DoCmdInt3 { request_id, cmd: CMD_PRB_CH_ARENA, arg0: arena_type_id, .. } => {
+                let change = PrebattleSettingChange::Arena(arena_type_id as i32);
+                self.prebattle_command(client, account, request_id, PrebattleCommand::ChangeSetting(change))?;
+            }
+            schema::AccountBase::DoCmdInt3 { request_id, cmd: CMD_PRB_CH_ROUND, arg0: round_length, .. } => {
+                let change = PrebattleSettingChange::RoundLength(round_length as i32);
+                self.prebattle_command(client, account, request_id, PrebattleCommand::ChangeSetting(change))?;
+            }
+            schema::AccountBase::DoCmdInt3 { request_id, cmd: CMD_PRB_OPEN, arg0: opened, .. } => {
+                let change = PrebattleSettingChange::Opened(opened != 0);
+                self.prebattle_command(client, account, request_id, PrebattleCommand::ChangeSetting(change))?;
+            }
+            schema::AccountBase::DoCmdStr { request_id, cmd: CMD_PRB_CH_COMMENT, arg: comment } => {
+                let change = PrebattleSettingChange::Comment(comment);
+                self.prebattle_command(client, account, request_id, PrebattleCommand::ChangeSetting(change))?;
+            }
+            schema::AccountBase::DoCmdInt3 { request_id, cmd: CMD_PRB_CH_ARENAVOIP, arg0: arena_voip, .. } => {
+                let arena_voip = PrebattleArenaVoip::from_wire(arena_voip)
+                    .ok_or_else(|| invalid_data("Choosing no such voice channels"))?;
+                let change = PrebattleSettingChange::ArenaVoip(arena_voip);
+                self.prebattle_command(client, account, request_id, PrebattleCommand::ChangeSetting(change))?;
+            }
+            schema::AccountBase::DoCmdInt3 { request_id, cmd: CMD_PRB_LEAVE, .. } => {
+                self.app.entity(account)?.onCmdResponse(request_id, RES_SUCCESS, String::new())?;
+                self.leave_prebattle(client, account)?;
             }
             // Accepted without effect, as nothing depends on them yet.
             schema::AccountBase::DoCmdInt2 { request_id, cmd: CMD_SET_ACTIVE_VEH_SEASON, .. }
@@ -961,6 +1106,130 @@ impl BaseThread {
         player.revision += 1;
         let revs = [("prevRev", PickleValue::from(prev_rev)), ("rev", PickleValue::from(player.revision))];
         self.app.entity(account)?.update(Pickle(pickle_dict(diff.into_iter().chain(revs))))
+    }
+
+    /// A chat action of the client in its prebattle, see `Prebattle::chat`.
+    fn prebattle_chat(
+        &mut self,
+        client: ClientKey,
+        account: EntityKey<schema::Account>,
+        action_id: i16,
+        request_id: u16,
+        args: schema::ChatArgs,
+    ) -> io::Result<()> {
+        let Some(prebattle) = self.prebattle_of.get(&client).and_then(|id| self.prebattles.get_mut(id)) else {
+            debug!(%client, "Ignored a chat action out of a prebattle: {action_id}");
+            return Ok(());
+        };
+        prebattle.chat(&mut self.app, account, action_id, request_id, args)
+    }
+
+    /// A prebattle of this kind the client creates from its account, with the settings
+    /// it chose, leaving the one it is in first, see [`Prebattle::create`].
+    fn create_prebattle(
+        &mut self,
+        client: ClientKey,
+        account: EntityKey<schema::Account>,
+        prebattle_type: PrebattleType,
+        settings: PrebattleSettings,
+    ) -> io::Result<()> {
+
+        let player = self.players.get(&client)
+            .ok_or_else(|| invalid_data("Creating a prebattle for no player"))?
+            .clone();
+        self.leave_prebattle(client, account)?;
+
+        let id = EntityId(self.next_prebattle);
+        self.next_prebattle += 1;
+        let prebattle = Prebattle::create(&mut self.app, id, prebattle_type, settings, client, account, player)?;
+        info!(%client, prebattle = %id, ?prebattle_type, "Created a prebattle");
+        self.prebattles.insert(id, prebattle);
+        self.prebattle_of.insert(client, id);
+
+        Ok(())
+
+    }
+
+    /// Take a client out of its prebattle, if in one, telling it it left, see
+    /// [`Prebattle::leave`], and closing the prebattle if it was its creator's.
+    fn leave_prebattle(&mut self, client: ClientKey, account: EntityKey<schema::Account>) -> io::Result<()> {
+
+        let Some(id) = self.prebattle_of.remove(&client) else { return Ok(()) };
+        let Some(prebattle) = self.prebattles.get_mut(&id) else { return Ok(()) };
+        let creator_left = prebattle.leave(&mut self.app, account)?;
+        info!(%client, prebattle = %id, "Left a prebattle");
+
+        if creator_left {
+            self.close_prebattle(id);
+        }
+
+        Ok(())
+
+    }
+
+    /// The client joins the prebattle of this id from its account, leaving the one it is
+    /// in first, or is told why it can't, see [`Prebattle::join`].
+    fn join_prebattle(&mut self, client: ClientKey, account: EntityKey<schema::Account>, id: EntityId) -> io::Result<()> {
+
+        if self.prebattle_of.get(&client) == Some(&id) {
+            return Ok(());
+        }
+
+        let player = self.players.get(&client)
+            .ok_or_else(|| invalid_data("Joining a prebattle for no player"))?
+            .clone();
+        self.leave_prebattle(client, account)?;
+
+        let joined = match self.prebattles.get_mut(&id) {
+            Some(prebattle) => prebattle.join(&mut self.app, client, account, player)?,
+            None => Err(PrebattleJoinFailure::NotFound),
+        };
+
+        match joined {
+            Ok(()) => {
+                info!(%client, prebattle = %id, "Joined a prebattle");
+                self.prebattle_of.insert(client, id);
+            }
+            Err(failure) => {
+                info!(%client, prebattle = %id, "Refused a prebattle join: {failure:?}");
+                self.app.entity(account)?.onPrebattleJoinFailure(failure as u8)?;
+            }
+        }
+
+        Ok(())
+
+    }
+
+    /// A command of the client on its prebattle, as its request of this id, answered
+    /// with whether it was done, see [`Prebattle::command`].
+    fn prebattle_command(
+        &mut self,
+        client: ClientKey,
+        account: EntityKey<schema::Account>,
+        request_id: i16,
+        command: PrebattleCommand,
+    ) -> io::Result<()> {
+
+        let outcome = match self.prebattle_of.get(&client).and_then(|id| self.prebattles.get_mut(id)) {
+            Some(prebattle) => prebattle.command(&mut self.app, account, command)?,
+            None => PrebattleCommandOutcome::Refused("not in a prebattle"),
+        };
+
+        let result = match outcome {
+            PrebattleCommandOutcome::Done => RES_SUCCESS,
+            PrebattleCommandOutcome::Kicked(kicked) => {
+                info!(%client, %kicked, "Kicked a member out of a prebattle");
+                self.prebattle_of.remove(&kicked);
+                RES_SUCCESS
+            }
+            PrebattleCommandOutcome::Refused(why) => {
+                info!(%client, "Refused a prebattle command: {why}");
+                RES_FAILURE
+            }
+        };
+
+        self.app.entity(account)?.onCmdResponse(request_id, result, String::new())
+
     }
 
     /// The client called a cell method.
@@ -1314,6 +1583,7 @@ fn server_settings() -> Pickle {
         "umgEvents": {"weights": []},
         "umgMissions": {"weights": []},
         "veh_playlists_config": {"isVehPlaylistsEnabled": true},
+        "isTrainingBattleEnabled": true,
         "weekly_quests_config": {"enabled": true, "rerollTimeout": 14400},
     }))
 }

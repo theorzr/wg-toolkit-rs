@@ -16,6 +16,15 @@ impl Team {
     /// Both teams, team one first.
     pub const ALL: [Team; 2] = [Team::One, Team::Two];
 
+    /// The team of this number, as the client sends it.
+    pub fn from_wire(team: i64) -> Option<Self> {
+        match team {
+            1 => Some(Self::One),
+            2 => Some(Self::Two),
+            _ => None,
+        }
+    }
+
     /// The team it fights.
     pub fn enemy(self) -> Self {
         match self {

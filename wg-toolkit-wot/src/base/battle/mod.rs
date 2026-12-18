@@ -77,6 +77,7 @@ use crate::base::ballistics::impact::{self, ShellOutcome};
 use crate::base::ballistics::dual::DualGunChargerAction;
 use crate::base::ballistics::history::ShotTargetHistory;
 use crate::game::item_defs::{ShellKind, VehicleDef};
+use crate::base::messenger::{self, ChatReceiver};
 use crate::game::arena_defs::ArenaTypeDef;
 use crate::base::garage::player::Player;
 use crate::game::schema;
@@ -1016,8 +1017,8 @@ impl Battle {
         let avatar = self.participants[from].avatar;
 
         match action_id {
-            chat::REINIT_BATTLE_CHAT => chat::init(app, avatar),
-            chat::BROADCAST_BATTLE_MESSAGE => {
+            messenger::REINIT_BATTLE_CHAT => chat::init(app, avatar),
+            messenger::BROADCAST_BATTLE_MESSAGE => {
 
                 let text = String::from_utf8_lossy(&args.strArg1.0);
                 let common = args.int32Arg1 != 0;
@@ -1026,7 +1027,7 @@ impl Battle {
                     None => self.broadcast(app, from, &text, common)?,
                 }
 
-                chat::answer(app, avatar, request_id, action_id)
+                ChatReceiver::Avatar(avatar).answer(app, request_id, action_id)
 
             }
             _ => {
