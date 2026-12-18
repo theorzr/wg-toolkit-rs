@@ -19,7 +19,7 @@ use wgtk::pickle::{self, Value};
 use wgtk::pxml::Element;
 
 use crate::game::items::{IntCompactDescr, ItemType, TankmanDescr, VehicleDescr};
-use crate::game::item_defs::{self, VehicleDef, NATIONS};
+use crate::game::item_defs::{self, VehicleClass, VehicleDef, NATIONS};
 
 
 /// The money of every account, until accounts are stored.
@@ -43,7 +43,10 @@ pub struct Garage {
 /// equipment, and a new crew trained for it (full role experience, no skills).
 #[derive(Debug, Clone)]
 pub struct GarageVehicle {
+    /// Its descriptor: nation, type and modules.
     pub descr: VehicleDescr,
+    /// Its class, as its definition's tags give it.
+    pub class: VehicleClass,
     /// Its crew, in crew order, whose inventory ids follow those of the crews of the
     /// vehicles before.
     pub crew_descrs: Vec<TankmanDescr>,
@@ -81,6 +84,7 @@ impl Garage {
             }).collect();
             vehicles.push(GarageVehicle {
                 descr: def.descr.clone(),
+                class: def.class,
                 crew_descrs,
                 shells: def.default_ammo(),
             });

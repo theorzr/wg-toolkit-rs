@@ -899,8 +899,11 @@ impl BaseThread {
                 self.app.entity(account)?.onCmdResponse(request_id, RES_SUCCESS, String::new())?;
             }
             schema::AccountBase::DoCmdInt3 { cmd: CMD_REQ_QUEUE_INFO, .. } => {
-                let players = self.enqueued.len();
-                self.app.entity(account)?.receiveQueueInfo(queue_info(players))?;
+                let classes = self.enqueued.values()
+                    .filter_map(|&vehicle_id| self.garage.vehicle(vehicle_id))
+                    .map(|vehicle| vehicle.class);
+                let queue_info = queue_info(self.enqueued.len(), classes);
+                self.app.entity(account)?.receiveQueueInfo(queue_info)?;
             }
             // `[queue type, vehicle inventory id, ...]`.
             schema::AccountBase::DoCmdIntArr { cmd: CMD_ENQUEUE_IN_BATTLE_QUEUE, args: queue_args, .. } => {
@@ -1336,13 +1339,22 @@ fn pickle_dict(entries: impl IntoIterator<Item = (&'static str, PickleValue)>) -
     PickleValue::Dict(entries.into_iter().map(|(key, value)| (PickleValue::Bytes(key.as_bytes().to_vec()), value)).collect())
 }
 
-/// The random battle queue as a player sees it, of this many players: none counted by
-/// vehicle class (light, medium, heavy, SPG, AT-SPG).
-fn queue_info(players: usize) -> Pickle {
+/// The random battle queue as a player sees it: this many players, waiting with
+/// vehicles of these classes, counted by class in the clients' `VEHICLE_CLASSES` order
+/// (light, medium, heavy, SPG, AT-SPG). The client's queue window shows the sum of those
+/// counts as its players.
+fn queue_info(players: usize, classes: impl IntoIterator<Item = VehicleClass>) -> Pickle {
+
+    let mut class_counts = [0i64; 5];
+    for class in classes {
+        class_counts[class as usize] += 1;
+    }
+
     Pickle(pickle_dict([
-        ("classes", PickleValue::List(vec![PickleValue::I64(0); 5])),
+        ("classes", PickleValue::List(class_counts.map(PickleValue::I64).to_vec())),
         ("players", PickleValue::I64(players as i64)),
     ]))
+
 }
 
 /// A token of the given type for the player of this account id, to log into a web
