@@ -68,7 +68,7 @@ doc comments' `text` blocks.
 
 When a function body has several steps, separate them with blank lines, and put a blank
 line right after the opening `{` and right before the closing `}`. Short one-step bodies
-stay tight.
+stay tight. A loop's body of several steps is spaced the same way.
 
 ```rust
 pub fn stand(&mut self, point: Vec3, radius: f32) -> Option<Vec3> {
@@ -78,6 +78,19 @@ pub fn stand(&mut self, point: Vec3, radius: f32) -> Option<Vec3> {
 
     nav.stand(point, radius, &self.space, &blocking(&self.space, &self.rubble))
 
+}
+```
+
+A debug drawing call among a step's code is a paragraph of its own, with a blank line
+before and after it, so that it stands apart from what the step computes.
+
+```rust
+touches.push(Touch::new(arm, normal, contact.side, normal, push * step, hold));
+
+debug_spring(top, hit.point, past > 0.0);
+
+if let Some(other) = hit.on {
+    …
 }
 ```
 
@@ -137,6 +150,43 @@ match class {
     VehicleClass::Artillery => Self::far_off(),
     _ => Self::default(),
 }
+```
+
+### `let` spread over several lines
+
+A `let` whose value is spread over several lines, a `match`, an `if … else` chain or a
+method chain one call per line, is followed by a blank line, setting it apart from the
+statement after it. An `if … else if … else` chain breaks the line after the `=`, and is
+indented one level under the `let`; a `match` or a method chain starts on the `let`'s
+line. A short `if a { x } else { y }` stays on one line, and needs no blank line after
+it.
+
+```rust
+let yielding = match touch.surface {
+    SpaceSurface::Static(triangle) => matches!(triangle.kind, StaticBodyKind::Ramp),
+    SpaceSurface::Terrain => true,
+};
+
+let deepest = touched.iter()
+    .enumerate()
+    .max_by(|(_, a), (_, b)| a.depth.total_cmp(&b.depth))
+    .map(|(index, _)| index);
+
+let sinks = matches!(contact.shape, HullContactShape::Box { .. }) && yielding;
+let hold =
+    if sinks && depth <= BOX_SINK_MOST {
+        Hold::Sink {
+            depth,
+            facing_up: facing_up.max(0.0),
+            room: BOX_SINK_MOST - depth,
+        }
+    } else if sinks {
+        Hold::Out { depth: depth - BOX_SINK_MOST }
+    } else {
+        Hold::Out { depth: depth - give }
+    };
+
+touches.push(Touch::new(…));
 ```
 
 ## Code
