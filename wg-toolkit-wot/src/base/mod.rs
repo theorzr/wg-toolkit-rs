@@ -733,22 +733,33 @@ impl BaseThread {
     }
 
     /// Take a client out of its battle, or of the one gathering it, see [`Battle::leave`]:
-    /// a battle left without clients is gone, with its space.
+    /// a battle left without clients is gone, with its space, its map's space unloaded
+    /// unless kept, see [`MapRegistry::unload_unused_spaces`].
     fn quit_battle(&mut self, client: ClientKey) {
+
         let Some(id) = self.battle_clients.get(&client).map(|c| c.battle) else { return };
         if let Some(gathering) = self.gatherings.get_mut(&id) {
             let before = gathering.arrivals.len();
             gathering.arrivals.retain(|arrival| arrival.client != client);
             gathering.expected -= before - gathering.arrivals.len();
         }
+
         let Some(battle) = self.battles.get_mut(&id) else { return };
         battle.leave(client);
         if battle.is_empty() {
+
             let space = battle.space();
             self.battles.remove(&id);
             self.app.destroy_space(space);
             info!(battle = id, "Ended a battle: its last client left");
+
+            self.maps.unload_unused_spaces(|map, gameplay| {
+                self.gatherings.values()
+                    .any(|gathering| gathering.map == map && gathering.gameplay == gameplay)
+            });
+
         }
+
     }
 
     /// Tell a client just logged in the update frequency, right after the login reply, as

@@ -1,6 +1,7 @@
 //! The maps battles are on: every map of the game with standard battles, its definition
 //! read once as the base app starts, the modes it is played in, its spawn slots, and its
-//! spaces, each gameplay's loaded on a thread of its own once a battle gathers on it.
+//! spaces, each gameplay's loaded on a thread of its own once a battle gathers on it, and
+//! unloaded once no battle uses it, but the last few.
 //!
 //! A map is played in a mode if its [`MapModes`] say so. By the game's own data, a map
 //! is played in random battles and in training rooms unless battles are only on it when
@@ -10,6 +11,7 @@
 
 use std::thread::{self, JoinHandle};
 use std::collections::HashMap;
+use std::cmp::Reverse;
 use std::time::Instant;
 use std::sync::Arc;
 use std::io;
@@ -32,6 +34,10 @@ use crate::CliResult;
 /// of `map,team,x,z,yaw`, then how many battles started a vehicle of each class on it,
 /// in the order of [`VehicleClass::ALL`].
 const SPAWN_SLOTS: &str = include_str!("../../data/spawn_slots.csv");
+
+/// How many spaces no battle uses stay loaded, the last used, for the next battles on
+/// them not to wait: our choice, a space taking about 300 MB.
+const KEPT_UNUSED_SPACES: usize = 2;
 
 /// Every map with standard battles, by its [`MapId`].
 #[derive(Debug)]
@@ -69,7 +75,23 @@ enum MapSpace {
     /// Being loaded on this thread of its own.
     Loading(JoinHandle<io::Result<Space>>),
     /// Loaded.
-    Loaded(Arc<Space>),
+    Loaded {
+        /// The space, its battles holding it too.
+        space: Arc<Space>,
+        /// When it was last seen used, by a battle or a gathering.
+        used: Instant,
+    },
+}
+
+/// A loaded space no battle uses, which [`MapRegistry::unload_unused_spaces`] may unload.
+#[derive(Debug)]
+struct UnusedSpace {
+    /// Its map.
+    map: MapId,
+    /// Its gameplay.
+    gameplay: ArenaGameplay,
+    /// When it was last used.
+    used: Instant,
 }
 
 /// A spot where the real server starts one of a team's vehicles, of the classes it
@@ -216,7 +238,7 @@ impl MapRegistry {
     /// The space of this map, of this gameplay, if loaded.
     pub fn space(&self, map: MapId, gameplay: ArenaGameplay) -> Option<Arc<Space>> {
         match self.maps[map.0].spaces.get(&gameplay) {
-            Some(MapSpace::Loaded(space)) => Some(space.clone()),
+            Some(MapSpace::Loaded { space, .. }) => Some(space.clone()),
             _ => None,
         }
     }
@@ -236,13 +258,46 @@ impl MapRegistry {
                     .unwrap_or_else(|_| Err(io::Error::other("its thread panicked")));
                 match loaded {
                     Ok(space) => {
-                        registered.spaces.insert(gameplay, MapSpace::Loaded(Arc::new(space)));
+                        registered.spaces.insert(gameplay, MapSpace::Loaded {
+                            space: Arc::new(space),
+                            used: Instant::now(),
+                        });
                     }
                     Err(e) => warn!(map = %registered.def.name, ?gameplay, "Failed to load a map's space: {e}"),
                 }
             }
 
         }
+    }
+
+
+    /// Unload the spaces no battle uses, nor a gathering waits on, as `gathered` tells by
+    /// map and gameplay, but the [`KEPT_UNUSED_SPACES`] last used.
+    pub fn unload_unused_spaces(&mut self, gathered: impl Fn(MapId, ArenaGameplay) -> bool) {
+
+        let now = Instant::now();
+        let mut unused = Vec::new();
+        for (index, registered) in self.maps.iter_mut().enumerate() {
+            for (&gameplay, space) in &mut registered.spaces {
+
+                let MapSpace::Loaded { space, used } = space else { continue };
+                let map = MapId(index);
+                if Arc::strong_count(space) > 1 || gathered(map, gameplay) {
+                    *used = now;
+                } else {
+                    unused.push(UnusedSpace { map, gameplay, used: *used });
+                }
+
+            }
+        }
+
+        unused.sort_by_key(|unused| Reverse(unused.used));
+        for unloaded in unused.iter().skip(KEPT_UNUSED_SPACES) {
+            let registered = &mut self.maps[unloaded.map.0];
+            registered.spaces.remove(&unloaded.gameplay);
+            info!(map = %registered.def.name, gameplay = ?unloaded.gameplay, "Unloaded a map's space");
+        }
+
     }
 
 }
