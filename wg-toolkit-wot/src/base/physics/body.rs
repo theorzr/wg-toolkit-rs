@@ -1096,7 +1096,7 @@ impl Hull {
                 let hold = if sinks && depth <= BOX_SINK_MOST {
                     Hold::Sink {
                         depth,
-                        facing_up: facing_up.max(0.0),
+                        facing_up: facing_up.max(normal.y).max(0.0),
                         room: BOX_SINK_MOST - depth,
                     }
                 } else if sinks {
@@ -2019,7 +2019,9 @@ enum Hold {
     Sink {
         /// How deep it is in it, in metres, past its bump stop's end for a tyre.
         depth: f32,
-        /// How much what it touches faces up its hull, from 0, a wall, to 1.
+        /// How much what it touches faces up its hull, from 0, a wall, to 1, for a box
+        /// as much as it faces up the world if more: a hull on its side or its roof sinks
+        /// no faster into the slope it lies on than into flat ground under its belly.
         facing_up: f32,
         /// How much deeper it may sink, in metres, before it is stopped hard.
         room: f32,
