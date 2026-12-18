@@ -631,8 +631,8 @@ impl<S: Deref<Target = Space>> World<S> {
             }
         }
 
-        // 3. Each begins its step, drawing in its own frame, driving out of the wrecks it
-        //    broke around.
+        // 3. Each begins its step, drawing in its own frame, driving out through the walls
+        //    of the wrecks it broke around.
         for (index, solid) in self.solids.iter().enumerate() {
             let placed = self.vehicles.get_mut(solid.key).expect("a vehicle of the world");
             let Placed { vehicle, tick, step, stepping, .. } = placed;
@@ -646,7 +646,7 @@ impl<S: Deref<Target = Space>> World<S> {
                 space,
                 &|triangle: &StaticTriangle| {
                     keep(triangle)
-                        && !DestructiblePiece::wreck_of(&space.statics, triangle).is_some_and(|piece| wrecks.contains(&piece))
+                        && !DestructiblePiece::wreck_wall_of(&space.statics, triangle).is_some_and(|piece| wrecks.contains(&piece))
                 },
                 &self.solids,
                 Some(index),

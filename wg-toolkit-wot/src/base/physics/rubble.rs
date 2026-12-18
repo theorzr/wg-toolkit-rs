@@ -34,7 +34,8 @@
 //! left of it crushed, is nothing until then, and ground driven over after, see
 //! [`Rubble::blocks`]. Its wreck (`StaticBodyKind::Wreck`), a carriage's, stops shells
 //! and vehicles once it broke, see [`Rubble::left`], but those it broke around, the one
-//! that rammed it say: they drive out of it, see [`Hull::find_wrecks`].
+//! that rammed it say: they drive out through its walls, held up by its flatter faces,
+//! onto which they rise, see [`Hull::find_wrecks`].
 //!
 //! # Ramming
 //!
@@ -146,6 +147,10 @@ const RAM_REACH: f32 = 0.05;
 /// it, in metres, see [`Hull::find_wrecks`]: the one that rammed it is at its edge
 /// as it breaks. Our choice.
 const WRECK_MARGIN: f32 = 0.3;
+/// The steepest face of a wreck that holds up a vehicle it broke around, see
+/// [`Hull::find_wrecks`]: it rises onto the flatter ones, what is left of a flatcar's
+/// deck say, and drives out through the steeper ones, its walls. Our choice.
+const WRECK_FLOOR: f32 = 45.0f32.to_radians();
 /// How fast a vehicle must go, in m/s, for the way it goes to count fully in which way
 /// what it breaks falls, less below, as its share of it, see [`fall_yaw`]: pressing
 /// from a standstill, it pushes it away from itself. Our choice.
@@ -215,7 +220,9 @@ impl Hull {
 
     /// Find the wrecks it drives out of, see [`Self::wrecks`]: those of the pieces broken
     /// since the clients were last told that its collision box is in, rammed through
-    /// say, and those it was in still. The others stop it, see [`Rubble::blocks`].
+    /// say, and those it was in still. It drives out through their walls, but rises onto
+    /// their flatter faces, see [`DestructiblePiece::wreck_wall_of`]. The others stop it,
+    /// see [`Rubble::blocks`].
     pub fn find_wrecks(&mut self, space: &Space, rubble: &Rubble) {
 
         if self.wrecks.is_empty() && rubble.fresh().is_empty() {
@@ -299,6 +306,16 @@ impl DestructiblePiece {
             return None;
         }
         Self::of(statics, triangle).map(|(piece, _)| piece)
+    }
+
+    /// The piece of whose wreck a static triangle is a wall, standing or not: a face of
+    /// it steeper than [`WRECK_FLOOR`], which the vehicles that broke around it drive out
+    /// through, see [`Hull::find_wrecks`].
+    pub fn wreck_wall_of(statics: &Statics, triangle: &StaticTriangle) -> Option<Self> {
+        if triangle.normal.y >= WRECK_FLOOR.cos() {
+            return None;
+        }
+        Self::wreck_of(statics, triangle)
     }
 
     /// Whether its wreck reaches into a box, within [`WRECK_MARGIN`]: the terrain the box
