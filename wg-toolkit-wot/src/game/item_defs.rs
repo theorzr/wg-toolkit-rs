@@ -3687,12 +3687,12 @@ fn vehicle_dirs(fs: &ResFilesystem, nation: &str) -> Vec<String> {
         .collect()
 }
 
-pub(crate) fn read_xml(fs: &ResFilesystem, path: &str) -> io::Result<Box<Element>> {
+pub fn read_xml(fs: &ResFilesystem, path: &str) -> io::Result<Box<Element>> {
     let file = fs.read(path).map_err(|e| io::Error::new(e.kind(), format!("{path}: {e}")))?;
     pxml::from_reader(io::BufReader::new(file)).map_err(|e| invalid(format!("{path}: {e}")))
 }
 
-pub(crate) fn invalid(message: String) -> io::Error {
+pub fn invalid(message: String) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 

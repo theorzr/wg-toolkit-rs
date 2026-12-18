@@ -1,5 +1,6 @@
 //! Arena definitions, read from the game's `scripts/arena_defs`: `_list_.xml` gives each
-//! map's geometry id and name, `<name>.xml` its definition.
+//! map's geometry id and name, `<name>.xml` its definition. Only maps with standard
+//! battles are read, see [`ArenaTypeDef::load_all`].
 
 use std::io;
 
@@ -8,20 +9,14 @@ use glam::Vec2;
 use wgtk::res::fs::ResFilesystem;
 use wgtk::pxml::Element;
 
-use super::item_defs::{invalid, read_xml, VehicleClass};
+use super::item_defs::{invalid, read_xml};
 
 
 /// The gameplay type of standard battles, capture the flag.
 pub const STANDARD_GAMEPLAY: &str = "ctf";
 
-/// Each map's spawn slots, where the real server starts the vehicles of its random
-/// standard battles, as `wot tool spawns` extracts them from the game's replays: rows
-/// of `map,team,x,z,yaw`, then how many battles started a vehicle of each class on it,
-/// in the order of [`VehicleClass::ALL`].
-const SPAWN_SLOTS: &str = include_str!("../../data/spawn_slots.csv");
 
-
-/// A map, with what standard battles on it need.
+/// A map, with what standard battles on it need, as the game defines it.
 #[derive(Debug, Clone)]
 pub struct ArenaTypeDef {
     /// Its name, `08_ruinberg` say.
@@ -36,9 +31,9 @@ pub struct ArenaTypeDef {
     /// Where each team spawns in standard battles, on the ground plane: its spawn point
     /// if the map has one, else its base.
     pub spawns: [Spawn; 2],
-    /// Each team's spawn slots in standard battles, where the real server starts its
-    /// vehicles, with the classes it starts on each: none on a map no replay showed.
-    pub spawn_slot_defs: [Vec<SpawnSlotDef>; 2],
+    /// Whether battles are on it only when asked for by name, `explicitRequestOnly`: the
+    /// game's event maps, which its client doesn't offer for training rooms either.
+    pub explicit_request_only: bool,
 }
 
 /// Where a team spawns.
@@ -48,67 +43,61 @@ pub enum Spawn {
     Base(Vec2),
 }
 
-/// A spot where the real server starts one of a team's vehicles, of the classes it
-/// starts there.
-#[derive(Debug, Clone)]
-pub struct SpawnSlotDef {
-    /// Where, on the ground plane.
-    pub position: Vec2,
-    /// The yaw its vehicle starts with, in radians.
-    pub yaw: f32,
-    /// How many replayed battles started a vehicle of each class on it, by class.
-    pub class_battles: [u32; VehicleClass::ALL.len()],
-}
-
-impl SpawnSlotDef {
-
-    /// How many replayed battles started a vehicle of this class on it.
-    pub fn battles_of(&self, class: VehicleClass) -> u32 {
-        self.class_battles[class as usize]
-    }
-
-    /// How many replayed battles started a vehicle on it.
-    pub fn battles(&self) -> u32 {
-        self.class_battles.iter().sum()
-    }
-
-}
-
 impl ArenaTypeDef {
 
-    /// Load a map by its name.
-    pub fn load(fs: &ResFilesystem, name: &str) -> io::Result<Self> {
+    /// Load every map of the arena list with standard battles, in its order: those whose
+    /// definition lists the [`STANDARD_GAMEPLAY`], with each team's spawn.
+    pub fn load_all(fs: &ResFilesystem) -> io::Result<Vec<Self>> {
 
         let list = read_xml(fs, "scripts/arena_defs/_list_.xml")?;
-        let geometry_id = list.iter_children("map")
-            .filter_map(|map| map.as_element())
-            .find(|map| map.get_child_string("name") == Some(name))
-            .and_then(|map| map.get_child_integer("id"))
-            .ok_or_else(|| invalid(format!("no map {name} in the arena list")))?;
+        let mut map_defs = Vec::new();
+        for map in list.iter_children("map").filter_map(|map| map.as_element()) {
+
+            // A hangar's has no geometry id, nor any battle.
+            let name = map.get_child_string("name")
+                .ok_or_else(|| invalid("a map of the arena list has no name".to_string()))?;
+            let Some(geometry_id) = map.get_child_integer("id") else { continue };
+
+            if let Some(map_def) = Self::read(fs, name, geometry_id)? {
+                map_defs.push(map_def);
+            }
+
+        }
+
+        Ok(map_defs)
+
+    }
+
+    /// Read a map's definition, of this geometry id, if it has standard battles, with
+    /// each team's spawn.
+    fn read(fs: &ResFilesystem, name: &str, geometry_id: i64) -> io::Result<Option<Self>> {
 
         let def = read_xml(fs, &format!("scripts/arena_defs/{name}.xml"))?;
+        let standard = def.get_child_element("gameplayTypes")
+            .and_then(|gameplays| gameplays.get_child_element(STANDARD_GAMEPLAY));
+        if standard.is_none() {
+            return Ok(None);
+        }
+
         let geometry = def.get_child_string("geometry")
             .ok_or_else(|| invalid(format!("map {name} has no geometry")))?;
         let bounds = read_bounds(&def, name)?;
 
-        let spawn = |team| {
-            let point = def.get_child_value_at(&["gameplayTypes", STANDARD_GAMEPLAY, "teamSpawnPoints", team, "position"]);
-            let base = def.get_child_value_at(&["gameplayTypes", STANDARD_GAMEPLAY, "teamBasePositions", team, "position1"]);
-            point.and_then(|value| value.as_vec2()).map(Spawn::Point)
-                .or_else(|| base.and_then(|value| value.as_vec2()).map(Spawn::Base))
-                .ok_or_else(|| invalid(format!("map {name} has no standard battle spawn for {team}")))
-        };
-        let spawns = [spawn("team1")?, spawn("team2")?];
-        let spawn_slot_defs = read_spawn_slots(name)?;
+        let Some(first_spawn) = read_spawn(&def, "team1") else { return Ok(None) };
+        let Some(second_spawn) = read_spawn(&def, "team2") else { return Ok(None) };
+        let spawns = [first_spawn, second_spawn];
 
-        Ok(Self {
+        // Not set, it is false, as the game's `_default_.xml` has it.
+        let explicit_request_only = def.get_child_boolean("explicitRequestOnly").unwrap_or(false);
+
+        Ok(Some(Self {
             name: name.to_string(),
             type_id: geometry_id as i32,
             geometry: geometry.to_string(),
             bounds,
             spawns,
-            spawn_slot_defs,
-        })
+            explicit_request_only,
+        }))
 
     }
 
@@ -122,57 +111,24 @@ pub fn read_bounds(def: &Element, name: &str) -> io::Result<(Vec2, Vec2)> {
     Ok((corner("bottomLeft")?, corner("upperRight")?))
 }
 
-/// A map's spawn slots in standard battles, each team's, from [`SPAWN_SLOTS`].
-fn read_spawn_slots(name: &str) -> io::Result<[Vec<SpawnSlotDef>; 2]> {
+/// Where a team spawns in a map's standard battles, from its definition, as
+/// [`ArenaTypeDef::spawns`] gives it, `team1` or `team2`: its spawn point, else its
+/// first base, `position1` or `position2` as the map numbers it; none on an event map
+/// that has neither.
+fn read_spawn(def: &Element, team: &str) -> Option<Spawn> {
 
-    let mut slot_defs = [Vec::new(), Vec::new()];
-    for line in SPAWN_SLOTS.lines().skip(1) {
-
-        let fields = line.split(',').collect::<Vec<_>>();
-        let [map, team, x, z, yaw, ref class_battles @ ..] = fields[..] else {
-            return Err(invalid(format!("malformed spawn slot: {line}")));
-        };
-        if map != name {
-            continue;
-        }
-
-        let team_index = match team {
-            "1" => 0,
-            "2" => 1,
-            _ => return Err(invalid(format!("spawn slot of no team: {line}"))),
-        };
-        let [Ok(x), Ok(z), Ok(yaw)] = [x, z, yaw].map(str::parse::<f32>) else {
-            return Err(invalid(format!("malformed spawn slot: {line}")));
-        };
-        let class_battles = class_battles.iter()
-            .map(|battles| battles.parse::<u32>().ok())
-            .collect::<Option<Vec<_>>>()
-            .and_then(|class_battles| class_battles.try_into().ok())
-            .ok_or_else(|| invalid(format!("malformed spawn slot: {line}")))?;
-        slot_defs[team_index].push(SpawnSlotDef {
-            position: Vec2::new(x, z),
-            yaw,
-            class_battles,
+    let point = def.get_child_value_at(&["gameplayTypes", STANDARD_GAMEPLAY, "teamSpawnPoints", team, "position"])
+        .and_then(|value| value.as_vec2());
+    let base = def.get_child_element("gameplayTypes")
+        .and_then(|gameplays| gameplays.get_child_element(STANDARD_GAMEPLAY))
+        .and_then(|standard| standard.get_child_element("teamBasePositions"))
+        .and_then(|bases| bases.get_child_element(team))
+        .and_then(|positions| {
+            positions.iter_children_all()
+                .filter(|(key, _)| key.starts_with("position"))
+                .find_map(|(_, value)| value.as_vec2())
         });
 
-    }
-
-    Ok(slot_defs)
-
-}
-
-#[cfg(test)]
-mod tests {
-
-    use super::*;
-
-    /// Every map's spawn slots in the table read.
-    #[test]
-    fn spawn_slots_read() {
-        for line in SPAWN_SLOTS.lines().skip(1) {
-            let map = line.split(',').next().unwrap();
-            read_spawn_slots(map).unwrap();
-        }
-    }
+    point.map(Spawn::Point).or_else(|| base.map(Spawn::Base))
 
 }

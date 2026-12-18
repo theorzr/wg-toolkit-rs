@@ -8,8 +8,9 @@ use glam::{Vec2, Vec3};
 
 use wgtk::space::terrain::Terrain;
 
-use crate::game::arena_defs::{ArenaTypeDef, Spawn, SpawnSlotDef};
+use crate::game::arena_defs::{ArenaTypeDef, Spawn};
 use crate::game::item_defs::VehicleClass;
+use crate::base::map::{Map, SpawnSlot};
 
 use super::team::Team;
 
@@ -44,21 +45,21 @@ struct FreeSlot {
     /// Where its vehicle starts.
     start: TeamStart,
     /// The slot, with the classes the real server starts there.
-    slot_def: SpawnSlotDef,
+    spawn_slot: SpawnSlot,
 }
 
 impl TeamSpawn {
 
     /// Where a team's vehicles start on a map: on its spawn slots, then in rows from its
     /// start, see [`TeamStart::team`].
-    pub fn team(map_def: &ArenaTypeDef, terrain: &Terrain, team: Team) -> Self {
-        let free_slots = map_def.spawn_slot_defs[team.index()].iter()
-            .map(|slot_def| FreeSlot {
-                start: TeamStart::at(slot_def.position, slot_def.yaw, terrain),
-                slot_def: slot_def.clone(),
+    pub fn team(map: &Map, terrain: &Terrain, team: Team) -> Self {
+        let free_slots = map.spawn_slots[team.index()].iter()
+            .map(|spawn_slot| FreeSlot {
+                start: TeamStart::at(spawn_slot.position, spawn_slot.yaw, terrain),
+                spawn_slot: spawn_slot.clone(),
             })
             .collect();
-        Self::new(free_slots, TeamStart::team(map_def, terrain, team))
+        Self::new(free_slots, TeamStart::team(&map.def, terrain, team))
     }
 
     /// A team's vehicles on these slots, then in rows from this start.
@@ -78,7 +79,7 @@ impl TeamSpawn {
 
         let best_slot = self.free_slots.iter()
             .enumerate()
-            .max_by_key(|(_, slot)| (slot.slot_def.battles_of(class), slot.slot_def.battles()))
+            .max_by_key(|(_, slot)| (slot.spawn_slot.battles_of(class), slot.spawn_slot.battles()))
             .map(|(index, _)| index);
 
         match best_slot {

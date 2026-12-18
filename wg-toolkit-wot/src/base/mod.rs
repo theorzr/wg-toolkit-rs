@@ -6,6 +6,7 @@
 //!   (here)      its clients, in their garage or in a battle, and the queue
 //!   advertise   the address each client is told to reach it at
 //!   garage      who a player is, their account and its vehicles, the shop
+//!   map         the maps battles are on, in which modes, their spaces loaded as needed
 //!   prebattle   the rooms players gather in before a battle: training rooms
 //!   messenger   the chat protocol of battles and prebattles
 //!   battle      its battles, each with its vehicles and bots
@@ -16,6 +17,7 @@
 
 mod advertise;
 mod garage;
+mod map;
 mod prebattle;
 mod messenger;
 mod battle;
@@ -35,7 +37,6 @@ use rsa::rand_core::{OsRng, RngCore};
 use blowfish::cipher::KeyInit;
 use blowfish::Blowfish;
 use glam::Vec2;
-use rand::Rng;
 
 use wgtk::app::entity::{AnyComponent, AnyEntity, ComponentKey, EntityId, EntityKey, Pickle};
 use wgtk::pickle::{self, Value as PickleValue};
@@ -43,7 +44,6 @@ use wgtk::app::dispatch::MethodCall;
 use wgtk::res::fs::ResFilesystem;
 use wgtk::app::base::ClientKey;
 use wgtk::script::Script;
-use wgtk::space::Space;
 use wgtk::app::base;
 use wgtk::pxml;
 
@@ -61,7 +61,6 @@ use crate::game::item_defs::{
 };
 use crate::{init_tracing, load_script, AppBaseArgs, BaseArgs, CliResult};
 use crate::game::items::{IntCompactDescr, TankmanDescr, VehicleDescr};
-use crate::game::arena_defs::{ArenaTypeDef, STANDARD_GAMEPLAY};
 use crate::link::{ClientHost, LinkEvent, LinkStream, Message};
 use crate::game::collision::VehicleCollision;
 use crate::game::item_prices::ItemPrices;
@@ -77,6 +76,7 @@ use battle::{
 use garage::contacts::{self, REQUEST_USERS_ROSTER_COMMAND};
 use garage::player::{AccountIds, Player};
 use garage::account::{self, Garage};
+use map::{MapModes, MapRegistry};
 use ballistics::gun::Gun;
 use debug::DebugChannels;
 use garage::shop::Shop;
@@ -166,8 +166,9 @@ pub struct BaseThread {
     /// The game's resources, whose vehicle definitions complete what the account says,
     /// and give the vehicles named in chats.
     fs: ResFilesystem,
-    /// The maps battles are on, one drawn at random for each, see [`Self::launch_battle`].
-    maps: Vec<BattleMap>,
+    /// The maps battles are on, a random battle's drawn among those played in random
+    /// battles, see [`Self::launch_battle`].
+    maps: MapRegistry,
     /// Who the battles have besides the player.
     battle_options: BattleOptions,
     /// Each logged in client's player.
@@ -199,13 +200,6 @@ pub struct BaseThread {
     next_prebattle: u32,
     /// The prebattle each client in one is in.
     prebattle_of: HashMap<ClientKey, EntityId>,
-}
-
-/// A map battles are on, and its space.
-#[derive(Debug)]
-struct BattleMap {
-    def: ArenaTypeDef,
-    space: Arc<Space>,
 }
 
 /// A client connected for a battle.
@@ -243,13 +237,10 @@ impl BaseThread {
         schema::register(&mut app)
             .map_err(|e| format!("Failed to bind the entity schemas: {e}"))?;
 
-        // The battles' maps, each with its terrain for vehicles to rest on and its static
-        // models to collide with.
+        // The battles' maps, their spaces loaded as battles need them.
         let fs = ResFilesystem::new(game_dir.join("res"))
             .map_err(|e| format!("Failed to open resource filesystem: {e}"))?;
-        let maps = args.map.iter()
-            .map(|name| BattleMap::load(&fs, name))
-            .collect::<CliResult<Vec<_>>>()?;
+        let maps = MapRegistry::load(&fs, &args.map)?;
 
         let load_vehicle = |vehicle: &String| {
             let (nation, name) = vehicle.split_once(':')
@@ -528,7 +519,7 @@ impl BaseThread {
         self.queued_since = None;
         let id = self.next_battle;
         self.next_battle += 1;
-        let map = rand::thread_rng().gen_range(0..self.maps.len());
+        let map = self.maps.draw(MapModes::RANDOM);
 
         let queued: Vec<_> = self.enqueued.drain().collect();
         let mut switched = 0;
@@ -548,7 +539,7 @@ impl BaseThread {
                 ArenaGuiType::Random,
             );
             self.gatherings.insert(id, gathering);
-            info!(battle = id, clients = switched, "Launched a battle on {}", self.maps[map].def.name);
+            info!(battle = id, clients = switched, "Launched a battle on {}", self.maps.def(map).name);
         }
 
     }
@@ -661,10 +652,11 @@ impl BaseThread {
     }
 
     /// Make a battle for these clients, in a space of its own with its map, of this index
-    /// in [`Self::maps`], with this lineup.
+    /// in [`Self::maps`], its space loaded if it isn't yet, with this lineup.
     fn make_battle(&mut self, id: u32, map: usize, arrivals: Vec<Arrival>, lineup: Lineup) -> io::Result<()> {
 
-        let map = &self.maps[map];
+        let map_space = self.maps.space(&self.fs, map)?;
+        let map_def = self.maps.def(map);
 
         // No `SetCellAppExtAddress`, which the captured server sends: given one, the
         // client opens a direct connection to the cell app and waits for a cell login we
@@ -675,10 +667,12 @@ impl BaseThread {
         for data in space_properties(space.id()) {
             self.app.set_space_property(space, data)?;
         }
+        
         let SocketAddr::V4(entry_id) = self.app.addr()? else {
             return Err(io::Error::new(io::ErrorKind::Unsupported, "base app not on IPv4"));
         };
-        self.app.add_space_geometry_mapping(space, entry_id, &map.def.geometry)?;
+
+        self.app.add_space_geometry_mapping(space, entry_id, &map_def.geometry)?;
 
         let own_def = match (self.battle_options.bot_vehicle_defs.is_empty(), arrivals.first()) {
             (true, Some(first)) => {
@@ -687,17 +681,19 @@ impl BaseThread {
             }
             _ => None,
         };
+
         let setup = BattleSetup {
-            map: &map.def,
-            space: map.space.clone(),
+            map: self.maps.map(map),
+            space: map_space,
             options: self.battle_options.clone(),
             own_def,
             lineup,
         };
+
         let clients = arrivals.len();
         let battle = Battle::new(&mut self.app, setup, space, id, arrivals)?;
         self.battles.insert(id, battle);
-        info!(battle = id, clients, %space, "Made a battle: {}", map.def.geometry);
+        info!(battle = id, clients, %space, "Made a battle: {}", map_def.geometry);
         Ok(())
 
     }
@@ -864,7 +860,7 @@ impl BaseThread {
         let map = gathering.map_or(0, |gathering| gathering.map);
         let bonus_type = gathering.map_or(ArenaBonusType::Regular, |gathering| gathering.bonus_type);
         let gui_type = gathering.map_or(ArenaGuiType::Random, |gathering| gathering.gui_type);
-        let data = avatar_data(player.name.clone(), self.maps[map].def.type_id, bonus_type, gui_type);
+        let data = avatar_data(player.name.clone(), self.maps.def(map).type_id, bonus_type, gui_type);
         let avatar = self.app.create_base_player::<schema::Avatar>(client, data)?;
         if let Some(battle) = self.battle_clients.get_mut(&client) {
             battle.avatar = Some(avatar);
@@ -1311,7 +1307,7 @@ impl BaseThread {
 
     /// Start the battle of the prebattle of this id, both its teams ready: its members
     /// assigned and ready go into it, see [`Prebattle::lineup`], on its map, or on one
-    /// drawn at random if not loaded, which its players are told. The prebattle stays,
+    /// drawn at random if it isn't played in training rooms, which its players are told. The prebattle stays,
     /// its players in the battle away from it, see [`Prebattle::battle_started`].
     fn start_prebattle_battle(&mut self, id: EntityId) {
 
@@ -1320,10 +1316,10 @@ impl BaseThread {
         let (players, lineup) = prebattle.lineup();
 
         let arena_type_id = prebattle.settings.arena_type_id;
-        let loaded = self.maps.iter().position(|map| map.def.type_id == arena_type_id);
-        let map = loaded.unwrap_or_else(|| rand::thread_rng().gen_range(0..self.maps.len()));
-        if loaded.is_none() {
-            let text = format!("The room's map isn't loaded on this server: the battle is on {}", self.maps[map].def.name);
+        let played = self.maps.played(arena_type_id, MapModes::TRAINING);
+        let map = played.unwrap_or_else(|| self.maps.draw(MapModes::TRAINING));
+        if played.is_none() {
+            let text = format!("The room's map isn't played in training rooms here: the battle is on {}", self.maps.def(map).name);
             if let Err(e) = prebattle.tell_server_message(&mut self.app, &text, true) {
                 warn!(prebattle = %id, "Failed to tell a prebattle its map: {e}");
             }
@@ -1362,7 +1358,7 @@ impl BaseThread {
             prebattle_type.arena_gui_type(),
         );
         self.gatherings.insert(battle, gathering);
-        info!(prebattle = %id, battle, clients, "Launched a battle on {}", self.maps[map].def.name);
+        info!(prebattle = %id, battle, clients, "Launched a battle on {}", self.maps.def(map).name);
 
     }
 
@@ -1423,34 +1419,6 @@ impl BaseThread {
         if let Err(e) = battle.entity_entered(app, client, entity) {
             warn!(%client, "Failed to drive the vehicle: {e}");
         }
-    }
-
-}
-
-impl BattleMap {
-
-    /// Load a map by its name, and its space.
-    fn load(fs: &ResFilesystem, name: &str) -> CliResult<Self> {
-
-        let start = Instant::now();
-        let def = ArenaTypeDef::load(fs, name)
-            .map_err(|e| format!("Failed to load the map {name}: {e}"))?;
-        let space = Space::load(fs, &def.geometry, STANDARD_GAMEPLAY)
-            .map_err(|e| format!("Failed to load the space of {}: {e}", def.geometry))?;
-
-        info!(
-            triangles = space.statics.len(),
-            trees = space.statics.trees().len(),
-            plants = space.foliage.plants().len(),
-            waters = space.water.bodies(),
-            shoreline = space.water.shoreline().len(),
-            "Loaded the map {} and its space in {:.1?}",
-            def.name,
-            start.elapsed(),
-        );
-
-        Ok(Self { def, space: Arc::new(space) })
-
     }
 
 }

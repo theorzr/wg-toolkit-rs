@@ -431,9 +431,11 @@ pub struct BaseArgs {
     /// `scripts/item_defs/vehicles/<nation>/list.xml`). Can be repeated.
     #[arg(long)]
     pub give_vehicle: Vec<String>,
-    /// A map battles are on, by its name in the game's `scripts/arena_defs/_list_.xml`.
-    /// Can be repeated: each battle is on one of them, drawn at random.
-    #[arg(long, default_value = "02_malinovka")]
+    /// A map random battles are on, by its name in the game's
+    /// `scripts/arena_defs/_list_.xml`. Can be repeated: each battle is on one of them,
+    /// drawn at random. By default, every map with standard battles but the game's event
+    /// maps. Training rooms' battles are on their own map, whichever this says.
+    #[arg(long)]
     pub map: Vec<String>,
     /// How many vehicles each of the two teams has: the players split between them, one
     /// each in turn, and bots fill the rest.

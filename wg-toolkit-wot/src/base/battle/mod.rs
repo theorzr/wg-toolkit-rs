@@ -83,8 +83,8 @@ use crate::base::ballistics::dual::DualGunChargerAction;
 use crate::base::ballistics::history::ShotTargetHistory;
 use crate::game::item_defs::{ShellKind, VehicleDef};
 use crate::base::messenger::{self, BattleChannel, ChatReceiver};
-use crate::game::arena_defs::ArenaTypeDef;
 use crate::base::garage::player::Player;
+use crate::base::map::Map;
 use crate::game::schema;
 
 use bot::{Bot, BotAlly, BotFire, BotFireMode, BotRoute, BotSpot, BotTravel};
@@ -230,8 +230,8 @@ pub struct BattleOptions {
 /// What a battle is made of, its clients aside.
 #[derive(Debug)]
 pub struct BattleSetup<'a> {
-    /// Its map: its bounds, its bases and spawn points.
-    pub map: &'a ArenaTypeDef,
+    /// Its map: its bounds, its bases and spawn points, its spawn slots.
+    pub map: &'a Map,
     /// The map's space, which its vehicles move in: its terrain and static models.
     pub space: Arc<Space>,
     /// How big its teams are, and what it draws to be debugged.
@@ -317,7 +317,7 @@ impl Battle {
 
         let BattleSetup { map, space: map_space, options, own_def, lineup } = setup;
         let terrain = &map_space.terrain;
-        let mut world = World::new(map_space.clone(), Some(map.bounds));
+        let mut world = World::new(map_space.clone(), Some(map.def.bounds));
 
         // The clients' vehicles, on their team by the lineup, on their team's spawn slots
         // by class: the first team's in rows where the options
@@ -431,7 +431,7 @@ impl Battle {
         let areas = DestructibleAreas::new(app, space, &world.space().statics)?;
         info!(battle = id, chunks = areas.len(), "Created the destructibles' areas");
         
-        let center = (map.bounds.0 + map.bounds.1) / 2.0;
+        let center = (map.def.bounds.0 + map.def.bounds.1) / 2.0;
         let debug = DebugFrame::new(app, space, Vec3::new(center.x, 0.0, center.y), options.debug_draw)?;
 
         Ok(Self {

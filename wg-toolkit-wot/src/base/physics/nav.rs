@@ -397,7 +397,10 @@ mod tests {
         let res = ResFilesystem::new(res).unwrap();
         let space = Space::load(&res, "spaces/02_malinovka", STANDARD_GAMEPLAY).unwrap();
         let bounds = arena_defs::read_bounds(&*item_defs::read_xml(&res, "scripts/arena_defs/02_malinovka.xml").unwrap(), "02_malinovka").unwrap();
-        let arena = ArenaTypeDef::load(&res, "02_malinovka").unwrap();
+        let arena = ArenaTypeDef::load_all(&res).unwrap()
+            .into_iter()
+            .find(|arena| arena.name == "02_malinovka")
+            .unwrap();
         let [from, to] = arena.spawns.map(|spawn| match spawn {
             Spawn::Point(point) |
             Spawn::Base(point) => Vec3::new(point.x, 0.0, point.y),
