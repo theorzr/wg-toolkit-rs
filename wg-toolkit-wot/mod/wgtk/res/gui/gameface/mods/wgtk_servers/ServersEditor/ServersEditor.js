@@ -1,6 +1,7 @@
 // The servers' editor: the servers as its model lists them, `servers`, each with its
 // `shortName`, `name` (its short name if empty), `address` and `key`; the one picked is changed or removed, by its index, the
-// form making a new one when none is, `onSave` and `onRemove`.
+// form making a new one when none is, `onSave` and `onRemove`. Saving, with its button or
+// Enter, empties the form for a new one.
 //
 // The client tells this page of no change to its model, which the game's own pages are
 // told of: the page draws its list again where the model changes, after its commands and
@@ -74,6 +75,25 @@ function pick(index) {
     render();
 }
 
+// Save the form's server, a new one if none is picked, then empty the form for a new one,
+// so that it shows the server saved.
+function save() {
+    const address = field('address').value.trim();
+    if (!address) {
+        field('address').focus();
+        return;
+    }
+    window.model.onSave({
+        index: selected,
+        shortName: field('shortName').value,
+        name: field('name').value,
+        address: address,
+        key: field('key').value,
+    });
+    follow();
+    pick(-1);
+}
+
 // Draw the list again once the model's servers differ from it, after a command, looked
 // at each frame for `FOLLOW_FRAMES` frames at most.
 function follow() {
@@ -135,23 +155,12 @@ ready.then(() => {
             pick(-1);
         }
     });
-    field('save').addEventListener('click', () => {
-        const address = field('address').value.trim();
-        if (!address) {
-            field('address').focus();
-            return;
-        }
-        window.model.onSave({
-            index: selected,
-            shortName: field('shortName').value,
-            name: field('name').value,
-            address: address,
-            key: field('key').value,
-        });
-        follow();
-        // A new one added, the form is for the next.
-        if (selected < 0) {
-            pick(-1);
+    field('save').addEventListener('click', save);
+    // Enter in any of the form's fields saves it.
+    field('form').addEventListener('keydown', (event) => {
+        if (event.key === 'Enter' || event.keyCode === 13) {
+            event.preventDefault();
+            save();
         }
     });
     field('remove').addEventListener('click', () => {
