@@ -169,7 +169,9 @@ pub struct Battle {
     id: u32,
     /// The app's space it is in, its entities' and its clients' cells'.
     space: SpaceKey,
-    /// When it was made, at 0: the battle's clock.
+    /// The app's game time it was made at, in seconds, see [`base::App::game_time`], and
+    /// when: the battle's clock, its clients' server time, see [`Self::game_time`].
+    started: f64,
     clock: Instant,
     /// Its clients, each driving one of its vehicles.
     participants: Vec<Participant>,
@@ -443,6 +445,7 @@ impl Battle {
         Ok(Self {
             id,
             space,
+            started: f64::from(app.game_time()) * TICK.as_secs_f64(),
             clock: Instant::now(),
             participants,
             period: ArenaPeriod::new(),
@@ -503,9 +506,10 @@ impl Battle {
         }
     }
 
-    /// Its game time, in seconds.
+    /// Its game time, in seconds: the app's, which its clients count their server time
+    /// in, the times they are told being read against it.
     fn game_time(&self) -> f64 {
-        self.clock.elapsed().as_secs_f64()
+        self.started + self.clock.elapsed().as_secs_f64()
     }
 
     /// Its clients' avatars, which are shown what happens.
