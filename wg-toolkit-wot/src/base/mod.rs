@@ -766,7 +766,7 @@ impl BaseThread {
     /// the captured server did.
     fn send_update_frequency(&mut self, client: ClientKey) {
         let frequency = (1.0 / TICK.as_secs_f32()) as u8;
-        if let Err(e) = self.app.update_frequency(client, frequency, UPDATE_FREQUENCY_UNKNOWN, 0) {
+        if let Err(e) = self.app.update_frequency(client, frequency, UPDATE_FREQUENCY_UNKNOWN) {
             warn!(%client, "Failed to send the update frequency: {e}");
         }
     }

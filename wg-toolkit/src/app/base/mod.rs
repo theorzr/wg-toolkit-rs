@@ -98,6 +98,9 @@ pub struct App {
     space_keys: HashMap<u32, SpaceKey>,
     /// The next id for spaces, never 0, wrapping around as for entities.
     spaces_next_id: Wrapping<u32>,
+    /// The ticks ended since it started, see [`Self::end_tick`]: its game time, which
+    /// clients get as they log in and count on from the tick syncs.
+    game_time: u32,
 }
 
 impl App {
@@ -121,6 +124,7 @@ impl App {
             spaces: Slots::default(),
             space_keys: HashMap::new(),
             spaces_next_id: Wrapping(1),
+            game_time: 0,
         })
     }
 
@@ -593,14 +597,15 @@ impl App {
 
     }
 
-    /// Tell a client the server's update frequency and game time, which the real server
-    /// does right after the login reply. `unknown` is a field of unknown meaning, see
+    /// Tell a client the server's update frequency and its game time, see
+    /// [`Self::game_time`], which the real server does right after the login reply.
+    /// `unknown` is a field of unknown meaning, see
     /// [`client::element::UpdateFrequencyNotification`].
-    pub fn update_frequency(&mut self, client: ClientKey, frequency: u8, unknown: u16, game_time: u32) -> io::Result<()> {
+    pub fn update_frequency(&mut self, client: ClientKey, frequency: u8, unknown: u16) -> io::Result<()> {
         self.send_simple(client, client::element::UpdateFrequencyNotification {
             frequency,
             unknown,
-            game_time,
+            game_time: self.game_time,
         })
     }
 
@@ -1585,13 +1590,14 @@ impl App {
         self.protocol.round_trip(client.addr, None)
     }
 
-    /// How many ticks a client got in its space: its game time, in ticks.
-    pub fn ticks(&self, client: ClientKey) -> Option<u32> {
-        Some(self.client(client).ok()?.witness.as_ref()?.ticks)
+    /// Its game time: the ticks ended since it started, see [`Self::end_tick`].
+    pub fn game_time(&self) -> u32 {
+        self.game_time
     }
 
-    /// End a tick: tell each client in a space what changed in its area of interest since
-    /// the last one, in a bundle the tick opens, see [`Witness`].
+    /// End a tick: give each client the tick's sync, and tell each in a space what changed
+    /// in its area of interest since the last one, in a bundle the tick opens, see
+    /// [`Witness`]. The game time then counts it.
     pub fn end_tick(&mut self) {
 
         let clients: Vec<_> = self.client_keys.values().copied().collect();
@@ -1615,6 +1621,8 @@ impl App {
             space.events.clear();
         }
 
+        self.game_time = self.game_time.wrapping_add(1);
+
     }
 
     /// A client asks for an entity that entered its area of interest: it was created on
@@ -1635,6 +1643,13 @@ impl App {
     /// Tell a client in a space what changed in its area of interest, see
     /// [`Witness::write_tick`].
     fn tick_client(&mut self, client: ClientKey) -> io::Result<()> {
+
+        // What was written to it before goes first, the tick opens a bundle with its sync,
+        // the game time's low byte, which the real server sends every client each tick,
+        // in a space or not, the client counting its server time on from it.
+        self.outbox.flush(client.addr, &mut self.protocol, &self.socket)?;
+        self.outbox.client(client.addr, &mut self.protocol, &self.socket)?
+            .write_simple(client::element::TickSync { tick: self.game_time as u8 })?;
 
         // Taken out of its client for the tick, which reads the rest of the app.
         let Some(mut witness) = self.clients.get_mut(client.slot).and_then(|c| c.witness.take()) else {
@@ -1662,8 +1677,6 @@ impl App {
             player,
         };
 
-        // What was written to it before goes first, the tick opens a bundle.
-        self.outbox.flush(client.addr, &mut self.protocol, &self.socket)?;
         let out = self.outbox.client(client.addr, &mut self.protocol, &self.socket)?;
 
         let mut created = Vec::new();
@@ -1725,8 +1738,6 @@ struct Witness {
     known: Vec<WitnessEntity>,
     /// Which id aliases are taken.
     aliases: Vec<bool>,
-    /// The ticks sent to it, the first being tick 0.
-    ticks: u32,
     /// What of its space it knows, and the entities shown to it, see [`App::show`].
     interest: Interest,
     shown: HashSet<EntityKey<AnyEntity>>,
@@ -1779,7 +1790,6 @@ impl Witness {
             entity,
             known: Vec::new(),
             aliases: vec![false; usize::from(NO_ALIAS)],
-            ticks: 0,
             interest: Interest::WholeSpace,
             shown: HashSet::new(),
             nrl: HashMap::new(),
@@ -1817,9 +1827,6 @@ impl Witness {
     /// Write what changed in its area of interest since the last tick, adding the
     /// entities created on its client to `created`.
     fn write_tick(&mut self, out: &mut ClientOutbox, view: &TickView, created: &mut Vec<EntityKey<AnyEntity>>) -> io::Result<()> {
-
-        out.write_simple(client::element::TickSync { tick: self.ticks as u8 })?;
-        self.ticks = self.ticks.wrapping_add(1);
 
         self.write_leaving(out, view)?;
         self.write_entering(out, view)?;

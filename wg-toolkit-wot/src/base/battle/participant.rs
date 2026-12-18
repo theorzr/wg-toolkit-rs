@@ -330,8 +330,9 @@ impl Participant {
         app.set_position(self.avatar, position, Vec3::ZERO)
     }
 
-    /// Tell its client the battle's period, as long as is left of it: its game time is
-    /// the ticks it got. Once over, it is first told who won, which it shows.
+    /// Tell its client the battle's period, as long as is left of it, from the app's game
+    /// time, see [`base::App::game_time`]. Once over, it is first told who won, which it
+    /// shows.
     pub fn show_period(&self, app: &mut base::App, period: ArenaPeriod) -> io::Result<()> {
 
         if let ArenaPeriod::AfterBattle { winner, reason, .. } = period {
@@ -339,7 +340,7 @@ impl Participant {
             info!(client = %self.client, ?winner, ?reason, "Told the battle's end");
         }
 
-        let game_time = f64::from(app.ticks(self.client).unwrap_or(0)) * TICK.as_secs_f64();
+        let game_time = f64::from(app.game_time()) * TICK.as_secs_f64();
         let Some((kind, data)) = period.arena_update(game_time)? else { return Ok(()) };
         app.entity(self.avatar)?.updateArena(kind, data)?;
         info!(client = %self.client, ?period, "Changed the arena period");
