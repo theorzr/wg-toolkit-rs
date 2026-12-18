@@ -198,6 +198,24 @@ touches.push(Touch::new(…));
   doc comment, or inline the code. Closures belong where one is needed, as an iterator
   adapter's argument (`map`, `filter`, `find_map`, `map_err`…). A filter closure that only
   one query uses is written inline at the call, not as a named `fn` returning `impl Fn`.
+- Don't build a temporary collection only to hand it over or go through it once: give
+  the function a closure (or an iterator) asking what it needs. Collect only what must
+  be sorted, or kept past a borrow, such as the keys to remove from the map being
+  iterated.
+
+```rust
+// Not this:
+let gathering = self.gatherings.values()
+    .map(|gathering| (gathering.map, gathering.gameplay))
+    .collect::<Vec<_>>();
+self.maps.unload_unused_spaces(&gathering);
+
+// This:
+self.maps.unload_unused_spaces(|map, gameplay| {
+    self.gatherings.values()
+        .any(|gathering| gathering.map == map && gathering.gameplay == gameplay)
+});
+```
 - A function shared by several mechanics, an event or a step of their owner
   (`Gun::pierced`, `Gun::settle`, `Gun::start_loading`…), never ends early for one of
   them: no `let Some(x) = &mut self.x else { return };`, no `return` after one
@@ -262,6 +280,9 @@ Write degree constants as `25.0f32.to_radians()`, and convert for display with
   module's files. Give a module's types methods rather than free functions over them.
 - Inside a private module, declare items plain `pub`. Use `pub(crate)` only for items of
   public modules that must stay inside the crate.
+- Keep fields private, read through getters named after them: `map.def()`,
+  `spawn_slot.position()`. What is kept per team, per kind…, is asked by that enum rather
+  than indexed from outside: `map.spawn_slots(team)`, not `map.spawn_slots[team.index()]`.
 - No `std::env::var` switches in the emulator's own code, such as the physics. To compare
   variants, write a temporary test, or edit the constant, and remove it afterwards.
 
@@ -365,3 +386,19 @@ In `wg-toolkit-wot`:
 
 The proxy's per-element protocol trace (`<- Nrl update: …`) keeps its own arrow format,
 which `wot tool replay` reproduces.
+
+## Refactors to come
+
+Older code that breaks the rules above, to be swept through the whole workspace in a
+refactor of its own, when asked. Code touched meanwhile is fixed as usual.
+
+- Public fields made private behind getters (see "Types and modules"): the `…Def` types
+  read from the game's files (`ArenaTypeDef`, `VehicleDef` and what they hold), the
+  battle's `Gathering`, `BattleSetup`, `Arrival`…
+- Structs and tuples destructured into bindings (see "Destructuring"): `let BattleSetup
+  { … } = setup;` in `Battle::new`, `let LoginClient { … } = client;`, tuple-returning
+  functions such as `Prebattle::lineup`.
+- Plural module names (see "Naming"): `arena_defs`, `item_defs`, `item_prices`…
+- Named helper closures (see "Control flow"), such as `corner` in
+  `arena_defs::read_bounds` and `load_vehicle` in `BaseThread::new`.
+- Temporary collections only handed over or gone through once (see "Control flow").
