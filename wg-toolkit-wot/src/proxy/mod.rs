@@ -304,7 +304,7 @@ impl BaseProxy {
                         warn!(addr = %client.addr, "Failed to answer the login proxy: {e}");
                     }
                 }
-                LinkEvent::Message((), Message::BaseStop) => {
+                LinkEvent::Message((), Message::Bye) => {
                     info!("Stopped by the login proxy, no longer taking clients");
                     self.link = None;
                     return;

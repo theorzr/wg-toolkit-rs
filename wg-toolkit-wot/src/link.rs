@@ -1,56 +1,43 @@
-//! The links between the apps of a cluster.
+//! The links between the apps of a cluster: base apps register with the apps above
+//! them, which hand them clients.
 //!
-//! Links always open toward the login apps, and only the side they open toward
-//! listens: login apps listen and know nobody, base apps connect to a login app, or to
-//! a manager when there is one. The manager is optional: it listens for base apps and
-//! connects to every login app, speaking the same protocol on both sides, so that it
-//! looks like a base app to the login apps and like a login app to the base apps.
-//! Once open, a link is two-way, requests go either direction.
+//! Links open toward the login apps, which listen and know nobody: base apps link to a
+//! login app, or to a manager when there is one. The manager is optional: it listens for
+//! base apps and links to every login app, speaking the same protocol on both sides, so
+//! that it looks like a base app to the login apps and like a login app to the base apps.
+//! Once open, a link is two-way. Both sides are event-based, a [`LinkListener`] above and
+//! a [`LinkStream`] below, which links again whenever unlinked. Apps of one process link
+//! through channels rather than TCP.
 //!
-//! Both sides are event-based, a [`LinkListener`] for the apps above and a
-//! [`LinkStream`] for the apps below: an app takes their [`LinkEvent`]s when it can and
-//! answers with messages, the links only carry them.
+//! # Messages
 //!
-//! Messages are sent "to login" (upward) or "to base" (downward), whether a manager
-//! stands in between or not. Requests are a noun and a verb, their replies the same
-//! noun and its past participle, carrying the address of the chosen base app or a
-//! refusal:
+//! Over TCP, a frame is its body's length (`u32`) then its body, a message id (`u8`) and
+//! the message's fields. Both sides open a link with `Hello`, closing it if of another
+//! [`VERSION`], and leave it with `Bye`.
 //!
-//! | Request       | Direction | Reply          | Direction |
-//! |---------------|-----------|----------------|-----------|
-//! | `ClientPlace` | to login  | `ClientPlaced` | to base   |
-//! | `ClientHost`  | to base   | `ClientHosted` | to login  |
-//! | `BattlePlace` | to login  | `BattlePlaced` | to base   |
-//! | `BattleHost`  | to base   | `BattleHosted` | to login  |
+//! | Id | Message        | Direction | Fields               | Meaning                             |
+//! |----|----------------|-----------|----------------------|-------------------------------------|
+//! | 0  | `Hello`        | both      | version              | opens a link                        |
+//! | 1  | `Bye`          | to login  |                      | unregisters a base app              |
+//! | 1  | `Bye`          | to base   |                      | exit                                |
+//! | 2  | `BaseStatus`   | to login  | load                 | registers a base app, its players   |
+//! | 3  | `ClientHost`   | to base   | request id, client   | host this client                    |
+//! | 4  | `ClientHosted` | to login  | request id, base app | hosted there, or refused            |
+//! | 5  | `ClientPlace`  | to login  | request id, client   | have another base app host it       |
+//! | 6  | `ClientPlaced` | to base   | request id, base app | placed there, or nowhere            |
 //!
-//! A `*Place` request is answered by the top of the cluster, the manager or else the
-//! login app, which picks a base app and sends it a `*Host` request. A login app does
-//! nothing special with `BattlePlace`: it answers `BattlePlaced` with no base app, and
-//! the base app then hosts the battle itself. A manager forwards a `*Host` request to the
-//! base app it picks. Request ids are local to a link, a
-//! forwarded request gets a new one. Besides, `Hello` introduces both sides of a link
-//! and `BaseStatus` tells the apps above the load of a base app. A login app picks
-//! among its base apps at random, a manager balances by their load.
+//! A reply gives its request's id back, ids being local to a link: a manager forwarding a
+//! request gives it a new one. A base app's address is the one its clients are told, none
+//! for a refusal. A link closing is an implicit `Bye`, a base app killed included, and
+//! a manager stopped by a login app stops all of its base apps.
 //!
-//! The apps above also control the base apps, the manager typically when scaling the
-//! cluster down, and so the login app too since a manager looks like one. The app above
-//! drains a base app by no longer picking it, its load telling when it has no client
-//! left, which is when it can be stopped. A base app also drains itself, on SIGTERM:
-//! it unregisters with `BaseStop`, keeping its link, turns away the clients it is still
-//! asked to host, and exits once it has no client left:
+//! # Hosting
 //!
-//! | Message      | Direction | Meaning                         |
-//! |--------------|-----------|---------------------------------|
-//! | `BaseStatus` | to login  | its load                        |
-//! | `BaseStop`   | to login  | unregister, no more clients     |
-//! | `BaseStop`   | to base   | exit                            |
-//!
-//! A base app registers with a first `BaseStatus` once linked, and sends a new one
-//! whenever its load changes, until it unregisters. A link closing is an implicit
-//! `BaseStop`, a base app killed included. A manager stopped by a login app stops all of
-//! its base apps.
-//!
-//! A client logging in, coming to a base app:
+//! A login app has one of its base apps host each client logging in, picked at random, a
+//! manager forwarding the request to the base app it picks by load. A refusal, or no
+//! answer in time, has it ask another, and once none is left, it refuses the client with
+//! [`LoginError::NoBaseApp`]. The client then logs in to its base app with the request's
+//! login key:
 //!
 //! ```text
 //! ┌────────┐             ┌───────────┐            ┌─────────┐            ┌──────────┐
@@ -59,8 +46,7 @@
 //!      │ login (UDP)           │                       ┆                       │
 //!      ├──────────────────────▶│                       ┆                       │
 //!      │                       │ ClientHost {1, …}     ┆                       │
-//!      │                       ├──────────────────────▶┆                       │
-//!      │                       │                       ┆ (picks a base)        │
+//!      │                       ├──────────────────────▶┆ (picks a base app)    │
 //!      │                       │                       ┆ ClientHost {7, …}     │
 //!      │                       │                       ├──────────────────────▶│
 //!      │                       │                       ┆ ClientHosted {7, addr}│
@@ -71,58 +57,35 @@
 //!      │◀──────────────────────┤                       ┆                       │
 //!      │ base app login (key, UDP)                     ┆                       │
 //!      ├──────────────────────────────────────────────────────────────────────▶│
-//!      │                       │                       ┆                       │
 //! ```
 //!
-//! A `ClientHosted` reply may also say that nothing is available: a full base app
-//! answers so, and so does a manager with no base app to pick, without forwarding the
-//! request. A login app getting it tries another of its links, if any, and otherwise
-//! refuses the client with [`LoginError::NoBaseApp`], also used when it has no link:
+//! # Draining
+//!
+//! On SIGTERM, a base app unregisters with `Bye` but keeps its link, refuses the
+//! clients it is still asked to host, and places its own on other base apps: its garage's
+//! at once, the others as they leave their battle or prebattle. Each placed client is
+//! switched to its new base app, where it logs in with its session key; one placed nowhere
+//! stays, asked for again later. Once it has no client left, the base app exits:
 //!
 //! ```text
-//! ┌────────┐             ┌───────────┐            ┌─────────┐            ┌──────────┐
-//! │ Client │             │ Login app │            │ Manager │            │ Base app │
-//! └────┬───┘             └─────┬─────┘            └────┬────┘            └─────┬────┘
-//!      │ login (UDP)           │                       ┆                       │
-//!      ├──────────────────────▶│                       ┆                       │
-//!      │                       │ ClientHost {1, …}     ┆                       │
-//!      │                       ├──────────────────────▶┆                       │
-//!      │                       │                       ┆ (none available)      │
-//!      │                       │ ClientHosted {1, none}┆                       │
-//!      │                       │◀──────────────────────┤                       │
-//!      │ NoBaseApp (UDP)       │                       ┆                       │
-//!      │◀──────────────────────┤                       ┆                       │
-//!      │                       │                       ┆                       │
+//! ┌────────┐         ┌────────────┐       ┌───────────────────┐       ┌────────────┐
+//! │ Client │         │ Base app A │       │ Login app/manager │       │ Base app B │
+//! └────┬───┘         └──────┬─────┘       └─────────┬─────────┘       └──────┬─────┘
+//!      │                    │ Bye                   │                        │
+//!      │                    ├──────────────────────▶│                        │
+//!      │                    │ ClientPlace {3, …}    │                        │
+//!      │                    ├──────────────────────▶│ ClientHost {8, …}      │
+//!      │                    │                       ├───────────────────────▶│
+//!      │                    │                       │ ClientHosted {8, B}    │
+//!      │                    │ ClientPlaced {3, B}   │◀───────────────────────┤
+//!      │                    │◀──────────────────────┤                        │
+//!      │ SwitchBaseApp (UDP)│                       │                        │
+//!      │◀───────────────────┤                       │                        │
+//!      │ base app login (session key, UDP)          │                        │
+//!      ├────────────────────────────────────────────────────────────────────▶│
 //! ```
 //!
 //! [`LoginError::NoBaseApp`]: wgtk::app::login::element::LoginError::NoBaseApp
-//!
-//! A battle placed on a base app by the manager, its clients switched to it (possibly
-//! the same base app):
-//!
-//! ```text
-//! ┌────────┐            ┌────────────┐            ┌─────────┐           ┌────────────┐
-//! │ Client │            │ Base app A │            │ Manager │           │ Base app B │
-//! └────┬───┘            └──────┬─────┘            └────┬────┘           └──────┬─────┘
-//!      │                       │ (battle ready)        ┆                       │
-//!      │                       │ BattlePlace {3, …}    ┆                       │
-//!      │                       ├──────────────────────▶┆                       │
-//!      │                       │                       ┆ (picks a base)        │
-//!      │                       │                       ┆ BattleHost {8, …}     │
-//!      │                       │                       ├──────────────────────▶│
-//!      │                       │                       ┆ BattleHosted {8, addr}│
-//!      │                       │                       ┆◀──────────────────────┤
-//!      │                       │ BattlePlaced {3, addr}┆                       │
-//!      │                       │◀──────────────────────┤                       │
-//!      │ SwitchBaseApp (UDP)   │                       ┆                       │
-//!      │◀──────────────────────┤                       ┆                       │
-//!      │ base app login (UDP)  │                       ┆                       │
-//!      ├──────────────────────────────────────────────────────────────────────▶│
-//!      │                       │                       ┆                       │
-//! ```
-//!
-//! A client going back to a hangar after a battle is placed the same way, with
-//! `ClientPlace` and `ClientHost`.
 
 use std::net::{SocketAddr, SocketAddrV4, TcpListener, TcpStream, Shutdown};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -139,7 +102,7 @@ use wgtk::util::io::{WgReadExt, WgWriteExt};
 
 
 /// The version of the protocol, links of other versions are refused.
-const VERSION: u8 = 1;
+const VERSION: u8 = 2;
 
 /// How often an app looks at its links when its socket doesn't wake it up.
 pub const LINK_POLL: Duration = Duration::from_millis(20);
@@ -148,11 +111,15 @@ pub const LINK_POLL: Duration = Duration::from_millis(20);
 /// being unlinked.
 const RELINK_DELAY: Duration = Duration::from_secs(1);
 
-/// A client an app below is asked to host, coming with its login key.
+/// A client an app below is asked to host, or a base app asks to place.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClientHost {
+    /// The key it logs in to its base app with: the one its login app gave it, or its
+    /// session key once switched to another base app.
     pub login_key: u32,
+    /// Where it is, whose IP its base app login must come from.
     pub addr: SocketAddr,
+    /// The key its channel is encrypted with.
     pub blowfish_key: Vec<u8>,
     /// The player's name, until accounts are stored, empty for the proxy.
     pub name: String,
@@ -163,29 +130,62 @@ pub struct ClientHost {
 /// A message on a link, see the module's documentation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Message {
-    /// A base app's load, its number of players, registering it with the first one.
-    BaseStatus { load: u32 },
-    /// From a base app, it unregisters, taking no more clients, its link kept for those it
-    /// has until it exits; to one, it should exit.
-    BaseStop,
-    /// A request to host a client.
-    ClientHost { request_id: u32, client: ClientHost },
-    /// The address of the base app hosting the client, none if nothing is available.
-    ClientHosted { request_id: u32, base_app: Option<SocketAddrV4> },
+    /// Its sender leaves the link: from a base app, it unregisters, taking no more
+    /// clients, its link kept for those it has until it exits; to one, it should exit.
+    Bye,
+    /// A base app's load, registering it with the first one.
+    BaseStatus {
+        /// Its number of players.
+        load: u32,
+    },
+    /// A request to a base app to host a client.
+    ClientHost {
+        /// The request's id, which its reply gives back.
+        request_id: u32,
+        /// The client to host.
+        client: ClientHost,
+    },
+    /// The reply to a `ClientHost`.
+    ClientHosted {
+        /// The id of the request it answers.
+        request_id: u32,
+        /// The address of the base app hosting the client, as the client is told it, none
+        /// if it doesn't.
+        base_app: Option<SocketAddrV4>,
+    },
+    /// A request of a base app to the login app, to have another base app host one of its
+    /// clients.
+    ClientPlace {
+        /// The request's id, which its reply gives back.
+        request_id: u32,
+        /// The client to place, logging in with its session key.
+        client: ClientHost,
+    },
+    /// The reply to a `ClientPlace`.
+    ClientPlaced {
+        /// The id of the request it answers.
+        request_id: u32,
+        /// The address of the base app hosting the client, as the client is told it, none
+        /// if none does.
+        base_app: Option<SocketAddrV4>,
+    },
 }
 
 /// What a link listener shares with its threads and its local link streams.
 #[derive(Debug)]
 struct ListenerShared {
+    /// The id the next link gets.
     next_id: AtomicU64,
     /// Where to send to every link.
     links: Mutex<HashMap<LinkId, ListenerLink>>,
+    /// Where its links' events go, to the link listener.
     sender: Sender<LinkEvent<LinkId>>,
 }
 
 /// Where a link listener sends to a link.
 #[derive(Debug)]
 enum ListenerLink {
+    /// A link over TCP, written to directly.
     Tcp(TcpStream),
     /// A link stream of this process, given its events directly.
     Local(Sender<LinkEvent>),
@@ -195,19 +195,23 @@ enum ListenerLink {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct LinkId(u64);
 
-/// An event of a link.
+/// An event of a link, of this id on the listener's side, of none on the stream's.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LinkEvent<L = ()> {
+    /// The link opened, or opened again.
     Linked(L),
+    /// A message came on the link.
     Message(L, Message),
-    /// The link closed, an implicit `BaseStop`.
+    /// The link closed, an implicit `Bye`.
     Unlinked(L),
 }
 
 /// Listening for the links of the apps below.
 #[derive(Debug)]
 pub struct LinkListener {
+    /// What it shares with its threads and the local link streams.
     shared: Arc<ListenerShared>,
+    /// Its links' events.
     events: Receiver<LinkEvent<LinkId>>,
 }
 
@@ -238,6 +242,7 @@ impl LinkListener {
         Self::new()
     }
 
+    /// A link listener with no link yet.
     fn new() -> Self {
         let (sender, events) = crossbeam_channel::unbounded();
         let shared = Arc::new(ListenerShared {
@@ -331,19 +336,23 @@ fn listener_link_thread(mut stream: TcpStream, id: LinkId, shared: Arc<ListenerS
 /// Where a link stream sends to its link listener, while linked.
 #[derive(Debug)]
 enum StreamLink {
+    /// A link over TCP, written to directly.
     Tcp(TcpStream),
     /// A link listener of this process, given its events directly.
     Local { id: LinkId, listener: Arc<ListenerShared> },
 }
 
+/// Where a link stream sends, shared with its thread, which sets it once linked.
 type SharedStream = Arc<Mutex<Option<StreamLink>>>;
 
 /// The link to the app above, linking again whenever unlinked, until dropped.
 #[derive(Debug)]
 pub struct LinkStream {
+    /// Whether it no longer links again: dropped, or local.
     stopped: Arc<AtomicBool>,
     /// Where to send to the link listener, while linked.
     stream: SharedStream,
+    /// Its link's events.
     events: Receiver<LinkEvent>,
 }
 
@@ -530,6 +539,7 @@ fn hello(stream: &mut TcpStream) -> Option<SocketAddr> {
     }
 }
 
+/// Read a frame's body, after its length.
 fn read_frame(stream: &mut TcpStream) -> io::Result<Vec<u8>> {
     let len = stream.read_u32()?;
     let mut frame = vec![0; len as usize];
@@ -550,22 +560,28 @@ impl Message {
 
     fn write(&self, buf: &mut Vec<u8>) -> io::Result<()> {
         match self {
+            Self::Bye => buf.write_u8(1)?,
             Self::BaseStatus { load } => {
-                buf.write_u8(1)?;
+                buf.write_u8(2)?;
                 buf.write_u32(*load)?;
             }
-            Self::BaseStop => buf.write_u8(2)?,
             Self::ClientHost { request_id, client } => {
                 buf.write_u8(3)?;
                 buf.write_u32(*request_id)?;
-                buf.write_u32(client.login_key)?;
-                buf.write_string_variable(&client.addr.to_string())?;
-                buf.write_blob_variable(&client.blowfish_key)?;
-                buf.write_string_variable(&client.name)?;
-                write_addr(buf, client.real_base_app)?;
+                write_client(buf, client)?;
             }
             Self::ClientHosted { request_id, base_app } => {
                 buf.write_u8(4)?;
+                buf.write_u32(*request_id)?;
+                write_addr(buf, *base_app)?;
+            }
+            Self::ClientPlace { request_id, client } => {
+                buf.write_u8(5)?;
+                buf.write_u32(*request_id)?;
+                write_client(buf, client)?;
+            }
+            Self::ClientPlaced { request_id, base_app } => {
+                buf.write_u8(6)?;
                 buf.write_u32(*request_id)?;
                 write_addr(buf, *base_app)?;
             }
@@ -575,19 +591,21 @@ impl Message {
 
     fn decode(mut buf: &[u8]) -> io::Result<Self> {
         let message = match buf.read_u8()? {
-            1 => Self::BaseStatus { load: buf.read_u32()? },
-            2 => Self::BaseStop,
+            1 => Self::Bye,
+            2 => Self::BaseStatus { load: buf.read_u32()? },
             3 => Self::ClientHost {
                 request_id: buf.read_u32()?,
-                client: ClientHost {
-                    login_key: buf.read_u32()?,
-                    addr: parse(&buf.read_string_variable()?)?,
-                    blowfish_key: buf.read_blob_variable()?,
-                    name: buf.read_string_variable()?,
-                    real_base_app: read_addr(&mut buf)?,
-                },
+                client: read_client(&mut buf)?,
             },
             4 => Self::ClientHosted {
+                request_id: buf.read_u32()?,
+                base_app: read_addr(&mut buf)?,
+            },
+            5 => Self::ClientPlace {
+                request_id: buf.read_u32()?,
+                client: read_client(&mut buf)?,
+            },
+            6 => Self::ClientPlaced {
                 request_id: buf.read_u32()?,
                 base_app: read_addr(&mut buf)?,
             },
@@ -601,15 +619,38 @@ impl Message {
 
 }
 
+/// Write a client: its login key, address, blowfish key, name and real base app.
+fn write_client(buf: &mut Vec<u8>, client: &ClientHost) -> io::Result<()> {
+    buf.write_u32(client.login_key)?;
+    buf.write_string_variable(&client.addr.to_string())?;
+    buf.write_blob_variable(&client.blowfish_key)?;
+    buf.write_string_variable(&client.name)?;
+    write_addr(buf, client.real_base_app)
+}
+
+/// Read a client, see [`write_client`].
+fn read_client(buf: &mut &[u8]) -> io::Result<ClientHost> {
+    Ok(ClientHost {
+        login_key: buf.read_u32()?,
+        addr: parse(&buf.read_string_variable()?)?,
+        blowfish_key: buf.read_blob_variable()?,
+        name: buf.read_string_variable()?,
+        real_base_app: read_addr(buf)?,
+    })
+}
+
+/// Write an address, as a string, empty for none.
 fn write_addr(buf: &mut Vec<u8>, addr: Option<SocketAddrV4>) -> io::Result<()> {
     buf.write_string_variable(&addr.map(|addr| addr.to_string()).unwrap_or_default())
 }
 
+/// Read an address, see [`write_addr`].
 fn read_addr(buf: &mut &[u8]) -> io::Result<Option<SocketAddrV4>> {
     let addr = buf.read_string_variable()?;
     if addr.is_empty() { Ok(None) } else { parse(&addr).map(Some) }
 }
 
+/// Parse an address read from a link.
 fn parse<T: std::str::FromStr>(addr: &str) -> io::Result<T> {
     addr.parse().map_err(|_| io::Error::new(io::ErrorKind::InvalidData, format!("invalid address {addr:?}")))
 }
@@ -634,7 +675,7 @@ mod tests {
     fn message_round_trip() {
         for message in [
             Message::BaseStatus { load: 3 },
-            Message::BaseStop,
+            Message::Bye,
             Message::ClientHost {
                 request_id: 7,
                 client: client(0xDEADBEEF),
@@ -643,6 +684,14 @@ mod tests {
             Message::ClientHosted {
                 request_id: 7,
                 base_app: Some("127.0.0.1:20017".parse().unwrap()),
+            },
+            Message::ClientPlace {
+                request_id: 8,
+                client: client(0xCAFE),
+            },
+            Message::ClientPlaced {
+                request_id: 8,
+                base_app: Some("127.0.0.1:20018".parse().unwrap()),
             },
         ] {
             let frame = message.encode();
@@ -684,7 +733,7 @@ mod tests {
 
         drop(stream);
         assert_eq!(listener.event_timeout(WAIT), Some(LinkEvent::Unlinked(id)));
-        assert!(listener.send(id, &Message::BaseStop).is_err());
+        assert!(listener.send(id, &Message::Bye).is_err());
 
     }
 

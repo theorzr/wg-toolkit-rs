@@ -19,6 +19,7 @@ use std::borrow::Cow;
 use std::sync::Arc;
 use std::fmt;
 
+use blowfish::cipher::KeyInit;
 use tracing::{debug, warn};
 use blowfish::Blowfish;
 use rand::rngs::OsRng;
@@ -565,10 +566,15 @@ impl App {
     /// freshly generated session key. A client logged in earlier from the same address
     /// is gone, with its entities.
     ///
-    /// This returns the new client, if one was actually waiting for this reply.
-    pub fn answer_login_success(&mut self, addr: SocketAddr, blowfish: Arc<Blowfish>) -> Option<ClientKey> {
+    /// This returns the new client, if one was actually waiting for this reply, or an
+    /// error if the key is no blowfish key.
+    pub fn answer_login_success(&mut self, addr: SocketAddr, blowfish_key: Arc<[u8]>) -> io::Result<Option<ClientKey>> {
 
-        let request_id = self.pending_clients.remove(&addr)?;
+        let blowfish = Blowfish::new_from_slice(&blowfish_key)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid blowfish key"))?;
+        let Some(request_id) = self.pending_clients.remove(&addr) else {
+            return Ok(None);
+        };
 
         if let Some(previous) = self.client_keys.remove(&addr) {
             self.remove_client(previous);
@@ -578,7 +584,7 @@ impl App {
 
         let slot = self.clients.insert(ClientState {
             session_key,
-            blowfish: Arc::clone(&blowfish),
+            blowfish_key,
             player: None,
             witness: None,
             heard: Instant::now(),
@@ -586,14 +592,14 @@ impl App {
         let key = ClientKey { slot, addr };
         self.client_keys.insert(addr, key);
 
-        self.socket.set_encryption(addr, blowfish);
+        self.socket.set_encryption(addr, Arc::new(blowfish));
 
         self.bundle.clear();
         let _ = self.bundle.element_writer().write_simple_reply(SessionKey { session_key }, request_id);
         self.protocol.off_channel(addr).prepare(&mut self.bundle, false);
         let _ = self.socket.send_bundle(&self.bundle, addr);
 
-        Some(key)
+        Ok(Some(key))
 
     }
 
@@ -614,11 +620,16 @@ impl App {
         self.send_simple(client, client::element::SetCellAppExtAddress(cell_app_addr.into()))
     }
 
-    /// A logged in client's session key and blowfish key. A client told to switch base
-    /// app logs in again with both: the session key as its login key, the blowfish key
-    /// for the new channel.
-    pub fn client_keys(&self, client: ClientKey) -> Option<(u32, Arc<Blowfish>)> {
-        self.client(client).ok().map(|client| (client.session_key, Arc::clone(&client.blowfish)))
+    /// A logged in client's session key, which it logs in again with as its login key
+    /// once told to switch base app.
+    pub fn session_key(&self, client: ClientKey) -> Option<u32> {
+        self.client(client).ok().map(|client| client.session_key)
+    }
+
+    /// A logged in client's blowfish key, which its channel keeps once it switches base
+    /// app.
+    pub fn blowfish_key(&self, client: ClientKey) -> Option<Arc<[u8]>> {
+        self.client(client).ok().map(|client| Arc::clone(&client.blowfish_key))
     }
 
     /// Tell the client to disconnect and reconnect to a (possibly different) base app
@@ -807,7 +818,7 @@ struct ClientState {
     /// The session key for this client.
     session_key: u32,
     /// The blowfish key for encryption of this client's packets.
-    blowfish: Arc<Blowfish>,
+    blowfish_key: Arc<[u8]>,
     /// This client's current base-player entity, if any created yet. There's only ever
     /// one at a time (real BigWorld: `Proxy` holds a single client channel, and a base
     /// method call carries no entity id of its own -- it always targets this one).

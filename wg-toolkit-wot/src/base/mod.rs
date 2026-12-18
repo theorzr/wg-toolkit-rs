@@ -132,6 +132,10 @@ const GROUND_EFFECT_MATERIAL: u8 = 0;
 /// their own.
 const CONSUMABLES: [i64; 3] = [1531, 1019, 507];
 
+/// How long a draining base app waits before asking again to place a client of its
+/// garage that no base app took. Our choice.
+const PLACEMENT_RETRY: Duration = Duration::from_secs(5);
+
 /// The least time between two prebattle lists sent to a client. Our choice: each of the
 /// client's list requesters (its prebattle mode's, each mode selector's) asks again 5 s
 /// after any list it gets, so answering every request would multiply them each round.
@@ -197,10 +201,10 @@ pub struct BaseThread {
     /// Clients told to switch base app for their battle, by the session key they will
     /// log in again with, with the IP they will come from, their blowfish key, their
     /// player and vehicle, and their battle's id.
-    pending_switches: HashMap<u32, (IpAddr, Arc<Blowfish>, Player, VehicleLoadout, u32)>,
+    pending_switches: HashMap<u32, (IpAddr, Arc<[u8]>, Player, VehicleLoadout, u32)>,
     /// Clients told to switch base app back to their account, leaving their battle, by
     /// the session key they will log in with, likewise.
-    pending_returns: HashMap<u32, (IpAddr, Arc<Blowfish>, Player)>,
+    pending_returns: HashMap<u32, (IpAddr, Arc<[u8]>, Player)>,
     /// Clients connected for a battle, which get a `schema::Avatar` rather than a
     /// `schema::Account`.
     battle_clients: HashMap<ClientKey, BattleClient>,
@@ -215,6 +219,14 @@ pub struct BaseThread {
     prebattle_of: HashMap<ClientKey, EntityId>,
     /// When each client was last sent a prebattle list, see [`PREBATTLE_LIST_INTERVAL`].
     prebattles_listed: HashMap<ClientKey, Instant>,
+    /// The clients it asked the login app to place on another base app, draining, by the
+    /// id of the request waiting for a reply, see [`Self::place`].
+    placements: HashMap<u32, Placement>,
+    /// The id of its next placement request.
+    next_placement: u32,
+    /// When each client of its garage was last found no other base app, which it asks
+    /// again for [`PLACEMENT_RETRY`] later.
+    unplaced: HashMap<ClientKey, Instant>,
 }
 
 /// A client connected for a battle.
@@ -228,11 +240,34 @@ struct BattleClient {
     avatar: Option<EntityKey<schema::Avatar>>,
 }
 
+/// A client the login app handed over, or another base app placed here, see
+/// [`Message::ClientHost`].
 #[derive(Debug)]
 struct LoginClient {
+    /// Where it is, whose IP its login must come from.
     addr: SocketAddr,
-    blowfish: Arc<Blowfish>,
+    /// The key its channel is encrypted with.
+    blowfish_key: Arc<[u8]>,
+    /// Its player.
     player: Player,
+}
+
+/// A client it asked the login app to place on another base app.
+#[derive(Debug)]
+struct Placement {
+    /// The client.
+    client: ClientKey,
+    /// Where it leaves from.
+    from: PlacementFrom,
+}
+
+/// Where a client placed on another base app leaves from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PlacementFrom {
+    /// Its garage.
+    Garage,
+    /// A battle it left.
+    Battle,
 }
 
 impl BaseThread {
@@ -342,6 +377,9 @@ impl BaseThread {
             next_prebattle: 1,
             prebattle_of: HashMap::new(),
             prebattles_listed: HashMap::new(),
+            placements: HashMap::new(),
+            next_placement: 0,
+            unplaced: HashMap::new(),
         })
 
     }
@@ -362,6 +400,10 @@ impl BaseThread {
 
             if self.drain_requested.load(Ordering::Relaxed) && !self.draining {
                 self.drain();
+            }
+
+            if self.draining {
+                self.place_garage();
             }
 
             if self.draining && self.drained() {
@@ -389,29 +431,24 @@ impl BaseThread {
 
                     // A client coming back from its battle, see `leave_battle`: it gets its
                     // account again once it enables its entities.
-                    if let Some((ip, blowfish, player)) = self.pending_returns.remove(&login.login_key) {
+                    if let Some((ip, blowfish_key, player)) = self.pending_returns.remove(&login.login_key) {
                         if ip != login.addr.ip() {
                             warn!(addr = %login.addr, attempt = login.attempt_num, "Refused a login: invalid address after the switch");
                             continue;
                         }
                         info!(addr = %login.addr, attempt = login.attempt_num, "Logged in, back from the battle");
-                        if let Some(client) = self.app.answer_login_success(login.addr, blowfish) {
-                            self.send_update_frequency(client);
-                            self.players.insert(client, player);
-                        }
+                        self.accept_login(login.addr, blowfish_key, player);
                         continue;
                     }
 
                     // A client coming back for its battle, see `start_battle`.
-                    if let Some((ip, blowfish, player, loadout, battle)) = self.pending_switches.remove(&login.login_key) {
+                    if let Some((ip, blowfish_key, player, loadout, battle)) = self.pending_switches.remove(&login.login_key) {
                         if ip != login.addr.ip() {
                             warn!(addr = %login.addr, attempt = login.attempt_num, "Refused a login: invalid address after the switch");
                             continue;
                         }
                         info!(addr = %login.addr, attempt = login.attempt_num, "Logged in for the battle");
-                        if let Some(client) = self.app.answer_login_success(login.addr, blowfish) {
-                            self.send_update_frequency(client);
-                            self.players.insert(client, player);
+                        if let Some(client) = self.accept_login(login.addr, blowfish_key, player) {
                             self.battle_clients.insert(client, BattleClient {
                                 battle,
                                 loadout,
@@ -426,18 +463,16 @@ impl BaseThread {
                         continue;
                     };
 
-                    if client.addr != login.addr {
+                    // Its IP only: a client placed here from another base app may come
+                    // from another port.
+                    if client.addr.ip() != login.addr.ip() {
                         warn!(addr = %login.addr, attempt = login.attempt_num, "Refused a login: invalid address");
                         continue;
                     }
-                    
+
                     info!(addr = %login.addr, attempt = login.attempt_num, name = %client.player.name, "Logged in");
-                    let LoginClient { blowfish, player, .. } = client;
-                    self.kick(&player.name);
-                    if let Some(client) = self.app.answer_login_success(login.addr, blowfish) {
-                        self.send_update_frequency(client);
-                        self.players.insert(client, player);
-                    }
+                    self.kick(&client.player.name);
+                    self.accept_login(login.addr, client.blowfish_key, client.player);
 
                 }
                 base::Event::EnableEntities(event) => {
@@ -530,7 +565,12 @@ impl BaseThread {
                     }
 
                 }
-                LinkEvent::Message((), Message::BaseStop) => return false,
+                LinkEvent::Message((), Message::ClientPlaced { request_id, base_app }) => {
+                    if let Some(placement) = self.placements.remove(&request_id) {
+                        self.placed(placement, base_app);
+                    }
+                }
+                LinkEvent::Message((), Message::Bye) => return false,
                 LinkEvent::Message((), message) => warn!("Received an unexpected message from the login app: {message:?}"),
             }
         }
@@ -546,16 +586,93 @@ impl BaseThread {
 
     }
 
+    /// A client placed on the base app at this address, or on none: switched to it and
+    /// forgotten, else kept, switched back to this one from its battle if it left one,
+    /// see [`Self::return_from_battle`].
+    fn placed(&mut self, placement: Placement, base_app: Option<SocketAddrV4>) {
+
+        let client = placement.client;
+        if !self.players.contains_key(&client) {
+            return;
+        }
+
+        if let Some(base_app) = base_app {
+            self.forget(client);
+            match self.app.switch_base_app(client, base_app, true) {
+                Ok(()) => info!(%client, %base_app, "Switched a client to another base app, draining"),
+                Err(e) => warn!(%client, "Failed to switch a client to another base app: {e}"),
+            }
+        } else if placement.from == PlacementFrom::Battle {
+            if let Err(e) = self.return_from_battle(client) {
+                warn!(%client, "Failed to switch a client back from its battle: {e}");
+            }
+        } else {
+            debug!(%client, "Kept a client: no other base app took it");
+            self.unplaced.insert(client, Instant::now());
+        }
+
+    }
+
     /// Take no more clients, keeping those it has: it unregisters from the login app, which
     /// no longer hands it any, and stops once they all left, see [`Self::drained`].
     fn drain(&mut self) {
 
         self.draining = true;
-        if let Err(e) = self.link.send(&Message::BaseStop) {
+        if let Err(e) = self.link.send(&Message::Bye) {
             warn!("Failed to unregister from the login app: {e}");
         }
 
         info!(players = self.players.len(), "Started draining, on SIGTERM");
+
+    }
+
+    /// Place the clients of its garage on other base apps, but those in a prebattle,
+    /// those asked for already, and those no base app took a while ago, see
+    /// [`PLACEMENT_RETRY`].
+    fn place_garage(&mut self) {
+
+        let clients = self.accounts.keys()
+            .copied()
+            .filter(|client| !self.prebattle_of.contains_key(client))
+            .filter(|client| !self.placements.values().any(|placement| placement.client == *client))
+            .filter(|client| self.unplaced.get(client).is_none_or(|unplaced| unplaced.elapsed() >= PLACEMENT_RETRY))
+            .collect::<Vec<_>>();
+
+        for client in clients {
+            self.place(client, PlacementFrom::Garage);
+        }
+
+    }
+
+    /// Ask the login app to place a client on another base app, giving its session key
+    /// as its login key, see [`Self::placed`]. Whether it asked.
+    fn place(&mut self, client: ClientKey, from: PlacementFrom) -> bool {
+
+        let Some(session_key) = self.app.session_key(client) else { return false };
+        let Some(blowfish_key) = self.app.blowfish_key(client) else { return false };
+        let Some(player) = self.players.get(&client) else { return false };
+
+        let request_id = self.next_placement;
+        self.next_placement = self.next_placement.wrapping_add(1);
+        let message = Message::ClientPlace {
+            request_id,
+            client: ClientHost {
+                login_key: session_key,
+                addr: client.addr(),
+                blowfish_key: blowfish_key.to_vec(),
+                name: player.name.clone(),
+                real_base_app: None,
+            },
+        };
+
+        if let Err(e) = self.link.send(&message) {
+            warn!(%client, "Failed to ask the login app to place a client: {e}");
+            self.unplaced.insert(client, Instant::now());
+            return false;
+        }
+
+        self.placements.insert(request_id, Placement { client, from });
+        true
 
     }
 
@@ -608,11 +725,10 @@ impl BaseThread {
     /// did. Whether it was switched.
     fn start_battle(&mut self, client: ClientKey, vehicle_id: i64, battle: u32) -> io::Result<bool> {
 
-        let (Some(&account), Some(player), Some((session_key, blowfish))) =
-            (self.accounts.get(&client), self.players.get(&client), self.app.client_keys(client)) else {
-            return Ok(false);
-        };
-        let player = player.clone();
+        let Some(&account) = self.accounts.get(&client) else { return Ok(false) };
+        let Some(player) = self.players.get(&client).cloned() else { return Ok(false) };
+        let Some(session_key) = self.app.session_key(client) else { return Ok(false) };
+        let Some(blowfish_key) = self.app.blowfish_key(client) else { return Ok(false) };
         let loadout = match self.vehicle_loadout(vehicle_id) {
             Ok(loadout) => loadout,
             Err(e) => {
@@ -624,7 +740,7 @@ impl BaseThread {
         self.app.entity(account)?.onArenaCreated()?;
 
         let base_app = advertise::advertised(&self.advertise, self.addr, client.addr());
-        self.pending_switches.insert(session_key, (client.addr().ip(), blowfish, player, loadout, battle));
+        self.pending_switches.insert(session_key, (client.addr().ip(), blowfish_key, player, loadout, battle));
         self.app.switch_base_app(client, base_app, true)?;
         self.accounts.remove(&client);
         self.players.remove(&client);
@@ -773,14 +889,24 @@ impl BaseThread {
 
     }
 
-    /// Leave the client's battle, as the captured server does: switch it to the base
-    /// app again, where it logs in back to its account.
+    /// Leave the client's battle, as the captured server does: switch it to a base app
+    /// again, where it logs in back to its account. Draining, another, which the login
+    /// app places it on, see [`Self::place`], else this one.
     fn leave_battle(&mut self, client: ClientKey) -> io::Result<()> {
-        let (Some((session_key, blowfish)), Some(player)) = (self.app.client_keys(client), self.players.remove(&client)) else {
-            return Ok(());
-        };
+        if self.draining && self.place(client, PlacementFrom::Battle) {
+            Ok(())
+        } else {
+            self.return_from_battle(client)
+        }
+    }
+
+    /// Switch a client leaving its battle back to this base app.
+    fn return_from_battle(&mut self, client: ClientKey) -> io::Result<()> {
+        let Some(session_key) = self.app.session_key(client) else { return Ok(()) };
+        let Some(blowfish_key) = self.app.blowfish_key(client) else { return Ok(()) };
+        let Some(player) = self.players.remove(&client) else { return Ok(()) };
         let base_app = advertise::advertised(&self.advertise, self.addr, client.addr());
-        self.pending_returns.insert(session_key, (client.addr().ip(), blowfish, player));
+        self.pending_returns.insert(session_key, (client.addr().ip(), blowfish_key, player));
         self.quit_battle(client);
         self.battle_clients.remove(&client);
         self.app.switch_base_app(client, base_app, true)?;
@@ -815,6 +941,24 @@ impl BaseThread {
             });
 
         }
+
+    }
+
+    /// Accept a client's login, its channel encrypted with this key: it gets the update
+    /// frequency, and plays as this player.
+    fn accept_login(&mut self, addr: SocketAddr, blowfish_key: Arc<[u8]>, player: Player) -> Option<ClientKey> {
+
+        let client = match self.app.answer_login_success(addr, blowfish_key) {
+            Ok(client) => client?,
+            Err(e) => {
+                warn!(%addr, "Failed to accept a login: {e}");
+                return None;
+            }
+        };
+
+        self.send_update_frequency(client);
+        self.players.insert(client, player);
+        Some(client)
 
     }
 
@@ -876,6 +1020,7 @@ impl BaseThread {
         self.quit_battle(client);
         self.battle_clients.remove(&client);
         self.prebattles_listed.remove(&client);
+        self.unplaced.remove(&client);
     }
 
     /// Take a client gone out of its prebattle, closing the prebattle if it was its
@@ -1630,19 +1775,21 @@ fn invalid_data(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.to_string())
 }
 
-/// The client the login app handed over, if valid, logging in as the given player.
+/// The client the login app handed over, if its blowfish key is one, logging in as the
+/// given player.
 fn login_client(client: &ClientHost, player: Player) -> Option<LoginClient> {
-    match Blowfish::new_from_slice(&client.blowfish_key) {
-        Ok(blowfish) => Some(LoginClient {
-            addr: client.addr,
-            blowfish: Arc::new(blowfish),
-            player,
-        }),
-        Err(_) => {
-            warn!(addr = %client.addr, "Refused a client with an invalid blowfish key: {:?}", client.blowfish_key);
-            None
-        }
+
+    if <Blowfish as KeyInit>::new_from_slice(&client.blowfish_key).is_err() {
+        warn!(addr = %client.addr, "Refused a client with an invalid blowfish key: {:?}", client.blowfish_key);
+        return None;
     }
+
+    Some(LoginClient {
+        addr: client.addr,
+        blowfish_key: Arc::from(client.blowfish_key.as_slice()),
+        player,
+    })
+
 }
 
 /// The properties of a battle's space, as captured: three records the client expects,
