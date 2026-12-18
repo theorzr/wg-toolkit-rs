@@ -64,6 +64,11 @@ entity_schema! {
             fn receiveServerStats(stats: ServerStats);
             fn receiveQueueInfo(info: Pickle);
             fn onEnqueued(queue_type: u8);
+            /// It could not join the queue of this type, why as `JOIN_FAILURE`, and an
+            /// error text.
+            fn onEnqueueFailure(queue_type: u8, error_code: u8, error: String);
+            /// A notification of the notification center (WGNC), as its XML document.
+            fn receiveNotification(notification: String);
             fn onDequeued(queue_type: u8);
             fn onTokenReceived(request_id: u16, token_type: u8, data: Pickle);
             fn onKickedFromServer(reason: String, kick_reason_type: u8, expiry_time: u32);

@@ -9,12 +9,14 @@ mod tool;
 mod link;
 mod game;
 
-use std::net::{SocketAddr, SocketAddrV4};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::ffi::OsString;
+use std::str::FromStr;
 use std::sync::Arc;
 use std::fs::File;
+use std::fmt;
 use std::fs;
 
 use rsa::pkcs8::{DecodePrivateKey, DecodePublicKey};
@@ -142,27 +144,28 @@ pub struct AppProxyArgs {
     pub capture: CaptureArgs,
 }
 
-/// Run base apps for development, from every new build.
+/// Run base apps for development, as clients come, from every new build.
 ///
-/// Like a manager, it starts the base apps linking with a login app (`app login`) itself:
-/// `app base`, given the arguments after `--`, each in a child process, from this
-/// program's file. Once that file is replaced, by a
-/// new build say, it starts a new base app from it, on the next of its `--ports`, then
-/// has the old one drain, see `app base`: its garage's players switch to the new one at
-/// once, the others as they leave their battle. Ctrl-C stops it all at once; SIGTERM
-/// drains its base apps first.
+/// Like a manager, it links with a login app (`app login`) as a base app would, and has
+/// its own base apps host the clients it is asked to: `app base`, given the arguments
+/// after `--`, each in a child process linking with it. It starts one from this
+/// program's file when a client comes and none runs, or when every one drains, killed
+/// ones simply forgotten. Once that file is replaced, by a new build say, it starts a new
+/// base app from it if one runs, on the first free port of its `--bind` range, then has
+/// the old one drain, see `app base`: its garage's players switch to the new one at once,
+/// the others as they leave their battle. Ctrl-C stops it all at once; SIGTERM drains
+/// its base apps first.
 #[derive(Debug, Args)]
 pub struct AppDevArgs {
-    /// The address where its first base app should be bound, the next ones on the next
-    /// ports.
-    #[arg(long, default_value = "127.0.0.1:20017")]
-    pub bind: SocketAddrV4,
-    /// How many ports its base apps take, from `--bind`'s on, one each: as many base apps
-    /// may run at once, the newest and those still draining.
-    #[arg(long, default_value_t = 4, value_parser = clap::value_parser!(u16).range(1..))]
-    pub ports: u16,
+    /// The address where its base apps should be bound, with the range of their ports,
+    /// one each: as many base apps may run at once, the newest and those still draining.
+    #[arg(long, default_value = "127.0.0.1:20017-20020", value_name = "IP:FIRST-LAST")]
+    pub bind: BindRange,
+    /// The login app to link with, its `--bind-link`.
+    #[arg(long, default_value = "127.0.0.1:20019")]
+    pub login_link: SocketAddr,
     /// The arguments of its base apps after `--`, as `app base` takes them but its
-    /// `--bind`: `--login-link`, `--give-vehicle`…
+    /// `--bind` and `--login-link`: `--give-vehicle`…
     #[arg(last = true)]
     pub base_args: Vec<OsString>,
 }
@@ -209,23 +212,24 @@ pub struct ProxyArgs {
 /// Run a WoT server for development: a login app, and base apps from every new build.
 ///
 /// It runs the login app, and the development manager of its base apps, see `app dev`:
-/// they are `app base`, given the arguments after `--` and linking with this login app,
-/// each in a child process. Ctrl-C stops it all at once; SIGTERM drains its base apps
+/// they are `app base`, given the arguments after `--`, each in a child process, started
+/// as clients come. Ctrl-C stops it all at once; SIGTERM drains its base apps
 /// first, and it stops with them.
 #[derive(Debug, Args)]
 pub struct DevArgs {
-    #[command(flatten)]
-    pub apps: AppsArgs,
+    /// The address where the login app should be bound.
+    #[arg(long, default_value = "127.0.0.1:20016")]
+    pub bind_login_app: SocketAddrV4,
+    /// The address where its base apps should be bound, with the range of their ports,
+    /// one each: as many base apps may run at once, the newest and those still draining.
+    #[arg(long, default_value = "127.0.0.1:20017-20020", value_name = "IP:FIRST-LAST")]
+    pub bind_base_app: BindRange,
     #[command(flatten)]
     pub login: LoginArgs,
     /// The name of the players logging in without a username, by token, until
     /// accounts are stored.
     #[arg(long, default_value = "Player")]
     pub name: String,
-    /// How many ports its base apps take, from `--bind-base-app`'s on, one each: as many
-    /// base apps may run at once, the newest and those still draining.
-    #[arg(long, default_value_t = 4, value_parser = clap::value_parser!(u16).range(1..))]
-    pub ports: u16,
     /// The arguments of its base apps after `--`, as `app base` takes them but its
     /// `--bind` and `--login-link`: `--give-vehicle`…
     #[arg(last = true)]
@@ -659,6 +663,99 @@ impl RealLoginArgs {
 
         Ok(Some(Arc::new(RsaPublicKey::from_public_key_pem(&pub_key_content)
             .map_err(|e| format!("Failed to decode PEM public key: {e}"))?)))
+
+    }
+
+}
+
+/// Addresses to bind base apps at, one per port of a range, as `<ip>:<first>-<last>`, of
+/// two ports at least: a new build's base app starts beside the old one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BindRange {
+    /// The address bound, on every port.
+    ip: Ipv4Addr,
+    /// The first port of the range.
+    first_port: u16,
+    /// The last port of the range, included.
+    last_port: u16,
+}
+
+impl BindRange {
+
+    /// The first address of the range.
+    pub fn first(&self) -> SocketAddrV4 {
+        SocketAddrV4::new(self.ip, self.first_port)
+    }
+
+    /// Every address of the range, the first port first.
+    pub fn addrs(&self) -> impl Iterator<Item = SocketAddrV4> + '_ {
+        (self.first_port..=self.last_port).map(|port| SocketAddrV4::new(self.ip, port))
+    }
+
+}
+
+impl FromStr for BindRange {
+
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+
+        let Some(ip_ports) = value.rsplit_once(':') else {
+            return Err(format!("Expected <ip>:<first>-<last>, got {value}"));
+        };
+
+        let Some(port_range) = ip_ports.1.split_once('-') else {
+            return Err(format!("Expected a range of ports, <first>-<last>, got {}", ip_ports.1));
+        };
+
+        let ip = ip_ports.0.parse::<Ipv4Addr>()
+            .map_err(|e| format!("Expected an IPv4 address, got {}: {e}", ip_ports.0))?;
+        let range = Self {
+            ip,
+            first_port: parse_port(port_range.0)?,
+            last_port: parse_port(port_range.1)?,
+        };
+
+        if range.last_port <= range.first_port {
+            return Err(format!("Expected two ports at least, the last after the first, got {}", ip_ports.1));
+        }
+
+        Ok(range)
+
+    }
+
+}
+
+impl fmt::Display for BindRange {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}:{}-{}", self.ip, self.first_port, self.last_port)
+    }
+}
+
+/// Parse a port of a range.
+fn parse_port(port: &str) -> Result<u16, String> {
+    port.parse::<u16>().map_err(|e| format!("Expected a port, got {port}: {e}"))
+}
+
+
+#[cfg(test)]
+mod tests {
+
+    use super::*;
+
+    #[test]
+    fn bind_range_parse() {
+
+        let range = "0.0.0.0:20017-20020".parse::<BindRange>().unwrap();
+        assert_eq!(range.first(), SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 20017));
+        assert_eq!(range.addrs().count(), 4);
+        assert_eq!(range.to_string(), "0.0.0.0:20017-20020");
+
+        assert!("127.0.0.1:20017".parse::<BindRange>().is_err());
+        assert!("127.0.0.1:20017-20017".parse::<BindRange>().is_err());
+        assert!("127.0.0.1:20020-20017".parse::<BindRange>().is_err());
+        assert!("127.0.0.1:20017-".parse::<BindRange>().is_err());
+        assert!("20017-20020".parse::<BindRange>().is_err());
 
     }
 

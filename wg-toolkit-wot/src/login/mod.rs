@@ -8,6 +8,7 @@ mod proxy;
 use crate::{init_tracing, AppLoginArgs, CliResult};
 use crate::link::LinkListener;
 
+pub use link::LoginLinkListener;
 pub use server::LoginThread;
 pub use proxy::LoginProxy;
 

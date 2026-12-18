@@ -40,7 +40,7 @@ impl<T: Send + 'static> ThreadPoll<T> {
         let id = UNIQUE_ID.fetch_add(1, Ordering::Relaxed);
         
         thread::Builder::new()
-            .name(format!("poll-worker-{id:04x}"))
+            .name(format!("poll-{id:04x}"))
             .spawn(move || {
                 trace!("New poll worker #{id:04X} ({name}, handle: {with_handle})");
                 while let Some(value) = producer() {

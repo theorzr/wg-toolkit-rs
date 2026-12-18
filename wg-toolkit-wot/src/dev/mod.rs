@@ -1,41 +1,58 @@
-//! The development manager, `app dev`: base apps, `app base` in child processes, started
-//! again from this program's file whenever that file is replaced, by a new build say.
-//! The new base app takes the clients, the old one draining once the new one runs, see
-//! the `link` module.
-//!
-//! It is no manager app of the `link` module: it links with nothing itself, its base apps
-//! link with their login app on their own, the one their arguments give.
+//! The development manager, `app dev`: a manager of base apps, see the `link` module.
+//! It links with a login app as a base app would, and has its own base apps, `app base`
+//! in child processes linking with it, host the clients it is asked to, and those its
+//! draining ones place. It starts one from this program's file as it starts, and again
+//! when clients wait for one and none is starting, killed ones simply forgotten. Once
+//! that file is replaced, by a new build say, a new base app starts from it and takes
+//! the clients, the old one draining once the new one runs.
 
 mod base;
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
+use std::net::{SocketAddr, SocketAddrV4};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::net::SocketAddrV4;
 use std::ffi::OsString;
 use std::sync::Arc;
 use std::{env, fs};
 use std::thread;
 
 use signal_hook::consts::SIGTERM;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
-use crate::{init_tracing, AppDevArgs, CliResult};
+use crate::link::{LinkEvent, LinkListener, LinkStream, Message, LINK_POLL};
+use crate::{init_tracing, AppDevArgs, BindRange, CliResult};
+use crate::login::LoginLinkListener;
 
 use self::base::DevBase;
 
 
-/// How often it looks at its program's file, and at its base apps. Our choice.
+/// How often it looks at its program's file, and at its base apps' processes. Our
+/// choice.
 const WATCH_POLL: Duration = Duration::from_secs(1);
+
+/// How long it holds a client while a base app starts to host it, before telling it is
+/// hosted nowhere: a
+/// base app given many vehicles starts in about 12 s, and a client gives up about 17 s
+/// after its first login request, 10 requests 1 s apart, each waited for 8 s (BigWorld's
+/// `LoginRequestProtocol`). Our choice, within the login app's own wait for an answer.
+const BASE_START_WAIT: Duration = Duration::from_secs(16);
 
 
 pub fn run(args: AppDevArgs, game_dir: &Path) -> CliResult<()> {
+
     init_tracing("dev-trace.jsonl")?;
-    DevManager::new(args, game_dir)?.run()
+
+    let login_link = LinkStream::connect(args.login_link)
+        .map_err(|e| format!("Failed to link with the login app: {e}"))?;
+    DevManager::new(args.bind, args.base_args, login_link, game_dir)?.run()
+
 }
 
 
-/// The development manager, starting its base apps from every new build.
+/// The development manager, starting its base apps as clients come, from every new
+/// build.
 #[derive(Debug)]
 pub struct DevManager {
     /// This program's file, which its base apps start from, its path as it was started:
@@ -45,19 +62,44 @@ pub struct DevManager {
     game_dir: PathBuf,
     /// The arguments its base apps get after their address, as `app base` takes them.
     base_args: Vec<OsString>,
-    /// The first of its base apps' addresses.
-    first_base: SocketAddrV4,
-    /// How many ports its base apps take, from the first one's on, one each: as many base
-    /// apps may run at once, the newest and those still draining.
-    base_ports: u16,
-    /// Its base apps, the newest last.
+    /// Where its base apps are bound, one per port: as many base apps may run at once, the
+    /// newest and those still draining.
+    binds: BindRange,
+    /// Its link with the login app, which it registers with as a base app.
+    login_link: LinkStream,
+    /// The load last told to the login app, none when it should be told again.
+    load: Option<u32>,
+    /// Where its base apps link with it.
+    base_link: SocketAddr,
+    /// Its links with its base apps, which host the clients it is asked to, and those its
+    /// draining ones place, held while none is registered.
+    base_links: LoginLinkListener,
+    /// The ids of the login app's requests its base apps are asked, by their client's
+    /// address.
+    request_ids: HashMap<SocketAddr, u32>,
+    /// Its base apps' processes, the newest last.
     bases: Vec<DevBase>,
+    /// Whether a base app is to start.
+    base_start: DevBaseStart,
     /// The program's file its newest base app started from.
     exe_stamp: Option<ExeStamp>,
     /// The program's file as seen at the last look, when it changed since.
     seen_stamp: Option<ExeStamp>,
+    /// When it looks at its program's file and its base apps' processes next.
+    next_watch: Instant,
     /// Set on SIGTERM, which has it drain its base apps and stop.
     stop_requested: Arc<AtomicBool>,
+}
+
+/// Whether a base app is to start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DevBaseStart {
+    /// None is.
+    Done,
+    /// One is, as the manager starts, for the clients held or for a new build.
+    Wanted,
+    /// One is, waiting for a free port, every one taken.
+    Delayed,
 }
 
 /// A program's file, as far as telling it was replaced goes.
@@ -71,9 +113,15 @@ struct ExeStamp {
 
 impl DevManager {
 
-    /// A manager with no base app yet, stopping on SIGTERM, its base apps' arguments
-    /// checked.
-    pub fn new(args: AppDevArgs, game_dir: &Path) -> CliResult<Self> {
+    /// A manager linked with the login app there, its base apps bound in this range,
+    /// given these arguments, checked, as `app base` takes them but its `--bind` and
+    /// `--login-link`, its first base app to start, stopping on SIGTERM.
+    pub fn new(
+        binds: BindRange,
+        base_args: Vec<OsString>,
+        login_link: LinkStream,
+        game_dir: &Path,
+    ) -> CliResult<Self> {
 
         let exe = env::current_exe()
             .map_err(|e| format!("Failed to find this program's file: {e}"))?;
@@ -81,46 +129,63 @@ impl DevManager {
         signal_hook::flag::register(SIGTERM, Arc::clone(&stop_requested))
             .map_err(|e| format!("Failed to handle SIGTERM: {e}"))?;
 
-        DevBase::check_args(game_dir, &args.base_args, args.bind)
+        let link_listener = LinkListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .map_err(|e| format!("Failed to listen for the base apps: {e}"))?;
+        let base_link = link_listener.addr().ok_or("The manager listens nowhere")?;
+
+        DevBase::check_args(game_dir, &base_args, binds.first(), base_link)
             .map_err(|e| format!("Refused the base apps' arguments: {e}"))?;
 
         Ok(Self {
             exe,
             game_dir: game_dir.to_path_buf(),
-            base_args: args.base_args,
-            first_base: args.bind,
-            base_ports: args.ports,
+            base_args,
+            binds,
+            login_link,
+            load: None,
+            base_link,
+            base_links: LoginLinkListener::holding(link_listener, BASE_START_WAIT),
+            request_ids: HashMap::new(),
             bases: Vec::new(),
+            base_start: DevBaseStart::Wanted,
             exe_stamp: None,
             seen_stamp: None,
+            next_watch: Instant::now(),
             stop_requested,
         })
 
     }
 
-    /// Start a base app, then another whenever the program's file is replaced, draining
-    /// the older ones once it runs, until stopped.
+    /// Have its base apps host the clients it is asked to, starting one now and when
+    /// clients wait for one, and another whenever the program's file is replaced while
+    /// one runs, draining the older ones once it runs, until stopped.
     pub fn run(mut self) -> CliResult<()> {
 
         info!(exe = %self.exe.display(), "Watching for new builds: {}", self.exe.display());
         self.exe_stamp = self.exe_stamp();
-        self.start_base();
 
         loop {
 
-            thread::sleep(WATCH_POLL);
-            self.reap_bases();
+            thread::sleep(LINK_POLL);
+            self.link_events();
 
-            if self.stop_requested.load(Ordering::Relaxed) {
-                return self.stop();
-            }
-
-            if self.exe_replaced() {
-                info!("Found a new build, starting its base app");
+            if self.base_start != DevBaseStart::Done {
                 self.start_base();
             }
 
-            self.drain_older_bases();
+            if self.next_watch <= Instant::now() {
+
+                self.next_watch += WATCH_POLL;
+                self.reap_bases();
+
+                if self.stop_requested.load(Ordering::Relaxed) {
+                    return self.stop();
+                }
+
+                self.watch_exe();
+                self.drain_older_bases();
+
+            }
 
         }
 
@@ -135,24 +200,89 @@ impl DevManager {
         })
     }
 
-    /// Start a base app from the program's file, on the first port no other takes.
+    /// Handle what came on its links: the login app's requests, its base apps' answers,
+    /// starting a base app for the clients held, and tell the login app its load when it
+    /// changed.
+    fn link_events(&mut self) {
+
+        while let Some(event) = self.login_link.try_event() {
+            match event {
+                LinkEvent::Linked(()) => {
+                    self.load = None;
+                }
+                LinkEvent::Message((), Message::ClientHost { request_id, client }) => {
+                    self.request_ids.insert(client.addr, request_id);
+                    self.base_links.host_client(client);
+                }
+                LinkEvent::Message((), Message::Bye) => {
+                    info!("Received a bye from the login app");
+                    self.stop_requested.store(true, Ordering::Relaxed);
+                }
+                LinkEvent::Message((), message) => {
+                    warn!("Received an unexpected message from the login app: {message:?}");
+                }
+                LinkEvent::Unlinked(()) => {}
+            }
+        }
+
+        while let Some(hosted) = self.base_links.poll() {
+            if let Some(request_id) = self.request_ids.remove(&hosted.client.addr) {
+                self.answer_host(request_id, hosted.base_app);
+            }
+        }
+
+        if self.base_links.held() != 0 {
+            self.start_base_for_held();
+        }
+
+        let load = self.base_links.load();
+        if self.load != Some(load) && self.login_link.send(&Message::BaseStatus { load }).is_ok() {
+            self.load = Some(load);
+        }
+
+    }
+
+    /// Answer the login app's request to host a client: hosted by the base app at this
+    /// address, as the client is told it, or by none.
+    fn answer_host(&self, request_id: u32, base_app: Option<SocketAddrV4>) {
+        if let Err(e) = self.login_link.send(&Message::ClientHosted { request_id, base_app }) {
+            debug!("Failed to answer the login app hosting a client: {e}");
+        }
+    }
+
+    /// Start a base app for the clients held, when none is starting, every one left
+    /// draining.
+    fn start_base_for_held(&mut self) {
+        if self.base_start == DevBaseStart::Done && self.bases.iter().all(DevBase::draining) {
+            info!(held = self.base_links.held(), "Starting a base app for the clients waiting for one");
+            self.base_start = DevBaseStart::Wanted;
+        }
+    }
+
+    /// Start a base app from the program's file, on the first port no other takes, once
+    /// one is free.
     fn start_base(&mut self) {
 
-        let addr = (0..self.base_ports)
-            .filter_map(|offset| self.first_base.port().checked_add(offset))
-            .map(|port| SocketAddrV4::new(*self.first_base.ip(), port))
-            .find(|addr| self.bases.iter().all(|base| base.addr() != *addr));
-
-        let Some(addr) = addr else {
-            warn!(bases = self.bases.len(), "Refused to start a base app: every port is taken");
+        let Some(addr) = self.free_base_addr() else {
+            if self.base_start == DevBaseStart::Wanted {
+                warn!(bases = self.bases.len(), "Delayed a base app: every port is taken");
+                self.base_start = DevBaseStart::Delayed;
+            }
             return;
         };
 
-        match DevBase::start(&self.exe, &self.game_dir, &self.base_args, addr) {
+        self.base_start = DevBaseStart::Done;
+
+        match DevBase::start(&self.exe, &self.game_dir, &self.base_args, addr, self.base_link) {
             Ok(base) => self.bases.push(base),
             Err(e) => warn!(port = addr.port(), "Failed to start a base app: {e}"),
         }
 
+    }
+
+    /// The first address of the range no base app takes, if any.
+    fn free_base_addr(&self) -> Option<SocketAddrV4> {
+        self.binds.addrs().find(|addr| self.bases.iter().all(|base| base.addr() != *addr))
     }
 
     /// Forget the base apps that exited.
@@ -160,16 +290,21 @@ impl DevManager {
         self.bases.retain_mut(|base| !base.exited());
     }
 
-    /// Drain its base apps, then stop once they all exited.
+    /// Leave the login app and drain its base apps, then stop once they all exited.
     fn stop(mut self) -> CliResult<()> {
 
         info!(bases = self.bases.len(), "Stopping, on SIGTERM, once the base apps drained");
+        if let Err(e) = self.login_link.send(&Message::Bye) {
+            debug!("Failed to leave the login app: {e}");
+        }
+
         for base in &mut self.bases {
             base.drain();
         }
 
         while !self.bases.is_empty() {
-            thread::sleep(WATCH_POLL);
+            thread::sleep(LINK_POLL);
+            self.link_events();
             self.reap_bases();
         }
 
@@ -178,8 +313,25 @@ impl DevManager {
 
     }
 
-    /// Whether the program's file was replaced since its newest base app started, and
-    /// stayed so since the last look, a build being written.
+    /// Look at the program's file, starting a base app from a new build while one runs:
+    /// with none running, the next one starts from it anyway.
+    fn watch_exe(&mut self) {
+
+        if !self.exe_replaced() {
+            return;
+        }
+
+        if self.bases.iter().all(DevBase::draining) {
+            info!("Found a new build, for the next base app");
+        } else {
+            info!("Found a new build, starting its base app");
+            self.base_start = DevBaseStart::Wanted;
+        }
+
+    }
+
+    /// Whether the program's file was replaced since the last new build, and stayed so
+    /// since the last look, a build being written.
     fn exe_replaced(&mut self) -> bool {
 
         let stamp = self.exe_stamp();
@@ -202,12 +354,12 @@ impl DevManager {
     /// Drain the base apps older than the newest, once it runs.
     fn drain_older_bases(&mut self) {
 
-        let Some((newest, older)) = self.bases.split_last_mut() else { return };
-        if !newest.running() {
+        if !self.bases.last().is_some_and(DevBase::running) {
             return;
         }
 
-        for base in older.iter_mut().filter(|base| !base.draining()) {
+        let older = self.bases.len() - 1;
+        for base in self.bases[..older].iter_mut().filter(|base| !base.draining()) {
             base.drain();
         }
 

@@ -218,14 +218,21 @@ impl MapRegistry {
         let fs = self.fs.clone();
         let name = registered.def.name.clone();
         let geometry = registered.def.geometry.clone();
-        let thread = thread::spawn(move || {
-            let start = Instant::now();
-            let space = Space::load(&fs, &geometry, gameplay.name())?;
-            info!(map = %name, ?gameplay, "Loaded a map's space in {:.1?}", start.elapsed());
-            Ok(space)
-        });
+        let res = thread::Builder::new()
+            .name("map-loader".to_string())
+            .spawn(move || {
+                let start = Instant::now();
+                let space = Space::load(&fs, &geometry, gameplay.name())?;
+                info!(map = %name, ?gameplay, "Loaded a map's space in {:.1?}", start.elapsed());
+                Ok(space)
+            });
 
-        registered.spaces.insert(gameplay, MapSpace::Loading(thread));
+        match res {
+            Ok(thread) => {
+                registered.spaces.insert(gameplay, MapSpace::Loading(thread));
+            }
+            Err(e) => warn!(map = %registered.def.name, ?gameplay, "Failed to start loading a map's space: {e}"),
+        }
 
     }
 

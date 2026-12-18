@@ -77,6 +77,7 @@ use battle::{
     ArenaBonusType, ArenaGuiType, Arrival, Battle, BattleOptions, BattleSetup, Gathering, Lineup, Team,
 };
 use garage::contacts::{self, REQUEST_USERS_ROSTER_COMMAND};
+use messenger::{BattleChannel, ChatReceiver};
 use garage::player::{AccountIds, Player};
 use garage::account::{self, Garage};
 use map::{MapId, MapModes, MapRegistry};
@@ -135,6 +136,16 @@ const CONSUMABLES: [i64; 3] = [1531, 1019, 507];
 /// How long a draining base app waits before asking again to place a client of its
 /// garage that no base app took. Our choice.
 const PLACEMENT_RETRY: Duration = Duration::from_secs(5);
+
+/// What a draining base app tells its players, in a notification in their garage, in
+/// their chat in a battle. Our choice.
+const DRAINING_TEXT: &str = "This server is being updated: you are moving to the new one, \
+    at once from your garage, once your battle or training room is over.";
+
+/// How long a drained base app keeps running after it last switched a client to another
+/// base app: its switch is sent at its next poll, and sent again until acknowledged.
+/// Our choice.
+const SWITCH_LINGER: Duration = Duration::from_secs(2);
 
 /// The least time between two prebattle lists sent to a client. Our choice: each of the
 /// client's list requesters (its prebattle mode's, each mode selector's) asks again 5 s
@@ -227,6 +238,8 @@ pub struct BaseThread {
     /// When each client of its garage was last found no other base app, which it asks
     /// again for [`PLACEMENT_RETRY`] later.
     unplaced: HashMap<ClientKey, Instant>,
+    /// When it last switched a client to another base app, see [`SWITCH_LINGER`].
+    last_switch: Option<Instant>,
 }
 
 /// A client connected for a battle.
@@ -268,6 +281,13 @@ enum PlacementFrom {
     Garage,
     /// A battle it left.
     Battle,
+}
+
+/// Why a client could not join the battle queue, numbered as the client's `JOIN_FAILURE`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QueueJoinFailure {
+    /// The queue takes nobody, its base app draining.
+    QueueFailure = 18,
 }
 
 impl BaseThread {
@@ -380,6 +400,7 @@ impl BaseThread {
             placements: HashMap::new(),
             next_placement: 0,
             unplaced: HashMap::new(),
+            last_switch: None,
         })
 
     }
@@ -599,7 +620,10 @@ impl BaseThread {
         if let Some(base_app) = base_app {
             self.forget(client);
             match self.app.switch_base_app(client, base_app, true) {
-                Ok(()) => info!(%client, %base_app, "Switched a client to another base app, draining"),
+                Ok(()) => {
+                    info!(%client, %base_app, "Switched a client to another base app, draining");
+                    self.last_switch = Some(Instant::now());
+                }
                 Err(e) => warn!(%client, "Failed to switch a client to another base app: {e}"),
             }
         } else if placement.from == PlacementFrom::Battle {
@@ -623,6 +647,40 @@ impl BaseThread {
         }
 
         info!(players = self.players.len(), "Started draining, on SIGTERM");
+        self.tell_draining();
+
+    }
+
+    /// Tell its players it drains, see [`DRAINING_TEXT`]: those in their garage with a
+    /// notification, those in a battle in its chat.
+    fn tell_draining(&mut self) {
+
+        let notification_id = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(1, |since| since.as_millis() as i64);
+        let notification = draining_notification(notification_id);
+
+        for (client, &account) in &self.accounts {
+            let res = self.app.entity(account)
+                .and_then(|mut entity| entity.receiveNotification(notification.clone()));
+
+            if let Err(e) = res {
+                warn!(%client, "Failed to tell a client the server drains: {e}");
+            }
+        }
+
+        for (client, battle_client) in &self.battle_clients {
+            let Some(avatar) = battle_client.avatar else { continue };
+            let res = ChatReceiver::Avatar(avatar).server_message(
+                &mut self.app,
+                BattleChannel::Team,
+                DRAINING_TEXT,
+                false,
+            );
+            if let Err(e) = res {
+                warn!(%client, "Failed to tell a client the server drains: {e}");
+            }
+        }
 
     }
 
@@ -676,9 +734,14 @@ impl BaseThread {
 
     }
 
-    /// Whether it has no client left, nor any switching to it.
+    /// Whether it has no client left, nor any switching to it, the last it switched to
+    /// another base app given time to receive it, see [`SWITCH_LINGER`].
     fn drained(&self) -> bool {
-        self.players.is_empty() && self.pending_switches.is_empty() && self.pending_returns.is_empty()
+        let switches_sent = self.last_switch.is_none_or(|last_switch| last_switch.elapsed() >= SWITCH_LINGER);
+        self.players.is_empty()
+            && self.pending_switches.is_empty()
+            && self.pending_returns.is_empty()
+            && switches_sent
     }
 
     /// Launch a battle for the clients in the queue once due: [`Self::queue_wait`] after
@@ -687,9 +750,11 @@ impl BaseThread {
     /// [`Self::gather`].
     fn launch_battle(&mut self) {
 
-        if !self.queued_since.is_some_and(|since| since.elapsed() >= self.queue_wait) {
+        // A draining base app starts no battle, its queued clients placed on another.
+        if self.draining || !self.queued_since.is_some_and(|since| since.elapsed() >= self.queue_wait) {
             return;
         }
+
         self.queued_since = None;
         let id = self.next_battle;
         self.next_battle += 1;
@@ -1197,19 +1262,24 @@ impl BaseThread {
                     self.stream(client, account, request_id, &data)?;
                 }
             }
-            // `[revision, crc32 of the cached data, 0]`: a full sync from revision 0, else
-            // nothing new, the updates being sent as they happen.
+            // `[revision, crc32 of the cached data, 0]`: nothing new from the account's own
+            // revision, the updates being sent as they happen, else a full sync, from
+            // revision 0 or from one of another base app, a client switched from it, which
+            // then asks again from the account's revision.
             schema::AccountBase::DoCmdInt3 { request_id, cmd: CMD_SYNC_DATA, arg0: revision, .. } => {
+
                 let current = self.players.get(&client)
                     .ok_or_else(|| invalid_data("Syncing the account of no player"))?
                     .revision;
-                if revision == 0 {
-                    let data = account::compress(&self.garage.data(current))?;
-                    self.stream(client, account, request_id, &data)?;
-                } else {
+
+                if revision == current {
                     let ext = pickle_dict([("prevRev", PickleValue::from(revision)), ("rev", PickleValue::from(current))]);
                     self.app.entity(account)?.onCmdResponseExt(request_id, RES_SUCCESS, String::new(), Pickle(ext))?;
+                } else {
+                    let data = account::compress(&self.garage.data(current))?;
+                    self.stream(client, account, request_id, &data)?;
                 }
+                
             }
             // `[cache version, latest change time in cache, 0]`, answered with the
             // `(cache version, [(vehicle type, change time, dossier)])` changed since,
@@ -1236,10 +1306,16 @@ impl BaseThread {
                 let (Some(&queue_type), Some(&vehicle_id)) = (queue_args.first(), queue_args.get(1)) else {
                     return Err(invalid_data("Missing the queue type or the vehicle"));
                 };
-                self.enqueued.insert(client, vehicle_id.into());
-                self.queued_since.get_or_insert_with(Instant::now);
-                self.app.entity(account)?.onEnqueued(queue_type as u8)?;
-                info!(%client, vehicle_id, queued = self.enqueued.len(), "Enqueued a client");
+                if self.draining {
+                    let failure = QueueJoinFailure::QueueFailure;
+                    self.app.entity(account)?.onEnqueueFailure(queue_type as u8, failure as u8, String::new())?;
+                    info!(%client, "Refused to enqueue a client: draining");
+                } else {
+                    self.enqueued.insert(client, vehicle_id.into());
+                    self.queued_since.get_or_insert_with(Instant::now);
+                    self.app.entity(account)?.onEnqueued(queue_type as u8)?;
+                    info!(%client, vehicle_id, queued = self.enqueued.len(), "Enqueued a client");
+                }
             }
             // Told it left whether it was in the queue or not, so that it shows it left.
             schema::AccountBase::DoCmdInt { cmd: CMD_DEQUEUE_FROM_BATTLE_QUEUE, arg: queue_type, .. } => {
@@ -1516,8 +1592,15 @@ impl BaseThread {
             PrebattleCommand::TeamReady { .. } |
             PrebattleCommand::TeamNotReady { .. }
         );
+        // A draining base app starts no battle: the last team set ready would start it.
+        let draining_ready = self.draining && matches!(command, PrebattleCommand::TeamReady { .. });
         let id = self.prebattle_of.get(&client).copied();
         let outcome = match id.and_then(|id| self.prebattles.get_mut(&id)) {
+            Some(prebattle) if draining_ready => {
+                let text = "This server is being replaced, its battles no longer start: leave the room to move to the new one";
+                prebattle.tell_server_message(&mut self.app, text, true)?;
+                PrebattleCommandOutcome::Refused("draining")
+            }
             Some(prebattle) => prebattle.command(&mut self.app, account, command)?,
             None => PrebattleCommandOutcome::Refused("not in a prebattle"),
         };
@@ -1969,6 +2052,17 @@ fn show_gui_ctx(account_id: u64) -> Pickle {
 /// Python 2 strings.
 fn pickle_dict(entries: impl IntoIterator<Item = (&'static str, PickleValue)>) -> PickleValue {
     PickleValue::Dict(entries.into_iter().map(|(key, value)| (PickleValue::Bytes(key.as_bytes().to_vec()), value)).collect())
+}
+
+/// The notification center's notification of this id telling a player its base app
+/// drains, see [`DRAINING_TEXT`]: a pop-up, kept in the center, as the client's WGNC 2.0
+/// parser (`gui.wgnc.xml`) reads it.
+fn draining_notification(notification_id: i64) -> String {
+    format!(
+        "<notification><ver>2.0</ver><notification_id>{notification_id}</notification_id>\
+        <gui><popup><topic>Server update</topic><body>{DRAINING_TEXT}</body>\
+        <priority>high</priority></popup></gui></notification>"
+    )
 }
 
 /// The random battle queue as a player sees it: this many players, waiting with

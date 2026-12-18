@@ -1,6 +1,8 @@
 //! The login app's side of its links with the base apps, see the `link` module: it
 //! registers them, has them host the clients logging in, and places the clients a
-//! draining one hands over.
+//! draining one hands over. The development manager's side of its links with its base
+//! apps too, see the `dev` module, which holds the clients while no base app is
+//! registered, for the one it starts.
 
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
@@ -13,8 +15,9 @@ use crate::link::{ClientHost, LinkEvent, LinkId, LinkListener, Message};
 
 
 /// How long a login app waits for a base app to answer a request, before asking
-/// another.
-const REPLY_WAIT: Duration = Duration::from_secs(2);
+/// another: longer than a development manager holds a client while it starts a base app
+/// to host it, see the `dev` module. Our choice.
+const REPLY_WAIT: Duration = Duration::from_secs(18);
 
 /// The links of a login app with the base apps, registered once they tell their status.
 #[derive(Debug)]
@@ -27,6 +30,11 @@ pub struct LoginLinkListener {
     hostings: HashMap<u32, Hosting>,
     /// The clients logging in hosted, or not, by a base app, to be told.
     events: VecDeque<ClientHosted>,
+    /// How long it holds a client while no base app is registered to host it, none to
+    /// tell at once that none does.
+    hold_wait: Option<Duration>,
+    /// The clients held while no base app is registered to host them.
+    held: Vec<HeldHosting>,
 }
 
 /// A client being hosted.
@@ -44,6 +52,17 @@ struct Hosting {
     deadline: Instant,
 }
 
+/// A client held while no base app is registered to host it.
+#[derive(Debug)]
+struct HeldHosting {
+    /// The client.
+    client: ClientHost,
+    /// Who wants it hosted.
+    origin: HostingOrigin,
+    /// When to tell that no base app hosts it, if none registered by then.
+    deadline: Instant,
+}
+
 /// Who wants a client hosted.
 #[derive(Debug, Clone, Copy)]
 enum HostingOrigin {
@@ -58,6 +77,18 @@ enum HostingOrigin {
     },
 }
 
+impl HostingOrigin {
+
+    /// The base app placing the client, if any.
+    fn placing(&self) -> Option<LinkId> {
+        match *self {
+            Self::Login => None,
+            Self::Placement { link, .. } => Some(link),
+        }
+    }
+
+}
+
 /// A client logging in hosted by a base app at this address, or by none.
 #[derive(Debug)]
 pub struct ClientHosted {
@@ -69,27 +100,69 @@ pub struct ClientHosted {
 
 impl LoginLinkListener {
 
-    /// Its links, of this link listener, with no base app registered yet.
+    /// Its links, of this link listener, with no base app registered yet, telling at once
+    /// that no base app hosts a client while none is registered.
     pub fn new(link_listener: LinkListener) -> Self {
+        Self::with_hold(link_listener, None)
+    }
+
+    /// Its links, of this link listener, with no base app registered yet, holding a client
+    /// this long while none is registered.
+    pub fn holding(link_listener: LinkListener, hold_wait: Duration) -> Self {
+        Self::with_hold(link_listener, Some(hold_wait))
+    }
+
+    /// Its links, of this link listener, with no base app registered yet, holding a client
+    /// this long, if any, while none is registered.
+    fn with_hold(link_listener: LinkListener, hold_wait: Option<Duration>) -> Self {
         Self {
             link_listener,
             loads: HashMap::new(),
             next_request_id: 0,
             hostings: HashMap::new(),
             events: VecDeque::new(),
+            hold_wait,
+            held: Vec::new(),
         }
     }
 
     /// Have a base app host this client, asking each in a random order, the result
     /// coming as an event, see [`Self::poll`].
     pub fn host_client(&mut self, client: ClientHost) {
-        if self.hostings.values().any(|hosting| hosting.client.addr == client.addr) {
+
+        let hosted = self.hostings.values().any(|hosting| hosting.client.addr == client.addr);
+        let held = self.held.iter().any(|held| held.client.addr == client.addr);
+        if hosted || held {
             debug!(addr = %client.addr, "Ignored a client already being hosted");
             return;
         }
-        let mut links = self.loads.keys().copied().collect::<Vec<_>>();
+
+        self.host(client, HostingOrigin::Login);
+
+    }
+
+    /// Have one of the registered base apps host this client, but the one placing it,
+    /// asking each in a random order, see [`Self::ask_next`].
+    fn host(&mut self, client: ClientHost, origin: HostingOrigin) {
+
+        let mut links = self.loads.keys()
+            .copied()
+            .filter(|&link| Some(link) != origin.placing())
+            .collect::<Vec<_>>();
+
         links.shuffle(&mut rand::thread_rng());
-        self.ask_next(client, HostingOrigin::Login, links);
+        self.ask_next(client, origin, links);
+
+    }
+
+    /// The load of its registered base apps together, their number of players.
+    pub fn load(&self) -> u32 {
+        self.loads.values().sum()
+    }
+
+    /// How many clients it holds while no base app is registered to host them.
+    pub fn held(&self) -> usize {
+        self.held.len()
     }
 
     /// The next event, if any.
@@ -111,12 +184,20 @@ impl LoginLinkListener {
             self.ask_next(hosting.client, hosting.origin, hosting.links);
         }
 
+        while let Some(index) = self.held.iter().position(|held| held.deadline <= now) {
+            let held = self.held.swap_remove(index);
+            debug!(addr = %held.client.addr, "Failed to host a client: no base app registered in time");
+            self.hosted(held.client, held.origin, None);
+        }
+
         self.events.pop_front()
 
     }
 
-    /// Ask the next of these base apps to host the client, or tell who wants it hosted
-    /// that none does if none is left.
+    /// Ask the next of these base apps to host the client, or once none is left, hold it
+    /// if no base app is registered to host it any more and it holds clients, or tell who
+    /// wants it hosted that none does. A base app it fails to send to is unregistered, its
+    /// link closed.
     fn ask_next(&mut self, client: ClientHost, origin: HostingOrigin, mut links: Vec<LinkId>) {
 
         while let Some(link) = links.pop() {
@@ -127,6 +208,9 @@ impl LoginLinkListener {
             let message = Message::ClientHost { request_id, client: client.clone() };
             if let Err(e) = self.link_listener.send(link, &message) {
                 debug!(?link, "Failed to ask a base app to host a client: {e}");
+                if self.loads.remove(&link).is_some() {
+                    info!(?link, "Unregistered a base app: unlinked");
+                }
                 continue;
             }
 
@@ -142,7 +226,14 @@ impl LoginLinkListener {
 
         }
 
-        self.hosted(client, origin, None);
+        let registered = self.loads.keys().any(|&link| Some(link) != origin.placing());
+        if let Some(hold_wait) = self.hold_wait.filter(|_| !registered) {
+            debug!(addr = %client.addr, "Held a client: no base app registered");
+            let deadline = Instant::now() + hold_wait;
+            self.held.push(HeldHosting { client, origin, deadline });
+        } else {
+            self.hosted(client, origin, None);
+        }
 
     }
 
@@ -155,6 +246,7 @@ impl LoginLinkListener {
             }
             HostingOrigin::Placement { link, request_id } => {
                 debug!(?link, addr = %client.addr, ?base_app, "Placed a client");
+
                 if let Err(e) = self.link_listener.send(link, &Message::ClientPlaced { request_id, base_app }) {
                     debug!(?link, "Failed to answer a base app placing a client: {e}");
                 }
@@ -168,6 +260,7 @@ impl LoginLinkListener {
             LinkEvent::Message(link, Message::BaseStatus { load }) => {
                 if self.loads.insert(link, load).is_none() {
                     info!(?link, load, "Registered a base app");
+                    self.host_held();
                 }
             }
             // A base app stopping may keep its link while it drains, but is no longer
@@ -186,17 +279,18 @@ impl LoginLinkListener {
             }
             // Any base app but the asking one, which drains, and so is unregistered.
             LinkEvent::Message(link, Message::ClientPlace { request_id, client }) => {
-                let mut links = self.loads.keys()
-                    .copied()
-                    .filter(|&other| other != link)
-                    .collect::<Vec<_>>();
-
-                links.shuffle(&mut rand::thread_rng());
-                self.ask_next(client, HostingOrigin::Placement { link, request_id }, links);
+                self.host(client, HostingOrigin::Placement { link, request_id });
             }
             LinkEvent::Message(link, message) => {
                 warn!(?link, "Received an unexpected message from a base app: {message:?}");
             }
+        }
+    }
+
+    /// Have the base apps host the clients held, now that one registered.
+    fn host_held(&mut self) {
+        for held in std::mem::take(&mut self.held) {
+            self.host(held.client, held.origin);
         }
     }
 
@@ -283,6 +377,54 @@ mod tests {
         let hosted = hosted.unwrap();
         assert_eq!((hosted.client, hosted.base_app), (client(2), base_app));
         assert!(login.poll().is_none());
+
+    }
+
+    #[test]
+    fn held_client() {
+
+        let listener = LinkListener::local();
+        let draining = LinkStream::connect_local(&listener);
+        let started = LinkStream::connect_local(&listener);
+        let mut manager = LoginLinkListener::holding(listener, Duration::from_secs(60));
+
+        // A client logging in and one a draining base app places, held while no base app
+        // is registered.
+        manager.host_client(client(1));
+        draining.send(&Message::ClientPlace { request_id: 7, client: client(2) }).unwrap();
+        assert!(manager.poll().is_none());
+        assert_eq!(manager.held(), 2);
+
+        // Both hosted by the base app registering.
+        let base_app = Some("127.0.0.1:20018".parse().unwrap());
+        started.send(&Message::BaseStatus { load: 0 }).unwrap();
+        assert!(manager.poll().is_none());
+        assert_eq!(manager.held(), 0);
+        answer(&started, base_app);
+
+        let hosted = manager.poll().unwrap();
+        assert_eq!((hosted.client, hosted.base_app), (client(1), base_app));
+        let placed = std::iter::from_fn(|| draining.try_event())
+            .find(|event| matches!(event, LinkEvent::Message((), Message::ClientPlaced { .. })));
+        assert_eq!(placed, Some(LinkEvent::Message((), Message::ClientPlaced { request_id: 7, base_app })));
+
+    }
+
+    #[test]
+    fn held_client_of_gone_base_app() {
+
+        let listener = LinkListener::local();
+        let gone = LinkStream::connect_local(&listener);
+        let mut manager = LoginLinkListener::holding(listener, Duration::from_secs(60));
+
+        gone.send(&Message::BaseStatus { load: 0 }).unwrap();
+        assert!(manager.poll().is_none());
+
+        // Its link closed, which the manager hasn't seen yet: held all the same.
+        drop(gone);
+        manager.host_client(client(1));
+        assert_eq!(manager.held(), 1);
+        assert!(manager.poll().is_none());
 
     }
 

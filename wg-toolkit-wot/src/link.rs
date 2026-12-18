@@ -5,6 +5,8 @@
 //! login app, or to a manager when there is one. The manager is optional: it listens for
 //! base apps and links to every login app, speaking the same protocol on both sides, so
 //! that it looks like a base app to the login apps and like a login app to the base apps.
+//! The development manager, `app dev`, is one, starting its base apps as clients come,
+//! see the `dev` module.
 //! Once open, a link is two-way. Both sides are event-based, a [`LinkListener`] above and
 //! a [`LinkStream`] below, which links again whenever unlinked. Apps of one process link
 //! through channels rather than TCP.
@@ -230,7 +232,7 @@ impl LinkListener {
 
         let shared = Arc::clone(&link_listener.shared);
         thread::Builder::new()
-            .name(format!("link {addr}"))
+            .name(format!("link-on-{}", addr.port()))
             .spawn(move || listener_thread(listener, shared))?;
 
         Ok(link_listener)
@@ -303,8 +305,8 @@ fn listener_thread(listener: TcpListener, shared: Arc<ListenerShared>) {
 
         let id = LinkId(shared.next_id.fetch_add(1, Ordering::Relaxed));
         let name = match stream.peer_addr() {
-            Ok(addr) => format!("link from {addr}"),
-            Err(_) => "link from ?".to_string(),
+            Ok(addr) => format!("link-from-{}", addr.port()),
+            Err(_) => "link-from-?".to_string(),
         };
 
         let shared = Arc::clone(&shared);
@@ -377,7 +379,7 @@ impl LinkStream {
         let thread_stopped = Arc::clone(&stopped);
         let thread_stream = Arc::clone(&stream);
         thread::Builder::new()
-            .name(format!("link to {up_link}"))
+            .name(format!("link-to-{}", up_link.port()))
             .spawn(move || link_thread(up_link, thread_stopped, thread_stream, sender))?;
 
         Ok(Self { stopped, stream, events })
