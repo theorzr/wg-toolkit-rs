@@ -4,7 +4,8 @@
 //! A hull is a rigid body: a position and an orientation, the velocity of its centre of
 //! mass and its spin about each axis of the world, its weight as its mass and a box's
 //! inertia. Its two tracks each have their own speed, their belt's, and a little mass,
-//! which the client animates. Each tick moves them in [`SUBSTEPS`] steps of 10 ms:
+//! which the client animates. Each tick moves them in [`SUBSTEPS`] steps of 10 ms, more
+//! and shorter ones when it goes fast, see [`Hull::substeps`]:
 //!
 //! ```text
 //!   for each step:
@@ -312,8 +313,13 @@ use super::collision::HullSolid;
 
 
 /// How many steps a tick's motion of a hull's body is integrated in: 10 ms each, short
-/// enough for its suspension's springs.
+/// enough for its suspension's springs. More when it goes fast, see [`Hull::substeps`].
 pub const SUBSTEPS: usize = 10;
+/// The farthest a point of a hull's body moves in one of its steps, in metres: one going
+/// faster moves in more steps than [`SUBSTEPS`], so that it doesn't drive through a rock
+/// or a wall in one, as a dev's `/boost` lets it. Our choice: at up to 30 m/s, faster
+/// than any vehicle's own top speed on flat ground, it still moves in [`SUBSTEPS`].
+const MAX_STEP_TRAVEL: f32 = 0.3;
 /// The fastest a hull's body moves, in m/s, and spins, in rad/s, see [`Hull::end_step`].
 /// Our choice, well above any vehicle's own: a body thrown faster by its solver, or
 /// driven faster by a dev's `/speed`, stops there, and so does how far the others look
@@ -568,16 +574,27 @@ impl Hull {
         Vec3::new(0.0, min.y + (max.y - min.y) * CENTER_OF_MASS_HEIGHT, 0.0)
     }
 
-    /// What holds of its body over a tick of `dt` seconds, its tracks pushed by `drive`,
-    /// see [`HullTick`].
-    pub fn tick(&self, dt: f32, drive: DriveForces) -> HullTick {
+    /// How many steps its body is to move in over a tick of `dt` seconds: [`SUBSTEPS`],
+    /// more if a point of it would otherwise move further than [`MAX_STEP_TRAVEL`] in
+    /// one, its spin counted as far from its centre of mass as its collision box's
+    /// corners can be.
+    pub fn substeps(&self, dt: f32) -> usize {
+        let [min, max] = self.mobility_def.bounds;
+        let reach = (max - min).length() / 2.0;
+        let travel = (self.linear_velocity.length() + self.angular_velocity.length() * reach) * dt;
+        SUBSTEPS.max((travel / MAX_STEP_TRAVEL).ceil() as usize)
+    }
+
+    /// What holds of its body over a tick of `dt` seconds, moved in `substeps` steps,
+    /// its tracks pushed by `drive`, see [`HullTick`].
+    pub fn tick(&self, dt: f32, substeps: usize, drive: DriveForces) -> HullTick {
         HullTick {
             mass: self.mobility_def.weight,
             center: self.center_of_mass(),
             inertia: self.inertia(),
             suspension: Suspension::of(self.mobility_def.weight, &self.contacts, self.wheels_up()),
             drive,
-            step: dt / SUBSTEPS as f32,
+            step: dt / substeps as f32,
         }
     }
 
@@ -603,7 +620,7 @@ impl Hull {
 
     }
 
-    /// Begin a step of its body, one of [`SUBSTEPS`] in a tick, see `World::step`: where
+    /// Begin a step of its body, one of a tick's, see `World::step`: where
     /// it touches the space and the `others`' bodies, but its `own` among them, its weight
     /// and its springs accelerating it, and how its contacts are to be held, into `step`,
     /// see [`HullStep`], then [`Self::solve_pass`] and [`Self::end_step`]. Its body is
@@ -1646,16 +1663,20 @@ pub fn blocking<'a>(space: &'a Space, rubble: &'a Rubble) -> impl Fn(&StaticTria
     }
 }
 
-/// What holds of a hull's body over a tick, see [`Hull::tick`]: its mass, its centre
-/// of mass and its inertia in its own frame, its springs, how its drive pushes its
-/// tracks, and how long each of its steps is, in seconds.
+/// What holds of a hull's body over a tick, see [`Hull::tick`].
 #[derive(Debug, Clone, Copy)]
 pub struct HullTick {
+    /// Its mass, in kg.
     mass: f32,
+    /// Its centre of mass, in its own frame.
     center: Vec3,
+    /// Its inertia about its centre of mass, along its own axes, in kg·m².
     inertia: Vec3,
+    /// Its springs.
     suspension: Suspension,
+    /// How its drive pushes its tracks.
     drive: DriveForces,
+    /// How long each of its steps is, in seconds, see [`Hull::substeps`].
     pub step: f32,
 }
 

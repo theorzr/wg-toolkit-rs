@@ -469,8 +469,10 @@ impl<S: Deref<Target = Space>> World<S> {
     /// whatever the terrain's: the tests'.
     fn step_on(&mut self, dt: f32, ground: Option<GroundKind>) {
 
-        // 1. Where each vehicle starts the tick, to tell jumps.
+        // 1. Where each vehicle starts the tick, to tell jumps, and how many steps their
+        //    bodies move in, as many as the fastest needs.
         self.remember();
+        let substeps = self.substeps(dt);
 
         // 2. Each on its own: where its turret has its hull turn and tilt, if it does, its
         //    drive model, on the ground under it, then it rests or sets off.
@@ -483,7 +485,7 @@ impl<S: Deref<Target = Space>> World<S> {
                 continue;
             }
             let under = ground.unwrap_or_else(|| ground_at(&self.space, hull.position));
-            placed.tick = Some(hull.start(dt, under));
+            placed.tick = Some(hull.start(dt, substeps, under));
             placed.moving = !hull.rests();
             if placed.moving {
                 hull.set_off(dt, &self.space, &mut self.rubble);
@@ -492,8 +494,8 @@ impl<S: Deref<Target = Space>> World<S> {
         self.wake(dt);
 
         // 3. Their bodies, together, drawn to be debugged in the last step only.
-        let step = dt / SUBSTEPS as f32;
-        for _ in 1..SUBSTEPS {
+        let step = dt / substeps as f32;
+        for _ in 1..substeps {
             debug::muted(|| self.step_bodies(step));
         }
         self.step_bodies(step);
@@ -531,6 +533,17 @@ impl<S: Deref<Target = Space>> World<S> {
             }
         }
 
+    }
+
+    /// How many steps its bodies move in over a tick of `dt` seconds, all together: as
+    /// many as the fastest needs, see [`Hull::substeps`], but those flying through
+    /// everything.
+    fn substeps(&self, dt: f32) -> usize {
+        self.vehicles.iter()
+            .filter(|(_, placed)| !placed.vehicle.hull.noclip)
+            .map(|(_, placed)| placed.vehicle.hull.substeps(dt))
+            .max()
+            .unwrap_or(SUBSTEPS)
     }
 
     /// Start the fall of each tree broken since the clients were last told, see
@@ -1109,14 +1122,14 @@ impl Hull {
         self.still <= REST_TICKS
     }
 
-    /// The start of a tick of `dt` seconds, on this `ground`: its suspension tilts on
-    /// toward its goal, see [`Self::aim_tilt`], the drive model says how hard its
-    /// engine, its brakes and its steering push it, for its tracks to pass on where they
-    /// grip, and what holds of its body over the tick.
-    pub fn start(&mut self, dt: f32, ground: GroundKind) -> HullTick {
+    /// The start of a tick of `dt` seconds, its body moved in `substeps` steps, on this
+    /// `ground`: its suspension tilts on toward its goal, see [`Self::aim_tilt`], the
+    /// drive model says how hard its engine, its brakes and its steering push it, for its
+    /// tracks to pass on where they grip, and what holds of its body over the tick.
+    pub fn start(&mut self, dt: f32, substeps: usize, ground: GroundKind) -> HullTick {
         self.tilt = approach(self.tilt, self.tilt_goal, self.tilt_speed * dt);
         let drive = self.drive(dt, ground);
-        self.tick(dt, drive)
+        self.tick(dt, substeps, drive)
     }
 
     /// Where its suspension is to tilt it, and how fast, see `Turret::hull_tilt`: none
