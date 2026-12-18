@@ -130,6 +130,11 @@ const GROUND_EFFECT_MATERIAL: u8 = 0;
 /// their own.
 const CONSUMABLES: [i64; 3] = [1531, 1019, 507];
 
+/// The least time between two prebattle lists sent to a client. Our choice: each of the
+/// client's list requesters (its prebattle mode's, each mode selector's) asks again 5 s
+/// after any list it gets, so answering every request would multiply them each round.
+const PREBATTLE_LIST_INTERVAL: Duration = Duration::from_secs(1);
+
 
 pub fn run(args: AppBaseArgs, game_dir: &Path) -> CliResult<()> {
 
@@ -201,6 +206,8 @@ pub struct BaseThread {
     next_prebattle: u32,
     /// The prebattle each client in one is in.
     prebattle_of: HashMap<ClientKey, EntityId>,
+    /// When each client was last sent a prebattle list, see [`PREBATTLE_LIST_INTERVAL`].
+    prebattles_listed: HashMap<ClientKey, Instant>,
 }
 
 /// A client connected for a battle.
@@ -321,6 +328,7 @@ impl BaseThread {
             prebattles: HashMap::new(),
             next_prebattle: 1,
             prebattle_of: HashMap::new(),
+            prebattles_listed: HashMap::new(),
         })
 
     }
@@ -819,6 +827,7 @@ impl BaseThread {
         self.dequeue(client);
         self.quit_battle(client);
         self.battle_clients.remove(&client);
+        self.prebattles_listed.remove(&client);
     }
 
     /// Take a client gone out of its prebattle, closing the prebattle if it was its
@@ -1068,22 +1077,9 @@ impl BaseThread {
             schema::AccountBase::MessengerOnActionByClientChat2 { action_id, request_id, args } => {
                 self.prebattle_chat(client, account, action_id, request_id, args)?;
             }
-            // `[prebattle type, sort key, idle only, first, last]`: the list of the
-            // prebattles of that kind.
+            // `[prebattle type, sort key, idle only, first, last]`.
             schema::AccountBase::DoCmdIntArr { request_id, cmd: CMD_REQ_PREBATTLES, args, .. } => {
-                let prebattle_type = args.first().copied().unwrap_or_default();
-                let wanted_type = PrebattleType::from_wire(prebattle_type.into());
-                let prebattles = self.prebattles.values()
-                    .filter(|prebattle| Some(prebattle.prebattle_type) == wanted_type)
-                    .map(Prebattle::list_entry)
-                    .collect::<Vec<_>>();
-                let list = PickleValue::Tuple(vec![
-                    PickleValue::from(prebattle_type),
-                    PickleValue::I64(prebattles.len() as i64),
-                    PickleValue::List(prebattles),
-                ]);
-                let data = account::compress(&list)?;
-                self.stream(client, account, request_id, &data)?;
+                self.list_prebattles(client, account, request_id, &args)?;
             }
             schema::AccountBase::AccountPrebattleCreateTraining { arena_type_id, round_length, opened, comment } => {
                 let settings = PrebattleSettings {
@@ -1204,6 +1200,36 @@ impl BaseThread {
             return Ok(());
         };
         prebattle.chat(app, fs, account, action_id, request_id, args)
+    }
+
+    /// The list of the prebattles of the kind the client asks, `[prebattle type, sort
+    /// key, idle only, first, last]`, which every list requester of the client gets: none
+    /// if it was just sent one, see [`PREBATTLE_LIST_INTERVAL`].
+    fn list_prebattles(&mut self, client: ClientKey, account: EntityKey<schema::Account>, request_id: i16, args: &[i32]) -> io::Result<()> {
+
+        let just_listed = self.prebattles_listed.get(&client)
+            .is_some_and(|listed| listed.elapsed() < PREBATTLE_LIST_INTERVAL);
+        if just_listed {
+            debug!(%client, "Ignored a prebattle list request: just listed");
+            return Ok(());
+        }
+        self.prebattles_listed.insert(client, Instant::now());
+
+        let prebattle_type = args.first().copied().unwrap_or_default();
+        let wanted_type = PrebattleType::from_wire(prebattle_type.into());
+        let prebattles = self.prebattles.values()
+            .filter(|prebattle| Some(prebattle.prebattle_type) == wanted_type)
+            .map(Prebattle::list_entry)
+            .collect::<Vec<_>>();
+
+        let list = PickleValue::Tuple(vec![
+            PickleValue::from(prebattle_type),
+            PickleValue::I64(prebattles.len() as i64),
+            PickleValue::List(prebattles),
+        ]);
+        let data = account::compress(&list)?;
+        self.stream(client, account, request_id, &data)
+
     }
 
     /// A prebattle of this kind the client creates from its account, with the settings
