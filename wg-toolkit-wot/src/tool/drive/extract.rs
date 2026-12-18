@@ -1,6 +1,5 @@
-//! Extracting a vehicle's drive from a battle replay of the game's, for the physics'
-//! drive harness (`base::physics::drive_replay`) to compare our hull with the real
-//! server's.
+//! Extracting a vehicle's drive from a battle replay of the game's, for the drive
+//! harness, see the `harness` module, to compare our hull with the real server's.
 //!
 //! A replay holds what its client received: every vehicle's `engineMode`, whose flags
 //! are the movement flags the server drives it by, its `siegeState`, and its positions.
@@ -21,7 +20,7 @@ use wgtk::app::dispatch::ScriptDispatch;
 use wgtk::script::{StringValue, Value};
 use wgtk::net::codec::Codec;
 
-use crate::{load_script, CliResult, DriveArgs};
+use crate::{load_script, CliResult, ToolDriveExtractArgs};
 
 
 /// How close another vehicle must come to the drive's for its positions to be part of
@@ -40,7 +39,7 @@ const SIEGE_ENABLED: u8 = 2;
 const NRL_ID_OFFSET_RANGE: i32 = 16;
 
 
-pub fn run(args: DriveArgs, game_dir: &Path) -> CliResult<()> {
+pub fn run(args: ToolDriveExtractArgs, game_dir: &Path) -> CliResult<()> {
 
     let mut dispatch = ScriptDispatch::new(load_script(game_dir)?);
     let replay = Replay::open(&args.replay)
@@ -224,7 +223,7 @@ impl ReplayedBattle {
 
         let mut lines = Vec::new();
         lines.push(format!(
-            "# The drive of vehicle {entity_id}, {}'s, in the battle replay {file_name}, as `wot drive`",
+            "# The drive of vehicle {entity_id}, {}'s, in the battle replay {file_name}, as `wot tool drive`",
             vehicle.name,
         ));
         lines.push(format!("# extracts it: replay time in seconds, then `flags,<engineMode flags>`, `siege,<0|1>`"));

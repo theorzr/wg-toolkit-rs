@@ -72,9 +72,14 @@ own resources at startup.
   forward and decode the traffic to/from the real login and base apps, for
   debugging and protocol analysis
   - Optional recording of every decrypted base app packet (`--capture`)
-- `replay`: decode a recorded capture offline, logging exactly what the base proxy
-  logged live, optionally checking that every decoded element encodes back to the
-  captured bytes
+- `tool`: work on files offline, `--help` describing each one's output format
+  - `tool replay`: decode a recorded capture, logging exactly what the base proxy
+    logged live, optionally checking that every decoded element encodes back to the
+    captured bytes
+  - `tool drive`: extract a vehicle's drive from a game battle replay (`.wotreplay`),
+    for the physics' drive harness
+  - `tool spawns`: extract each map's spawn slots from game battle replays, as
+    `data/spawn_slots.csv` holds them
 - `app login|base|proxy`: run each app on its own, base apps (or base proxies)
   linking to a login app which hands its clients over to them
 

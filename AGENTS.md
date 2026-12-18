@@ -293,4 +293,4 @@ In `wg-toolkit-wot`:
 - Values follow a colon at the end of the message.
 
 The proxy's per-element protocol trace (`<- Nrl update: …`) keeps its own arrow format,
-which `wot replay` reproduces.
+which `wot tool replay` reproduces.

@@ -3778,9 +3778,11 @@ mod tests {
         GeneralWheel {
             center: Vec3::new(x, 0.6, z),
             radius: 0.6,
+            width: 0.35,
             steers: lock != 0.0,
             lock: lock.to_radians(),
             on_move: on_move.to_radians(),
+            rises: false,
         }
     }
 

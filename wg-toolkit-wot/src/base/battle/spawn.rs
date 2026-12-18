@@ -1,5 +1,6 @@
-//! Where a battle's vehicles start: their team's start, on the map's spawn points or
-//! behind its bases, each team in rows from there.
+//! Where a battle's vehicles start: on their team's spawn slots, where the real server
+//! starts their class, then in rows from their team's start, on the map's spawn points
+//! or behind its bases.
 
 use std::f32::consts::{PI, TAU};
 
@@ -7,7 +8,8 @@ use glam::{Vec2, Vec3};
 
 use wgtk::space::terrain::Terrain;
 
-use crate::game::arena_defs::{ArenaTypeDef, Spawn};
+use crate::game::arena_defs::{ArenaTypeDef, Spawn, SpawnSlotDef};
+use crate::game::item_defs::VehicleClass;
 
 use super::team::Team;
 
@@ -24,6 +26,80 @@ const SLOT_SPACING: f32 = 12.0;
 const ROW_SPACING: f32 = 15.0;
 const SLOT_ROW: u32 = 5;
 
+
+/// Where a team's vehicles start: on its spawn slots, one each, by class, then in rows.
+#[derive(Debug, Clone)]
+pub struct TeamSpawn {
+    /// Its spawn slots no vehicle took yet.
+    free_slots: Vec<FreeSlot>,
+    /// Where the rows of its vehicles beyond its slots start.
+    rows: TeamStart,
+    /// How many of its vehicles started in its rows.
+    row_count: u32,
+}
+
+/// One of a team's spawn slots that no vehicle took yet.
+#[derive(Debug, Clone)]
+struct FreeSlot {
+    /// Where its vehicle starts.
+    start: TeamStart,
+    /// The slot, with the classes the real server starts there.
+    slot_def: SpawnSlotDef,
+}
+
+impl TeamSpawn {
+
+    /// Where a team's vehicles start on a map: on its spawn slots, then in rows from its
+    /// start, see [`TeamStart::team`].
+    pub fn team(map_def: &ArenaTypeDef, terrain: &Terrain, team: Team) -> Self {
+        let free_slots = map_def.spawn_slot_defs[team.index()].iter()
+            .map(|slot_def| FreeSlot {
+                start: TeamStart::at(slot_def.position, slot_def.yaw, terrain),
+                slot_def: slot_def.clone(),
+            })
+            .collect();
+        Self::new(free_slots, TeamStart::team(map_def, terrain, team))
+    }
+
+    /// A team's vehicles on these slots, then in rows from this start.
+    fn new(free_slots: Vec<FreeSlot>, rows: TeamStart) -> Self {
+        Self { free_slots, rows, row_count: 0 }
+    }
+
+    /// A team's vehicles in rows from this start.
+    pub fn rows(start: TeamStart) -> Self {
+        Self::new(Vec::new(), start)
+    }
+
+    /// Where its next vehicle, of this class, starts: on the free slot the real server
+    /// starts its class on most, the one it starts any on most between equals, else in
+    /// its rows.
+    pub fn next_start(&mut self, class: VehicleClass, terrain: &Terrain) -> TeamStart {
+
+        let best_slot = self.free_slots.iter()
+            .enumerate()
+            .max_by_key(|(_, slot)| (slot.slot_def.battles_of(class), slot.slot_def.battles()))
+            .map(|(index, _)| index);
+
+        match best_slot {
+            Some(index) => self.free_slots.swap_remove(index).start,
+            None => {
+                self.row_count += 1;
+                self.rows.slot(self.row_count - 1, terrain)
+            }
+        }
+
+    }
+
+    /// Its first vehicle settled at this start: its rows go on from it, if it stood in
+    /// them.
+    pub fn first_settled(&mut self, start: TeamStart) {
+        if self.row_count == 1 {
+            self.rows = start;
+        }
+    }
+
+}
 
 /// Where a vehicle starts.
 #[derive(Debug, Clone, Copy)]

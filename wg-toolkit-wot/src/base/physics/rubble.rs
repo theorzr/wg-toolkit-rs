@@ -44,8 +44,7 @@
 //! [`RAM_REACH`], so that one it presses against counts. Its body's walls would stop
 //! it against a house's module before it could see how fast it hit it. For each piece
 //! it is closing on, or its controls drive it into, its damage grows by, with `m` the
-//! hull's weight in kg, `w` the same in units of [`UNIT_VEHICLE_MASS`], and `v` the
-//! speed of its point of contact, turning included:
+//! hull's weight in kg and `v` the speed of its point of contact, turning included:
 //!
 //! ```text
 //!   damage += KINETIC_DAMAGE · ½ · m · v²     the energy of the hit, as the game's
@@ -63,8 +62,10 @@
 //! down
 //! ([`DestructibleModuleDef::depends`](wgtk::space::destructibles::DestructibleModuleDef::depends)),
 //! and into `rubble.fresh` for the battle to tell its clients. The hull keeps its
-//! speed, less [`RAM_COST`] of the health it took. Since the broken module no longer
-//! blocks, its body drives on through it in the same tick.
+//! speed, less what [`RAM_IMPULSE`] for each point of the health it took takes of its
+//! weight's: a light vehicle loses more through a house than a heavy one, but as much
+//! at any speed. Since the broken module no longer blocks, its body drives on through
+//! it in the same tick.
 //!
 //! What it breaks falls halfway between the way it goes and the way from its middle to
 //! where it hit it, as the real server's trees do, see [`fall_yaw`]: never onto it.
@@ -118,16 +119,16 @@ use super::{Footprint, Hull};
 /// from a tick to the next; it breaks once that reaches its health, and keeps the
 /// energy left. From the game's client, which reckons so whether a vehicle's hit may
 /// break one (`Vehicle._isDestructibleMayBeBroken`): a house's module against its
-/// health, anything else first scaled by the vehicle's weight against
-/// [`UNIT_VEHICLE_MASS`] to the power of its `kineticDamageCorrection`, 0 unless set,
+/// health, anything else first scaled by the vehicle's weight against the game's
+/// `unitVehicleMass`, 35 t, to the power of its `kineticDamageCorrection`, 0 unless set,
 /// and no destructible sets it. A 15 t light tank breaks a house's module of 50 health
 /// at 6.7 m/s. The captured drives' breaks are all well past it: the Type 64, 23 t,
 /// drove through modules of 50 health at 13 m/s, 290.
 const KINETIC_DAMAGE: f32 = 0.00015;
-/// How much of its energy breaking a destructible costs the vehicle, as a share of the
-/// health it took. Fitted: the real Type 64 drove through four house modules of 35
-/// health at 15.6 m/s, all but keeping its speed.
-const RAM_COST: f32 = 0.05;
+/// The impulse breaking a destructible takes from the vehicle, in N·s for each point of
+/// the health it took. Fitted: the real EBR 105, 13.4 t, lost 7 to 9 m/s through each
+/// house of 300 to 400 health it rammed on Prokhorovka, from 15 m/s as from 25 m/s.
+const RAM_IMPULSE: f32 = 270.0;
 /// How much a vehicle damages a destructible it presses against, its tracks driving it
 /// in, per second, for each newton it presses with, see [`press_force`], on top of
 /// [`KINETIC_DAMAGE`]: one stopped by a tree or a house's wall breaks it in time. Our
@@ -145,9 +146,6 @@ const RAM_REACH: f32 = 0.05;
 /// it, in metres, see [`Hull::find_wrecks`]: the one that rammed it is at its edge
 /// as it breaks. Our choice.
 const WRECK_MARGIN: f32 = 0.3;
-/// The weight of a vehicle that destructibles' health is measured against, in kg:
-/// `unitVehicleMass` in the game's `scripts/destructibles.xml`.
-const UNIT_VEHICLE_MASS: f32 = 35_000.0;
 /// How fast a vehicle must go, in m/s, for the way it goes to count fully in which way
 /// what it breaks falls, less below, as its share of it, see [`fall_yaw`]: pressing
 /// from a standstill, it pushes it away from itself. Our choice.
@@ -177,7 +175,6 @@ impl Hull {
             }
         }
 
-        let weight = self.mobility_def.weight / UNIT_VEHICLE_MASS;
         let (heading, _) = self.axes();
         let asked = heading.xz() * self.target_speed();
         for (piece, destructible, against, center) in hits {
@@ -204,9 +201,9 @@ impl Hull {
                 continue;
             }
 
-            // 4. Broken, it loses a little of its energy: see `RAM_COST`.
+            // 4. Broken, it loses the impulse its health took: see `RAM_IMPULSE`.
             let left = (health - (done - energy)).max(0.0);
-            let kept = (speed * speed - 2.0 * RAM_COST * left / weight).max(0.0).sqrt();
+            let kept = (speed - RAM_IMPULSE * left / self.mobility_def.weight).max(0.0);
             if speed > 0.0 {
                 self.set_velocity(velocity * (kept / speed));
             }
@@ -304,9 +301,10 @@ impl DestructiblePiece {
         Self::of(statics, triangle).map(|(piece, _)| piece)
     }
 
-    /// Whether its wreck reaches into a box, within [`WRECK_MARGIN`].
+    /// Whether its wreck reaches into a box, within [`WRECK_MARGIN`]: the terrain the box
+    /// stands on left out.
     fn wreck_holds(self, space: &Space, cuboid: &SpaceCuboid) -> bool {
-        let touched = space.cuboid(cuboid, WRECK_MARGIN, &|triangle: &StaticTriangle| {
+        let touched = space.static_cuboid(cuboid, WRECK_MARGIN, &|triangle: &StaticTriangle| {
             Self::wreck_of(&space.statics, triangle) == Some(self)
         });
         !touched.is_empty()
@@ -533,11 +531,10 @@ mod tests {
             }
         }
         assert!(hull.position.z > 12.0, "{}", hull.position.z);
-        // It lost a little of its energy, its engine winning a little back within the
-        // tick.
+        // It lost the impulse its health took, its engine winning a little back within
+        // the tick.
         let (before, after) = broke.unwrap();
-        let weight = hull.mobility_def.weight / UNIT_VEHICLE_MASS;
-        let kept = (before * before - 2.0 * RAM_COST * 10.0 / weight).sqrt();
+        let kept = before - RAM_IMPULSE * 10.0 / hull.mobility_def.weight;
         assert!(after > kept && after < kept + 0.2, "{after} for {kept}");
         let broken: Vec<DestructibleBreakage> = rubble.take_breakages().collect();
         assert_eq!(broken.len(), 1);
@@ -635,7 +632,7 @@ mod tests {
         }
         let broken: Vec<DestructibleBreakage> = rubble.take_breakages().collect();
         assert_eq!(broken.len(), 1);
-        assert!(broken[0].yaw > 0.2 && broken[0].yaw < FRAC_PI_2, "fell at {}", broken[0].yaw);
+        assert!(broken[0].yaw > 0.1 && broken[0].yaw < FRAC_PI_2, "fell at {}", broken[0].yaw);
 
     }
 

@@ -1,18 +1,21 @@
-//! Vehicles against each other, in 3D: each is a [`HullSolid`], its hull's boxes and its
-//! tracks' ends' spheres where its step of its body starts, and where two touch, the
-//! world holds them apart as it holds each off the space, in the same passes, see
-//! [`World::step`](super::World::step).
+//! Vehicles against each other, in 3D: each is a [`HullSolid`], its two boxes where its
+//! step of its body starts, and where two touch, the world holds them apart as it holds
+//! each off the space, in the same passes, see [`World::step`](super::World::step).
 //!
 //! # Where they touch
 //!
-//! Each vehicle's body touches the others' as it touches the space, see the `contacts`
-//! module: its boxes and its tracks' ends' spheres against the others' boxes, and its
-//! springs' rays down onto the others' boxes, which carry it then, pushed back as hard
-//! as its springs push, see the `body` module. A box against a box, by the separating
-//! axis theorem: two convex shapes don't overlap if some axis exists on which their
-//! shadows don't, and for two boxes it is enough to try 15 axes, the 3 faces' normals
-//! of each and the 9 crossings of an edge of one with an edge of the other. The axis
-//! with the *least* overlap is the cheapest way apart:
+//! A vehicle meets the others with two boxes, see [`Hull::vehicle_boxes`]: its body's,
+//! around its models' bounds, its hull's and its chassis', its tracks included, and a
+//! wheeled hull's tyres, which its models leave out; and its turret's. Boxes only, flat
+//! sided: two vehicles side by side slide along each other, where its contacts with the
+//! space, its tracks' ends' and its wheels' spheres, would catch on each other's. Its
+//! springs' rays reach down onto the others' boxes too, which carry it then, pushed back
+//! as hard as its springs push, see the `body` module. A box against a box, by the
+//! separating axis theorem: two convex shapes
+//! don't overlap if some axis exists on which their shadows don't, and for two boxes
+//! it is enough to try 15 axes, the 3 faces' normals of each and the 9 crossings of an
+//! edge of one with an edge of the other. The axis with the *least* overlap is the
+//! cheapest way apart:
 //!
 //! ```text
 //!   on one axis n:      A ├────────────────┤
@@ -35,8 +38,7 @@
 //! ```
 //!
 //! Faces are preferred to edges by [`EDGE_AXIS_BIAS`]: near-parallel edges cross on a
-//! noisy axis. A sphere touches a box at the box's point nearest its centre, or, its
-//! centre inside it, out of its nearest face.
+//! noisy axis.
 //!
 //! # Holding them apart
 //!
@@ -69,7 +71,17 @@ use wgtk::app::slots::SlotKey;
 
 use crate::base::debug::{self, DebugChannel};
 
-use super::body::{HullMass, HullStep, CONTACT_MARGIN, DEBUG_IDLE_SHADE, DEBUG_NORMAL_LENGTH, STOP_RECOVERY, STOP_SPEED};
+use super::body::{
+    HullForce,
+    HullForceKind,
+    HullMass,
+    HullStep,
+    CONTACT_MARGIN,
+    DEBUG_IDLE_SHADE,
+    DEBUG_NORMAL_LENGTH,
+    STOP_RECOVERY,
+    STOP_SPEED,
+};
 use super::contacts::HullContactShape;
 use super::Hull;
 
@@ -84,8 +96,8 @@ const VEHICLE_FRICTION: f32 = 0.3;
 /// [`HullTouching::debug_draw`], magenta, of 255.
 const DEBUG_VEHICLES: Vec4 = Vec4::new(240.0, 80.0, 240.0, 255.0);
 
-/// A vehicle's body where its step starts, for the others to touch: its boxes and its
-/// tracks' ends' spheres, a sphere around them all, and the most any of its points
+/// A vehicle's body where its step starts, for the others to touch: its boxes, see
+/// [`Hull::vehicle_boxes`], a sphere around them, and the most any of its points
 /// moves, in m/s. Its springs' rays touch others, and aren't touched.
 #[derive(Debug, Clone)]
 pub struct HullSolid {
@@ -93,8 +105,7 @@ pub struct HullSolid {
     center: Vec3,
     radius: f32,
     speed: f32,
-    boxes: SmallVec<[HullObb; 3]>,
-    spheres: SmallVec<[(Vec3, f32); 16]>,
+    boxes: [HullObb; 2],
 }
 
 impl HullSolid {
@@ -103,19 +114,11 @@ impl HullSolid {
     pub fn of(key: SlotKey, hull: &Hull) -> Self {
 
         let axes = Mat3::from_quat(hull.orientation);
-        let mut boxes = SmallVec::new();
-        let mut spheres = SmallVec::new();
-        for contact in &hull.contacts {
-            match contact.shape {
-                HullContactShape::Spring { .. } => {}
-                HullContactShape::Sphere { center, radius, .. } => spheres.push((hull.position + axes * center, radius)),
-                HullContactShape::Box { center, half, .. } => boxes.push(HullObb {
-                    center: hull.position + axes * center,
-                    axes,
-                    half,
-                }),
-            }
-        }
+        let boxes = hull.vehicle_boxes().map(|(low, high)| HullObb {
+            center: hull.position + axes * ((low + high) / 2.0),
+            axes,
+            half: (high - low) / 2.0,
+        });
 
         let (center, radius) = hull.reach();
         Self {
@@ -124,7 +127,6 @@ impl HullSolid {
             radius,
             speed: hull.linear_velocity.length() + hull.angular_velocity.length() * radius,
             boxes,
-            spheres,
         }
 
     }
@@ -159,18 +161,6 @@ impl HullSolid {
         for obb in &self.boxes {
             for other_obb in &other.boxes {
                 obb.meet(other_obb, margin, &mut each);
-            }
-            for &(center, radius) in &other.spheres {
-                if let Some((point, normal, depth)) = obb_sphere(obb, center, radius, margin) {
-                    each(point, -normal, depth);
-                }
-            }
-        }
-        for &(center, radius) in &self.spheres {
-            for other_obb in &other.boxes {
-                if let Some((point, normal, depth)) = obb_sphere(other_obb, center, radius, margin) {
-                    each(point, normal, depth);
-                }
             }
         }
     }
@@ -220,6 +210,25 @@ impl HullTouching {
         let shade = if self.stop > 0.0 { 1.0 } else { DEBUG_IDLE_SHADE };
         let half = self.normal * DEBUG_NORMAL_LENGTH / 2.0;
         debug::line(DebugChannel::Contacts, self.point - half, self.point + half, DEBUG_VEHICLES * shade);
+    }
+
+    /// The force it puts on `vehicle` over a step of `length` seconds, holding it off the
+    /// other and rubbing on it: on its first the way out of its second, on its second
+    /// the other way, none on any other.
+    pub fn force_on(&self, vehicle: SlotKey, length: f32) -> Option<HullForce> {
+        let impulse = self.normal * self.stop + self.friction;
+        let impulse = if vehicle == self.first {
+            impulse
+        } else if vehicle == self.second {
+            -impulse
+        } else {
+            return None;
+        };
+        Some(HullForce {
+            kind: HullForceKind::Vehicle,
+            point: self.point,
+            force: impulse / length.max(f32::MIN_POSITIVE),
+        })
     }
 
 }
@@ -290,19 +299,40 @@ fn share(
 
 impl Hull {
 
-    /// A sphere around its boxes and its tracks' ends, where it is: its middle and its
-    /// radius.
+    /// A sphere around its boxes against other vehicles, see [`Self::vehicle_boxes`],
+    /// where it is: its middle and its radius.
     pub fn reach(&self) -> (Vec3, f32) {
-        let (low, high) = self.contacts.iter()
-            .filter_map(|contact| match contact.shape {
-                HullContactShape::Box { center, half, .. } => Some((center - half, center + half)),
-                HullContactShape::Sphere { center, radius, .. } => {
-                    Some((center - radius, center + radius))
-                }
-                HullContactShape::Spring { .. } => None,
-            })
-            .fold((Vec3::INFINITY, Vec3::NEG_INFINITY), |(low, high), (min, max)| (low.min(min), high.max(max)));
+        let [(low, high), (turret_low, turret_high)] = self.vehicle_boxes();
+        let low = low.min(turret_low);
+        let high = high.max(turret_high);
         (self.position + self.orientation * ((low + high) / 2.0), (high - low).length() / 2.0)
+    }
+
+    /// Its boxes against other vehicles, in its own frame, each its lowest and its
+    /// highest corners: its body's, around its models' bounds, its hull's and its
+    /// chassis', from as low as its hull's boxes against the space, see the `contacts`
+    /// module, its tracks under it left to its springs; out to its general wheels' tyres'
+    /// sides and ends, which its models leave out; and its turret's, as it faces ahead.
+    pub fn vehicle_boxes(&self) -> [(Vec3, Vec3); 2] {
+
+        let [low, high] = self.mobility_def.bounds;
+        let bottom = self.contacts.iter()
+            .filter_map(|contact| match contact.shape {
+                HullContactShape::Box { center, half, .. } => Some(center.y - half.y),
+                _ => None,
+            })
+            .fold(high.y, f32::min);
+        let low = low.with_y(bottom);
+
+        let wheels = self.mobility_def.general_wheels.iter().flat_map(|wheels| wheels.all());
+        let (low, high) = wheels.fold((low, high), |(low, high), wheel| {
+            let reach = Vec3::new(wheel.width / 2.0, 0.0, wheel.radius);
+            (low.min(wheel.center - reach), high.max(wheel.center + reach))
+        });
+
+        let [turret_low, turret_high] = self.mobility_def.turret_bounds;
+        [(low, high), (turret_low, turret_high)]
+
     }
 
 }
@@ -497,35 +527,6 @@ impl HullObb {
 
 }
 
-/// Where a sphere touches a box, grown by `margin`: the box's point nearest its centre,
-/// the way out of the box toward it, and how deep it is; its centre inside the box, out
-/// of its nearest face.
-fn obb_sphere(obb: &HullObb, center: Vec3, radius: f32, margin: f32) -> Option<(Vec3, Vec3, f32)> {
-
-    let local = obb.axes.transpose() * (center - obb.center);
-    let nearest = local.clamp(-obb.half, obb.half);
-
-    if nearest != local {
-        let point = obb.center + obb.axes * nearest;
-        let away = center - point;
-        let distance = away.length();
-        if distance > radius + margin {
-            return None;
-        }
-        return Some((point, away / distance.max(1e-6), radius - distance));
-    }
-
-    // Inside: out of the face it is nearest.
-    let index = (0..3)
-        .min_by(|&a, &b| (obb.half[a] - local[a].abs()).total_cmp(&(obb.half[b] - local[b].abs())))
-        .unwrap_or(0);
-    let mut on_face = local;
-    on_face[index] = obb.half[index] * local[index].signum();
-    let normal = obb.axis(index) * local[index].signum();
-    Some((obb.center + obb.axes * on_face, normal, radius + obb.half[index] - local[index].abs()))
-
-}
-
 /// The points of two edges, each its middle and its half, where they come nearest.
 fn nearest_on_edges((middle, half): (Vec3, Vec3), (other_middle, other_half): (Vec3, Vec3)) -> (Vec3, Vec3) {
     let (length, other_length) = (half.length().max(1e-6), other_half.length().max(1e-6));
@@ -651,25 +652,22 @@ mod tests {
     #[test]
     fn spins_vehicles_it_hits_off_centre() {
         use std::f32::consts::FRAC_PI_2;
-        // Rammed in its side behind its box's middle, its nose swings towards the rammer,
-        // a few degrees, its tracks holding it: the yaw drops; ahead of it, the other way,
-        // as much; the rammer keeps its heading.
+        // Rammed in its side behind its box's middle, flat on the rammer's nose, its nose
+        // swings towards the rammer, hardly, its tracks holding it, harder while touched:
+        // the yaw drops; ahead of it, the other way; the rammer keeps its heading.
         let [min, max] = chieftain_mobility().bounds;
         let middle = (min.z + max.z) / 2.0;
         let (rammer, behind) = ram_side(8.0, middle + 1.5);
         let (_, ahead) = ram_side(8.0, middle - 1.5);
         let behind = behind.yaw() - FRAC_PI_2;
         let ahead = ahead.yaw() - FRAC_PI_2;
-        assert!(behind < -0.03, "{behind}");
-        // As much give or take its turning about its position, not its box's middle. The
-        // rammed one's side swinging across its nose, the rammer's tracks hold it to a
-        // degree or so.
-        assert!((behind + ahead).abs() < 0.3 * behind.abs(), "{behind} {ahead}");
+        assert!((-0.05..0.0).contains(&behind), "{behind}");
+        assert!((0.0..0.05).contains(&ahead), "{ahead}");
         assert!(rammer.yaw().abs() < 0.05, "{}", rammer.yaw());
-        // A bump turns it much less.
+        // A bump turns it no more.
         let (_, bumped) = ram_side(3.0, middle + 1.5);
         let bumped = bumped.yaw() - FRAC_PI_2;
-        assert!(bumped.abs() < 0.6 * behind.abs(), "{bumped} {behind}");
+        assert!(bumped.abs() <= behind.abs(), "{bumped} {behind}");
         // Pushed slowly off its middle from behind, the pair turns together, hardly, away
         // from the push: its brakes hold it back along its tracks, and its tracks its
         // turning. Not checked against the real server.

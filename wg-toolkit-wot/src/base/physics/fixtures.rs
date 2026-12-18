@@ -101,6 +101,7 @@ pub fn ebr_mobility() -> MobilityDef {
 }
 
 /// The EBR's wheels, by their index: rear, middle and front pairs, left first, 0.61 m,
+/// 0.35 m wide,
 /// those in front and behind steering, locked 15°, 4.6° driving, the rear ones against
 /// the front ones. It doesn't turn on the spot.
 fn ebr_wheels() -> GeneralWheels {
@@ -110,9 +111,11 @@ fn ebr_wheels() -> GeneralWheels {
             wheels.push(GeneralWheel {
                 center: Vec3::new(x, 0.62, z),
                 radius: 0.61,
+                width: 0.35,
                 steers: lock != 0.0,
                 lock: lock.to_radians(),
                 on_move: on_move.to_radians(),
+                rises: false,
             });
         }
     }

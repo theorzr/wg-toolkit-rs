@@ -37,10 +37,12 @@
 //!                                                    they press on the ground (body module);
 //!                                                    asked against its way, ± BRAKING · m at
 //!                                                    least, its free track braking
-//!   released (no way asked)      0                 ± COASTING · m
+//!   released (no way asked)      0                 ± COASTING · m, on tracks turning
+//!                                                    ± TURNING_COASTING · m
 //!   going against the way        the speed asked   ± BRAKING · m: through a standstill, then
 //!                                                    the engine
-//!   faster than the speed asked  the speed asked   ± BRAKING · m, below its top speed;
+//!   faster than the speed asked  the speed asked   ± BRAKING · m, below its top speed,
+//!                                                    on tracks turning ± TURNING_RESISTANCE · m;
 //!                                                    past it, ± OVERSPEED_RESIST · m · g · over,
 //!                                                    over = (|v| − top) / top, BRAKING · m at most
 //!   the way asked                the speed asked   from 0 to F, the way asked:
@@ -53,8 +55,9 @@
 //! resistance, `F < 0`, the push is `F`: turning slows a vehicle its engine barely holds.
 //! Downhill past its top speed, the engine pushes no more and gravity speeds it up until
 //! the resistance holds it, as the game's `overspeedResistBaseFactor` does: a soft
-//! limit. Below its top speed, past a speed asked lower (cruise control, turning), the
-//! brakes take it down to it.
+//! limit. Below its top speed, past a speed asked lower by cruise control, the brakes
+//! take it down to it; by turning, its engine pushes no more and only its turning
+//! resistance slows it, as the real ones keep their speed into a turn.
 //!
 //! Against the way, the target is the speed asked, not 0: braked to a standstill on a
 //! slope, gravity would take the hull back down faster than [`REST_SPEED`] each step,
@@ -68,7 +71,12 @@
 //! ```text
 //!   goal   = turn · rotation_speed(ground) · (ROTATION_ON_MOVE if moving, else 1)
 //!   steer  = approach(yaw_rate, goal, rotation_speed / time · dt)
-//!   time   = ROTATION_RISE growing the same way, ROTATION_FALL slowing or reversing
+//!   time   = ROTATION_RISE growing the same way, else fall
+//!   fall   = ROTATION_FALL + (DRIFT_ROTATION_FALL − ROTATION_FALL) · drifting
+//!   drifting = min((slide / DRIFT_SPEED)², 1) · spinning,   slide its speed across
+//!              its heading
+//!   spinning = (|yaw_rate| − rotation_speed · ROTATION_ON_MOVE) / rotation_speed,
+//!              within 0 and 1: how much faster it spins than it turns moving
 //! ```
 //!
 //! In each step, its body pushes its turning toward `steer` with a torque, within its
@@ -115,7 +123,8 @@
 //!
 //! ```text
 //!   wheels → keys · (lock with no way asked, else on_move)
-//!            at WHEEL_STEER_SPEED, slower past on_move toward the lock, WHEEL_LOCK_SPEED
+//!            at WHEEL_STEER_SPEED, slower past on_move toward the lock, WHEEL_LOCK_SPEED;
+//!            released, back at WHEEL_STEER_SPEED
 //!   steer  = v · GeneralWheels::curvature(wheels)
 //! ```
 //!
@@ -123,6 +132,11 @@
 //! [`CENTER_ROTATION_SPEED`] on its wheels' `lock`, its tightest circle. Driving either
 //! way, at any speed, its wheels steer as far as `on_move`, less. Backing up, its wheels
 //! steer as its keys ask, its hull turning the other way, as a car's.
+//!
+//! In its speed mode, its wheels that rise, see `GeneralWheels::raised`, rise off the
+//! ground, and come back down out of it, steadily over their `rise_time`,
+//! `Hull::wheels_risen`: up, they touch only what is higher than the ground under the
+//! others, which carry its weight, see the `body` module.
 //!
 //! Turning doesn't slow it, as it does tracks, see [`SPEED_WHILE_TURNING`] and
 //! [`TURNING_RESISTANCE`], and its brakes hold harder, [`WHEEL_BRAKING`].
@@ -162,13 +176,14 @@ use super::{approach, Hull, MovementFlags, GRAVITY, REST_SPEED};
 
 
 /// How many times its engine's power over its weight drives the vehicle, against its
-/// ground's rolling friction: `a = POWER_FACTOR · P / (m · v) - μ · g`. Fitted: on the
+/// ground's rolling friction: `a = POWER_FACTOR · P / (m · v) - μ · g`. The server's
+/// physics multiplies its engine's torque by the vehicles' `gravityFactor`, as it does
+/// [`GRAVITY`], see `configurePhysicsMode` in `physics_shared.py`. Fitted: on the
 /// samples driving straight forward from 4 m/s to near the top speed, forward held for
 /// 0.4 s before, the acceleration plus gravity along the slope, on the ground under
-/// them, gives a median of 1.125 on the T110E4 (559 samples) and 1.137 on the Type 64
-/// (1040). Fitting the friction too trades it against the power (1.2 to 1.36 for 1.25 to
-/// 1.3 times the friction), so the game's friction is kept.
-pub const POWER_FACTOR: f32 = 1.13;
+/// them, gives 1.2 to 1.36 on the T110E4 (559 samples) and the Type 64 (1040) for 1.25
+/// to 1.3 times the game's friction, as `gravityFactor` makes it.
+pub const POWER_FACTOR: f32 = 1.28;
 /// The most the engine accelerates the vehicle, in m/s²: its power, over the speed,
 /// would be endless from a standstill. Fitted: the drives' errors fall up to 16 and
 /// hardly after, though both vehicles start up to about 6 m/s² in the captured ticks, so
@@ -182,6 +197,11 @@ pub const MAX_ACCELERATION: f32 = 16.0;
 /// they show, so make up for something else.
 const COASTING: f32 = 14.0;
 const BRAKING: f32 = 14.0;
+/// How hard a tracked vehicle released from forward or backward, still asked to turn,
+/// slows to a standstill, in m/s²: its tracks driven to turn it, its brakes hold it
+/// less than [`COASTING`]. Fitted: so released, the real Type 64 slows at 8 m/s², the
+/// Pershing at 3.
+const TURNING_COASTING: f32 = 5.0;
 /// How hard its brakes slow a wheeled vehicle, released and against its controls, in
 /// m/s², as [`COASTING`] and [`BRAKING`] do tracks: the real EBR 105, released at
 /// 19 m/s, is at 3 m/s a second later.
@@ -208,12 +228,26 @@ const SPEED_WHILE_TURNING: f32 = 0.91;
 /// fit above uses between turning on the spot and moving.
 const ON_SPOT_SPEED: f32 = 0.5;
 /// How long its steering takes to grow from nothing to its turning speed on the spot,
-/// and to fall back, in seconds. Fitted: the median turn the Type 64 starts driving
-/// turns at 17, 39 and 42°/s over its first ticks, of 41.9°/s while moving; the drives'
-/// errors are least from 0.2 to 0.25 s. Released, the Type 64 stops in about 0.2 s, the
-/// T110E4 within two ticks.
+/// in seconds. Fitted: the median turn the Type 64 starts driving turns at 17, 39 and
+/// 42°/s over its first ticks, of 41.9°/s while moving; the drives' errors are least
+/// from 0.2 to 0.25 s.
 const ROTATION_RISE: f32 = 0.2;
+/// How long its steering takes to fall back by its turning speed on the spot, in
+/// seconds, not drifting. Fitted: released, the Type 64 stops turning in about 0.2 s,
+/// the T110E4 within two ticks.
 const ROTATION_FALL: f32 = 0.2;
+/// How long its steering takes to fall back by its turning speed on the spot, in
+/// seconds, drifting: sliding across its heading at [`DRIFT_SPEED`] or faster, and
+/// spinning faster than it turns moving by its turning speed on the spot or more, its
+/// swing eases off slowly. Fitted: let off its handbrake mid-drift, the real Type 64
+/// keeps swinging at 103 to 110°/s for 0.3 s, then slows down to its turn's 42°/s
+/// over 0.4 s; sliding out of a turn at its moving turning speed, it stops turning at
+/// once.
+const DRIFT_ROTATION_FALL: f32 = 2.0;
+/// How fast it slides across its heading, in m/s, for its steering to fall back as
+/// slowly as [`DRIFT_ROTATION_FALL`] says; slower, it falls back the faster, as the
+/// square of its share of it. Fitted with [`DRIFT_ROTATION_FALL`].
+const DRIFT_SPEED: f32 = 4.0;
 /// How fast the vehicle swings with its tracks blocked: this many times its turning
 /// speed on the spot, the less it slides, `1 - e^(-v / HANDBRAKE_ROTATION_SPEED)`.
 /// Fitted: the Type 64 (49.3°/s on the spot) drifts up to 124°/s, then turns at 121,
@@ -235,10 +269,11 @@ const HANDBRAKE_SWING_SPEED: f32 = 6.0;
 /// to turn with no way, on its wheels' lock, in m/s: the real EBR 105's, its
 /// `centerRotationFwdSpeed`, which the client's definitions don't have.
 const CENTER_ROTATION_SPEED: f32 = 5.6;
-/// How fast its general wheels turn, the one that turns it the tightest, in rad/s: as
-/// far as they steer driving, and back, and slower past it, toward their lock, as the
-/// real EBR 105's do.
+/// How fast its general wheels turn, the one that turns it the tightest, in rad/s, as
+/// far as they steer driving, and back: as the real EBR 105's do.
 const WHEEL_STEER_SPEED: f32 = 55.0f32.to_radians();
+/// How fast its general wheels turn past how far they steer driving, toward their lock,
+/// in rad/s: as the real EBR 105's do.
 const WHEEL_LOCK_SPEED: f32 = 21.0f32.to_radians();
 /// How fast a wheeled vehicle swings with its wheels blocked, as [`HANDBRAKE_ROTATION`]
 /// does on tracks, and how long its swing takes to grow by its turning speed on the
@@ -276,17 +311,22 @@ impl Hull {
         let rotation_speed = self.mobility_def.rotation_speed[ground];
         let controls = self.controls();
 
-        // 2. Its steering, from the turning it has toward its goal, rising or falling. On
-        //    wheels that don't turn on the spot, they turn first, and it turns as they
-        //    have it at once, but swinging up on its handbrake.
+        // 2. Its steering, from the turning it has toward its goal, rising or falling,
+        //    the slower the more it drifts, spinning faster than it turns moving. On wheels that don't turn on the spot, they
+        //    turn first, and it turns as they have it at once, but swinging up on its
+        //    handbrake.
         let car = self.mobility_def.general_wheels.filter(|wheels| !wheels.turns_on_spot);
         if let Some(wheels) = &car {
             self.steer_wheels(wheels, &controls, dt);
         }
+        self.raise_wheels(dt);
         let (goal, rise) = self.steer_goal(&controls, rotation_speed);
         let turning = self.yaw_rate;
         let growing = goal.abs() > turning.abs() && goal * turning >= 0.0;
-        let rate = rotation_speed / if growing { rise } else { ROTATION_FALL };
+        let spinning = ((turning.abs() - rotation_speed * ROTATION_ON_MOVE) / rotation_speed).clamp(0.0, 1.0);
+        let drifting = (self.slide / DRIFT_SPEED).powi(2).min(1.0) * spinning;
+        let fall = ROTATION_FALL + (DRIFT_ROTATION_FALL - ROTATION_FALL) * drifting;
+        let rate = rotation_speed / if growing { rise } else { fall };
         self.steer = if car.is_some() && (!controls.handbrake || !growing) { goal } else { approach(turning, goal, rate * dt) };
 
         // 3. What its engine and its brakes can do, and which tracks are blocked: on its
@@ -294,7 +334,14 @@ impl Hull {
         let mobility = &self.mobility_def;
         let mass = mobility.weight;
         let wheeled = mobility.general_wheels.is_some();
-        let (coasting, braking) = if wheeled { (WHEEL_BRAKING, WHEEL_BRAKING) } else { (COASTING, BRAKING) };
+        let coasting = if wheeled {
+            WHEEL_BRAKING
+        } else if controls.turning && controls.way == 0.0 {
+            TURNING_COASTING
+        } else {
+            COASTING
+        };
+        let braking = if wheeled { WHEEL_BRAKING } else { BRAKING };
         let mut blocked = [false; 2];
         if controls.handbrake {
             for side in TrackSide::BOTH {
@@ -323,13 +370,22 @@ impl Hull {
     /// Its general wheels turning for `dt` seconds toward the way its keys ask, on their
     /// lock with no way asked, else as far as they steer driving: [`WHEEL_STEER_SPEED`],
     /// and slower past how far they steer driving, toward their lock,
-    /// [`WHEEL_LOCK_SPEED`], see "On wheels".
+    /// [`WHEEL_LOCK_SPEED`], see "On wheels". Its keys released, they turn back at once.
     fn steer_wheels(&mut self, wheels: &GeneralWheels, controls: &Controls, dt: f32) {
-        let goal = controls.keys * wheels.steering(controls.way == 0.0);
         let angle = self.wheels_steer;
+        let goal = controls.keys * wheels.steering(controls.way == 0.0);
         let past = angle.abs() >= wheels.steering(false);
         let rate = if goal * angle > 0.0 && goal.abs() > angle.abs() && past { WHEEL_LOCK_SPEED } else { WHEEL_STEER_SPEED };
         self.wheels_steer = approach(angle, goal, rate * dt);
+    }
+
+    /// Its general wheels that rise rising toward their goal for `dt` seconds, up in its
+    /// speed mode, down out of it, see "On wheels": all of the way in their `rise_time`.
+    fn raise_wheels(&mut self, dt: f32) {
+        let Some(wheels) = &self.mobility_def.general_wheels else { return };
+        let goal = wheels.rise_goal();
+        let rate = wheels.rise_height / wheels.rise_time.max(f32::MIN_POSITIVE);
+        self.wheels_risen = approach(self.wheels_risen, goal, rate * dt);
     }
 
     /// What its flags ask of it, see [`Controls`].
@@ -456,8 +512,7 @@ impl Hull {
 
     /// Its tracks rolling with it, as if they gripped, at its speed and turning, and its
     /// general wheels steering as it turns: what a hull given its motion from outside
-    /// starts with, see `drive_replay.rs`.
-    #[cfg(test)]
+    /// starts with, see [`CapturedPose::vehicle`](super::CapturedPose::vehicle).
     pub fn match_tracks(&mut self) {
         let half_gauge = self.mobility_def.carrying_point.x;
         self.tracks = TrackSide::BOTH
@@ -566,9 +621,16 @@ impl DriveForces {
 
         let along = speed.abs();
         if along > target.abs() {
-            // Past what is asked, braked to it; past its top speed, softly.
+            // Past what is asked, braked to it, but turning, only held back by its turning;
+            // past its top speed, softly.
             let over = (along - self.top).max(0.0) / self.top;
-            let force = if target.abs() < self.top { self.braking } else { (self.overspeed * over).min(self.braking) };
+            let force = if self.turning && along <= self.top {
+                self.resistance
+            } else if target.abs() < self.top {
+                self.braking
+            } else {
+                (self.overspeed * over).min(self.braking)
+            };
             return (target, -force, force);
         }
 

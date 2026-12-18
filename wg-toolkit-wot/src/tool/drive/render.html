@@ -1,0 +1,477 @@
+<!DOCTYPE html>
+<html>
+    <head>
+        <meta charset="utf-8">
+        <title>Drive</title>
+        <style>
+            body { margin: 0; background: #15171b; color: #c8ccd4; font: 13px monospace; overflow: hidden; }
+            canvas { display: block; }
+            #info { position: fixed; top: 8px; left: 10px; white-space: pre; pointer-events: none; }
+            #worst { position: fixed; top: 8px; right: 10px; text-align: right; }
+            #worst a { display: block; color: #fc6; cursor: pointer; }
+            .contact { color: #f55; }
+            #bar { position: fixed; left: 0; right: 0; bottom: 0; background: #000b; }
+            .real { color: #5af; }
+            .ours { color: #fa5; }
+        </style>
+    </head>
+    <body>
+        <canvas id="view"></canvas>
+        <div id="info"></div>
+        <div id="worst"></div>
+        <div id="bar">
+            <canvas id="errors" height="70"></canvas>
+        </div>
+        <script>
+            // The drive, its real vehicle's poses and ours in each window, see `tool drive render`.
+            const D = /*DATA*/null;
+
+            // -- The data --
+
+            // Each pose of the real vehicle: [t, x, y, z, roll, pitch, yaw (degrees), flags, siege].
+            const real = D.real;
+            // Ours at each pose, where a window has it: [x, y, z, roll, pitch, yaw, wheels…], the
+            // forces on it in the last step of the tick it ended there, [kind, x, y, z, fx, fy,
+            // fz (kN)…], and the window's start.
+            const ours = new Array(real.length).fill(null);
+            const oursForces = new Array(real.length).fill(null);
+            const oursWindow = new Array(real.length).fill(-1);
+            for (const [start, poses, forces] of D.windows) {
+                poses.forEach((pose, offset) => {
+                    // A window's last pose is the next one's first: ours ends there, kept.
+                    if (offset === 0 && ours[start]) return;
+                    ours[start + offset] = pose;
+                    oursForces[start + offset] = forces[offset];
+                    oursWindow[start + offset] = start;
+                });
+            }
+            // Each kind of force's colour, by its index in D.forceKinds: weight, spring, stop,
+            // grip, drive, vehicle.
+            const FORCE_COLORS = ['#ddd', '#5d5', '#4cf', '#fd4', '#e5e', '#f55'];
+            // How far apart they are at each pose, on the ground plane, in metres.
+            const apart = real.map((pose, i) => ours[i] ? Math.hypot(ours[i][0] - pose[1], ours[i][2] - pose[3]) : 0);
+            const apartMax = Math.max(1, ...apart);
+            // The statics: [kind, x0, y0, z0, x1, y1, z1, x2, y2, z2], with their middles.
+            const statics = D.statics.map(face => ({
+                kind: face[0],
+                points: [[face[1], face[2], face[3]], [face[4], face[5], face[6]], [face[7], face[8], face[9]]],
+                middle: [(face[1] + face[4] + face[7]) / 3, (face[3] + face[6] + face[9]) / 3],
+            }));
+            const STATIC_COLORS = ['#8a8f99', '#6a9a6a', '#a87850'];
+            // The terrain's heights by their place on its grid.
+            const [terrainStep, terrainValues] = D.terrain;
+            const terrain = new Map();
+            for (let i = 0; i < terrainValues.length; i += 3) {
+                terrain.set(terrainValues[i] + ',' + terrainValues[i + 1], terrainValues[i + 2]);
+            }
+
+            // When the server told the real vehicle's client it collided with another vehicle,
+            // in seconds: the replay has no other vehicle there, unless the drive gives its
+            // track, and the harness leaves the windows it touches out.
+            const contacts = D.vehicleContacts;
+            function contactNear(from, to) {
+                return contacts.some(t => t >= from - D.vehicleContactNear && t <= to + D.vehicleContactNear);
+            }
+
+            // -- The view --
+
+            const view = document.getElementById('view');
+            const errors = document.getElementById('errors');
+            const info = document.getElementById('info');
+            const context = view.getContext('2d');
+            const errorsContext = errors.getContext('2d');
+
+            let index = Math.min(1, real.length - 1);
+            let playing = false;
+            let speed = 1;
+            let followHeading = true;
+            let centerOn = 2; // 0 the real vehicle, 1 ours, 2 between them
+            let orbitYaw = 0;
+            let orbitPitch = 0.45;
+            let distance = 14;
+            let camera = null;
+            let showForces = true;
+            // How long a force's arrow is, in metres per kN: 1 m a quarter of its weight.
+            let forceScale = 4 / D.weight;
+
+            // A point of the vehicle's frame turned by its roll, pitch and yaw, in degrees: about
+            // z, then x, then y, as the server's.
+            function turn([x, y, z], roll, pitch, yaw) {
+                const [r, p, w] = [roll, pitch, yaw].map(angle => angle * Math.PI / 180);
+                [x, y] = [x * Math.cos(r) - y * Math.sin(r), x * Math.sin(r) + y * Math.cos(r)];
+                [y, z] = [y * Math.cos(p) - z * Math.sin(p), y * Math.sin(p) + z * Math.cos(p)];
+                [x, z] = [x * Math.cos(w) + z * Math.sin(w), -x * Math.sin(w) + z * Math.cos(w)];
+                return [x, y, z];
+            }
+
+            // Where a point of the world is on the screen, null behind the camera.
+            function project([x, y, z]) {
+                const { target, yaw, cosPitch, sinPitch, focal } = camera;
+                const [dx, dy, dz] = [x - target[0], y - target[1], z - target[2]];
+                const x1 = dx * Math.cos(yaw) - dz * Math.sin(yaw);
+                const z1 = dx * Math.sin(yaw) + dz * Math.cos(yaw);
+                const y2 = dy * cosPitch + z1 * sinPitch;
+                const z2 = -dy * sinPitch + z1 * cosPitch;
+                const depth = z2 + distance;
+                if (depth < 0.2) return null;
+                return [view.width / 2 + x1 * focal / depth, view.height * 0.45 - y2 * focal / depth];
+            }
+
+            function line(a, b, color) {
+                const [pa, pb] = [project(a), project(b)];
+                if (!pa || !pb) return;
+                context.strokeStyle = color;
+                context.beginPath();
+                context.moveTo(pa[0], pa[1]);
+                context.lineTo(pb[0], pb[1]);
+                context.stroke();
+            }
+
+            function polyline(points, color) {
+                for (let i = 1; i < points.length; i++) line(points[i - 1], points[i], color);
+            }
+
+            // A line from a to b with a head at b, drawn on the screen.
+            function arrow(a, b, color) {
+                const [pa, pb] = [project(a), project(b)];
+                if (!pa || !pb) return;
+                const angle = Math.atan2(pb[1] - pa[1], pb[0] - pa[0]);
+                const head = Math.min(8, Math.hypot(pb[0] - pa[0], pb[1] - pa[1]) / 2);
+                context.strokeStyle = color;
+                context.beginPath();
+                context.moveTo(pa[0], pa[1]);
+                context.lineTo(pb[0], pb[1]);
+                for (const side of [-0.5, 0.5]) {
+                    context.moveTo(pb[0], pb[1]);
+                    context.lineTo(pb[0] - head * Math.cos(angle + side), pb[1] - head * Math.sin(angle + side));
+                }
+                context.stroke();
+            }
+
+            // The forces on ours, each an arrow from where it pushes, the way it pushes.
+            function drawForces(forces) {
+                context.lineWidth = 2;
+                for (let i = 0; i < forces.length; i += 7) {
+                    const [kind, x, y, z, fx, fy, fz] = forces.slice(i, i + 7);
+                    const to = [x + fx * forceScale, y + fy * forceScale, z + fz * forceScale];
+                    arrow([x, y, z], to, FORCE_COLORS[kind]);
+                }
+                context.lineWidth = 1;
+            }
+
+            // The forces on ours by kind, summed, in kN, and how hard its springs push on its
+            // left and its right, along its up axis.
+            function forceSums(forces, pose) {
+                const sums = D.forceKinds.map(() => [0, 0, 0]);
+                const sides = [0, 0];
+                const [x, y, z, roll, pitch, yaw] = pose;
+                const right = turn([1, 0, 0], roll, pitch, yaw);
+                const up = turn([0, 1, 0], roll, pitch, yaw);
+                for (let i = 0; i < forces.length; i += 7) {
+                    const [kind, px, py, pz, fx, fy, fz] = forces.slice(i, i + 7);
+                    sums[kind] = sums[kind].map((sum, axis) => sum + [fx, fy, fz][axis]);
+                    if (kind === 1) {
+                        const across = (px - x) * right[0] + (py - y) * right[1] + (pz - z) * right[2];
+                        sides[across < 0 ? 0 : 1] += fx * up[0] + fy * up[1] + fz * up[2];
+                    }
+                }
+                return { sums, sides };
+            }
+
+            // A vehicle at a pose: its boxes, their lower front and rear edges cut, and its wheels,
+            // each a circle across its axle.
+            function drawVehicle(pose, wheels, color) {
+
+                const [x, y, z, roll, pitch, yaw] = pose;
+                const world = point => {
+                    const [tx, ty, tz] = turn(point, roll, pitch, yaw);
+                    return [x + tx, y + ty, z + tz];
+                };
+
+                for (const [cx, cy, cz, hx, hy, hz, front, rear] of D.boxes) {
+                    // Its side, seen across, from its lower rear edge's cut round.
+                    const side = [
+                        [-hz + rear, -hy],
+                        [-hz, -hy + rear],
+                        [-hz, hy],
+                        [hz, hy],
+                        [hz, -hy + front],
+                        [hz - front, -hy],
+                    ];
+                    const corners = side.map(([sz, sy]) => [-hx, hx].map(sx => world([cx + sx, cy + sy, cz + sz])));
+                    corners.forEach(([left, right], i) => {
+                        const [nextLeft, nextRight] = corners[(i + 1) % corners.length];
+                        line(left, nextLeft, color);
+                        line(right, nextRight, color);
+                        line(left, right, color);
+                    });
+                }
+
+                for (let i = 0; i < wheels.length; i += 4) {
+                    const [cx, cy, cz, radius] = wheels.slice(i, i + 4);
+                    const points = [];
+                    for (let s = 0; s <= 16; s++) {
+                        const angle = s / 16 * 2 * Math.PI;
+                        points.push(world([cx, cy + Math.cos(angle) * radius, cz + Math.sin(angle) * radius]));
+                    }
+                    polyline(points, color);
+                }
+
+                // Its nose, up from its front.
+                line(world([0, 0, 0]), world([0, 0, 2]), color);
+
+            }
+
+            // The wheels of the real vehicle at rest, by its mode, and ours where it has them.
+            function realWheels(i) {
+                return real[i][8] && D.siegeWheels ? D.siegeWheels : D.wheels;
+            }
+
+            function oursWheels(i) {
+                return ours[i].length > 6 ? ours[i].slice(6) : realWheels(i);
+            }
+
+            function draw() {
+
+                view.width = innerWidth;
+                view.height = innerHeight;
+                const pose = real[index];
+                const own = ours[index];
+                const realAt = [pose[1], pose[2], pose[3]];
+                const oursAt = own ? [own[0], own[1], own[2]] : realAt;
+                const target = [realAt, oursAt, realAt.map((value, i) => (value + oursAt[i]) / 2)][centerOn];
+                const yaw = (followHeading ? pose[6] * Math.PI / 180 : 0) + orbitYaw;
+                camera = {
+                    target,
+                    yaw,
+                    cosPitch: Math.cos(orbitPitch),
+                    sinPitch: Math.sin(orbitPitch),
+                    focal: Math.min(view.width, view.height) * 0.9,
+                };
+                context.lineWidth = 1;
+
+                // The terrain around it, a grid.
+                const reach = Math.ceil(Math.max(12, distance * 1.5) / terrainStep);
+                const [gx, gz] = [Math.round(target[0] / terrainStep), Math.round(target[2] / terrainStep)];
+                for (let x = gx - reach; x <= gx + reach; x++) {
+                    for (let z = gz - reach; z <= gz + reach; z++) {
+                        const height = terrain.get(x + ',' + z);
+                        if (height === undefined) continue;
+                        const here = [x * terrainStep, height, z * terrainStep];
+                        for (const [nx, nz] of [[x + 1, z], [x, z + 1]]) {
+                            const next = terrain.get(nx + ',' + nz);
+                            if (next !== undefined) line(here, [nx * terrainStep, next, nz * terrainStep], '#2c3a2c');
+                        }
+                    }
+                }
+
+                // The statics around it.
+                const near = Math.max(25, distance * 2);
+                for (const face of statics) {
+                    if (Math.abs(face.middle[0] - target[0]) > near || Math.abs(face.middle[1] - target[2]) > near) continue;
+                    const [a, b, c] = face.points;
+                    const color = STATIC_COLORS[face.kind] || '#888';
+                    line(a, b, color);
+                    line(b, c, color);
+                    line(c, a, color);
+                }
+
+                // The real path around now, and ours in the window.
+                const from = Math.max(0, index - 100);
+                const to = Math.min(real.length, index + 100);
+                polyline(real.slice(from, to).map(p => [p[1], p[2], p[3]]), '#2a5580');
+                if (own) {
+                    const start = oursWindow[index];
+                    const path = [];
+                    for (let i = start; i < real.length && oursWindow[i] === start; i++) path.push([ours[i][0], ours[i][1], ours[i][2]]);
+                    polyline(path, '#80552a');
+                }
+
+                // Both vehicles, and how far apart.
+                drawVehicle(pose.slice(1, 7), realWheels(index), '#5af');
+                if (own) {
+                    drawVehicle(own, oursWheels(index), '#fa5');
+                    line(realAt, oursAt, '#fff8');
+                    if (showForces && oursForces[index]) drawForces(oursForces[index]);
+                }
+
+                drawInfo();
+                drawErrors();
+
+            }
+
+            // -- What it says --
+
+            function names(flags) {
+                const set = D.flags.filter(([, bit]) => flags & bit).map(([name]) => name);
+                return set.length ? set.join('|') : '-';
+            }
+
+            function speedOf(poses, i) {
+                if (i < 1 || !poses[i] || !poses[i - 1]) return NaN;
+                const [a, b] = [poses[i - 1], poses[i]];
+                const offset = poses === real ? 1 : 0;
+                return Math.hypot(b[offset] - a[offset], b[offset + 2] - a[offset + 2]) / 0.1;
+            }
+
+            // A row of the table: the real vehicle's value, ours if known, and how far ours is
+            // off, `-` where unknown.
+            function cells(label, value, mine, unit, digits = 2) {
+                const delta = Number.isFinite(mine) && Number.isFinite(value) ? (mine - value).toFixed(digits) : '';
+                const realShown = Number.isFinite(value) ? value.toFixed(digits) + unit : '-';
+                const oursShown = Number.isFinite(mine) ? mine.toFixed(digits) + unit : '-';
+                return label.padEnd(9) + realShown.padStart(10) + oursShown.padStart(12) + delta.padStart(10) + '\n';
+            }
+
+            function drawInfo() {
+
+                const pose = real[index];
+                const own = ours[index];
+                const windowFrom = oursWindow[index] >= 0 ? real[oursWindow[index]][0].toFixed(2) + ' s' : '-';
+                info.innerHTML =
+                    `${D.name}  ${D.vehicle}  windows of ${D.window} s\n` +
+                    `t ${pose[0].toFixed(2)} s, window from ${windowFrom}  ${playing ? '▶ ' + speed + '×' : '❚❚'}\n\n` +
+                    ' '.repeat(9) + `<span class="real">${'real'.padStart(10)}</span><span class="ours">${'ours'.padStart(12)}</span>` + 'Δ'.padStart(10) + '\n' +
+                    cells('speed', speedOf(real, index), own ? speedOf(ours, index) : undefined, ' m/s', 1) +
+                    cells('height', pose[2], own ? own[1] : undefined, ' m') +
+                    cells('pitch', pose[5], own ? own[4] : undefined, '°', 1) +
+                    cells('roll', pose[4], own ? own[3] : undefined, '°', 1) +
+                    cells('yaw', pose[6], own ? own[5] : undefined, '°', 1) +
+                    `apart    ${own ? apart[index].toFixed(2) + ' m' : '-'}\n` +
+                    `controls ${names(pose[7])}${pose[8] ? '  siege' : ''}\n` +
+                    (contactNear(pose[0], pose[0]) ? '<span class="contact">rammed: the real one touches another vehicle</span>\n' : '') +
+                    '\n' +
+                    drawnForces(own, oursForces[index]) +
+                    'space play, ←/→ step (shift ×10), ↑/↓ speed, drag turn, wheel zoom,\n' +
+                    `F follow heading (${followHeading ? 'on' : 'off'}), C centre on ${['real', 'ours', 'between'][centerOn]},\n` +
+                    `V forces (${showForces ? 'on' : 'off'}), +/- their arrows' length (1 m = ${(1 / forceScale).toFixed(0)} kN)`;
+
+            }
+
+            // The forces on ours, summed by kind, in their colours, x, y, z in kN.
+            function drawnForces(own, forces) {
+
+                if (!own || !forces) return '';
+                const { sums, sides } = forceSums(forces, own);
+                const rows = D.forceKinds.map((name, kind) => {
+                    const sum = sums[kind].map(value => value.toFixed(1).padStart(8)).join('');
+                    return `<span style="color: ${FORCE_COLORS[kind]}">${name.toLowerCase().padEnd(9)}</span>${sum}\n`;
+                });
+                const header = 'forces kN'.padEnd(9) + ['x', 'y', 'z'].map(axis => axis.padStart(8)).join('');
+                return header + '\n' + rows.join('') +
+                    `springs  left ${sides[0].toFixed(1)}, right ${sides[1].toFixed(1)}\n\n`;
+
+            }
+
+            // The timeline: how far apart they are at each pose, the windows' starts, and now.
+            function drawErrors() {
+
+                errors.width = innerWidth;
+                const [width, height] = [errors.width, errors.height];
+                errorsContext.fillStyle = '#000';
+                errorsContext.fillRect(0, 0, width, height);
+                errorsContext.fillStyle = '#fa5';
+                for (let x = 0; x < width; x++) {
+                    const from = Math.floor(x / width * real.length);
+                    const to = Math.max(from + 1, Math.floor((x + 1) / width * real.length));
+                    let most = 0;
+                    for (let i = from; i < to; i++) most = Math.max(most, apart[i]);
+                    const bar = most / apartMax * (height - 14);
+                    errorsContext.fillRect(x, height - bar, 1, bar);
+                }
+                // Where the real vehicle touched another one.
+                errorsContext.fillStyle = '#f55';
+                real.forEach((pose, i) => {
+                    if (contactNear(pose[0], pose[0])) errorsContext.fillRect(i / real.length * width, height - 6, 1, 6);
+                });
+                errorsContext.fillStyle = '#fff';
+                errorsContext.fillRect(index / real.length * width, 0, 1, height);
+                errorsContext.fillText(`${apartMax.toFixed(1)} m`, 4, 11);
+
+            }
+
+            // -- Its controls --
+
+            function seek(to) {
+                index = Math.max(1, Math.min(real.length - 1, to));
+                draw();
+            }
+
+            document.getElementById('worst').innerHTML = '<b>furthest apart</b>' + D.worst
+                .map(([start, metres]) => {
+                    const rammed = contactNear(real[start][0], real[start][0] + D.window);
+                    const note = rammed ? ' <span class="contact" data-start="' + start + '">rammed</span>' : '';
+                    return `<a data-start="${start}">${real[start][0].toFixed(1)} s, ${metres.toFixed(2)} m${note}</a>`;
+                })
+                .join('');
+            document.getElementById('worst').addEventListener('click', event => {
+                if (event.target.dataset.start) {
+                    playing = false;
+                    seek(Number(event.target.dataset.start));
+                }
+            });
+
+            let scrubbing = false;
+            const scrub = event => seek(Math.round(event.offsetX / errors.width * real.length));
+            errors.addEventListener('mousedown', event => { scrubbing = true; scrub(event); });
+            errors.addEventListener('mousemove', event => { if (scrubbing) scrub(event); });
+            addEventListener('mouseup', () => { scrubbing = false; dragging = null; });
+
+            let dragging = null;
+            view.addEventListener('mousedown', event => { dragging = [event.clientX, event.clientY]; });
+            addEventListener('mousemove', event => {
+                if (!dragging) return;
+                orbitYaw += (event.clientX - dragging[0]) * 0.008;
+                orbitPitch = Math.max(-1.4, Math.min(1.5, orbitPitch + (event.clientY - dragging[1]) * 0.008));
+                dragging = [event.clientX, event.clientY];
+                draw();
+            });
+            view.addEventListener('wheel', event => {
+                distance = Math.max(2, Math.min(300, distance * Math.pow(1.1, Math.sign(event.deltaY))));
+                draw();
+            });
+
+            addEventListener('keydown', event => {
+                const step = event.shiftKey ? 10 : 1;
+                if (event.key === ' ') playing = !playing;
+                else if (event.key === 'ArrowRight') seek(index + step);
+                else if (event.key === 'ArrowLeft') seek(index - step);
+                else if (event.key === 'ArrowUp') speed = Math.min(4, speed * 2);
+                else if (event.key === 'ArrowDown') speed = Math.max(0.125, speed / 2);
+                else if (event.key === 'f' || event.key === 'F') followHeading = !followHeading;
+                else if (event.key === 'c' || event.key === 'C') centerOn = (centerOn + 1) % 3;
+                else if (event.key === 'v' || event.key === 'V') showForces = !showForces;
+                else if (event.key === '+' || event.key === '=') forceScale *= 1.5;
+                else if (event.key === '-') forceScale /= 1.5;
+                else return;
+                event.preventDefault();
+                draw();
+            });
+            addEventListener('resize', draw);
+
+            // Playing: a pose every tick, 0.1 s, times its speed.
+            let played = 0;
+            let last = performance.now();
+            function frame(now) {
+                if (playing) {
+                    played += (now - last) / 100 * speed;
+                    if (played >= 1) {
+                        const steps = Math.floor(played);
+                        played -= steps;
+                        if (index + steps >= real.length - 1) playing = false;
+                        seek(index + steps);
+                    }
+                }
+                last = now;
+                requestAnimationFrame(frame);
+            }
+            // A time in the address, `#t=282.4`, to open at.
+            const opened = /t=([\d.]+)/.exec(location.hash);
+            if (opened) {
+                index = Math.max(1, real.findIndex(pose => pose[0] >= Number(opened[1])));
+            }
+            draw();
+            requestAnimationFrame(frame);
+        </script>
+    </body>
+</html>

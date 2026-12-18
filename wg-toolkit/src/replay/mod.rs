@@ -262,9 +262,11 @@ impl<'a> ReplayEntityCreate<'a> {
         let type_id = data.read_u16::<LE>()?;
         let vehicle_id = data.read_u32::<LE>()?;
         let space_id = data.read_u32::<LE>()?;
-        let position = read_vec3(data)?;
-        let direction = read_vec3(data)?;
         let _unknown = data.read_u32::<LE>()?;
+        let position = read_vec3(data)?;
+        // Sent as yaw, pitch and roll.
+        let [yaw, pitch, roll] = read_vec3(data)?.to_array();
+        let direction = Vec3::new(roll, pitch, yaw);
         let len = data.read_u32::<LE>()? as usize;
         let properties = data.get(..len).ok_or(io::ErrorKind::UnexpectedEof)?;
 

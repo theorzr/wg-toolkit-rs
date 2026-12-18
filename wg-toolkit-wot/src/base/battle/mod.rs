@@ -91,7 +91,7 @@ use period::ArenaPeriod;
 pub use team::Team;
 use participant::Participant;
 use team_info::TeamInfos;
-use spawn::TeamStart;
+use spawn::{TeamSpawn, TeamStart};
 
 
 
@@ -280,37 +280,35 @@ impl Battle {
         let terrain = &map_space.terrain;
         let mut world = World::new(map_space.clone(), Some(map.bounds));
 
-        // The clients' vehicles, on either team in turn, or the first until full, from
-        // their team's start, where the first of the team stands then: the first team's
-        // where the options spawn it, the second's in front of it if the options say so.
-        let first_start = match options.spawn {
-            Some((at, yaw)) => TeamStart::at(at, yaw, terrain),
-            None => TeamStart::team(map, terrain, Team::One),
+        // The clients' vehicles, on either team in turn, or the first until full, on
+        // their team's spawn slots by class: the first team's in rows where the options
+        // spawn it, from where its first vehicle stands then, the second's in rows in
+        // front of the first team's first vehicle if the options say so, which comes
+        // first.
+        let first_spawn = match options.spawn {
+            Some((at, yaw)) => TeamSpawn::rows(TeamStart::at(at, yaw, terrain)),
+            None => TeamSpawn::team(map, terrain, Team::One),
         };
-        let second_start = match options.enemy_distance {
-            Some(distance) => first_start.facing(distance, terrain),
-            None => TeamStart::team(map, terrain, Team::Two),
-        };
-        let mut starts = [first_start, second_start];
+        let mut spawns = [first_spawn, TeamSpawn::team(map, terrain, Team::Two)];
         let mut team_sizes = [0; 2];
         let mut vehicles = Vec::new();
         for (index, arrival) in arrivals.iter().enumerate() {
 
             let Arrival { client, avatar, player, loadout } = arrival;
             let side = if options.same_team { usize::from(index as u32 >= options.team_size) } else { index % 2 };
-            let slot = team_sizes[side];
-            let at = starts[side].slot(slot, terrain);
+            let at = spawns[side].next_start(loadout.class, terrain);
             let info_index = vehicles.len() as u32;
             let vehicle = BattleVehicle::player(app, &mut world, *client, *avatar, space, loadout, player.clone(), Team::ALL[side], at, info_index)?;
 
-            if slot == 0 {
+            if team_sizes[side] == 0 {
                 let hull = &world.vehicle(vehicle.id).hull;
-                starts[side] = TeamStart {
+                let settled = TeamStart {
                     position: hull.position,
                     direction: hull.direction(),
                 };
+                spawns[side].first_settled(settled);
                 if let Some(distance) = options.enemy_distance.filter(|_| side == 0) {
-                    starts[1] = starts[0].facing(distance, terrain);
+                    spawns[1] = TeamSpawn::rows(settled.facing(distance, terrain));
                 }
             }
 
@@ -332,11 +330,11 @@ impl Battle {
             app.set_interest(arrival.client, Interest::Manual)?;
         }
 
-        // The bots filling each team, the first's then the second's, in rows from its
-        // start after its clients. They drive the given vehicles in turn, else the first
+        // The bots filling each team, the first's then the second's, on its next spawn
+        // slots after its clients. They drive the given vehicles in turn, else the first
         // client's.
-        let bots = (0..2).flat_map(|side| (team_sizes[side]..options.team_size).map(move |slot| (side, slot)));
-        for (index, (side, slot)) in bots.enumerate() {
+        let bots = (0..2).flat_map(|side| (team_sizes[side]..options.team_size).map(move |_| side));
+        for (index, side) in bots.enumerate() {
             let (def, descr) = match (&own_def, arrivals.first()) {
                 (Some(def), Some(first)) => (def, first.loadout.descr.clone()),
                 _ => {
@@ -345,7 +343,7 @@ impl Battle {
                 }
             };
             let team = Team::ALL[side];
-            let at = starts[side].slot(slot, terrain);
+            let at = spawns[side].next_start(def.class, terrain);
             let name = format!("Bot {}", index + 1);
             let info_index = vehicles.len() as u32;
             let bot = BattleVehicle::bot(
@@ -1993,9 +1991,9 @@ impl Battle {
                 // Off the ground only: a static model stops a shell whole.
                 let skims = match landing {
                     ShotLanding::Terrain => {
-                        let terrain = &self.world.space().terrain;
-                        let normal = terrain.normal_at(shot.end.x, shot.end.z).unwrap_or(Vec3::Y);
-                        let ground = GroundMaterial::of(ground_at(terrain, shot.end));
+                        let space = self.world.space();
+                        let normal = space.terrain.normal_at(shot.end.x, shot.end.z).unwrap_or(Vec3::Y);
+                        let ground = GroundMaterial::of(ground_at(space, shot.end));
                         ricochet::off_ground(def, shot.end_velocity, normal, &ground, &mut rand::thread_rng())
                     }
                     _ => None,

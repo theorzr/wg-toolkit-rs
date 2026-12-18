@@ -14,7 +14,8 @@ hook of `LoginView.onLogin`, which is why its hooks are installed all or none.
 
 Launched by the Game Center, the screen starts on the Game Center's form, for a game's
 server, even if the client last logged into ours, and doesn't log in by itself, so that
-the player picks the server, see [`LoginForms.start`].
+the player picks the server, see [`LoginForms.start`]. Back on the screen after a game,
+it stays on the server last logged into.
 
 The normal form is filled, for each of ours, with the name last logged into it as, kept
 in the servers file, see [`ServerList.remember_login`]: the client keeps one login,
@@ -60,12 +61,17 @@ class LoginForms(object):
         self.shown = None
 
     def start(self, view):
-        """The login screen about to show, launched by the Game Center: on a game's
-        server, the one the client last logged into, or the list's first if it was ours,
-        without the Game Center's own login, which logs in as soon as it shows."""
+        """The login screen about to show, launched by the Game Center: without the Game
+        Center's own login, which logs in as soon as it shows, and, the first time since
+        the client started, on a game's server, the one the client last logged into, or
+        the list's first if it was ours. Shown again, as the player logs out or is
+        disconnected, it stays on the server last logged into, ours included."""
         if _wgc_mode(view) is None:
             return
+        first_entry = base_wgc_mode._g_firstEntry
         base_wgc_mode._g_firstEntry = False
+        if not first_entry:
+            return
         servers = view._servers
         selected = servers.selectedServer
         if selected is None or selected['data'] not in g_serverList.urls:

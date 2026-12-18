@@ -106,11 +106,12 @@ mod grid;
 use std::io;
 
 use glam::{Mat3, Vec3, Vec3Swizzles};
+use smallvec::SmallVec;
 
 use crate::res::fs::ResFilesystem;
 use crate::pxml;
 
-use contact::{box_triangle, keep_deepest, ray_triangle, spanning, sphere_triangle};
+use contact::{box_triangle, keep_deepest, ray_triangle, spanning, sphere_triangle, SphereTouch};
 use contact::{SpaceContact, SpaceContacts, SpaceCuboid, SpaceHit, SpaceSurface};
 use statics::{StaticBodyKind, StaticTriangle, Statics};
 use destructibles::DestructibleDefs;
@@ -253,12 +254,15 @@ impl Space {
     }
 
     /// Where a sphere touches the surfaces `keep` keeps, grown by `margin`: one contact
-    /// for each way out of them, the deepest, `KEPT_CONTACTS` at most, see [`contact`].
+    /// for each way out of them, the deepest, none on an edge on or behind a face it touches,
+    /// `KEPT_CONTACTS` at most, see [`contact`].
     pub fn sphere<'a>(&'a self, center: Vec3, radius: f32, margin: f32, keep: &impl Fn(&StaticTriangle) -> bool) -> SpaceContacts<'a> {
+
+        // Where it touches each triangle within its reach, with the triangle's plane.
         let reach = Vec3::splat(radius + margin);
-        let mut contacts = SpaceContacts::new();
-        self.surfaces_in(center - reach, center + reach, keep, |triangle, normal, surface| {
-            let Some((point, normal, depth)) = sphere_triangle(center, radius, triangle, normal, surface) else { return };
+        let mut touches: SmallVec<[SphereTouch<'a>; 16]> = SmallVec::new();
+        self.surfaces_in(center - reach, center + reach, keep, |triangle, face_normal, surface| {
+            let Some((point, normal, depth)) = sphere_triangle(center, radius, triangle, face_normal, surface) else { return };
             if depth < -margin {
                 return;
             }
@@ -268,19 +272,44 @@ impl Space {
                 depth,
                 surface,
             };
+            touches.push(SphereTouch {
+                contact,
+                face_normal,
+            });
+        });
+
+        // One contact each way out of a surface, the deepest, none on an edge on or
+        // behind a face it touches.
+        let mut contacts = SpaceContacts::new();
+        for touch in touches.iter().filter(|touch| !touch.hidden_by_face(&touches)) {
+            let contact = touch.contact;
             match contacts.iter_mut().find(|other| other.same_way(&contact)) {
-                Some(other) if other.depth < depth => *other = contact,
+                Some(other) if other.depth < contact.depth => *other = contact,
                 Some(_) => {}
                 None => contacts.push(contact),
             }
-        });
+        }
         keep_deepest(&mut contacts);
         contacts
+
     }
 
     /// Where a box touches the surfaces `keep` keeps, grown by `margin`: for each face of
     /// them, `MANIFOLD` points at most, `KEPT_CONTACTS` at most of all, see [`contact`].
     pub fn cuboid<'a>(&'a self, cuboid: &SpaceCuboid, margin: f32, keep: &impl Fn(&StaticTriangle) -> bool) -> SpaceContacts<'a> {
+        self.cuboid_through(cuboid, margin, keep, true)
+    }
+
+    /// Where a box touches the static models' triangles `keep` keeps, see
+    /// [`Self::cuboid`]: the terrain left out, so that what it is in doesn't take the
+    /// room of what it touches of them, as a box half in the ground would.
+    pub fn static_cuboid<'a>(&'a self, cuboid: &SpaceCuboid, margin: f32, keep: &impl Fn(&StaticTriangle) -> bool) -> SpaceContacts<'a> {
+        self.cuboid_through(cuboid, margin, keep, false)
+    }
+
+    /// Where a box touches the surfaces `keep` keeps, see [`Self::cuboid`], the
+    /// terrain's if it counts.
+    fn cuboid_through<'a>(&'a self, cuboid: &SpaceCuboid, margin: f32, keep: &impl Fn(&StaticTriangle) -> bool, terrain: bool) -> SpaceContacts<'a> {
 
         // Every point of every surface it is in, of those within its bounds: each world
         // axis reaches as far as its own axes do along it. A triangle's points all go
@@ -293,6 +322,9 @@ impl Space {
         );
         let mut ways: Vec<SpaceContacts<'a>> = Vec::new();
         self.surfaces_in(cuboid.center - reach, cuboid.center + reach, keep, |triangle, normal, surface| {
+            if !terrain && matches!(surface, SpaceSurface::Terrain) {
+                return;
+            }
             let mut points = SpaceContacts::new();
             box_triangle(cuboid, margin, triangle, normal, surface, &mut points);
             let Some(first) = points.first() else { return };

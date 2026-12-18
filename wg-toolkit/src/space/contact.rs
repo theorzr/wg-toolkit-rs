@@ -33,7 +33,13 @@
 //! it. A shape touching several triangles of one face, the terrain's cells or a wall's
 //! two, would get their shared edges' points twice and the same normal over and over:
 //! their contacts the same way out of the same surface, the terrain or one placed
-//! model, are one, a sphere's the deepest. A box's are grouped by face, their normals
+//! model, are one, a sphere's the deepest. A sphere touching a face is near the edges
+//! on it or behind it too: the other triangle's over a wall's diagonal, a kerb's top
+//! front edge as it is pressed against the kerb's face below its top, or those of
+//! another face sunk in that one. Those contacts, which would push it along the face,
+//! are dropped, see `SphereTouch`; a face's outer edges and corners, a step's or a
+//! wall's top, it still touches once beyond its face. A box's
+//! are grouped by face, their normals
 //! further apart, `SAME_FACE`, as the terrain's cells under it on rough ground or a
 //! rock's triangles are, each a little apart: `MANIFOLD` points at most of each, those
 //! spanning the most of them. Two models in the same place, as some maps have, each
@@ -63,6 +69,10 @@ const MANIFOLD: usize = 4;
 /// hundred or more. Our choice: two faces' worth, as many as [`SpaceContacts`] holds on
 /// the stack.
 const KEPT_CONTACTS: usize = 2 * MANIFOLD;
+/// How far in front of a face a point may be, in metres, and still lie on it, as its
+/// edges and those of the triangles beside it do, see [`SphereTouch::hidden_by_face`].
+/// Our choice: a face's triangles are seldom quite in one plane.
+const SAME_PLANE: f32 = 0.01;
 /// How much deeper than the least deep way out of a triangle, in metres, a box is moved
 /// out along the triangle's own normal: its edges may be inside a face of many
 /// triangles, a rock's say, where a box would catch on them. Our choice.
@@ -105,6 +115,16 @@ pub struct SpaceCuboid {
     pub half: Vec3,
 }
 
+/// Where a sphere touches a triangle, see [`Space::sphere`](super::Space::sphere): the
+/// contact, and the triangle's plane, to tell an edge inside a face from a true one.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SphereTouch<'a> {
+    /// Where it touches the triangle: its face, an edge or a corner.
+    pub contact: SpaceContact<'a>,
+    /// The triangle's normal, its winding's.
+    pub face_normal: Vec3,
+}
+
 impl SpaceContact<'_> {
 
     /// Whether it is the same way out of the same surface as another, their normals alike
@@ -127,6 +147,30 @@ impl SpaceContact<'_> {
             (SpaceSurface::Static(a), SpaceSurface::Static(b)) => a.instance == b.instance,
             _ => false,
         }
+    }
+
+}
+
+impl SphereTouch<'_> {
+
+    /// Whether it touches an edge or a corner of its triangle on or behind a face the
+    /// sphere touches too, of `others`: a triangle of the same surface whose face it
+    /// touches, the edge no further in front of it than [`SAME_PLANE`]. That face holds
+    /// the sphere, and the edge would push it along it: a wall's two triangles share a
+    /// diagonal, over one the sphere is near the other's edge, which would push it down
+    /// or up the wall; pressed against a kerb's face below its top, the sphere is near
+    /// the top's front edge, which would push it down.
+    pub(crate) fn hidden_by_face(&self, others: &[SphereTouch]) -> bool {
+        !self.on_face() && others.iter().any(|other| {
+            other.on_face()
+                && other.contact.same_surface(&self.contact)
+                && (self.contact.point - other.contact.point).dot(other.contact.normal) < SAME_PLANE
+        })
+    }
+
+    /// Whether it touches its triangle's face, rather than an edge or a corner of it.
+    fn on_face(&self) -> bool {
+        self.contact.normal.dot(self.face_normal).abs() > SAME_WAY
     }
 
 }

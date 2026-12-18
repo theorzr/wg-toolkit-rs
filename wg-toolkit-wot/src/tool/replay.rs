@@ -15,11 +15,11 @@ use wgtk::script::Script;
 use wgtk::app::proxy;
 use wgtk::pickle;
 
-use crate::{init_tracing, load_script, CliResult, ReplayArgs};
+use crate::{init_tracing, load_script, CliResult, ToolReplayArgs};
 use crate::proxy::{hex, BaseHandler, Shared};
 
 
-pub fn run(args: ReplayArgs, game_dir: &Path) -> CliResult<()> {
+pub fn run(args: ToolReplayArgs, game_dir: &Path) -> CliResult<()> {
 
     // A replay gets its own trace file, so it never overwrites the live session's.
     init_tracing("replay-trace.jsonl")?;

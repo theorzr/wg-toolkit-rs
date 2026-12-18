@@ -66,7 +66,7 @@
 //!   ground      the kind of ground under it, firm, medium or soft
 //!   rubble      destructibles: what it rams and breaks, what shells break
 //!   contacts    where its body touches the space: its springs, its tracks' ends,
-//!               its hull's boxes and its turret's
+//!               or its tyres, its hull's boxes and its turret's
 //!   collision   vehicles' bodies against each other: where they touch, and the
 //!               impulses holding them apart
 //!   walls       the map's edge, what it rams
@@ -74,6 +74,8 @@
 //!   client      what the client is told beyond positions: engine and tracks
 //!
 //!   nav         where tanks can drive on the map, and bots' ways over it
+//!   captured    drives captured from the real server, replayed through the
+//!               rest to compare
 //! ```
 //!
 //! Nothing in a tick allocates, once the world's lists of bodies and of where they touch
@@ -142,9 +144,9 @@
 //!
 //! Each constant says whether it comes from the game's sources, was fitted on drives
 //! captured from the real server (a T110E4 on Ruinberg, a stock Type 64 on Live Oaks,
-//! and a story-mode Pershing on Graf Zeppelin, see `drive_replay.rs`), or is our own
-//! choice until a capture can fit it. The drive harness replays those captures through
-//! this module in windows, each starting from the real state, and reports the errors:
+//! and a story-mode Pershing on Graf Zeppelin, see the `captured` module), or is our
+//! own choice until a capture can fit it. The drive harness, `wot tool drive harness`,
+//! replays those captures through this module in windows, each starting from the real state, and reports the errors:
 //! about 0.25 m median over 1 s windows. Collisions between vehicles were checked on the
 //! Pershing's pushes of its allies, where the harness puts them as the real server had
 //! them each tick; how high its tracks grip is the game's own (`comFrictionYOffs`), but
@@ -174,10 +176,9 @@ mod collision;
 mod nav;
 mod turret;
 mod client;
+mod captured;
 #[cfg(test)]
 pub mod fixtures;
-#[cfg(test)]
-mod drive_replay;
 
 use std::collections::HashMap;
 use std::vec::Drain;
@@ -205,16 +206,19 @@ use self::contacts::{contacts_of, HullContacts, MAX_CONTACTS};
 use self::nav::NavGrid;
 
 pub use self::rubble::{DestructibleBreakage, DestructiblePiece, Rubble};
+pub use self::captured::{CapturedDrive, CapturedPose, CapturedReplay, VEHICLE_CONTACT_NEAR};
 pub use self::turret::{GunAim, GunDispersion, Turret};
+pub use self::body::{HullForce, HullForceKind};
 pub use self::fall::DestructibleFall;
 pub use self::ground::ground_at;
 
 
 
-/// Gravity, in m/s². From the game: `G` in `physics_shared.py`, which the server's
-/// physics multiplies by the vehicle's `gravityFactor`, 1 when its definitions don't set
-/// it, as the client's never do.
-const GRAVITY: f32 = 9.81;
+/// Gravity on the vehicles, in m/s². From the game: `G` in `physics_shared.py`, times
+/// `GRAVITY_FACTOR` there, 1.25, which the server's physics takes as the vehicles'
+/// `gravityFactor`: the live server's EBR 105 falls at 12.2 to 12.5 m/s² in its clean
+/// flights, its Type 64 at 12.0. The client's definitions leave `gravityFactor` out.
+pub const GRAVITY: f32 = 9.81 * 1.25;
 /// How many ticks in a row a hull is still on the ground before it rests, its body no
 /// longer moved, and what still is: under this speed, in m/s, and this turning speed, in
 /// rad/s. Resting, it sends no position updates for nothing. Our choice.
@@ -440,6 +444,19 @@ impl<S: Deref<Target = Space>> World<S> {
         &mut self.vehicles.get_mut(id.0).expect("a vehicle of the world").vehicle
     }
 
+    /// The forces on a vehicle's body in the last step of its last tick, see
+    /// `HullStep::forces`, and the other vehicles' holding it off: none if it rested.
+    pub fn forces(&self, id: VehicleId) -> impl Iterator<Item = HullForce> + '_ {
+        let placed = self.vehicles.get(id.0).expect("a vehicle of the world");
+        let length = placed.step.length;
+        let moving = placed.moving.then_some(placed);
+        let own = moving.into_iter().flat_map(|placed| placed.step.forces());
+        let others = moving.into_iter().flat_map(move |_| {
+            self.touching.iter().filter_map(move |touching| touching.force_on(id.0, length))
+        });
+        own.chain(others)
+    }
+
     // -- Its tick --
 
     /// Advance every vehicle by `dt` seconds on its controls, their bodies together, so
@@ -465,7 +482,7 @@ impl<S: Deref<Target = Space>> World<S> {
                 placed.moving = false;
                 continue;
             }
-            let under = ground.unwrap_or_else(|| ground_at(&self.space.terrain, hull.position));
+            let under = ground.unwrap_or_else(|| ground_at(&self.space, hull.position));
             placed.tick = Some(hull.start(dt, under));
             placed.moving = !hull.rests();
             if placed.moving {
@@ -623,6 +640,13 @@ impl<S: Deref<Target = Space>> World<S> {
                 step,
             ));
             *stepping = true;
+        }
+        // Touching each other, their tracks hold their turning harder.
+        for touching in &self.touching {
+            for key in [touching.first, touching.second] {
+                let placed = self.vehicles.get_mut(key).expect("a vehicle of the world");
+                placed.step.in_contact = true;
+            }
         }
 
         // 4. Its springs on the others push them back.
@@ -961,6 +985,9 @@ pub struct Hull {
     /// turns it the tightest, in radians, positive to the right, see "On wheels" in the
     /// `drive` module.
     pub wheels_steer: f32,
+    /// How high its general wheels that rise are up, if it has any, in metres: toward
+    /// their `GeneralWheels::rise_goal`, see "On wheels" in the `drive` module.
+    pub wheels_risen: f32,
     /// The velocity of its centre of mass, in m/s: its body's, see [`Self::begin_step`].
     pub linear_velocity: Vec3,
     /// How fast it turns, about each axis of the world, in rad/s: its body's.
@@ -972,9 +999,9 @@ pub struct Hull {
     touching: bool,
     /// How many ticks in a row it has been still on the ground, see [`REST_TICKS`].
     still: u8,
-    /// How deep each of its contacts was in the ground at the end of the last step of
-    /// its body, NaN where none was found: their dampers resist how fast they sink, see
-    /// [`Self::begin_step`].
+    /// How deep each of its springs was in the ground at the end of the last step of its
+    /// body, a tyre's as far as its wheel rose, NaN where none was found: their dampers
+    /// resist how fast they sink, see [`Self::begin_step`].
     depths: [f32; MAX_CONTACTS],
     /// Where its suspension and its body touch the ground, in its own frame, made once
     /// from its mobility, see [`contacts::contacts_of`].
@@ -1028,6 +1055,7 @@ impl Hull {
             tracks: [0.0; 2],
             steer: 0.0,
             wheels_steer: 0.0,
+            wheels_risen: mobility_def.general_wheels.as_ref().map_or(0.0, |wheels| wheels.rise_goal()),
             linear_velocity: Vec3::ZERO,
             angular_velocity: Vec3::ZERO,
             airborne: false,

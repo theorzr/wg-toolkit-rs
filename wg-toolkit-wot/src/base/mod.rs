@@ -15,7 +15,7 @@
 mod advertise;
 mod garage;
 mod battle;
-mod physics;
+pub mod physics;
 mod ballistics;
 mod debug;
 
@@ -50,7 +50,8 @@ use crate::game::account_commands::{
 };
 use crate::game::item_defs::{
     self, AimingDef, BattleFuryDef, MagazineDef, MobilityDef, RechargeableNitroDef, RocketAccelerationDef,
-    SecondaryGunDef, ShotDef, SiegeDef, SightPointerDef, TargetDesignatorDef, VehicleDef, VisionDef,
+    SecondaryGunDef, ShotDef, SiegeDef, SightPointerDef, TargetDesignatorDef, VehicleClass, VehicleDef,
+    VisionDef,
 };
 use crate::{init_tracing, load_script, AppBaseArgs, BaseArgs, CliResult};
 use crate::game::items::{IntCompactDescr, TankmanDescr, VehicleDescr};
@@ -98,7 +99,7 @@ const UPDATE_FREQUENCY_UNKNOWN: u16 = 1;
 
 /// How often battles tick, 10 Hz as captured: the client times what it hears by the
 /// tick it comes with.
-const TICK: Duration = Duration::from_millis(100);
+pub const TICK: Duration = Duration::from_millis(100);
 
 /// `INVALID_EFFECT_INDEX`: no prefab effects for a shot, the client then only playing
 /// its legacy shot effects.
@@ -567,6 +568,7 @@ impl BaseThread {
         let ammo = def.default_ammo().into_iter().map(|(cd, count)| (cd.to_int(), count)).collect();
         Ok(VehicleLoadout {
             descr: vehicle.descr.encode(),
+            class: def.class,
             max_health: def.max_health,
             crew: vehicle.crew_descrs.iter().map(TankmanDescr::encode).collect(),
             setups: vehicle.setups(),
@@ -1088,6 +1090,8 @@ impl VehicleSettingCode {
 pub struct VehicleLoadout {
     /// Its compact descriptor: its type and modules, which the clients show it by.
     descr: Vec<u8>,
+    /// Its class, which its team's spawn slots start it by.
+    class: VehicleClass,
     /// Its health in full.
     max_health: u32,
     /// Its crew's compact descriptors, in crew order.

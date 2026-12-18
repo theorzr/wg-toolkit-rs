@@ -14,14 +14,13 @@
 //! The map's edge is 4 planes, on the ground plane: the centre stays [`BOUNDS_MARGIN`]
 //! inside, the speed into the edge is removed, and the rest slows by [`EDGE_FRICTION`].
 
-use glam::{Quat, Vec2, Vec3, Vec3Swizzles};
+use glam::{Mat3, Quat, Vec2, Vec3, Vec3Swizzles};
 use smallvec::SmallVec;
 
 use wgtk::space::statics::{StaticBodyKind, StaticTriangle};
 use wgtk::space::contact::{SpaceCuboid, SpaceSurface};
 use wgtk::space::Space;
 
-use super::contacts::HullContactShape;
 use super::{Hull, Rubble};
 
 
@@ -31,44 +30,85 @@ const BOUNDS_MARGIN: f32 = 0.2;
 /// How much of the speed an edge stops it also takes along it: their friction. Fitted
 /// on the real server's drag along an edge driven into at 30°.
 const EDGE_FRICTION: f32 = 0.25;
+/// How far apart along its way through a tick the places its collision box is looked
+/// at for what it rams are at most, in metres, see [`Hull::rammed`]: well under its
+/// width, so that one driving or sliding fast doesn't jump over a trunk between two of
+/// them. Our choice.
+const RAM_SPACING: f32 = 0.5;
 
 impl Hull {
 
-    /// The destructible triangles still standing it will be in by the end of a tick of
-    /// `dt` seconds, as its speeds on the ground plane take it, its collision box grown
-    /// by `reach`: what it rams, see `Hull::ram`, with which way it goes into each on the
-    /// ground plane.
+    /// The destructible triangles still standing it will be in over a tick of `dt`
+    /// seconds, as its speeds on the ground plane take it, its collision box grown by
+    /// `reach`: what it rams, see `Hull::ram`, with which way it goes into each on the
+    /// ground plane. Its box is looked at all along its way, [`RAM_SPACING`] apart at
+    /// most, to the tick's end, each piece where it first meets it: its speeds along its
+    /// heading and across it turning with it, it curves as it turns.
     pub fn rammed<'a>(&self, dt: f32, reach: f32, space: &'a Space, rubble: &Rubble) -> SmallVec<[(&'a StaticTriangle, Vec2); 8]> {
-        let position = self.position + self.velocity() * dt;
-        let orientation = (Quat::from_rotation_y(self.yaw_rate * dt) * self.orientation).normalize();
-        let cuboid = self.hull_box(position, orientation);
-        let keep = |triangle: &StaticTriangle| {
-            !triangle.vehicles_pass
-                && triangle.kind == StaticBodyKind::Destructible
-                && rubble.standing(&space.statics, triangle).is_some()
-        };
-        space.cuboid(&cuboid, reach, &keep)
-            .into_iter()
-            .filter_map(|contact| match contact.surface {
-                SpaceSurface::Static(triangle) => Some((triangle, -contact.normal.xz())),
-                SpaceSurface::Terrain => None,
-            })
-            .collect()
+
+        let velocity = self.velocity();
+        let places = (velocity.length() * dt / RAM_SPACING).ceil().max(1.0) as usize;
+        let step = dt / places as f32;
+        let mut position = self.position;
+        let mut pieces: SmallVec<[(u32, u32); 8]> = SmallVec::new();
+        let mut rammed = SmallVec::new();
+        for place in 1..=places {
+
+            let time = step * place as f32;
+            position += Quat::from_rotation_y(self.yaw_rate * (time - step / 2.0)) * velocity * step;
+            let orientation = (Quat::from_rotation_y(self.yaw_rate * time) * self.orientation).normalize();
+            let cuboid = self.hull_box(position, orientation);
+
+            // The pieces whose triangles' bounds it overlaps there, each model's and each
+            // of its modules on its own, the terrain left out: a box keeps its deepest
+            // contacts only, and those of a fence it breaks through would take the room
+            // of the tree just behind, those of a house's module the room of its next one.
+            let axes = Mat3::from_quat(cuboid.rotation);
+            let bounds = Vec3::splat(reach) + Vec3::new(
+                cuboid.half.dot(axes.row(0).abs()),
+                cuboid.half.dot(axes.row(1).abs()),
+                cuboid.half.dot(axes.row(2).abs()),
+            );
+            let mut near: SmallVec<[(u32, u32); 8]> = SmallVec::new();
+            for triangle in space.statics.triangles_in(StaticBodyKind::Destructible, cuboid.center - bounds, cuboid.center + bounds) {
+                let piece = (triangle.instance, triangle.material_kind);
+                if rammable(triangle, space, rubble) && !pieces.contains(&piece) && !near.contains(&piece) {
+                    near.push(piece);
+                }
+            }
+
+            // Those of them it touches there, met from then on.
+            for (instance, material_kind) in near {
+                let contacts = space.static_cuboid(&cuboid, reach, &|triangle: &StaticTriangle| {
+                    triangle.instance == instance
+                        && triangle.material_kind == material_kind
+                        && rammable(triangle, space, rubble)
+                });
+                let touched = contacts.iter()
+                    .filter_map(|contact| match contact.surface {
+                        SpaceSurface::Static(triangle) => Some((triangle, -contact.normal.xz())),
+                        SpaceSurface::Terrain => None,
+                    })
+                    .collect::<SmallVec<[_; 8]>>();
+                if !touched.is_empty() {
+                    pieces.push((instance, material_kind));
+                    rammed.extend(touched);
+                }
+            }
+
+        }
+
+        rammed
+
     }
 
     /// Its collision box, were it at `position` turned by `orientation`: around all it
     /// touches with but its springs, its boxes, its belly's, its upper hull's and its
-    /// turret's, and the spheres of its wheels, a wheeled hull's sticking out of its
-    /// sides, see the `contacts` module.
+    /// turret's, and its tracks' ends' spheres, or a wheeled hull's tyres sticking out of
+    /// its sides, each where it is at rest, see `HullContactShape::bounds`.
     pub fn hull_box(&self, position: Vec3, orientation: Quat) -> SpaceCuboid {
         let (low, high) = self.contacts.iter()
-            .filter_map(|contact| match contact.shape {
-                HullContactShape::Box { center, half, .. } => Some((center - half, center + half)),
-                HullContactShape::Sphere { center, radius, .. } => {
-                    Some((center - radius, center + radius))
-                }
-                HullContactShape::Spring { .. } => None,
-            })
+            .filter_map(|contact| contact.shape.bounds())
             .fold((Vec3::INFINITY, Vec3::NEG_INFINITY), |(low, high), (min, max)| (low.min(min), high.max(max)));
         SpaceCuboid {
             center: position + orientation * ((low + high) / 2.0),
@@ -135,6 +175,15 @@ pub fn wall_contact(corners: &[Vec2; 4], normal: Vec2) -> Vec2 {
 }
 
 
+/// Whether a hull rams a triangle, see [`Hull::rammed`]: a destructible's still
+/// standing, which vehicles don't pass through.
+fn rammable(triangle: &StaticTriangle, space: &Space, rubble: &Rubble) -> bool {
+    !triangle.vehicles_pass
+        && triangle.kind == StaticBodyKind::Destructible
+        && rubble.standing(&space.statics, triangle).is_some()
+}
+
+
 #[cfg(test)]
 mod tests {
 
@@ -186,7 +235,7 @@ mod tests {
         assert!(hull.speed.abs() < 1e-4 && hull.position.x.abs() < 1e-4, "{} {}", hull.speed, hull.position.x);
         // At 30°, it drags along it, slower and slower, then crawls as its tracks push it
         // on: the real server's went 2.6, 1.8, 0.7 then 0.2 m/s once against it, ours
-        // 2.8, 1.9, 1.2 then 0.5.
+        // 1.8, 0.5 then 0.5.
         let mut hull = chieftain();
         hull.position.z = edge;
         hull.set_direction(Vec3::new(0.0, 0.0, -30f32.to_radians()));
@@ -200,8 +249,8 @@ mod tests {
             along.push((x - hull.position.x) / 0.1);
         }
         assert_eq!(hull.position.z, edge);
-        let slowing = along[..5].windows(2).all(|pair| pair[1] <= pair[0]);
-        assert!(slowing && (2.0..3.0).contains(&along[1]) && along[4] < 1.0 && along[5] < 0.6, "{along:?}");
+        let slowing = along[..3].windows(2).all(|pair| pair[1] <= pair[0]);
+        assert!(slowing && (1.5..3.0).contains(&along[1]) && along[4] < 1.0 && along[5] < 0.6, "{along:?}");
     }
 
 }

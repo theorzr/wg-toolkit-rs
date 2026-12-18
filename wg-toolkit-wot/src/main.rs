@@ -4,8 +4,7 @@ mod login;
 mod base;
 mod proxy;
 mod cluster;
-mod replay;
-mod drive;
+mod tool;
 mod link;
 mod game;
 
@@ -33,8 +32,8 @@ use crate::base::{AdvertiseRule, DebugChannel};
 /// World of Tanks server tools.
 ///
 /// Each app runs on its own with `app`, base apps linking to a login app which hands
-/// its clients over to them. The other commands run the apps usually run together, in
-/// this process.
+/// its clients over to them. `server` and `proxy` run the apps usually run together, in
+/// this process. `tool` works on files offline, without running any app.
 ///
 /// The client should be modified to register the login app into
 /// `res/scripts_config.xml`, with the login app's public key when given its private
@@ -58,8 +57,7 @@ pub enum Command {
     App(AppArgs),
     Server(ServerArgs),
     Proxy(ProxyArgs),
-    Replay(ReplayArgs),
-    Drive(DriveArgs),
+    Tool(ToolArgs),
 }
 
 /// Run a single app.
@@ -176,10 +174,47 @@ pub struct ProxyArgs {
     pub capture: CaptureArgs,
 }
 
-/// Decode a capture recorded with `--capture` instead of running a server, logging
-/// exactly what the base proxy logged live.
+/// Work on files offline, without running any app.
+///
+/// `replay` decodes the captures `proxy --capture` records, `drive` and `spawns` read the
+/// game's own battle replays, its `.wotreplay` files.
 #[derive(Debug, Args)]
-pub struct ReplayArgs {
+pub struct ToolArgs {
+    #[command(subcommand)]
+    pub cmd: ToolCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ToolCommand {
+    Replay(ToolReplayArgs),
+    Drive(ToolDriveArgs),
+    Spawns(ToolSpawnsArgs),
+}
+
+/// Decode a base proxy capture, logging exactly what the base proxy logged live.
+///
+/// The capture is the file `proxy --capture` or `app proxy --capture` records: every
+/// base app packet, decrypted, then gzip-compressed.
+///
+/// Output:
+///
+/// - The console gets the proxy's protocol trace, one line per element, such as
+///   `<- Nrl update: …`, filtered by RUST_LOG (DEBUG and up without it).
+///
+/// - `replay-trace.jsonl`, in the current directory, gets the same events from INFO up,
+///   as JSON Lines: one object per event, `timestamp`, `level`, `target`, and its
+///   `fields`, the message and the event's structured fields (`addr`, `id`,
+///   `request_id`, `entity_id`…).
+///
+/// - With `--round-trip`, the standard output gets a table at the end, one row per
+///   element type, whitespace-aligned: `element`, its type's name, then how many of its
+///   elements encoded back to the `same` bytes, to the same pickles laid out
+///   differently (`pickle=`), to different bytes (`differ`), failed to encode
+///   (`failed`), or have no encoder (`no enc`), then its element `ids` in hexadecimal.
+///   A row with a difference is followed by an indented example of one.
+#[derive(Debug, Args)]
+#[command(verbatim_doc_comment)]
+pub struct ToolReplayArgs {
     /// The capture to decode.
     pub capture: PathBuf,
     /// The real login app, give it if the capture's first packet does not come from the
@@ -193,19 +228,165 @@ pub struct ReplayArgs {
     pub round_trip: bool,
 }
 
-/// Extract a vehicle's drive from a battle replay of the game's, a `.wotreplay` file, as
-/// the physics' drive harness takes it.
-///
-/// It lists the replay's vehicles, then writes the drive of the one asked for, its
-/// player's without.
+/// Work on drives: how the real server moved one vehicle, the controls it drove it by
+/// and the positions it gave it, which our physics replays.
 #[derive(Debug, Args)]
-pub struct DriveArgs {
-    /// The battle replay.
+pub struct ToolDriveArgs {
+    #[command(subcommand)]
+    pub cmd: ToolDriveCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ToolDriveCommand {
+    Extract(ToolDriveExtractArgs),
+    Harness(ToolDriveHarnessArgs),
+    Render(ToolDriveRenderArgs),
+}
+
+/// Extract a vehicle's drive from a battle replay of the game's, for `tool drive
+/// harness` and `tool drive render`.
+///
+/// A drive is how the real server moved one vehicle: the controls it drove it by and
+/// the positions it gave it, which `base::physics::captured` replays through our hull.
+/// Any vehicle the replay's client saw makes a drive, not only its player's.
+///
+/// The standard error first lists the replay's vehicles: their entity id, player name,
+/// and how many controls, positions and booster states the replay has of each.
+///
+/// Output, a text file of comma-separated lines:
+///
+/// - A header, its lines starting with `#`, after a few saying where the drive is from
+///   and what its lines are:
+///   - `# controls,engine_mode`: its flags are the vehicle's `engineMode` the server
+///     gave, not the controls its client sent;
+///   - `# space,<map>`: the map, by its space's directory, `02_malinovka` say;
+///   - `# descr,<byte>,<byte>…`: the vehicle's compact descriptor, in decimal bytes;
+///   - `# other,<entity id>,<byte>,<byte>…`: a vehicle that came within 20 m of it, and
+///     its compact descriptor, one line each.
+///
+/// - Then one line per change, sorted by replay time: the time in seconds, then
+///   - `flags,<flags>`: the movement flags of its `engineMode` changed;
+///   - `siege,<0|1>`: its siege mode turned off or on;
+///   - `nitro,<state>`: its liquid fuel boosters' `RECHARGEABLE_NITRO_STATE` changed,
+///     known only for the player's own vehicle;
+///   - `pos,<x>,<y>,<z>,<roll>,<pitch>,<yaw>`: its position, in metres, and its
+///     orientation, in radians;
+///   - `other,<entity id>,<x>,<y>,<z>,<yaw>`: the position and yaw of a vehicle near
+///     it, one of the header's `other`s.
+///
+/// Example:
+///
+///   # controls,engine_mode
+///   # space,60_asia_miao
+///   # descr,49,42,106,0,70,0,207,0,31,0,96,0,89,0,0
+///   0,pos,345.52203,39.227154,-269.85992,0,0.0000010233672,-1.5178751
+///   29.0049991607666,flags,0
+///   29.104999542236328,flags,9
+#[derive(Debug, Args)]
+#[command(verbatim_doc_comment)]
+pub struct ToolDriveExtractArgs {
+    /// The battle replay, a `.wotreplay` file.
     pub replay: PathBuf,
     /// The entity id of the vehicle whose drive to extract, its player's without.
     #[arg(long)]
     pub vehicle: Option<u32>,
     /// Where to write the drive, the standard output without.
+    #[arg(long, short)]
+    pub output: Option<PathBuf>,
+}
+
+/// Replay drives through our physics and print how far from the real server it ends.
+///
+/// Each drive is replayed in windows, each starting from the real vehicle's state and
+/// driven by its controls, over 1 s windows at several delays of its controls, over 1 s
+/// and 3 s windows with and without the other vehicles near it, and over the windows of
+/// its guard, its `# max_median_error,<1 s>,<3 s>` header line. Its vehicle is also left
+/// to rest where the real one was, to compare how it tilts.
+///
+/// Output, on the standard output, each drive's report once it is done: how it tilts at
+/// rest, then the median, 90th percentile and largest errors at the windows' ends, in
+/// distance, height and yaw, and with a guard the windows ending furthest from the real
+/// vehicle. Fails if a drive's median error is over its guard.
+#[derive(Debug, Args)]
+#[command(verbatim_doc_comment)]
+pub struct ToolDriveHarnessArgs {
+    /// The drives, `.csv` files as `tool drive extract` writes them, or directories of
+    /// them.
+    #[arg(required = true)]
+    pub drives: Vec<PathBuf>,
+    /// How many replays run at once, as many as the CPU runs at once without.
+    #[arg(long)]
+    pub threads: Option<usize>,
+}
+
+/// Draw a drive replayed through our physics on a web page, beside the real server's.
+///
+/// The drive is replayed in windows, each starting from the real vehicle's state and
+/// driven by its controls, as `tool drive harness` does. The page shows them from
+/// above, the real vehicle's path and ours in each window, the static models' steep
+/// faces near it, and both vehicles at a time picked on a timeline of how far apart
+/// they are. The standard output gets the errors at the windows' ends, as the harness
+/// prints them.
+#[derive(Debug, Args)]
+#[command(verbatim_doc_comment)]
+pub struct ToolDriveRenderArgs {
+    /// The drive, a `.csv` file as `tool drive extract` writes it.
+    pub drive: PathBuf,
+    /// How long each window lasts, in seconds.
+    #[arg(long, default_value_t = 3.0)]
+    pub window: f64,
+    /// Where to write the page, the drive's path with an `.html` extension without.
+    #[arg(long, short)]
+    pub output: Option<PathBuf>,
+}
+
+/// Extract each map's spawn slots from battle replays of the game's, as the server's
+/// `data/spawn_slots.csv` holds them.
+///
+/// A spawn slot is where the real server starts a vehicle of a random standard battle.
+/// Each team has about 30 slots per map, and each battle uses 15 of them, each vehicle
+/// class preferring its own. The client's map definitions don't hold them, so they're
+/// read from replays: a replay shows its player's team as the battle starts.
+///
+/// Only replays of real servers' random standard battles count, recorded from the
+/// battle's start. The vehicles' classes are read from the game's vehicle lists. The
+/// standard error lists how many battles and slots each map's teams got.
+///
+/// Output, a CSV file with a header row, then one row per slot, grouped by map and
+/// team, most used first:
+///
+///   map,team,x,z,yaw,lightTank,mediumTank,heavyTank,SPG,AT-SPG
+///   01_karelia,1,329.88,264.73,-2.841,0,3,0,0,0
+///
+/// - `map`: the map's name, as in the game's `scripts/arena_defs/_list_.xml`;
+/// - `team`: the team, 1 or 2;
+/// - `x`, `z`: where the slot is on the ground, in metres, in the map's coordinates;
+/// - `yaw`: the way its vehicles face, in radians, 0 north (+z) and π/2 east (+x);
+/// - `lightTank` to `AT-SPG`: how many battles started a vehicle of this class on it,
+///   classes by their tag in the game's vehicle lists.
+///
+/// With `--map`, only those maps are read, and writing to a table that exists updates
+/// it: their rows replace theirs, and the other maps' rows stay. A map no replay was
+/// read of keeps its rows. To update Berlin in the server's table:
+///
+///   wot tool spawns --version 2.4 --map 105_germany <replays> -o data/spawn_slots.csv
+#[derive(Debug, Args)]
+#[command(verbatim_doc_comment)]
+pub struct ToolSpawnsArgs {
+    /// The battle replays, `.wotreplay` files, or directories searched for them,
+    /// subdirectories included.
+    #[arg(required = true)]
+    pub replays: Vec<PathBuf>,
+    /// Only read the replays of a client version starting with this, `2.4` say: maps
+    /// change with versions.
+    #[arg(long)]
+    pub version: Option<String>,
+    /// Only read the replays of this map, by its name in the game's
+    /// `scripts/arena_defs/_list_.xml`, updating its rows in the `--output` table if it
+    /// exists. Can be repeated.
+    #[arg(long)]
+    pub map: Vec<String>,
+    /// Where to write the slots, the standard output without.
     #[arg(long, short)]
     pub output: Option<PathBuf>,
 }
@@ -238,7 +419,7 @@ pub struct RealLoginArgs {
 #[derive(Debug, Args)]
 pub struct CaptureArgs {
     /// Record every base app packet to this file, as a gzip-compressed capture of the
-    /// decrypted packets, for later analysis with `replay`.
+    /// decrypted packets, for later analysis with `tool replay`.
     #[arg(long)]
     pub capture: Option<PathBuf>,
 }
@@ -328,8 +509,7 @@ fn main() -> ExitCode {
         },
         Command::Server(args) => game_dir.and_then(|dir| cluster::server::run(args, dir)),
         Command::Proxy(args) => game_dir.and_then(|dir| cluster::proxy::run(args, dir)),
-        Command::Replay(args) => game_dir.and_then(|dir| replay::run(args, dir)),
-        Command::Drive(args) => game_dir.and_then(|dir| drive::run(args, dir)),
+        Command::Tool(args) => game_dir.and_then(|dir| tool::run(args, dir)),
     };
 
     if let Err(message) = res {

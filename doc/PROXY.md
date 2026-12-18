@@ -72,7 +72,7 @@ exchange.
 
 ```sh
 wot --game-dir <game-dir> proxy --real-login-app <addr> --real-pub-key-path <key> --capture session.wgcap
-wot --game-dir <game-dir> replay session.wgcap
+wot --game-dir <game-dir> tool replay session.wgcap
 ```
 
 The login proxy and the base proxy can also run as separate processes, the login proxy
@@ -83,8 +83,8 @@ wot --game-dir <game-dir> app proxy --real-login-app <addr> --capture session.wg
 wot app login --real-login-app <addr> --real-pub-key-path <key>
 ```
 
-`wot replay` feeds the capture through `app::proxy::replay` to the same `BaseHandler` the
-live proxy uses, so it logs the same lines, to the console and to `replay-trace.jsonl`.
+`wot tool replay` feeds the capture through `app::proxy::replay` to the same `BaseHandler`
+the live proxy uses, so it logs the same lines, to the console and to `replay-trace.jsonl`.
 Changing a codec and replaying a capture shows the effect of the change on a whole
 session, without going back in game. Nothing is sent during a replay. Timings
 the handler measures itself, such as how long a command took to be answered, reflect

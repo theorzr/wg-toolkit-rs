@@ -72,7 +72,19 @@
 //! do the invisible helper walls and ramps on a fence; a vehicle still hits them all.
 //! They can mark it as one vehicles drive through ([`StaticTriangle::vehicles_pass`]): a
 //! debris pile's detailed mesh, under the smooth ramp they drive over, and walls that
-//! only keep the camera out.
+//! only keep the camera out. Vehicles also drive through what lies under a ramp of its
+//! model without that mark, a pile of sandbags' detailed body say: they drive over the
+//! ramp, sinking into it, see `under_ramps`.
+//!
+//! # Models placed in parts
+//!
+//! A house is placed once for each of its modules: its `.havok` holds the bodies of
+//! all of them, and [`Bsmi`] places it as many times, at one transform, each of a
+//! [`Bsmo`] model of its own whose material names its module's body, `n_wood0_1_5`
+//! say. Each placement takes only its part of the bodies: those of its module's
+//! material kind, its walls with it; the first placement takes the bodies of no
+//! module's, its floor (`s_ramp_0`) and its rubble (`c_c_…`). A model placed once
+//! takes all its bodies.
 //!
 //! # Finding triangles
 //!
@@ -96,7 +108,7 @@ use crate::speedtree::SpeedTree;
 use super::destructibles::{
     scaled_health, DestructibleDefs, DestructibleFallDef, DestructibleKind, DestructibleModuleDef,
 };
-use super::bin::{SpeedTreeId, Bsmi, Bsmo, Wgde};
+use super::bin::{StaticModelInstance, SpeedTreeId, Bsmi, Bsmo, Bwst, Wgde};
 use super::contact::nearest_on_triangle;
 use super::files::SpaceFiles;
 use super::grid::SpaceGrid;
@@ -114,6 +126,12 @@ const TRUNK_RADIUS: f32 = 0.3;
 const TRUNK_HEIGHT: f32 = 4.0;
 const TRUNK_DEPTH: f32 = 1.0;
 const TRUNK_SIDES: usize = 3;
+
+/// How far above a ramp of its model, in metres, a vertex of another of its bodies may
+/// be and still count as under it, see [`under_ramps`]. Our choice: a pile of sandbags'
+/// detailed body pokes up to 18 cm through the smooth ramp over it, while a house's
+/// foundation rises well above its floor's chamfered edge.
+const UNDER_RAMP_MARGIN: f32 = 0.2;
 
 
 /// The triangles of a space's static models, in the world.
@@ -184,6 +202,17 @@ pub struct DestructibleSpeedTree {
     pub fall: Option<DestructibleFallDef>,
 }
 
+/// A static model's collision as it is placed, loaded once for all its placements.
+struct ModelCollision {
+    /// Its bodies.
+    collision: Arc<Collision>,
+    /// Each body's kind, see [`StaticBodyKind::of`].
+    kinds: Vec<StaticBodyKind>,
+    /// For each body, whether each of its triangles is under the model's ramps, see
+    /// [`under_ramps`].
+    under_ramps: Vec<Vec<bool>>,
+}
+
 /// A triangle of a placed static model.
 #[derive(Debug, Clone, Copy)]
 pub struct StaticTriangle {
@@ -203,8 +232,8 @@ pub struct StaticTriangle {
     /// False unless set.
     pub shells_pass: bool,
     /// Whether vehicles drive through it, as its body's flags say, see
-    /// [`CollisionBody::vehicles_pass`](crate::havok::collision::CollisionBody::vehicles_pass).
-    /// False unless set.
+    /// [`CollisionBody::vehicles_pass`](crate::havok::collision::CollisionBody::vehicles_pass),
+    /// or as it lies under a ramp of its model. False unless set.
     pub vehicles_pass: bool,
 }
 
@@ -338,10 +367,21 @@ impl Statics {
             .map(|section| section.destructibles)
             .unwrap_or_default();
 
+        // The parts of each model placed in parts, the placements of one collision by one
+        // transform, see "Models placed in parts".
+        let mut parts: HashMap<(u32, [u32; 12]), Vec<usize>> = HashMap::new();
+        for (index, instance) in instances.instances.iter().enumerate() {
+            if instance.visibility_mask & visibility_mask == 0 {
+                continue;
+            }
+            if let Some(havok) = models.models.get(instance.model as usize).and_then(|model| model.havok_fnv) {
+                parts.entry((havok, placement_key(instance))).or_default().push(index);
+            }
+        }
+
         // Each model's collision, loaded once for all its placements, with its bodies'
-        // kinds.
-        let mut collisions: HashMap<u32, Option<(Arc<Collision>, Vec<StaticBodyKind>)>> =
-            HashMap::new();
+        // kinds and which of their triangles are under its ramps.
+        let mut collisions: HashMap<u32, Option<ModelCollision>> = HashMap::new();
         let mut triangles = Vec::new();
         for (index, instance) in instances.instances.iter().enumerate() {
             if instance.visibility_mask & visibility_mask == 0 {
@@ -356,16 +396,33 @@ impl Statics {
                 let collision = Collision::load(files.fs, path)
                     .inspect_err(|e| warn!(space = space_dir, path, "Failed to load a static model's collision: {e}"))
                     .ok()?;
-                let kinds = collision.bodies.iter().map(|body| StaticBodyKind::of(definitions, path, &body.name, body.material_kind)).collect();
-                Some((Arc::new(collision), kinds))
+                let kinds = collision.bodies.iter()
+                    .map(|body| StaticBodyKind::of(definitions, path, &body.name, body.material_kind))
+                    .collect::<Vec<_>>();
+                let under_ramps = under_ramps(&collision, &kinds);
+                Some(ModelCollision { collision: Arc::new(collision), kinds, under_ramps })
             });
-            let Some((collision, kinds)) = collision else { continue };
-            for (body, &kind) in collision.bodies.iter().zip(kinds.iter()) {
-                for triangle in &body.triangles {
+            let Some(ModelCollision { collision, kinds, under_ramps }) = &*collision else { continue };
+
+            // Of a model placed in parts, the bodies of its part only.
+            let together = &parts[&(havok, placement_key(instance))];
+            let part_kinds = together.iter()
+                .map(|&part| part_material_kind(collision, &files.strings, &models, &instances.instances[part]))
+                .collect::<Vec<_>>();
+
+            for ((body, &kind), under_ramps) in collision.bodies.iter().zip(kinds.iter()).zip(under_ramps) {
+                let owner = together.iter()
+                    .zip(&part_kinds)
+                    .find(|(_, part_kind)| **part_kind == Some(body.material_kind))
+                    .map_or(together[0], |(&part, _)| part);
+                if owner != index {
+                    continue;
+                }
+                for (triangle, &under_ramp) in body.triangles.iter().zip(under_ramps) {
                     let vertices = triangle.map(|vertex| instance.transform.transform_point3(vertex));
                     triangles.push(StaticTriangle {
                         shells_pass: body.shells_pass(),
-                        vehicles_pass: body.vehicles_pass(),
+                        vehicles_pass: body.vehicles_pass() || under_ramp,
                         ..StaticTriangle::new(vertices, index as u32, body.material_kind, kind)
                     });
                 }
@@ -536,6 +593,58 @@ impl Statics {
 
 }
 
+
+/// What tells the placements of a model apart from those of its other parts, see
+/// "Models placed in parts": its transform, bit for bit.
+fn placement_key(instance: &StaticModelInstance) -> [u32; 12] {
+    instance.transform.to_cols_array().map(f32::to_bits)
+}
+
+/// For each body of a collision, whether each of its triangles is under its ramps:
+/// each vertex covered by one of its [`StaticBodyKind::Ramp`] bodies and no more than
+/// [`UNDER_RAMP_MARGIN`] above it. A vehicle sinking into a ramp, a house's floor or a
+/// pile of sandbags, drives over the detailed body inside it, the solid one shells hit:
+/// these triangles are those vehicles pass. A ramp's own triangles aren't.
+fn under_ramps(collision: &Collision, kinds: &[StaticBodyKind]) -> Vec<Vec<bool>> {
+
+    let ramps = collision.bodies.iter()
+        .zip(kinds)
+        .filter(|(_, kind)| **kind == StaticBodyKind::Ramp)
+        .flat_map(|(body, _)| &body.triangles)
+        .map(|&vertices| StaticTriangle::new(vertices, 0, 0, StaticBodyKind::Ramp))
+        .collect::<Vec<_>>();
+
+    collision.bodies.iter()
+        .zip(kinds)
+        .map(|(body, kind)| {
+            body.triangles.iter()
+                .map(|vertices| {
+                    *kind != StaticBodyKind::Ramp && !ramps.is_empty() && vertices.iter().all(|vertex| {
+                        ramps.iter()
+                            .filter_map(|ramp| ramp.height_at(vertex.xz()))
+                            .any(|height| vertex.y <= height + UNDER_RAMP_MARGIN)
+                    })
+                })
+                .collect()
+        })
+        .collect()
+
+}
+
+/// The material kind of the part of its collision a placement is of, see "Models
+/// placed in parts": its own body's, the one its model's material names, if one does.
+fn part_material_kind(
+    collision: &Collision,
+    strings: &Bwst,
+    models: &Bsmo,
+    instance: &StaticModelInstance,
+) -> Option<u32> {
+    let model = models.models.get(instance.model as usize)?;
+    let material = strings.get_string(model.material_fnv)?;
+    collision.bodies.iter()
+        .find(|body| body.name == material)
+        .map(|body| body.material_kind)
+}
 
 /// The triangles of our trunk, in a tree's own frame, see [`TRUNK_RADIUS`]: an upright
 /// prism, its sides only.

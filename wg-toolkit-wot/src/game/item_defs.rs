@@ -59,6 +59,12 @@ const ROAD_WHEEL_RISE: f32 = 0.25;
 /// the same axle. Our choice.
 const AXLE_SPREAD: f32 = 0.1;
 
+/// How high a chassis' rising general wheels rise, in metres, see
+/// [`GeneralWheels::raised`]: `wheelRiseHeight`'s default, in `physics_shared`'s
+/// `getDefaultWheeledChassisXPhysicsCfg`, the server's own being stripped from the
+/// client's definitions.
+const WHEEL_RISE_HEIGHT: f32 = 0.2;
+
 /// How long a vehicle takes to switch to its siege mode, or back, in seconds, when its
 /// `siege_mode` section doesn't say: `_readSiegeModeParams`' default.
 const SIEGE_SWITCH_TIME: f32 = 2.0;
@@ -83,6 +89,8 @@ const OVERHEAT_MAX_LEVEL_DISPERSION_BONUS: f32 = 0.99;
 pub struct VehicleDef {
     /// Its name, as its nation's list gives it, `G42_Maus` say.
     pub name: String,
+    /// Its class, the first of its tags.
+    pub class: VehicleClass,
     /// Its descriptor, with its default modules.
     pub descr: VehicleDescr,
     /// Each crew member's main role, as a role index, in the vehicle's crew order.
@@ -128,6 +136,22 @@ pub struct VehicleDef {
     /// Its laser target designator, if it has one, `mechanics/targetDesignator`: a
     /// Borkenkäfer's.
     pub target_designator_def: Option<TargetDesignatorDef>,
+}
+
+/// A vehicle's class, its first tag in its nation's list, numbered as the clients'
+/// `VEHICLE_CLASSES` order them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum VehicleClass {
+    /// A light tank, `lightTank`.
+    LightTank = 0,
+    /// A medium tank, `mediumTank`.
+    MediumTank = 1,
+    /// A heavy tank, `heavyTank`.
+    HeavyTank = 2,
+    /// A self-propelled gun, `SPG`.
+    Artillery = 3,
+    /// A tank destroyer, `AT-SPG`.
+    TankDestroyer = 4,
 }
 
 /// A vehicle's infrared scanner, as `SightPointerParams` reads its
@@ -490,13 +514,16 @@ impl Wheels {
 }
 
 /// A wheel of a chassis' general wheels, see [`GeneralWheels`]: its centre, in the
-/// vehicle's frame, its radius, in metres, and whether it steers.
+/// vehicle's frame, its radius and its width, in metres, and whether it steers.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct GeneralWheel {
     /// Its centre, in the vehicle's frame.
     pub center: Vec3,
     /// Its radius, in metres.
     pub radius: f32,
+    /// How wide its tyre is, in metres: its `geometry/width`, or as wide as its radius
+    /// where none is given, our choice.
+    pub width: f32,
     /// Whether it steers.
     pub steers: bool,
     /// How far its axle steers it at most turning with no way asked, in radians,
@@ -507,6 +534,9 @@ pub struct GeneralWheel {
     /// How far its axle steers it at most driving, as `lock`: its axle's
     /// `axleSteeringAngles`.
     pub on_move: f32,
+    /// Whether it rises off the ground in its vehicle's speed mode, see
+    /// [`GeneralWheels::raised`].
+    pub rises: bool,
 }
 
 impl GeneralWheel {
@@ -525,6 +555,12 @@ impl GeneralWheel {
 /// `steeringProcessor`, and `wheelsScroll`, one for each. How far their axles steer
 /// comes from its physics section, and whether it turns on the spot, as tracks do,
 /// `isWheeledOnSpotRotation`.
+///
+/// A chassis whose physics section has a `wheelRiseSpeed` raises its inner axles' wheels,
+/// all but its first and last axles', in its vehicle's speed mode: `axleCanBeRised`'s
+/// default in `physics_shared`'s `getDefaultWheeledChassisXPhysicsCfg`, the server's own
+/// being stripped from the client's definitions. They rise [`WHEEL_RISE_HEIGHT`] in
+/// `1 / wheelRiseSpeed` seconds, as `model_assembler` has them rise.
 ///
 /// They steer as a car's: each pointing where it goes as the vehicle turns about a
 /// centre level with its axles that don't steer, between them, else with its middle,
@@ -548,6 +584,14 @@ pub struct GeneralWheels {
     count: u8,
     /// Whether it turns on the spot, as tracks do: `isWheeledOnSpotRotation`.
     pub turns_on_spot: bool,
+    /// How high its rising wheels rise, in metres, see [`GeneralWheel::rises`]: none if
+    /// none does.
+    pub rise_height: f32,
+    /// How long its rising wheels take to rise, or to come back down, in seconds.
+    pub rise_time: f32,
+    /// Whether its rising wheels are up: in its vehicle's speed mode, its siege mode's
+    /// definition.
+    pub raised: bool,
 }
 
 impl GeneralWheels {
@@ -560,6 +604,9 @@ impl GeneralWheels {
             wheels: [GeneralWheel::default(); MAX_GENERAL_WHEELS],
             count: wheels.len() as u8,
             turns_on_spot,
+            rise_height: 0.0,
+            rise_time: 0.0,
+            raised: false,
         };
         general.wheels[..wheels.len()].copy_from_slice(wheels);
         general
@@ -593,7 +640,6 @@ impl GeneralWheels {
     /// How far its tightest turning wheel steers for the vehicle to turn with this
     /// curvature, in rad/s for each m/s, positive to the right, see [`Self::curvature`],
     /// in radians, no further than its lock.
-    #[cfg(test)]
     pub fn steering_for(&self, curvature: f32) -> f32 {
         let Some(wheel) = self.tightest().filter(|_| curvature != 0.0) else { return 0.0 };
         let radius = (1.0 / curvature.abs() - wheel.center.x.abs()).max(1e-3);
@@ -633,6 +679,12 @@ impl GeneralWheels {
     /// Its wheels, by their index.
     pub fn all(&self) -> &[GeneralWheel] {
         &self.wheels[..self.count as usize]
+    }
+
+    /// How high its rising wheels are when they are done rising or coming down, in
+    /// metres: up, [`Self::rise_height`], in speed mode, else down, 0.
+    pub fn rise_goal(&self) -> f32 {
+        if self.raised { self.rise_height } else { 0.0 }
     }
 
 }
@@ -2167,6 +2219,59 @@ impl PitchCurve {
 
 }
 
+impl VehicleClass {
+
+    /// Every class, in the clients' order.
+    pub const ALL: [Self; 5] = [
+        Self::LightTank,
+        Self::MediumTank,
+        Self::HeavyTank,
+        Self::Artillery,
+        Self::TankDestroyer,
+    ];
+
+    /// Every vehicle's class, by its nation and name as replays give them,
+    /// `germany:G42_Maus` say.
+    pub fn by_vehicle(fs: &ResFilesystem) -> io::Result<HashMap<String, Self>> {
+
+        let mut classes = HashMap::new();
+        for nation in NATIONS {
+            for dir in vehicle_dirs(fs, nation) {
+                let list = read_xml(fs, &format!("{dir}/list.xml"))?;
+                for (name, vehicle) in list.iter_children_all() {
+                    let class = vehicle.as_element()
+                        .and_then(|vehicle| vehicle.get_child_string("tags"))
+                        .and_then(|tags| tags.split_whitespace().next())
+                        .and_then(Self::from_tag);
+                    if let Some(class) = class {
+                        classes.insert(format!("{nation}:{name}"), class);
+                    }
+                }
+            }
+        }
+
+        Ok(classes)
+
+    }
+
+    /// The class of this tag, a vehicle's first.
+    pub fn from_tag(tag: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|class| class.tag() == tag)
+    }
+
+    /// Its tag, `heavyTank` say.
+    pub fn tag(self) -> &'static str {
+        match self {
+            Self::LightTank => "lightTank",
+            Self::MediumTank => "mediumTank",
+            Self::HeavyTank => "heavyTank",
+            Self::Artillery => "SPG",
+            Self::TankDestroyer => "AT-SPG",
+        }
+    }
+
+}
+
 impl VehicleDef {
 
     /// Load a vehicle by nation id and type id, as its descriptors give them.
@@ -2203,6 +2308,8 @@ impl VehicleDef {
             })
             .ok_or_else(|| invalid(format!("no vehicle {name} in {nation}")))?;
         let tags = tags.split_whitespace().collect::<Vec<_>>();
+        let class = tags.first().and_then(|tag| VehicleClass::from_tag(tag))
+            .ok_or_else(|| invalid(format!("{name} has no class")))?;
 
         let vehicle = read_xml(fs, &format!("{dir}/{name}.xml"))?;
         let turrets = vehicle.get_child_element("turrets0")
@@ -2297,7 +2404,7 @@ impl VehicleDef {
                 .and_then(|gun| gun.get_child_element("shots"));
             let siege_shot_defs = local_shot_defs(&shot_defs, &shell_names, siege_shots, &shot_files);
 
-            let mobility_def = mobility(
+            let mut mobility_def = mobility(
                 fs,
                 &dir,
                 name,
@@ -2309,6 +2416,9 @@ impl VehicleDef {
                 speed_limit(&siege_vehicle, name, "backward")?,
                 [bounds, turret_bounds],
             )?;
+            if let Some(general_wheels) = &mut mobility_def.general_wheels {
+                general_wheels.raised = true;
+            }
 
             Some(SiegeDef {
                 mobility_def,
@@ -2464,6 +2574,7 @@ impl VehicleDef {
 
         Ok(Self {
             name: name.to_string(),
+            class,
             descr,
             crew_roles,
             shells,
@@ -3401,18 +3512,23 @@ fn read_general_wheels(chassis: &Element, physics: Option<&Element>) -> Option<G
             .and_then(|geometry| geometry.get_child_float("radius"))
             .or_else(|| wheel.get_child_float("radius"));
         let Some(radius) = radius else { continue };
+        let width = wheel.get_child_element("geometry")
+            .and_then(|geometry| geometry.get_child_float("width"))
+            .unwrap_or(radius);
         let steers = wheel.get_child("steeringProcessor").is_some();
         indexed.push((index, GeneralWheel {
             center,
             radius,
+            width,
             steers,
             lock: 0.0,
             on_move: 0.0,
+            rises: false,
         }));
     }
     indexed.sort_by_key(|&(index, _)| index);
 
-    // Its axles, from the rearmost, and how far each steers.
+    // Its axles, from the rearmost, how far each steers, and whether it rises.
     let mut axles: Vec<f32> = Vec::new();
     for (_, wheel) in &indexed {
         if !axles.iter().any(|&z| (z - wheel.center.z).abs() < AXLE_SPREAD) {
@@ -3422,16 +3538,27 @@ fn read_general_wheels(chassis: &Element, physics: Option<&Element>) -> Option<G
     axles.sort_by(f32::total_cmp);
     let on_move = physics.and_then(|physics| physics.get_child_value("axleSteeringAngles")).and_then(floats).unwrap_or_default();
     let lock = physics.and_then(|physics| physics.get_child_value("axleSteeringLockAngles")).and_then(floats).unwrap_or_else(|| on_move.clone());
+    let rise_speed = physics.and_then(|physics| physics.get_child_float("wheelRiseSpeed")).unwrap_or(0.0);
     for (_, wheel) in &mut indexed {
         let Some(axle) = axles.iter().position(|&z| (z - wheel.center.z).abs() < AXLE_SPREAD) else { continue };
         wheel.lock = lock.get(axle).copied().unwrap_or(0.0).to_radians();
         wheel.on_move = on_move.get(axle).copied().unwrap_or(0.0).to_radians();
+        wheel.rises = rise_speed > 0.0 && axle > 0 && axle + 1 < axles.len();
     }
 
     let turns_on_spot = physics.and_then(|physics| physics.get_child_value("isWheeledOnSpotRotation"))
         .is_some_and(|value| value.as_boolean().unwrap_or(false) || value.as_string().is_some_and(|value| value.trim().eq_ignore_ascii_case("true")));
     let wheels: Vec<GeneralWheel> = indexed.into_iter().map(|(_, wheel)| wheel).collect();
-    (!wheels.is_empty()).then(|| GeneralWheels::new(&wheels, turns_on_spot))
+    if wheels.is_empty() {
+        return None;
+    }
+
+    let mut general_wheels = GeneralWheels::new(&wheels, turns_on_spot);
+    if wheels.iter().any(|wheel| wheel.rises) {
+        general_wheels.rise_height = WHEEL_RISE_HEIGHT;
+        general_wheels.rise_time = 1.0 / rise_speed;
+    }
+    Some(general_wheels)
 
 }
 
