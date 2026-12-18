@@ -1,0 +1,23 @@
+//! How the client knows a battle's kind: its bonus type, what it rewards and allows,
+//! and its GUI type, how it shows it, see [`ArenaBonusType`] and [`ArenaGuiType`].
+
+
+/// The bonus type of a battle, numbered as the client's `ARENA_BONUS_TYPE`: what it
+/// rewards and allows, by its caps in the client's `bonus_caps_config.xml`. A training
+/// battle has all-chat (`COMMON_CHAT`), a random one doesn't.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArenaBonusType {
+    /// A random battle, of the queue.
+    Regular = 1,
+    /// A training battle, of a training room.
+    Training = 2,
+}
+
+/// How the client shows a battle, numbered as its `ARENA_GUI_TYPE`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArenaGuiType {
+    /// As a random battle.
+    Random = 1,
+    /// As a training battle.
+    Training = 2,
+}

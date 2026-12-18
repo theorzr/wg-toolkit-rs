@@ -25,8 +25,8 @@ mod debug;
 
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::net::{IpAddr, SocketAddr, SocketAddrV4};
-use std::path::{Path, PathBuf};
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::Arc;
 use std::io;
 
@@ -50,9 +50,9 @@ use wgtk::pxml;
 use crate::game::account_commands::{
     token_type, CMD_ADD_INT_USER_SETTINGS, CMD_DEQUEUE_FROM_BATTLE_QUEUE, CMD_ENQUEUE_IN_BATTLE_QUEUE, CMD_LOG_CLIENT_XMPP_EVENTS,
     CMD_PRB_ASSIGN, CMD_PRB_CH_ARENA, CMD_PRB_CH_ARENAVOIP, CMD_PRB_CH_COMMENT, CMD_PRB_CH_ROUND, CMD_PRB_JOIN, CMD_PRB_KICK,
-    CMD_PRB_LEAVE, CMD_PRB_NOT_READY, CMD_PRB_OPEN, CMD_PRB_READY, CMD_PRB_SWAP_TEAM, CMD_REQ_PREBATTLES, CMD_REQ_QUEUE_INFO,
-    CMD_REQ_SERVER_STATS, CMD_RESET_SESSION_STAT, CMD_SET_ACTIVE_VEH_SEASON, CMD_SYNC_DATA, CMD_SYNC_DOSSIERS, CMD_SYNC_SHOP,
-    REQUEST_ID_NO_RESPONSE, RES_CACHE, RES_FAILURE, RES_STREAM, RES_SUCCESS,
+    CMD_PRB_LEAVE, CMD_PRB_NOT_READY, CMD_PRB_OPEN, CMD_PRB_READY, CMD_PRB_SWAP_TEAM, CMD_PRB_TEAM_NOT_READY, CMD_PRB_TEAM_READY,
+    CMD_REQ_PREBATTLES, CMD_REQ_QUEUE_INFO, CMD_REQ_SERVER_STATS, CMD_RESET_SESSION_STAT, CMD_SET_ACTIVE_VEH_SEASON, CMD_SYNC_DATA,
+    CMD_SYNC_DOSSIERS, CMD_SYNC_SHOP, REQUEST_ID_NO_RESPONSE, RES_CACHE, RES_FAILURE, RES_STREAM, RES_SUCCESS,
 };
 use crate::game::item_defs::{
     self, AimingDef, BattleFuryDef, MagazineDef, MobilityDef, RechargeableNitroDef, RocketAccelerationDef,
@@ -69,9 +69,11 @@ use crate::game::schema;
 
 use prebattle::{
     Prebattle, PrebattleArenaVoip, PrebattleCommand, PrebattleCommandOutcome, PrebattleJoinFailure,
-    PrebattleRoster, PrebattleSettingChange, PrebattleSettings, PrebattleType,
+    PrebattleMember, PrebattleRoster, PrebattleSettingChange, PrebattleSettings, PrebattleType,
 };
-use battle::{Arrival, Battle, BattleOptions, BattleSetup, Gathering, Team};
+use battle::{
+    ArenaBonusType, ArenaGuiType, Arrival, Battle, BattleOptions, BattleSetup, Gathering, Lineup, Team,
+};
 use garage::contacts::{self, REQUEST_USERS_ROSTER_COMMAND};
 use garage::player::{AccountIds, Player};
 use garage::account::{self, Garage};
@@ -83,9 +85,6 @@ pub use advertise::AdvertiseRule;
 pub use debug::DebugChannel;
 
 
-/// `ARENA_BONUS_TYPE.REGULAR` and `ARENA_GUI_TYPE.RANDOM`: a random battle.
-const ARENA_BONUS_TYPE_REGULAR: u8 = 1;
-const ARENA_GUI_TYPE_RANDOM: u8 = 1;
 /// The tier of the battle.
 const BATTLE_LEVEL: i64 = 10;
 /// How many players a player may report each day.
@@ -164,8 +163,9 @@ pub struct BaseThread {
     shop: Shop,
     /// The client version required, the client's own.
     required_version: String,
-    /// The game, whose vehicle definitions complete what the account says.
-    game_dir: PathBuf,
+    /// The game's resources, whose vehicle definitions complete what the account says,
+    /// and give the vehicles named in chats.
+    fs: ResFilesystem,
     /// The maps battles are on, one drawn at random for each, see [`Self::launch_battle`].
     maps: Vec<BattleMap>,
     /// Who the battles have besides the player.
@@ -312,7 +312,7 @@ impl BaseThread {
             garage,
             shop,
             required_version,
-            game_dir: game_dir.to_path_buf(),
+            fs,
             maps,
             battle_options,
             players: HashMap::new(),
@@ -540,7 +540,14 @@ impl BaseThread {
             }
         }
         if switched > 0 {
-            self.gatherings.insert(id, Gathering::new(switched, map));
+            let gathering = Gathering::new(
+                switched,
+                map,
+                Lineup::Queue,
+                ArenaBonusType::Regular,
+                ArenaGuiType::Random,
+            );
+            self.gatherings.insert(id, gathering);
             info!(battle = id, clients = switched, "Launched a battle on {}", self.maps[map].def.name);
         }
 
@@ -581,8 +588,7 @@ impl BaseThread {
     /// and setups from the account, the rest from the game's definitions.
     fn vehicle_loadout(&self, vehicle_id: i64) -> io::Result<VehicleLoadout> {
         let vehicle = self.garage.vehicle(vehicle_id).ok_or_else(|| invalid_data("no such vehicle"))?;
-        let fs = ResFilesystem::new(self.game_dir.join("res"))?;
-        let def = VehicleDef::load_by_id(&fs, vehicle.descr.nation, vehicle.descr.type_id)?;
+        let def = VehicleDef::load_by_id(&self.fs, vehicle.descr.nation, vehicle.descr.type_id)?;
         info!(vehicle_id, "Read the battle vehicle: {}, {} health", def.name, def.max_health);
         let ammo = def.default_ammo().into_iter().map(|(cd, count)| (cd.to_int(), count)).collect();
         Ok(VehicleLoadout {
@@ -648,15 +654,15 @@ impl BaseThread {
                 warn!(battle = id, expected = gathering.expected, "Dropped a battle: none of its clients entered it");
                 continue;
             }
-            if let Err(e) = self.make_battle(id, gathering.map, gathering.arrivals) {
+            if let Err(e) = self.make_battle(id, gathering.map, gathering.arrivals, gathering.lineup) {
                 warn!(battle = id, "Failed to make a battle: {e}");
             }
         }
     }
 
     /// Make a battle for these clients, in a space of its own with its map, of this index
-    /// in [`Self::maps`].
-    fn make_battle(&mut self, id: u32, map: usize, arrivals: Vec<Arrival>) -> io::Result<()> {
+    /// in [`Self::maps`], with this lineup.
+    fn make_battle(&mut self, id: u32, map: usize, arrivals: Vec<Arrival>, lineup: Lineup) -> io::Result<()> {
 
         let map = &self.maps[map];
 
@@ -677,7 +683,7 @@ impl BaseThread {
         let own_def = match (self.battle_options.bot_vehicle_defs.is_empty(), arrivals.first()) {
             (true, Some(first)) => {
                 let decoded = VehicleDescr::decode(&first.loadout.descr).map_err(|e| invalid_data(&e.to_string()))?;
-                Some(VehicleDef::load_by_id(&ResFilesystem::new(self.game_dir.join("res"))?, decoded.nation, decoded.type_id)?)
+                Some(VehicleDef::load_by_id(&self.fs, decoded.nation, decoded.type_id)?)
             }
             _ => None,
         };
@@ -686,6 +692,7 @@ impl BaseThread {
             space: map.space.clone(),
             options: self.battle_options.clone(),
             own_def,
+            lineup,
         };
         let clients = arrivals.len();
         let battle = Battle::new(&mut self.app, setup, space, id, arrivals)?;
@@ -806,8 +813,8 @@ impl BaseThread {
     fn close_prebattle(&mut self, id: EntityId) {
 
         let Some(prebattle) = self.prebattles.remove(&id) else { return };
-        for member in &prebattle.members {
-            self.prebattle_of.remove(&member.client);
+        for client in prebattle.members.iter().filter_map(PrebattleMember::client) {
+            self.prebattle_of.remove(&client);
         }
 
         if let Err(e) = prebattle.close(&mut self.app) {
@@ -830,12 +837,14 @@ impl BaseThread {
 
         let Some(player) = self.players.get(&client).cloned() else { return Ok(()) };
 
-        // Its battle's map, that of the first if it was made already, which sends it
-        // back to its account, see [`Self::gather`].
-        let map = self.battle_clients.get(&client)
-            .and_then(|battle_client| self.gatherings.get(&battle_client.battle))
-            .map_or(0, |gathering| gathering.map);
-        let data = avatar_data(player.name.clone(), self.maps[map].def.type_id);
+        // Its battle's map and kind, those of the first map's random battle if it was
+        // made already, which sends it back to its account, see [`Self::gather`].
+        let gathering = self.battle_clients.get(&client)
+            .and_then(|battle_client| self.gatherings.get(&battle_client.battle));
+        let map = gathering.map_or(0, |gathering| gathering.map);
+        let bonus_type = gathering.map_or(ArenaBonusType::Regular, |gathering| gathering.bonus_type);
+        let gui_type = gathering.map_or(ArenaGuiType::Random, |gathering| gathering.gui_type);
+        let data = avatar_data(player.name.clone(), self.maps[map].def.type_id, bonus_type, gui_type);
         let avatar = self.app.create_base_player::<schema::Avatar>(client, data)?;
         if let Some(battle) = self.battle_clients.get_mut(&client) {
             battle.avatar = Some(avatar);
@@ -1051,6 +1060,16 @@ impl BaseThread {
             schema::AccountBase::DoCmdInt3 { request_id, cmd: CMD_PRB_SWAP_TEAM, .. } => {
                 self.prebattle_command(client, account, request_id, PrebattleCommand::SwapTeams)?;
             }
+            // `[team, forced, 0]`.
+            schema::AccountBase::DoCmdInt3 { request_id, cmd: CMD_PRB_TEAM_READY, arg0: team, .. } => {
+                let team = Team::from_wire(team).ok_or_else(|| invalid_data("Setting no such team ready"))?;
+                self.prebattle_command(client, account, request_id, PrebattleCommand::TeamReady { team })?;
+            }
+            // `[team, 0, 0]`.
+            schema::AccountBase::DoCmdInt3 { request_id, cmd: CMD_PRB_TEAM_NOT_READY, arg0: team, .. } => {
+                let team = Team::from_wire(team).ok_or_else(|| invalid_data("Setting no such team not ready"))?;
+                self.prebattle_command(client, account, request_id, PrebattleCommand::TeamNotReady { team })?;
+            }
             // `[member's account id]`.
             schema::AccountBase::DoCmdInt3 { request_id, cmd: CMD_PRB_KICK, arg0: member, .. } => {
                 let command = PrebattleCommand::Kick { member: EntityId(member as u32) };
@@ -1117,11 +1136,12 @@ impl BaseThread {
         request_id: u16,
         args: schema::ChatArgs,
     ) -> io::Result<()> {
-        let Some(prebattle) = self.prebattle_of.get(&client).and_then(|id| self.prebattles.get_mut(id)) else {
+        let Self { app, fs, prebattles, prebattle_of, .. } = self;
+        let Some(prebattle) = prebattle_of.get(&client).and_then(|id| prebattles.get_mut(id)) else {
             debug!(%client, "Ignored a chat action out of a prebattle: {action_id}");
             return Ok(());
         };
-        prebattle.chat(&mut self.app, account, action_id, request_id, args)
+        prebattle.chat(app, fs, account, action_id, request_id, args)
     }
 
     /// A prebattle of this kind the client creates from its account, with the settings
@@ -1210,13 +1230,20 @@ impl BaseThread {
         command: PrebattleCommand,
     ) -> io::Result<()> {
 
-        let outcome = match self.prebattle_of.get(&client).and_then(|id| self.prebattles.get_mut(id)) {
+        let changes_team_states = matches!(
+            command,
+            PrebattleCommand::TeamReady { .. } |
+            PrebattleCommand::TeamNotReady { .. }
+        );
+        let id = self.prebattle_of.get(&client).copied();
+        let outcome = match id.and_then(|id| self.prebattles.get_mut(&id)) {
             Some(prebattle) => prebattle.command(&mut self.app, account, command)?,
             None => PrebattleCommandOutcome::Refused("not in a prebattle"),
         };
 
         let result = match outcome {
-            PrebattleCommandOutcome::Done => RES_SUCCESS,
+            PrebattleCommandOutcome::Done |
+            PrebattleCommandOutcome::BattleDue => RES_SUCCESS,
             PrebattleCommandOutcome::Kicked(kicked) => {
                 info!(%client, %kicked, "Kicked a member out of a prebattle");
                 self.prebattle_of.remove(&kicked);
@@ -1228,7 +1255,76 @@ impl BaseThread {
             }
         };
 
-        self.app.entity(account)?.onCmdResponse(request_id, result, String::new())
+        self.app.entity(account)?.onCmdResponse(request_id, result, String::new())?;
+
+        // The teams' states once answered, see `Prebattle::tell_team_states`.
+        let prebattle = id.and_then(|id| self.prebattles.get(&id));
+        if changes_team_states && outcome == PrebattleCommandOutcome::Done {
+            if let Some(prebattle) = prebattle {
+                prebattle.tell_team_states(&mut self.app)?;
+            }
+        }
+
+        if let (PrebattleCommandOutcome::BattleDue, Some(id)) = (outcome, id) {
+            self.start_prebattle_battle(id);
+        }
+
+        Ok(())
+
+    }
+
+    /// Start the battle of the prebattle of this id, both its teams ready: its members
+    /// assigned and ready go into it, see [`Prebattle::lineup`], on its map, or on one
+    /// drawn at random if not loaded, which its players are told. The prebattle is done
+    /// then, see [`Prebattle::dissolve`].
+    fn start_prebattle_battle(&mut self, id: EntityId) {
+
+        let Some(prebattle) = self.prebattles.remove(&id) else { return };
+        for client in prebattle.members.iter().filter_map(PrebattleMember::client) {
+            self.prebattle_of.remove(&client);
+        }
+
+        let arena_type_id = prebattle.settings.arena_type_id;
+        let loaded = self.maps.iter().position(|map| map.def.type_id == arena_type_id);
+        let map = loaded.unwrap_or_else(|| rand::thread_rng().gen_range(0..self.maps.len()));
+        if loaded.is_none() {
+            let text = format!("The room's map isn't loaded on this server: the battle is on {}", self.maps[map].def.name);
+            if let Err(e) = prebattle.tell_server_message(&mut self.app, &text, true) {
+                warn!(prebattle = %id, "Failed to tell a prebattle its map: {e}");
+            }
+        }
+
+        let battle = self.next_battle;
+        self.next_battle += 1;
+        let prebattle_type = prebattle.prebattle_type;
+        let (players, lineup) = prebattle.lineup();
+        let mut fighters = Vec::new();
+        for (client, vehicle_id) in players {
+            match self.start_battle(client, vehicle_id, battle) {
+                Ok(true) => fighters.push(client),
+                Ok(false) => {}
+                Err(e) => warn!(%client, battle, "Failed to start the battle: {e}"),
+            }
+        }
+
+        if let Err(e) = prebattle.dissolve(&mut self.app, &fighters) {
+            warn!(prebattle = %id, "Failed to dissolve a prebattle: {e}");
+        }
+
+        if fighters.is_empty() {
+            warn!(prebattle = %id, battle, "Dropped a battle: none of its players went into it");
+            return;
+        }
+        let clients = fighters.len();
+        let gathering = Gathering::new(
+            clients,
+            map,
+            lineup,
+            prebattle_type.arena_bonus_type(),
+            prebattle_type.arena_gui_type(),
+        );
+        self.gatherings.insert(battle, gathering);
+        info!(prebattle = %id, battle, clients, "Launched a battle on {}", self.maps[map].def.name);
 
     }
 
@@ -1450,7 +1546,12 @@ fn space_properties(space_id: u32) -> impl Iterator<Item = Vec<u8>> {
 
 /// The base data of a random battle's avatar, for the given player and map: no limits,
 /// boosters nor modifiers, and no kill cam, whose data the server sends.
-fn avatar_data(name: String, arena_type_id: i32) -> schema::AvatarData {
+fn avatar_data(
+    name: String,
+    arena_type_id: i32,
+    bonus_type: ArenaBonusType,
+    gui_type: ArenaGuiType,
+) -> schema::AvatarData {
     let extra_data = PickleValue::Dict([
         (PickleValue::Bytes(b"battleLevel".to_vec()), PickleValue::I64(BATTLE_LEVEL)),
         (PickleValue::Bytes(b"bonusCapsOverrides".to_vec()), PickleValue::Dict(Default::default())),
@@ -1461,8 +1562,8 @@ fn avatar_data(name: String, arena_type_id: i32) -> schema::AvatarData {
         sessionID: String::new(),
         arenaUniqueID: OsRng.next_u64(),
         arenaTypeID: arena_type_id,
-        arenaBonusType: ARENA_BONUS_TYPE_REGULAR,
-        arenaGuiType: ARENA_GUI_TYPE_RANDOM,
+        arenaBonusType: bonus_type as u8,
+        arenaGuiType: gui_type as u8,
         arenaExtraData: Pickle(extra_data),
         weatherPresetID: 0,
         denunciationsLeft: DENUNCIATIONS,

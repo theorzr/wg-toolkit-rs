@@ -2,9 +2,10 @@
 //! vehicles and bots, see [`BattleOptions`]: every vehicle the same, but who drives it,
 //! see [`Driver`].
 //!
-//! A battle gathers the clients the queue switched into it, waiting for them to enter,
-//! see [`Gathering`], then is made with them all at once: their vehicles, each one's own
-//! arena info, and the bots. It counts down once they are all ready, done loading, and
+//! A battle gathers the clients the queue or a prebattle switched into it, waiting for
+//! them to enter, see [`Gathering`], then is made with them all at once: their vehicles,
+//! each one's own arena info, and the bots, on the teams its lineup says, see
+//! [`Lineup`]. It counts down once they are all ready, done loading, and
 //! goes on while any client is in it, a vehicle whose client left standing where it
 //! stopped, until a team has no vehicle left alive or its time is up. Over, it tells its
 //! clients who won, then is done with them a little later: they go back to their garage,
@@ -16,6 +17,8 @@
 //!
 //! ```text
 //!   (here)       a battle: made, its tick, its shells landing, its clients' calls
+//!   lineup       who fights it, on which team
+//!   arena        its kind as the client knows it: random or training
 //!   participant  a client in it: its avatar, its vehicle, what it sees
 //!   spotting     what each team spots of the other's vehicles
 //!   period       waiting, counting down, fighting
@@ -34,6 +37,8 @@
 //! ```
 
 mod participant;
+mod lineup;
+mod arena;
 mod spotting;
 mod period;
 mod vehicle;
@@ -77,7 +82,7 @@ use crate::base::ballistics::impact::{self, ShellOutcome};
 use crate::base::ballistics::dual::DualGunChargerAction;
 use crate::base::ballistics::history::ShotTargetHistory;
 use crate::game::item_defs::{ShellKind, VehicleDef};
-use crate::base::messenger::{self, ChatReceiver};
+use crate::base::messenger::{self, BattleChannel, ChatReceiver};
 use crate::game::arena_defs::ArenaTypeDef;
 use crate::base::garage::player::Player;
 use crate::game::schema;
@@ -89,6 +94,8 @@ use areas::{explosion_obstacle, DestructibleAreas};
 use shells::{show_shot, show_tracer, Shells};
 use spotting::{ScannerReveal, Spotting};
 use period::ArenaPeriod;
+pub use arena::{ArenaBonusType, ArenaGuiType};
+pub use lineup::{Lineup, LineupBot};
 pub use team::Team;
 use participant::Participant;
 use team_info::TeamInfos;
@@ -138,6 +145,20 @@ const FORCED_RELOAD: f32 = 0.1;
 /// The most `/power` and `/speed` multiply a vehicle's engine power and top speeds by,
 /// see [`Battle::boost_command`]. The user's choice.
 const MAX_MOBILITY_FACTOR: f32 = 100.0;
+/// What `/help` tells a participant, a line each: the commands of the battle's chat,
+/// see [`Battle::command`].
+const COMMANDS_HELP: [&str; 10] = [
+    "Commands:",
+    "/help: this list",
+    "/debug [<channel>...|off]: draw what the server computes",
+    "/bot <who> <order>: order bots (goto, follow, speed, fire, shell, stop, start, clear)",
+    "/route [start|stop|add|clear]: the route bots follow",
+    "/reload [<s>|on|off]: reload this fast, shells not counted",
+    "/invincible [<n>|on|off]: take no damage, or n a hit",
+    "/boost [<power> <speed> <traverse>]: multiply engine, top speeds and traverse",
+    "/flip: back on your tracks",
+    "/noclip: fly through everything, or fall again",
+];
 
 
 /// A battle, with its clients, see the module's documentation.
@@ -217,6 +238,8 @@ pub struct BattleSetup<'a> {
     pub options: BattleOptions,
     /// The vehicle bots drive when the options give none: the first client's.
     pub own_def: Option<VehicleDef>,
+    /// Who fights it besides its clients, and on which team.
+    pub lineup: Lineup,
 }
 
 /// A client entering a battle, with its avatar.
@@ -242,6 +265,12 @@ pub struct Gathering {
     pub arrivals: Vec<Arrival>,
     /// Its map's index among the base app's.
     pub map: usize,
+    /// Who fights it besides its clients, and on which team.
+    pub lineup: Lineup,
+    /// Its bonus type, as its clients know it.
+    pub bonus_type: ArenaBonusType,
+    /// How its clients show it.
+    pub gui_type: ArenaGuiType,
     /// When it started gathering, which [`GATHER_WAIT`] counts from.
     since: Instant,
 }
@@ -249,12 +278,21 @@ pub struct Gathering {
 impl Gathering {
 
     /// A battle's gathering, for this many clients switched into it, on the map of this
-    /// index among the base app's.
-    pub fn new(expected: usize, map: usize) -> Self {
+    /// index among the base app's, with this lineup, of these bonus and GUI types.
+    pub fn new(
+        expected: usize,
+        map: usize,
+        lineup: Lineup,
+        bonus_type: ArenaBonusType,
+        gui_type: ArenaGuiType,
+    ) -> Self {
         Self {
             expected,
             arrivals: Vec::new(),
             map,
+            lineup,
+            bonus_type,
+            gui_type,
             since: Instant::now(),
         }
     }
@@ -277,12 +315,12 @@ impl Battle {
     /// allies and the enemies its team spots, see [`Participant::spot`].
     pub fn new(app: &mut base::App, setup: BattleSetup, space: SpaceKey, id: u32, arrivals: Vec<Arrival>) -> io::Result<Self> {
 
-        let BattleSetup { map, space: map_space, options, own_def } = setup;
+        let BattleSetup { map, space: map_space, options, own_def, lineup } = setup;
         let terrain = &map_space.terrain;
         let mut world = World::new(map_space.clone(), Some(map.bounds));
 
-        // The clients' vehicles, on either team in turn, or the first until full, on
-        // their team's spawn slots by class: the first team's in rows where the options
+        // The clients' vehicles, on their team by the lineup, on their team's spawn slots
+        // by class: the first team's in rows where the options
         // spawn it, from where its first vehicle stands then, the second's in rows in
         // front of the first team's first vehicle if the options say so, which comes
         // first.
@@ -296,10 +334,11 @@ impl Battle {
         for (index, arrival) in arrivals.iter().enumerate() {
 
             let Arrival { client, avatar, player, loadout } = arrival;
-            let side = if options.same_team { usize::from(index as u32 >= options.team_size) } else { index % 2 };
+            let team = lineup.team(index, player.id, &options);
+            let side = team.index();
             let at = spawns[side].next_start(loadout.class, terrain);
             let info_index = vehicles.len() as u32;
-            let vehicle = BattleVehicle::player(app, &mut world, *client, *avatar, space, loadout, player.clone(), Team::ALL[side], at, info_index)?;
+            let vehicle = BattleVehicle::player(app, &mut world, *client, *avatar, space, loadout, player.clone(), team, at, info_index)?;
 
             if team_sizes[side] == 0 {
                 let hull = &world.vehicle(vehicle.id).hull;
@@ -331,35 +370,27 @@ impl Battle {
             app.set_interest(arrival.client, Interest::Manual)?;
         }
 
-        // The bots filling each team, the first's then the second's, on its next spawn
-        // slots after its clients. They drive the given vehicles in turn, else the first
-        // client's.
-        let bots = (0..2).flat_map(|side| (team_sizes[side]..options.team_size).map(move |_| side));
-        for (index, side) in bots.enumerate() {
-            let (def, descr) = match (&own_def, arrivals.first()) {
-                (Some(def), Some(first)) => (def, first.loadout.descr.clone()),
-                _ => {
-                    let def = &options.bot_vehicle_defs[index % options.bot_vehicle_defs.len()];
-                    (def, def.descr.encode())
-                }
-            };
-            let team = Team::ALL[side];
-            let at = spawns[side].next_start(def.class, terrain);
-            let name = format!("Bot {}", index + 1);
+        // The lineup's bots, on their team's next spawn slots after its clients.
+        let own = own_def.as_ref()
+            .zip(arrivals.first())
+            .map(|(own_def, first)| (own_def, first.loadout.descr.as_slice()));
+        let bots = lineup.into_bots(team_sizes, &options, own);
+        for (index, LineupBot { team, name, vehicle_def, vehicle_descr }) in bots.into_iter().enumerate() {
+            let at = spawns[team.index()].next_start(vehicle_def.class, terrain);
             let info_index = vehicles.len() as u32;
             let bot = BattleVehicle::bot(
                 app,
                 &mut world,
                 space,
-                def,
-                &descr,
+                &vehicle_def,
+                &vehicle_descr,
                 team,
                 name,
                 at,
                 info_index,
                 index as i32,
             )?;
-            info!(battle = id, entity_id = %bot.entity.id(), ?team, "Added a bot to the arena: {}, {}", bot.info.name, def.name);
+            info!(battle = id, entity_id = %bot.entity.id(), ?team, "Added a bot to the arena: {}, {}", bot.info.name, vehicle_def.name);
             vehicles.push(bot);
         }
 
@@ -1021,10 +1052,10 @@ impl Battle {
             messenger::BROADCAST_BATTLE_MESSAGE => {
 
                 let text = String::from_utf8_lossy(&args.strArg1.0);
-                let common = args.int32Arg1 != 0;
+                let channel = BattleChannel::from_wire(args.int32Arg1);
                 match text.strip_prefix('/') {
-                    Some(line) => self.command(app, from, line)?,
-                    None => self.broadcast(app, from, &text, common)?,
+                    Some(line) => self.command(app, from, channel, line)?,
+                    None => self.broadcast(app, from, &text, channel)?,
                 }
 
                 ChatReceiver::Avatar(avatar).answer(app, request_id, action_id)
@@ -1038,26 +1069,28 @@ impl Battle {
 
     }
 
-    /// Show a participant's message to its team, or to all if `common`, as from its
+    /// Show a participant's message on this channel, to its team or to all, as from its
     /// vehicle.
-    fn broadcast(&self, app: &mut base::App, from: usize, text: &str, common: bool) -> io::Result<()> {
+    fn broadcast(&self, app: &mut base::App, from: usize, text: &str, channel: BattleChannel) -> io::Result<()> {
 
         let sender = &self.vehicles[self.participants[from].vehicle];
-        info!(battle = self.id, entity_id = %sender.entity.id(), common, "Sent a chat message: {text}");
+        info!(battle = self.id, entity_id = %sender.entity.id(), ?channel, "Sent a chat message: {text}");
 
         let shown = self.participants.iter()
-            .filter(|participant| common || self.vehicles[participant.vehicle].team == sender.team);
+            .filter(|participant| channel == BattleChannel::Common || self.vehicles[participant.vehicle].team == sender.team);
         for participant in shown {
-            chat::message(app, participant.avatar, sender.entity.id(), common, text)?;
+            chat::message(app, participant.avatar, sender.entity.id(), channel, text)?;
         }
         Ok(())
 
     }
 
-    /// A participant's command to the server, its chat line after its `/`, answered to it
-    /// alone, as a message of the server, see `chat::server_message`:
+    /// A participant's command to the server, its chat line after its `/`, sent on this
+    /// channel, answered to it alone on it, as a message of the server, see
+    /// `ChatReceiver::server_message`:
     ///
     /// ```text
+    ///   /help                  the commands, see `COMMANDS_HELP`
     ///   /debug                 the debug drawing's channels, see `debug_command`
     ///   /debug <channel>...    each of these channels drawn if it wasn't, else no more
     ///   /debug off             none drawn
@@ -1075,10 +1108,11 @@ impl Battle {
     ///   /noclip                its vehicle flying through everything if it wasn't,
     ///                          else falling again, see `noclip_command`
     /// ```
-    fn command(&mut self, app: &mut base::App, from: usize, line: &str) -> io::Result<()> {
+    fn command(&mut self, app: &mut base::App, from: usize, channel: BattleChannel, line: &str) -> io::Result<()> {
 
         let mut words = line.split_whitespace();
         let reply = match words.next() {
+            Some("help") => Ok(COMMANDS_HELP.join("\n")),
             Some("debug") => self.debug_command(from, words),
             Some("bot") => self.bot_command(from, words),
             Some("route") => self.route_command(from, words),
@@ -1087,14 +1121,14 @@ impl Battle {
             Some("boost") => self.boost_command(app, from, words),
             Some("flip") => self.flip_command(from),
             Some("noclip") => self.noclip_command(from),
-            Some(name) => Err(format!("Unknown command: /{name}")),
-            None => Err("No command after /".to_string()),
+            Some(name) => Err(format!("Unknown command: /{name}, see /help")),
+            None => Err("No command after /, see /help".to_string()),
         };
 
         let avatar = self.participants[from].avatar;
         match reply {
-            Ok(text) => chat::server_message(app, avatar, &text, false),
-            Err(text) => chat::server_message(app, avatar, &text, true),
+            Ok(text) => ChatReceiver::Avatar(avatar).server_message(app, channel, &text, false),
+            Err(text) => ChatReceiver::Avatar(avatar).server_message(app, channel, &text, true),
         }
 
     }

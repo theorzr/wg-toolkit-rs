@@ -18,7 +18,9 @@
 //! ```
 //!
 //! Its history holds its last messages, each `(sent, account id, name, text)`. The
-//! client shows the messages once it has its contacts, see `garage::contacts`.
+//! server's messages, see [`ChatReceiver::server_message`], the replies to commands
+//! say, go to some members only, kept out of the history. The client shows the
+//! messages once it has its contacts, see `garage::contacts`.
 
 use std::collections::VecDeque;
 use std::io;
@@ -40,6 +42,7 @@ use super::{unix_now, PrebattleType};
 /// How many messages a prebattle's chat keeps for those joining it, the client's
 /// `UNIT_CHAT_HISTORY_ON_SERVER_MAX_LEN`.
 const HISTORY_LEN: usize = 20;
+
 
 /// A prebattle's chat: its last messages.
 #[derive(Debug, Default)]

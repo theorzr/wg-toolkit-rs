@@ -7,9 +7,14 @@
 //!
 //! The client awaits an answer to each of its requests: [`ChatReceiver::answer`]. A
 //! chat's history is the zlib-compressed pickle of its messages, see
-//! [`compressed_history`]. A message of the server is HTML in its colour, see
-//! [`server_text`], escaped as the client escapes its players' messages.
+//! [`compressed_history`].
+//!
+//! A message of the server, see [`ChatReceiver::server_message`], is from no sender:
+//! from no vehicle in a battle, from account 0 in a prebattle. The client then filters
+//! none of its text, which is HTML in the server's colour, see [`server_text`],
+//! escaped as the client escapes its players' messages.
 
+use std::time::{SystemTime, UNIX_EPOCH};
 use std::io;
 
 use flate2::write::ZlibEncoder;
@@ -36,6 +41,18 @@ pub const ON_UNIT_MESSAGE_BROADCAST: i16 = 130;
 /// warnings', or red for an error.
 const SERVER_COLOR: &str = "#FFC364";
 const SERVER_ERROR_COLOR: &str = "#FF5A4A";
+/// The name a message of the server comes from in a prebattle's chat. Our choice: a
+/// battle's chat shows none.
+const SERVER_NAME: &str = "Server";
+
+/// A battle chat's channel, numbered as a battle message's `int32Arg1`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BattleChannel {
+    /// To the sender's team.
+    Team = 0,
+    /// To all, which only battles of a bonus type with all-chat have.
+    Common = 1,
+}
 
 /// The entity a client's messenger is on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,12 +73,64 @@ impl ChatReceiver {
         })
     }
 
+    /// Answer the client's message, its request of this id, of this action, sent on this
+    /// channel in a battle, with a message of the server's on it: what its command did,
+    /// or what is wrong with it.
+    pub fn reply(
+        self,
+        app: &mut base::App,
+        request_id: u16,
+        action_id: i16,
+        channel: BattleChannel,
+        text: &str,
+        error: bool,
+    ) -> io::Result<()> {
+        self.answer(app, request_id, action_id)?;
+        self.server_message(app, channel, text, error)
+    }
+
+    /// Show the client a message of the server's, an error's or not, see the module's
+    /// documentation, sent now: in a battle on this channel, a prebattle's chat having
+    /// only one.
+    pub fn server_message(self, app: &mut base::App, channel: BattleChannel, text: &str, error: bool) -> io::Result<()> {
+
+        let sent = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0.0, |since| since.as_secs_f64());
+        let text = Bytes(server_text(text, error).into_bytes());
+
+        match self {
+            Self::Avatar(_) => self.send(app, ON_BATTLE_MESSAGE_BROADCAST, 0, schema::ChatArgs {
+                int32Arg1: channel as i32,
+                floatArg1: sent,
+                strArg1: text,
+                ..schema::ChatArgs::default()
+            }),
+            Self::Account(_) => self.send(app, ON_UNIT_MESSAGE_BROADCAST, 0, schema::ChatArgs {
+                floatArg1: sent,
+                strArg1: text,
+                strArg2: Bytes(SERVER_NAME.as_bytes().to_vec()),
+                ..schema::ChatArgs::default()
+            }),
+        }
+
+    }
+
     /// Send the client an action, for its request of this id, 0 for none.
     pub fn send(self, app: &mut base::App, action_id: i16, request_id: u16, args: schema::ChatArgs) -> io::Result<()> {
         match self {
             Self::Avatar(avatar) => app.entity(avatar)?.messenger_onActionByServer_chat2(action_id, request_id, args),
             Self::Account(account) => app.entity(account)?.messenger_onActionByServer_chat2(action_id, request_id, args),
         }
+    }
+
+}
+
+impl BattleChannel {
+
+    /// The channel of a battle message's `int32Arg1`: all of any but 0.
+    pub fn from_wire(channel: i32) -> Self {
+        if channel == 0 { Self::Team } else { Self::Common }
     }
 
 }
@@ -73,10 +142,12 @@ pub fn compressed_history(messages: Vec<PickleValue>) -> io::Result<Bytes> {
     Ok(Bytes(encoder.finish()?))
 }
 
-/// The text of a message of the server, in its colour: an error's red, else gold.
-pub fn server_text(text: &str, error: bool) -> String {
+/// The text of a message of the server, in its colour: an error's red, else gold. Its
+/// lines are broken with `<br>`, which the client's chats show as they show its HTML.
+fn server_text(text: &str, error: bool) -> String {
     let color = if error { SERVER_ERROR_COLOR } else { SERVER_COLOR };
-    format!("<font color='{color}'>{}</font>", escape(text))
+    let lines = text.lines().map(escape).collect::<Vec<_>>();
+    format!("<font color='{color}'>{}</font>", lines.join("<br>"))
 }
 
 /// A text escaped for HTML, as the client escapes its players' messages.

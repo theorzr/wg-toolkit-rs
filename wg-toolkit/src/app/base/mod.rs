@@ -1024,6 +1024,12 @@ impl App {
 
     }
 
+    /// A new entity id for something the clients take for an entity, none being created:
+    /// no entity gets it until the ids wrap around.
+    pub fn spare_entity_id(&mut self) -> EntityId {
+        EntityId(self.new_entity_id())
+    }
+
     /// An entity, if not gone.
     fn entity_state<T>(&self, key: EntityKey<T>) -> io::Result<&EntityState> {
         self.entities.get(key.slot)

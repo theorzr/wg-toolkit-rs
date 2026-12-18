@@ -19,11 +19,9 @@
 //! The client only sends once its battle chat is set up, given its history, empty here:
 //! once it is ready, and again whenever it asks. It awaits an answer to each of its
 //! messages, 10 at most. A line starting with `/` is a command to the server, answered
-//! to it alone, see `Battle::chat`, as a message of the server, see [`server_message`].
-//!
-//! A message of the server is from no vehicle, 0: the client finds no sender in its
-//! arena, and so filters none of its text, which may hold HTML, see
-//! [`messenger::server_text`]. It shows it after an empty name.
+//! to it alone, see `Battle::chat`, as a message of the server, see
+//! [`ChatReceiver::server_message`]: from no vehicle, 0, which the client finds no
+//! sender for in its arena, and shows after an empty name.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 use std::io;
@@ -31,7 +29,7 @@ use std::io;
 use wgtk::app::entity::{Bytes, EntityId, EntityKey};
 use wgtk::app::base;
 
-use crate::base::messenger::{self, ChatReceiver, INIT_BATTLE_CHAT, ON_BATTLE_MESSAGE_BROADCAST};
+use crate::base::messenger::{self, BattleChannel, ChatReceiver, INIT_BATTLE_CHAT, ON_BATTLE_MESSAGE_BROADCAST};
 use crate::game::schema;
 
 
@@ -43,13 +41,13 @@ pub fn init(app: &mut base::App, avatar: EntityKey<schema::Avatar>) -> io::Resul
     })
 }
 
-/// Show a client a message from the vehicle of this entity id, sent now, to all if
-/// `common`, else to its team.
+/// Show a client a message from the vehicle of this entity id, sent now, on this
+/// channel.
 pub fn message(
     app: &mut base::App,
     avatar: EntityKey<schema::Avatar>,
     from: EntityId,
-    common: bool,
+    channel: BattleChannel,
     text: &str,
 ) -> io::Result<()> {
 
@@ -58,7 +56,7 @@ pub fn message(
         .map_or(0.0, |since| since.as_secs_f64());
 
     ChatReceiver::Avatar(avatar).send(app, ON_BATTLE_MESSAGE_BROADCAST, 0, schema::ChatArgs {
-        int32Arg1: common.into(),
+        int32Arg1: channel as i32,
         int64Arg1: from.0.into(),
         floatArg1: sent,
         strArg1: Bytes(text.as_bytes().to_vec()),
@@ -67,8 +65,3 @@ pub fn message(
 
 }
 
-/// Show a client a message of the server, to its team, see the module's documentation:
-/// an error's, else not.
-pub fn server_message(app: &mut base::App, avatar: EntityKey<schema::Avatar>, text: &str, error: bool) -> io::Result<()> {
-    message(app, avatar, EntityId(0), false, &messenger::server_text(text, error))
-}
