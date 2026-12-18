@@ -115,8 +115,7 @@ app.component(marker)?.set_gunMarker(Some(GunMarker {
 ```
 
 A long line around a short initializer is no reason to split the initializer: spread the
-call around it instead. Destructuring patterns (`let Foo { a, b } = x;`) are not
-initializers and stay as they are.
+call around it instead.
 
 ### Long lines
 
@@ -232,6 +231,26 @@ pub fn pierced(&mut self, shot: &Shot, now: f64) {
 }
 ```
 
+### Destructuring
+
+Don't destructure a struct or a tuple into bindings: no `let Foo { a, b } = x;`, no
+`let (a, b) = pair;`, no `let Self { app, battles, .. } = self;`, nor such patterns in a
+function's arguments. Name the value and use its fields: `map.def`, `map.space`. Two
+fields of `self` need no pattern to be borrowed at once: `&mut self.app` and
+`&mut self.battles` are disjoint borrows. Matching an enum or an `Option` is fine
+(`if let Some(space) = &map.space`, `let Some(x) = … else`, `match`), and so is the
+tuple an iterator adapter gives its closure, `enumerate`'s or `zip`'s:
+`.filter(|(index, map)| …)`.
+
+```rust
+// Not this:
+let Map { def, space, .. } = &mut self.maps[map];
+
+// This:
+let registered = &mut self.maps[map];
+if let Some(space) = &registered.space { … }
+```
+
 ### Angles
 
 Write degree constants as `25.0f32.to_radians()`, and convert for display with
@@ -259,6 +278,8 @@ Write degree constants as `25.0f32.to_radians()`, and convert for display with
 - Type names must be clear on their own, wherever they're imported: prefix a name that
   could mean something else in this codebase with its domain. `FoliageCrossing`, not
   `Crossing`; `DriveOrder`, not `Order`; `BotTarget`, not `Target`.
+- Module names are singular: `map`, not `maps`, as are the names of the types their
+  files own (`Map`, `MapRegistry`).
 - Addresses are named after what they point to, without an `_addr` suffix: `--bind`,
   `base_app`, `real_login_app`. Where an app links to takes `_link`: `login_link`.
   Names from APIs we don't own (`peer_addr`, `local_addr`) stay.
