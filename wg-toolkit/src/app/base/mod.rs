@@ -1260,8 +1260,9 @@ impl App {
     }
 
     /// Get a client's base-player entity into a space, with a cell part: the client gets
-    /// its cell player and the space's data right away, then what is in the space from
-    /// the end of the tick on. Its cell method calls go to it.
+    /// its cell player, the space's data and the server's control of its player right
+    /// away, then what is in the space from the end of the tick on. Its cell method calls
+    /// go to it.
     pub fn create_cell_player<T, D, C>(&mut self, player: EntityKey<T>, space: SpaceKey, init: CellPlayerInit<D, C>) -> io::Result<()>
     where
         D: ScriptType,
@@ -1297,6 +1298,11 @@ impl App {
         for data in data {
             data.write(out, space)?;
         }
+
+        // The client controls its cell player from its creation on, ignoring where it is
+        // told its player is, until the server takes it back, as the real server does
+        // right away: its player then moves as the server tells it.
+        out.write_simple(client::element::ControlEntity { entity_id: player.id, on: false })?;
 
         self.leave_space(player.any());
         if let Some(state) = self.entities.get_mut(player.slot) {
@@ -1961,35 +1967,40 @@ impl Witness {
 
     }
 
-    /// Where its player entity and the entities it knows moved, as the captured server
-    /// tells them: each tick, the reference position, its player's rounded to the metre;
-    /// the entity its player controls, its vehicle, in floats, and the others packed,
-    /// from the reference position.
+    /// Where its player entity and the entities it knows are, as the captured server
+    /// tells them: each tick, its player's position, the reference position, its
+    /// player's rounded to the metre, and the entity its player controls, its vehicle,
+    /// in floats; the others packed from the reference position, once they moved.
     fn write_positions(&self, out: &mut ClientOutbox, view: &TickView) -> io::Result<()> {
 
-        // The reference position after its player: the client sets its own to its
-        // player's detailed position, rounded (`detailedPositionReceived`), relative to
-        // the vehicle it rides, here the origin, which would offset every packed
-        // position by its player's.
-        if view.player.moved {
-            let (position, direction) = view.player.local_position();
-            out.write_simple(client::element::AvatarUpdatePlayerDetailed {
-                ref_num: 0,
-                position,
-                direction,
-            })?;
-        }
-        
+        // The player's position every tick, moved or not, as the real server sends it:
+        // its client's filter takes a tick without one as lag. The reference position
+        // after it: the client sets its own to its player's detailed position, rounded
+        // (`detailedPositionReceived`), relative to the vehicle it rides, here the
+        // origin, which would offset every packed position by its player's.
+        let (position, direction) = view.player.local_position();
+        out.write_simple(client::element::AvatarUpdatePlayerDetailed {
+            ref_num: 0,
+            position,
+            direction,
+        })?;
+
         let reference = calculate_reference_position(view.player.position);
         out.write_simple(client::element::RelativePosition { position: reference })?;
 
-        // Each position update of the others selects its entity by alias.
+        // Each position update of the others selects its entity by alias. The entity its
+        // player controls, its vehicle, gets one every tick, moved or not, as the real
+        // server sends it: its client's filters take a tick without one as lag.
         for known in &self.known {
 
-            let (Some(id_alias), true) = (known.alias, known.created) else { continue };
-            let Some((_, cell)) = view.get(known.entity).filter(|(_, cell)| cell.moved) else { continue };
+            let Some(id_alias) = known.alias.filter(|_| known.created) else { continue };
+            let Some((_, cell)) = view.get(known.entity) else { continue };
+            let controlled = cell.is_controlled_by(self.entity);
+            if !controlled && !cell.moved {
+                continue;
+            }
 
-            if cell.is_controlled_by(self.entity) {
+            if controlled {
                 out.write_simple(client::element::AvatarUpdateAliasDetailed {
                     ref_num: 0,
                     id_alias,
