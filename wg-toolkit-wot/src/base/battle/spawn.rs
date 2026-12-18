@@ -53,13 +53,13 @@ impl TeamSpawn {
     /// Where a team's vehicles start on a map: on its spawn slots, then in rows from its
     /// start, see [`TeamStart::team`].
     pub fn team(map: &Map, terrain: &Terrain, team: Team) -> Self {
-        let free_slots = map.spawn_slots[team.index()].iter()
+        let free_slots = map.spawn_slots(team).iter()
             .map(|spawn_slot| FreeSlot {
-                start: TeamStart::at(spawn_slot.position, spawn_slot.yaw, terrain),
+                start: TeamStart::at(spawn_slot.position(), spawn_slot.yaw(), terrain),
                 spawn_slot: spawn_slot.clone(),
             })
             .collect();
-        Self::new(free_slots, TeamStart::team(&map.def, terrain, team))
+        Self::new(free_slots, TeamStart::team(map.def(), terrain, team))
     }
 
     /// A team's vehicles on these slots, then in rows from this start.

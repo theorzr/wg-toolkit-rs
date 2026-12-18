@@ -323,7 +323,7 @@ impl Battle {
 
         let BattleSetup { map, space: map_space, options, own_def, lineup } = setup;
         let terrain = &map_space.terrain;
-        let mut world = World::new(map_space.clone(), Some(map.def.bounds));
+        let mut world = World::new(map_space.clone(), Some(map.def().bounds));
 
         // The clients' vehicles, on their team by the lineup, on their team's spawn slots
         // by class: the first team's in rows where the options
@@ -437,7 +437,7 @@ impl Battle {
         let areas = DestructibleAreas::new(app, space, &world.space().statics)?;
         info!(battle = id, chunks = areas.len(), "Created the destructibles' areas");
         
-        let center = (map.def.bounds.0 + map.def.bounds.1) / 2.0;
+        let center = (map.def().bounds.0 + map.def().bounds.1) / 2.0;
         let debug = DebugFrame::new(app, space, Vec3::new(center.x, 0.0, center.y), options.debug_draw)?;
 
         Ok(Self {

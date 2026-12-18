@@ -16,10 +16,10 @@ use std::time::Instant;
 use std::sync::Arc;
 use std::io;
 
+use rand::seq::IteratorRandom;
 use tracing::{info, warn};
 use bitflags::bitflags;
 use glam::Vec2;
-use rand::Rng;
 
 use wgtk::res::fs::ResFilesystem;
 use wgtk::space::Space;
@@ -27,6 +27,8 @@ use wgtk::space::Space;
 use crate::game::arena_defs::{ArenaGameplay, ArenaTypeDef};
 use crate::game::item_defs::{invalid, VehicleClass};
 use crate::CliResult;
+
+use super::battle::Team;
 
 
 /// Each map's spawn slots, where the real server starts the vehicles of its random
@@ -58,10 +60,10 @@ pub struct MapId(usize);
 #[derive(Debug)]
 pub struct Map {
     /// Its definition, as the game has it.
-    pub def: ArenaTypeDef,
-    /// Each team's spawn slots in standard battles, where the real server starts its
-    /// vehicles, with the classes it starts on each: none on a map no replay showed.
-    pub spawn_slots: [Vec<SpawnSlot>; 2],
+    def: ArenaTypeDef,
+    /// Each team's spawn slots in standard battles, by [`Team::index`], see
+    /// [`Map::spawn_slots`].
+    spawn_slots: [Vec<SpawnSlot>; 2],
     /// The modes it is played in.
     modes: MapModes,
     /// Its spaces, each gameplay's, loading or loaded once asked for, see
@@ -99,9 +101,9 @@ struct UnusedSpace {
 #[derive(Debug, Clone)]
 pub struct SpawnSlot {
     /// Where, on the ground plane.
-    pub position: Vec2,
+    position: Vec2,
     /// The yaw its vehicle starts with, in radians.
-    pub yaw: f32,
+    yaw: f32,
     /// How many replayed battles started a vehicle of each class on it, by class.
     class_battles: [u32; VehicleClass::ALL.len()],
 }
@@ -178,15 +180,12 @@ impl MapRegistry {
 
     /// A map drawn at random among those played in this mode, for a battle.
     pub fn draw(&self, mode: MapModes) -> MapId {
-
-        let played = self.maps.iter()
+        self.maps.iter()
             .enumerate()
             .filter(|(_, map)| map.modes.contains(mode))
             .map(|(index, _)| MapId(index))
-            .collect::<Vec<_>>();
-
-        played[rand::thread_rng().gen_range(0..played.len())]
-
+            .choose(&mut rand::thread_rng())
+            .expect("a map for each mode, see MapRegistry::load")
     }
 
     /// The map of this arena type id, of its standard battles, if it is played in this
@@ -302,6 +301,21 @@ impl MapRegistry {
 
 }
 
+impl Map {
+
+    /// Its definition, as the game has it.
+    pub fn def(&self) -> &ArenaTypeDef {
+        &self.def
+    }
+
+    /// The spawn slots of this team in standard battles, where the real server starts its
+    /// vehicles, with the classes it starts on each: none on a map no replay showed.
+    pub fn spawn_slots(&self, team: Team) -> &[SpawnSlot] {
+        &self.spawn_slots[team.index()]
+    }
+
+}
+
 impl SpawnSlot {
 
     /// A map's spawn slots in standard battles, each team's, from [`SPAWN_SLOTS`].
@@ -343,6 +357,16 @@ impl SpawnSlot {
 
         Ok(slots)
 
+    }
+
+    /// Where, on the ground plane.
+    pub fn position(&self) -> Vec2 {
+        self.position
+    }
+
+    /// The yaw its vehicle starts with, in radians.
+    pub fn yaw(&self) -> f32 {
+        self.yaw
     }
 
     /// How many replayed battles started a vehicle of this class on it.
