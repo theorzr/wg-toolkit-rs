@@ -11,7 +11,7 @@ mod settings;
 mod process;
 mod tools;
 mod game;
-mod log;
+mod console;
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -21,7 +21,8 @@ use std::process::Command;
 use std::{env, io, thread};
 
 use eframe::egui::{self, CentralPanel, CollapsingHeader, ScrollArea, TextEdit, DragValue};
-use eframe::egui::{Color32, RichText, Label, TextStyle, Frame, Button, Stroke, Sense, Ui, vec2};
+use eframe::egui::{Color32, RichText, Label, TextStyle, TextFormat, Frame, Button, Stroke, Sense, Ui, vec2};
+use eframe::egui::text::LayoutJob;
 
 use crate::CliResult;
 
@@ -29,21 +30,24 @@ use self::settings::{GuiSettings, ServerMode};
 use self::tools::{GuiTools, SetupStep};
 use self::process::GuiProcess;
 use self::game::GameStatus;
-use self::log::GuiLog;
+use self::console::{Console, ConsoleLine, ConsoleRoute, ConsoleState, GuiConsoles, LogLevel};
+use self::console::{LAUNCHER_CONSOLE, SERVER_CONSOLE};
 
 
 /// How often it looks at its processes while one runs, to see them exit. Our choice.
 const PROCESS_POLL: Duration = Duration::from_millis(250);
 /// The window's size when first opened, in points. Our choice.
-const WINDOW_SIZE: [f32; 2] = [760.0, 860.0];
+const WINDOW_SIZE: [f32; 2] = [1000.0, 960.0];
 /// The window's smallest size, in points. Our choice.
 const WINDOW_MIN_SIZE: [f32; 2] = [560.0, 480.0];
 /// The width of the window's content, centered, in points. Our choice.
-const CONTENT_WIDTH: f32 = 640.0;
+const CONTENT_WIDTH: f32 = 900.0;
 /// The size of the Play button, in points. Our choice.
 const PLAY_BUTTON_SIZE: [f32; 2] = [220.0, 44.0];
-/// The height of the log, in points. Our choice.
-const LOG_HEIGHT: f32 = 280.0;
+/// The height of a console's lines, in points. Our choice.
+const CONSOLE_HEIGHT: f32 = 340.0;
+/// The width of the list of consoles, in points. Our choice.
+const CONSOLE_LIST_WIDTH: f32 = 200.0;
 /// The color of what is done. Our choice.
 const DONE_COLOR: Color32 = Color32::from_rgb(110, 200, 120);
 /// The size of a step's mark, in points. Our choice.
@@ -117,8 +121,14 @@ struct GuiApp {
     exe: PathBuf,
     /// Its settings, kept between runs.
     settings: GuiSettings,
-    /// Its log.
-    log: Arc<GuiLog>,
+    /// Its consoles.
+    consoles: Arc<GuiConsoles>,
+    /// The key of the console shown.
+    selected_console: String,
+    /// Whether the consoles show their debug lines.
+    show_debug: bool,
+    /// What the console shown is searched for, all its lines shown if empty.
+    console_search: String,
     /// What it knows of the game's directory.
     game: GameStatus,
     /// The tools found, none while they are being looked for.
@@ -143,7 +153,7 @@ impl GuiApp {
     /// settings kept, else one found, then the tools looked for.
     fn new(exe: PathBuf, mut settings: GuiSettings, game_dir: Option<PathBuf>, ctx: &egui::Context) -> Self {
 
-        let log = Arc::new(GuiLog::default());
+        let consoles = Arc::new(GuiConsoles::default());
         if cfg!(windows) {
             settings.game_dir = settings.game_dir.replace('/', "\\");
         }
@@ -152,7 +162,7 @@ impl GuiApp {
             settings.game_dir = game_dir.display().to_string();
         } else if settings.game_dir.is_empty() {
             if let Some(found) = settings::detect_game_dir() {
-                log.push(&format!("[gui] Found the game: {}", found.display()));
+                consoles.launcher(LogLevel::Info, &format!("Found the game: {}", found.display()));
                 settings.game_dir = found.display().to_string();
             }
         }
@@ -160,7 +170,10 @@ impl GuiApp {
         let mut app = Self {
             exe,
             settings,
-            log,
+            consoles,
+            selected_console: LAUNCHER_CONSOLE.to_string(),
+            show_debug: false,
+            console_search: String::new(),
             game: GameStatus::default(),
             tools: Arc::new(Mutex::new(None)),
             server: None,
@@ -219,19 +232,24 @@ impl GuiApp {
     /// step once one succeeded.
     fn poll_processes(&mut self, ctx: &egui::Context) {
 
-        if let Some(status) = self.server.as_mut().and_then(GuiProcess::exited) {
-            self.log.push(&format!("[gui] The server exited: {status}"));
-            self.server = None;
+        if let Some(server) = &mut self.server {
+            if let Some(status) = server.exited() {
+                self.consoles.exited(server.route(), status.success(), &status.to_string(), server.stop_requested());
+                self.consoles.launcher(LogLevel::Info, &format!("The server exited: {status}"));
+                self.server = None;
+            }
         }
 
-        let Some(status) = self.job.as_mut().and_then(GuiProcess::exited) else { return };
+        let Some(job) = &mut self.job else { return };
+        let Some(status) = job.exited() else { return };
+        self.consoles.exited(job.route(), status.success(), &status.to_string(), job.stop_requested());
         self.job = None;
         let step = self.job_step.take();
 
         if status.success() {
             self.start_next_step(ctx);
         } else {
-            self.log.push(&format!("[gui] A step of the setup failed: {status}"));
+            self.consoles.launcher(LogLevel::Error, &format!("A step of the setup failed: {status}"));
             self.failed_step = step;
             self.next_steps.clear();
         }
@@ -261,17 +279,21 @@ impl GuiApp {
         let command = step.command(self.game_dir(), &self.settings.python27);
         let program = command.get_program().to_string_lossy().to_string();
 
-        match GuiProcess::start(command, step.label(), &self.log, ctx) {
+        let route = step.console_route();
+        self.selected_console = route.key().to_string();
+
+        match GuiProcess::start(command, route, &self.consoles, ctx) {
             Ok(job) => {
                 self.job = Some(job);
                 self.job_step = Some(step);
             }
             Err(e) => {
                 if e.kind() == io::ErrorKind::NotFound {
-                    self.log.push(&format!("[gui] Failed to start {program}: not installed, or not in the PATH"));
+                    self.consoles.launcher(LogLevel::Error, &format!("Failed to start {program}: not installed, or not in the PATH"));
                 } else {
-                    self.log.push(&format!("[gui] Failed to start {program}: {e}"));
+                    self.consoles.launcher(LogLevel::Error, &format!("Failed to start {program}: {e}"));
                 }
+                self.selected_console = LAUNCHER_CONSOLE.to_string();
                 self.failed_step = Some(step);
                 self.next_steps.clear();
             }
@@ -282,14 +304,29 @@ impl GuiApp {
     /// Start the server as its settings say.
     fn start_server(&mut self, ctx: &egui::Context) {
 
-        self.log.push(&format!("[gui] Running: {}", self.settings.server_command()));
-
         let mut command = Command::new(&self.exe);
         command.args(self.settings.server_args());
 
-        match GuiProcess::start(command, "server", &self.log, ctx) {
-            Ok(server) => self.server = Some(server),
-            Err(e) => self.error = Some(format!("Failed to start the server: {e}")),
+        let route = match self.settings.mode {
+            ServerMode::Server |
+            ServerMode::Dev => {
+                ConsoleRoute::server(settings::LOGIN_PORT, "Base app", "Your account, garage and battles.")
+            }
+            ServerMode::Proxy => {
+                ConsoleRoute::server(settings::LOGIN_PORT, "Base proxy", "Forwards the real base app's traffic, decoding and logging it.")
+            }
+        };
+        self.selected_console = SERVER_CONSOLE.to_string();
+
+        match GuiProcess::start(command, route, &self.consoles, ctx) {
+            Ok(server) => {
+                self.consoles.launcher(LogLevel::Info, "Started the server");
+                self.server = Some(server);
+            }
+            Err(e) => {
+                self.consoles.launcher(LogLevel::Error, &format!("Failed to start the server: {e}"));
+                self.error = Some(format!("Failed to start the server: {e}"));
+            }
         }
 
     }
@@ -303,7 +340,7 @@ impl GuiApp {
         };
 
         match Command::new(&exe).current_dir(self.game_dir()).spawn() {
-            Ok(_) => self.log.push(&format!("[gui] Started the game: {}", exe.display())),
+            Ok(_) => self.consoles.launcher(LogLevel::Info, &format!("Started the game: {}", exe.display())),
             Err(e) => self.error = Some(format!("Failed to start the game: {e}")),
         }
 
@@ -333,7 +370,9 @@ impl GuiApp {
 
                 CollapsingHeader::new("Game options").show(ui, |ui| self.options_ui(ui));
                 CollapsingHeader::new("Developer").show(ui, |ui| self.developer_ui(ui));
-                CollapsingHeader::new("Details").show(ui, |ui| self.log_ui(ui));
+                ui.add_space(10.0);
+
+                card(ui, "3  Consoles", |ui| self.consoles_ui(ui));
                 ui.add_space(12.0);
 
             });
@@ -462,7 +501,7 @@ impl GuiApp {
 
         if let Some(step) = self.failed_step {
             ui.add_space(4.0);
-            ui.colored_label(ui.visuals().error_fg_color, format!("{} failed. Open Details below to see why.", step.label()));
+            ui.colored_label(ui.visuals().error_fg_color, format!("{} failed: its console, below, says why.", step.label()));
         }
 
         if let Some(error) = &self.error {
@@ -512,7 +551,7 @@ impl GuiApp {
     fn add_local_server(&mut self) {
 
         match game::add_local_server(self.game_dir()) {
-            Ok(()) => self.log.push("[gui] Added the server to the game's server list"),
+            Ok(()) => self.consoles.launcher(LogLevel::Info, "Added the server to the game's server list"),
             Err(e) => self.error = Some(format!("Failed to add the server to the game's server list: {e}")),
         }
 
@@ -572,12 +611,12 @@ impl GuiApp {
             if !stopping {
                 if ui.button("Stop the server").clicked() {
                     if let Err(e) = server.stop() {
-                        self.log.push(&format!("[gui] Failed to stop the server: {e}"));
+                        self.consoles.launcher(LogLevel::Error, &format!("Failed to stop the server: {e}"));
                     }
                 }
             } else if ui.button("Force stop").clicked() {
                 if let Err(e) = server.kill() {
-                    self.log.push(&format!("[gui] Failed to kill the server: {e}"));
+                    self.consoles.launcher(LogLevel::Error, &format!("Failed to kill the server: {e}"));
                 }
             }
 
@@ -679,35 +718,278 @@ impl GuiApp {
 
     }
 
-    /// The log of the processes it runs.
-    fn log_ui(&mut self, ui: &mut Ui) {
+    /// The consoles: their list, on the left, then the one picked, its state, its command
+    /// and its lines.
+    fn consoles_ui(&mut self, ui: &mut Ui) {
 
-        ui.horizontal(|ui| {
+        ui.weak("Each program the launcher runs writes into its own console. Pick one on the left: \
+            the server's apps get theirs as they start.");
+        ui.add_space(6.0);
 
-            if ui.button("Clear").clicked() {
-                self.log.clear();
+        let consoles = Arc::clone(&self.consoles);
+        let action = consoles.with_consoles(|consoles| {
+
+            if !consoles.iter().any(|console| console.key() == self.selected_console) {
+                self.selected_console = LAUNCHER_CONSOLE.to_string();
             }
-            if ui.button("Copy").clicked() {
-                ui.ctx().copy_text(self.log.text());
-            }
 
-        });
+            let mut action = None;
+            ui.horizontal_top(|ui| {
 
-        let row_height = ui.text_style_height(&TextStyle::Monospace);
-        self.log.with_lines(|lines| {
-            ScrollArea::both()
-                .id_salt("log")
-                .max_height(LOG_HEIGHT)
-                .auto_shrink([false, true])
-                .stick_to_bottom(true)
-                .show_rows(ui, row_height, lines.len(), |ui, rows| {
-                    for line in lines.range(rows) {
-                        ui.add(Label::new(RichText::new(line).monospace()).extend());
+                ui.vertical(|ui| {
+                    ui.set_width(CONSOLE_LIST_WIDTH);
+                    for console in consoles {
+                        self.console_tab_ui(ui, console);
                     }
                 });
+
+                ui.separator();
+
+                ui.vertical(|ui| {
+                    if let Some(console) = consoles.iter().find(|console| console.key() == self.selected_console) {
+                        action = self.console_ui(ui, console);
+                    }
+                });
+
+            });
+
+            action
+
         });
 
+        match action {
+            Some(ConsoleAction::Clear(key)) => self.consoles.clear(&key),
+            Some(ConsoleAction::Save(key, file_name)) => self.save_console(&key, &file_name),
+            None => {}
+        }
+
     }
+
+    /// A console's entry in the list: its state's dot, its title, and how many errors it
+    /// has.
+    fn console_tab_ui(&mut self, ui: &mut Ui, console: &Console) {
+        ui.horizontal(|ui| {
+
+            let color = match console.state() {
+                ConsoleState::Running { .. } => DONE_COLOR,
+                ConsoleState::Exited { success: false, .. } => ui.visuals().error_fg_color,
+                ConsoleState::Exited { success: true, .. } |
+                ConsoleState::Stopped { .. } |
+                ConsoleState::Idle => ui.visuals().weak_text_color(),
+            };
+            state_dot(ui, color);
+
+            let selected = self.selected_console == console.key();
+            if ui.selectable_label(selected, console.title()).clicked() {
+                self.selected_console = console.key().to_string();
+            }
+
+            if console.errors() > 0 {
+                ui.colored_label(ui.visuals().error_fg_color, console.errors().to_string())
+                    .on_hover_text("Errors in this console");
+            }
+
+        });
+    }
+
+    /// The console picked: its title and state, what it is, its command, its toolbar and
+    /// its lines. What its toolbar asked, if anything.
+    fn console_ui(&mut self, ui: &mut Ui, console: &Console) -> Option<ConsoleAction> {
+
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(console.title()).strong().size(16.0));
+            if console.key() == LAUNCHER_CONSOLE {
+                return;
+            }
+            let state = console_state_text(console.state());
+            match console.state() {
+                ConsoleState::Running { .. } => ui.colored_label(DONE_COLOR, state),
+                ConsoleState::Exited { success: false, .. } => ui.colored_label(ui.visuals().error_fg_color, state),
+                _ => ui.weak(state),
+            };
+        });
+        ui.weak(console.description());
+
+        if let Some(command) = console.command() {
+            ui.horizontal(|ui| {
+                if ui.small_button("Copy").on_hover_text("Copy the command").clicked() {
+                    ui.ctx().copy_text(command.to_string());
+                }
+                ui.add(Label::new(RichText::new(format!("> {command}")).monospace().small()).wrap());
+            });
+        }
+
+        ui.add_space(4.0);
+        let mut action = None;
+        ui.horizontal(|ui| {
+
+            ui.checkbox(&mut self.show_debug, "Debug lines");
+            ui.add(TextEdit::singleline(&mut self.console_search)
+                .hint_text("Search")
+                .desired_width(160.0));
+
+            if console.errors() > 0 || console.warnings() > 0 {
+                ui.label(format!("{} errors, {} warnings", console.errors(), console.warnings()));
+            }
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("Clear").clicked() {
+                    action = Some(ConsoleAction::Clear(console.key().to_string()));
+                }
+                if ui.button("Save...").clicked() {
+                    action = Some(ConsoleAction::Save(console.key().to_string(), log_file_name(console.title())));
+                }
+                if ui.button("Copy").on_hover_text("Copy every line").clicked() {
+                    ui.ctx().copy_text(self.consoles_text(console));
+                }
+            });
+
+        });
+
+        let search = self.console_search.trim().to_lowercase();
+        let shown = console.lines().iter()
+            .filter(|line| self.show_debug || !matches!(line.level(), Some(LogLevel::Debug | LogLevel::Trace)))
+            .filter(|line| {
+                search.is_empty()
+                    || line.message().to_lowercase().contains(&search)
+                    || line.target().to_lowercase().contains(&search)
+            })
+            .collect::<Vec<_>>();
+
+        let hidden = console.lines().len() - shown.len();
+        if shown.is_empty() {
+            ui.weak(if console.lines().is_empty() { "Nothing written yet." } else { "No line matches." });
+        }
+
+        let row_height = ui.text_style_height(&TextStyle::Monospace);
+        Frame::NONE
+            .fill(ui.visuals().extreme_bg_color)
+            .inner_margin(6.0)
+            .corner_radius(4.0)
+            .show(ui, |ui| {
+                ScrollArea::both()
+                    .id_salt(console.key())
+                    .max_height(CONSOLE_HEIGHT)
+                    .min_scrolled_height(CONSOLE_HEIGHT)
+                    .auto_shrink([false, false])
+                    .stick_to_bottom(true)
+                    .show_rows(ui, row_height, shown.len(), |ui, rows| {
+                        for line in &shown[rows] {
+                            ui.add(Label::new(line_job(ui, line)).extend());
+                        }
+                    });
+            });
+
+        if hidden > 0 {
+            ui.weak(format!("{hidden} lines hidden by the filters."));
+        }
+
+        action
+
+    }
+
+    /// Every line of a console, as one text, from the console itself: the consoles are
+    /// locked while shown.
+    fn consoles_text(&self, console: &Console) -> String {
+        console.lines().iter()
+            .map(ConsoleLine::text)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// Save a console's lines in a file the system's dialog asks for, named so by
+    /// default.
+    fn save_console(&mut self, key: &str, file_name: &str) {
+
+        let Some(path) = rfd::FileDialog::new().set_title("Save the console").set_file_name(file_name).save_file() else {
+            return;
+        };
+
+        match std::fs::write(&path, self.consoles.text(key)) {
+            Ok(()) => self.consoles.launcher(LogLevel::Info, &format!("Saved a console: {}", path.display())),
+            Err(e) => self.consoles.launcher(LogLevel::Error, &format!("Failed to save a console: {e}")),
+        }
+
+    }
+
+}
+
+/// What a console's toolbar asked, done once the consoles are no longer read.
+enum ConsoleAction {
+    /// Clear the console of this key.
+    Clear(String),
+    /// Save the console of this key, in a file of this name by default.
+    Save(String, String),
+}
+
+/// A dot of this color, a console's state.
+fn state_dot(ui: &mut Ui, color: Color32) {
+    let rect = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover()).0;
+    ui.painter().circle_filled(rect.center(), 4.0, color);
+}
+
+/// A console's state, in a few words.
+fn console_state_text(state: &ConsoleState) -> String {
+    match state {
+        ConsoleState::Idle => String::from("Not started"),
+        ConsoleState::Running { pid: Some(pid), since } => format!("Running, process {pid}, since {since} UTC"),
+        ConsoleState::Running { pid: None, since } => format!("Running since {since} UTC"),
+        ConsoleState::Exited { success: true, at, .. } => format!("Finished at {at} UTC"),
+        ConsoleState::Exited { success: false, status, at } => format!("Failed at {at} UTC, {status}"),
+        ConsoleState::Stopped { at } => format!("Stopped at {at} UTC"),
+    }
+}
+
+/// The default name of the file a console is saved in, after its title.
+fn log_file_name(title: &str) -> String {
+    let name = title.to_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect::<String>();
+    format!("{}.log", name.split('-').filter(|part| !part.is_empty()).collect::<Vec<_>>().join("-"))
+}
+
+/// A console's line, laid out: its time, faint, its level, colored, its target, faint,
+/// then its message, colored as an error or a warning is.
+fn line_job(ui: &Ui, line: &ConsoleLine) -> LayoutJob {
+
+    let font = TextStyle::Monospace.resolve(ui.style());
+    let visuals = ui.visuals();
+    let weak = TextFormat::simple(font.clone(), visuals.weak_text_color());
+    let mut job = LayoutJob::default();
+
+    if line.is_separator() {
+        job.append(&format!("--- {} {} ---", line.time().unwrap_or_default(), line.message()), 0.0, weak);
+        return job;
+    }
+
+    let level_color = match line.level() {
+        Some(LogLevel::Error) => visuals.error_fg_color,
+        Some(LogLevel::Warn) => visuals.warn_fg_color,
+        Some(LogLevel::Info) => DONE_COLOR,
+        Some(LogLevel::Debug | LogLevel::Trace) => visuals.weak_text_color(),
+        None => visuals.text_color(),
+    };
+    let message_color = match line.level() {
+        Some(LogLevel::Error | LogLevel::Warn) => level_color,
+        Some(LogLevel::Debug | LogLevel::Trace) => visuals.weak_text_color(),
+        _ => visuals.text_color(),
+    };
+
+    if let Some(time) = line.time() {
+        job.append(time, 0.0, weak.clone());
+    }
+    if let Some(level) = line.level() {
+        job.append(&format!("{:<5}", level.label()), 8.0, TextFormat::simple(font.clone(), level_color));
+    }
+    if !line.target().is_empty() {
+        job.append(line.target(), 8.0, weak);
+    }
+
+    let leading = if job.text.is_empty() { 0.0 } else { 8.0 };
+    job.append(line.message(), leading, TextFormat::simple(font, message_color));
+
+    job
 
 }
 

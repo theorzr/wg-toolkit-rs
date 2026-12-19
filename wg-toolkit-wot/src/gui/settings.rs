@@ -23,6 +23,9 @@ const GAME_DIR_CANDIDATES: &[&str] = &[
     "World_of_Tanks",
 ];
 
+/// The port of the login app, its default bind's, kept when open to the local network.
+pub const LOGIN_PORT: u16 = 20016;
+
 /// Where the apps are bound when open to the local network: every interface, on the ports
 /// they default to. Our choice.
 const LAN_LOGIN_APP: &str = "0.0.0.0:20016";

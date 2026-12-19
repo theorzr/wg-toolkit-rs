@@ -5,6 +5,8 @@ use std::process::{Command, Stdio};
 use std::ffi::{OsStr, OsString};
 use std::path::Path;
 
+use super::console::ConsoleRoute;
+
 
 /// The commands tried to run Python 3, the first answering with its version kept. Their
 /// usual names on each system, the Python launcher first on Windows, as `python` may be
@@ -122,6 +124,15 @@ impl SetupStep {
             Self::Python3 => "Installing Python 3",
             Self::Python27 => "Installing Python 2.7",
             Self::Mod => "Installing the client mod",
+        }
+    }
+
+    /// The step's console: its own, by its key, titled and described.
+    pub fn console_route(self) -> ConsoleRoute {
+        match self {
+            Self::Python3 => ConsoleRoute::single("step/python3", "Python 3 install", "winget installing Python 3, which runs the client mod's build."),
+            Self::Python27 => ConsoleRoute::single("step/python27", "Python 2.7 install", "winget installing Python 2.7, which compiles the client mod's scripts for the game."),
+            Self::Mod => ConsoleRoute::single("step/mod", "Client mod build", "The client mod's build.py, building the mod and copying it into the game's mods folder."),
         }
     }
 

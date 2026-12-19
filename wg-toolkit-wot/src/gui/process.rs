@@ -1,5 +1,5 @@
-//! The processes the window runs, the server or the client mod's build, their output
-//! going to its log.
+//! The processes the window runs, the server or a setup step, their output going to
+//! their consoles.
 
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::io::{BufRead, BufReader, Read};
@@ -8,12 +8,14 @@ use std::{io, thread};
 
 use eframe::egui;
 
-use super::log::GuiLog;
+use super::console::{ConsoleRoute, GuiConsoles};
 
 
 /// A process the window runs.
 #[derive(Debug)]
 pub struct GuiProcess {
+    /// Where its output goes.
+    route: ConsoleRoute,
     /// Its process.
     process: Child,
     /// Whether it was asked to stop.
@@ -22,16 +24,17 @@ pub struct GuiProcess {
 
 impl GuiProcess {
 
-    /// Start this command, its output going to this log, the window repainted at each
-    /// line. On Unix, it leads a process group of its own, its children's too, so that it
-    /// is killed with them.
+    /// Start this command, its output going to the consoles of this route, the window
+    /// repainted at each line. On Unix, it leads a process group of its own, its
+    /// children's too, so that it is killed with them.
     pub fn start(
         mut command: Command,
-        name: &str,
-        log: &Arc<GuiLog>,
+        route: ConsoleRoute,
+        consoles: &Arc<GuiConsoles>,
         ctx: &egui::Context,
     ) -> io::Result<Self> {
 
+        let command_line = command_line(&command);
         command
             .env("NO_COLOR", "1")
             .stdin(Stdio::null())
@@ -42,16 +45,22 @@ impl GuiProcess {
         std::os::unix::process::CommandExt::process_group(&mut command, 0);
 
         let mut process = command.spawn()?;
+        consoles.started(&route, &command_line, process.id());
+
         if let Some(stdout) = process.stdout.take() {
-            forward_output(stdout, Arc::clone(log), ctx.clone());
+            forward_output(stdout, false, route.clone(), Arc::clone(consoles), ctx.clone());
         }
         if let Some(stderr) = process.stderr.take() {
-            forward_output(stderr, Arc::clone(log), ctx.clone());
+            forward_output(stderr, true, route.clone(), Arc::clone(consoles), ctx.clone());
         }
 
-        log.push(&format!("[gui] Started the {name}: pid {}", process.id()));
-        Ok(Self { process, stop_requested: false })
+        Ok(Self { route, process, stop_requested: false })
 
+    }
+
+    /// Where its output goes.
+    pub fn route(&self) -> &ConsoleRoute {
+        &self.route
     }
 
     /// Whether it was asked to stop.
@@ -118,9 +127,25 @@ impl GuiProcess {
 
 }
 
-/// Read this output of a process, line by line, into the log, on a thread of its own,
-/// repainting the window at each line.
-fn forward_output(output: impl Read + Send + 'static, log: Arc<GuiLog>, ctx: egui::Context) {
+/// A command as typed in a terminal, its arguments with spaces quoted.
+fn command_line(command: &Command) -> String {
+    std::iter::once(command.get_program())
+        .chain(command.get_args())
+        .map(|arg| arg.to_string_lossy().to_string())
+        .map(|arg| if arg.is_empty() || arg.contains(' ') { format!("\"{arg}\"") } else { arg })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Read this output of a process, its standard error if this says so, line by line, into
+/// its consoles, on a thread of its own, repainting the window at each line.
+fn forward_output(
+    output: impl Read + Send + 'static,
+    from_stderr: bool,
+    route: ConsoleRoute,
+    consoles: Arc<GuiConsoles>,
+    ctx: egui::Context,
+) {
     thread::spawn(move || {
 
         let mut reader = BufReader::new(output);
@@ -133,7 +158,7 @@ fn forward_output(output: impl Read + Send + 'static, log: Arc<GuiLog>, ctx: egu
                 Ok(_) => {}
             }
 
-            log.push(&String::from_utf8_lossy(&line));
+            consoles.push(&route, &String::from_utf8_lossy(&line), from_stderr);
             ctx.request_repaint();
 
         }
