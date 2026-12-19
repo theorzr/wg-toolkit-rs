@@ -41,6 +41,7 @@ use blowfish::Blowfish;
 use glam::Vec2;
 
 use wgtk::app::entity::{AnyComponent, AnyEntity, ComponentKey, EntityId, EntityKey, Pickle};
+use wgtk::link::{ClientHost, LinkEvent, LinkStream, Message};
 use wgtk::pickle::{self, Value as PickleValue};
 use wgtk::app::dispatch::MethodCall;
 use wgtk::res::fs::ResFilesystem;
@@ -63,7 +64,6 @@ use crate::game::item_defs::{
 };
 use crate::{init_tracing, load_script, AppBaseArgs, BaseArgs, CliResult};
 use crate::game::items::{IntCompactDescr, TankmanDescr, VehicleDescr};
-use crate::link::{ClientHost, LinkEvent, LinkStream, Message};
 use crate::game::collision::VehicleCollision;
 use crate::game::arena_defs::ArenaGameplay;
 use crate::game::item_prices::ItemPrices;
@@ -78,9 +78,10 @@ use battle::{
 };
 use garage::contacts::{self, REQUEST_USERS_ROSTER_COMMAND};
 use messenger::{BattleChannel, ChatReceiver};
-use garage::player::{AccountIds, Player};
+use garage::handover::AccountHandover;
 use garage::account::{self, Garage};
 use map::{MapId, MapModes, MapRegistry};
+use garage::player::Player;
 use ballistics::gun::Gun;
 use debug::DebugChannels;
 use garage::shop::Shop;
@@ -107,6 +108,10 @@ const DOSSIERS_VERSION: i32 = 1;
 /// Why a client is kicked once its player logs in again from another: what it shows,
 /// and `ACCOUNT_KICK_REASONS.UNKNOWN`, the reason shown as is.
 const KICKED_LOGGED_IN_AGAIN: &str = "Logged in again from another client";
+/// Why a client is kicked once no other base app takes it from a draining one, what it
+/// shows. Our choice.
+const KICKED_UNPLACED: &str = "This server is draining and no other one could take you: \
+    log in again in a moment";
 const KICK_REASON_UNKNOWN: u8 = 0;
 /// The `UpdateFrequencyNotification`'s field of unknown meaning, as captured.
 const UPDATE_FREQUENCY_UNKNOWN: u16 = 1;
@@ -114,6 +119,23 @@ const UPDATE_FREQUENCY_UNKNOWN: u16 = 1;
 /// How often battles tick, 10 Hz as captured: the client times what it hears by the
 /// tick it comes with.
 pub const TICK: Duration = Duration::from_millis(100);
+/// The first entity id of the accounts, each account's being it plus its account id, on
+/// every base app, so that an account placed on another base app keeps its id there:
+/// the app gives its other entities lower ones, see [`base::App::reserve_entity_ids`].
+/// Our choice.
+///
+/// ```text
+/// 1                    0x4000_0000                     0x7F00_0000        0xFFFF_FFFF
+/// ├──────────────────────────┼───────────────────────────────┼──────────────────┤
+/// │ the app's own entities   │ accounts                      │ the client's own │
+/// │ given by new_entity_id   │ 0x4000_0000 + account id      │ entities         │
+/// │ avatars, vehicles, bots… │ the same on every base app    │ (never ours)     │
+/// │ different on each app    │                               │                  │
+/// └──────────────────────────┴───────────────────────────────┴──────────────────┘
+///                            ▲                               ▲
+///                            FIRST_ACCOUNT_ENTITY_ID         the client's first own id
+/// ```
+const FIRST_ACCOUNT_ENTITY_ID: u32 = 0x4000_0000;
 
 /// `INVALID_EFFECT_INDEX`: no prefab effects for a shot, the client then only playing
 /// its legacy shot effects.
@@ -133,9 +155,6 @@ const GROUND_EFFECT_MATERIAL: u8 = 0;
 /// their own.
 const CONSUMABLES: [i64; 3] = [1531, 1019, 507];
 
-/// How long a draining base app waits before asking again to place a client of its
-/// garage that no base app took. Our choice.
-const PLACEMENT_RETRY: Duration = Duration::from_secs(5);
 
 /// What a draining base app tells its players, in a notification in their garage, in
 /// their chat in a battle. Our choice.
@@ -184,8 +203,6 @@ pub struct BaseThread {
     draining: bool,
     /// Clients the login app handed over, by the login key they will log in with.
     login_clients: HashMap<u32, LoginClient>,
-    /// Each player name's account id, until accounts are stored.
-    account_ids: AccountIds,
     /// Every player's garage, until accounts are stored.
     garage: Garage,
     shop: Shop,
@@ -235,9 +252,6 @@ pub struct BaseThread {
     placements: HashMap<u32, Placement>,
     /// The id of its next placement request.
     next_placement: u32,
-    /// When each client of its garage was last found no other base app, which it asks
-    /// again for [`PLACEMENT_RETRY`] later.
-    unplaced: HashMap<ClientKey, Instant>,
     /// When it last switched a client to another base app, see [`SWITCH_LINGER`].
     last_switch: Option<Instant>,
 }
@@ -263,6 +277,9 @@ struct LoginClient {
     blowfish_key: Arc<[u8]>,
     /// Its player.
     player: Player,
+    /// The account another base app handed over with it, taken over once it logs in,
+    /// none for a client to create an account for.
+    account_handover: Option<AccountHandover>,
 }
 
 /// A client it asked the login app to place on another base app.
@@ -306,6 +323,7 @@ impl BaseThread {
             .map_err(|e| format!("Failed to bind base app: {e}"))?;
         schema::register(&mut app)
             .map_err(|e| format!("Failed to bind the entity schemas: {e}"))?;
+        app.reserve_entity_ids(EntityId(FIRST_ACCOUNT_ENTITY_ID));
 
         let drain_requested = Arc::new(AtomicBool::new(false));
         signal_hook::flag::register(SIGTERM, Arc::clone(&drain_requested))
@@ -375,7 +393,6 @@ impl BaseThread {
             drain_requested,
             draining: false,
             login_clients: HashMap::new(),
-            account_ids: AccountIds::default(),
             garage,
             shop,
             required_version,
@@ -399,7 +416,6 @@ impl BaseThread {
             prebattles_listed: HashMap::new(),
             placements: HashMap::new(),
             next_placement: 0,
-            unplaced: HashMap::new(),
             last_switch: None,
         })
 
@@ -493,7 +509,18 @@ impl BaseThread {
 
                     info!(addr = %login.addr, attempt = login.attempt_num, name = %client.player.name, "Logged in");
                     self.kick(&client.player.name);
-                    self.accept_login(login.addr, client.blowfish_key, client.player);
+                    let account_handover = client.account_handover;
+                    let accepted = self.accept_login(login.addr, client.blowfish_key, client.player);
+
+                    // Switched here without resetting its entities, it keeps its account
+                    // and enables no entities again.
+                    if let Some(handover) = account_handover {
+                        if let Some(accepted) = accepted {
+                            if let Err(e) = self.adopt_account(accepted, handover) {
+                                warn!(client = %accepted, "Failed to take over the account: {e}");
+                            }
+                        }
+                    }
 
                 }
                 base::Event::EnableEntities(event) => {
@@ -570,8 +597,7 @@ impl BaseThread {
                 LinkEvent::Unlinked(()) => self.load = None,
                 LinkEvent::Message((), Message::ClientHost { request_id, client }) => {
                     
-                    let player = self.account_ids.player(&client.name);
-                    let hosted = !self.draining && login_client(&client, player)
+                    let hosted = !self.draining && login_client(&client)
                         .map(|login_client| self.login_clients.insert(client.login_key, login_client))
                         .is_some();
 
@@ -608,8 +634,7 @@ impl BaseThread {
     }
 
     /// A client placed on the base app at this address, or on none: switched to it and
-    /// forgotten, else kept, switched back to this one from its battle if it left one,
-    /// see [`Self::return_from_battle`].
+    /// forgotten, else kicked.
     fn placed(&mut self, placement: Placement, base_app: Option<SocketAddrV4>) {
 
         let client = placement.client;
@@ -617,28 +642,30 @@ impl BaseThread {
             return;
         }
 
+        // From its garage, it keeps its account, which the other base app takes over,
+        // see `AccountHandover`; from a battle, it gets a new one there.
         if let Some(base_app) = base_app {
+            let reset_entities = placement.from == PlacementFrom::Battle;
             self.forget(client);
-            match self.app.switch_base_app(client, base_app, true) {
+            match self.app.switch_base_app(client, base_app, reset_entities) {
                 Ok(()) => {
-                    info!(%client, %base_app, "Switched a client to another base app, draining");
+                    info!(%client, %base_app, reset_entities, "Switched a client to another base app, draining");
                     self.last_switch = Some(Instant::now());
                 }
                 Err(e) => warn!(%client, "Failed to switch a client to another base app: {e}"),
             }
-        } else if placement.from == PlacementFrom::Battle {
-            if let Err(e) = self.return_from_battle(client) {
-                warn!(%client, "Failed to switch a client back from its battle: {e}");
-            }
         } else {
-            debug!(%client, "Kept a client: no other base app took it");
-            self.unplaced.insert(client, Instant::now());
+            self.kick_client(client, KICKED_UNPLACED);
+            info!(%client, "Kicked a client: no other base app took it");
         }
 
     }
 
     /// Take no more clients, keeping those it has: it unregisters from the login app, which
-    /// no longer hands it any, and stops once they all left, see [`Self::drained`].
+    /// no longer hands it any. They are then placed on other base apps, its garage's at
+    /// once, their accounts going along, see [`Self::place_garage`], the others as they
+    /// leave their battle or prebattle, given a new account there. It stops once they all
+    /// left, see [`Self::drained`].
     fn drain(&mut self) {
 
         self.draining = true;
@@ -684,16 +711,14 @@ impl BaseThread {
 
     }
 
-    /// Place the clients of its garage on other base apps, but those in a prebattle,
-    /// those asked for already, and those no base app took a while ago, see
-    /// [`PLACEMENT_RETRY`].
+    /// Place the clients of its garage on other base apps, but those in a prebattle and
+    /// those asked for already.
     fn place_garage(&mut self) {
 
         let clients = self.accounts.keys()
             .copied()
             .filter(|client| !self.prebattle_of.contains_key(client))
             .filter(|client| !self.placements.values().any(|placement| placement.client == *client))
-            .filter(|client| self.unplaced.get(client).is_none_or(|unplaced| unplaced.elapsed() >= PLACEMENT_RETRY))
             .collect::<Vec<_>>();
 
         for client in clients {
@@ -703,12 +728,17 @@ impl BaseThread {
     }
 
     /// Ask the login app to place a client on another base app, giving its session key
-    /// as its login key, see [`Self::placed`]. Whether it asked.
-    fn place(&mut self, client: ClientKey, from: PlacementFrom) -> bool {
+    /// as its login key, see [`Self::placed`]: kicked if it can't ask.
+    fn place(&mut self, client: ClientKey, from: PlacementFrom) {
 
-        let Some(session_key) = self.app.session_key(client) else { return false };
-        let Some(blowfish_key) = self.app.blowfish_key(client) else { return false };
-        let Some(player) = self.players.get(&client) else { return false };
+        let Some(session_key) = self.app.session_key(client) else { return };
+        let Some(blowfish_key) = self.app.blowfish_key(client) else { return };
+        let Some(player) = self.players.get(&client) else { return };
+
+        // From its garage, it keeps its account, see `AccountHandover`.
+        let account_state = self.accounts.get(&client)
+            .filter(|_| from == PlacementFrom::Garage)
+            .map(|account| AccountHandover::new(account.id(), player.revision).encode());
 
         let request_id = self.next_placement;
         self.next_placement = self.next_placement.wrapping_add(1);
@@ -720,17 +750,19 @@ impl BaseThread {
                 blowfish_key: blowfish_key.to_vec(),
                 name: player.name.clone(),
                 real_base_app: None,
+                account_id: player.id,
+                account_state,
             },
         };
 
         if let Err(e) = self.link.send(&message) {
             warn!(%client, "Failed to ask the login app to place a client: {e}");
-            self.unplaced.insert(client, Instant::now());
-            return false;
+            self.kick_client(client, KICKED_UNPLACED);
+            info!(%client, "Kicked a client: no other base app took it");
+            return;
         }
 
         self.placements.insert(request_id, Placement { client, from });
-        true
 
     }
 
@@ -958,7 +990,8 @@ impl BaseThread {
     /// again, where it logs in back to its account. Draining, another, which the login
     /// app places it on, see [`Self::place`], else this one.
     fn leave_battle(&mut self, client: ClientKey) -> io::Result<()> {
-        if self.draining && self.place(client, PlacementFrom::Battle) {
+        if self.draining {
+            self.place(client, PlacementFrom::Battle);
             Ok(())
         } else {
             self.return_from_battle(client)
@@ -1049,20 +1082,29 @@ impl BaseThread {
             .map(|(&client, _)| client)
             .collect::<Vec<_>>();
         for client in kicked {
-            if let Err(e) = self.tell_kicked(client) {
-                warn!(%client, "Failed to tell a client it is kicked: {e}");
-            }
-            if let Err(e) = self.app.disconnect(client) {
-                warn!(%client, "Failed to disconnect a client: {e}");
-            }
-            self.forget(client);
+            self.kick_client(client, KICKED_LOGGED_IN_AGAIN);
             info!(%client, name, "Kicked a client: its player logged in again");
         }
     }
 
-    /// Tell a client it is kicked, through its account or its avatar.
-    fn tell_kicked(&mut self, client: ClientKey) -> io::Result<()> {
-        let reason = KICKED_LOGGED_IN_AGAIN.to_string();
+    /// Kick a client: told why, disconnected, then forgotten.
+    fn kick_client(&mut self, client: ClientKey, reason: &str) {
+
+        if let Err(e) = self.tell_kicked(client, reason) {
+            warn!(%client, "Failed to tell a client it is kicked: {e}");
+        }
+
+        if let Err(e) = self.app.disconnect(client) {
+            warn!(%client, "Failed to disconnect a client: {e}");
+        }
+
+        self.forget(client);
+
+    }
+
+    /// Tell a client it is kicked, and why, through its account or its avatar.
+    fn tell_kicked(&mut self, client: ClientKey, reason: &str) -> io::Result<()> {
+        let reason = reason.to_string();
         if let Some(&account) = self.accounts.get(&client) {
             self.app.entity(account)?.onKickedFromServer(reason, KICK_REASON_UNKNOWN, 0)?;
         } else if let Some(avatar) = self.battle_clients.get(&client).and_then(|battle| battle.avatar) {
@@ -1085,7 +1127,6 @@ impl BaseThread {
         self.quit_battle(client);
         self.battle_clients.remove(&client);
         self.prebattles_listed.remove(&client);
-        self.unplaced.remove(&client);
     }
 
     /// Take a client gone out of its prebattle, closing the prebattle if it was its
@@ -1158,7 +1199,7 @@ impl BaseThread {
         let bonus_type = gathering.map_or(ArenaBonusType::Regular, |gathering| gathering.bonus_type);
         let gui_type = gathering.map_or(ArenaGuiType::Random, |gathering| gathering.gui_type);
         let data = avatar_data(player.name.clone(), self.maps.def(map).type_id, bonus_type, gui_type);
-        let avatar = self.app.create_base_player::<schema::Avatar>(client, data)?;
+        let avatar = self.app.create_base_player::<schema::Avatar, _>(client, data)?;
         if let Some(battle) = self.battle_clients.get_mut(&client) {
             battle.avatar = Some(avatar);
         }
@@ -1192,6 +1233,33 @@ impl BaseThread {
 
     }
 
+    /// Take over the account of a client another base app placed here, which the client
+    /// kept, switched without resetting its entities: its garage's screens stay as they
+    /// were, and it syncs its account from the revision it has.
+    fn adopt_account(&mut self, client: ClientKey, handover: AccountHandover) -> io::Result<()> {
+
+        let Some(player) = self.players.get(&client) else { return Ok(()) };
+
+        let data = self.account_data(player);
+        let account = self.app.adopt_base_player::<schema::Account, _>(client, handover.entity_id(), data)?;
+        self.accounts.insert(client, account);
+        info!(%client, %account, revision = handover.revision(), "Took over the account from another base app");
+
+        Ok(())
+
+    }
+
+    /// The first values of the properties of this player's account, as the client is
+    /// given them.
+    fn account_data(&self, player: &Player) -> schema::AccountData {
+        schema::AccountData {
+            name: player.name.clone(),
+            incarnationID: ACCOUNT_SESSIONS,
+            requiredVersion_2420: self.required_version.clone(),
+            initialServerSettings: server_settings(),
+        }
+    }
+
     /// Bring a client that enabled entities to its account, as the captured server did:
     /// the `schema::Account` entity, then `showGUI`.
     fn enter_account(&mut self, client: ClientKey) -> io::Result<()> {
@@ -1199,13 +1267,9 @@ impl BaseThread {
         let Some(player) = self.players.get(&client) else { return Ok(()) };
 
         let id = player.id;
-        let data = schema::AccountData {
-            name: player.name.clone(),
-            incarnationID: ACCOUNT_SESSIONS,
-            requiredVersion_2420: self.required_version.clone(),
-            initialServerSettings: server_settings(),
-        };
-        let account = self.app.create_base_player::<schema::Account>(client, data)?;
+        let entity_id = account_entity_id(id);
+        let data = self.account_data(player);
+        let account = self.app.create_base_player_with_id::<schema::Account, _>(client, entity_id, data)?;
         self.accounts.insert(client, account);
         info!(%client, %account, "Created the account");
 
@@ -1858,19 +1922,59 @@ fn invalid_data(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.to_string())
 }
 
-/// The client the login app handed over, if its blowfish key is one, logging in as the
-/// given player.
-fn login_client(client: &ClientHost, player: Player) -> Option<LoginClient> {
+/// The entity id of the account of this id, see [`FIRST_ACCOUNT_ENTITY_ID`]. It is the
+/// same on every base app, so that an account placed on another base app keeps
+/// its id there, the client keeping its account:
+///
+/// ```text
+///        Base app A                        Base app B
+/// ┌─────────────────────────┐    ┌─────────────────────────┐
+/// │ own entities            │    │ own entities            │
+/// │  0x0000_1234 vehicle    │    │  0x0000_1234 avatar     │  same id on both apps:
+/// │  0x0000_5678 bot        │    │  0x0000_9abc vehicle    │  fine, they never move
+/// ├─────────────────────────┤    ├─────────────────────────┤
+/// │ accounts                │    │ accounts                │
+/// │  0x4000_0007 ───────────┼────┼─▶ 0x4000_0007           │  account 7 keeps its id:
+/// │  (account 7, handed     │    │  (taken over by         │  B gives no own entity
+/// │   over in ClientPlace)  │    │   adopt_base_player)    │  an id in this range
+/// └─────────────────────────┘    └─────────────────────────┘
+///                  ▲                           ▲
+///                  └────── the client ─────────┘
+///                   keeps entity 0x4000_0007 as its player,
+///                   switched without resetting its entities
+/// ```
+fn account_entity_id(account_id: u64) -> EntityId {
+    EntityId(FIRST_ACCOUNT_ENTITY_ID.wrapping_add(account_id as u32))
+}
+
+/// The client the login app handed over, if its blowfish key is one, and its account
+/// state, if any, one another base app handed over, see [`AccountHandover`].
+fn login_client(client: &ClientHost) -> Option<LoginClient> {
 
     if <Blowfish as KeyInit>::new_from_slice(&client.blowfish_key).is_err() {
         warn!(addr = %client.addr, "Refused a client with an invalid blowfish key: {:?}", client.blowfish_key);
         return None;
     }
 
+    let account_handover = match client.account_state.as_deref().map(AccountHandover::decode) {
+        Some(Ok(handover)) => Some(handover),
+        Some(Err(e)) => {
+            warn!(addr = %client.addr, "Refused a client with an invalid account state: {e}");
+            return None;
+        }
+        None => None,
+    };
+
+    let mut player = Player::new(client.account_id, &client.name);
+    if let Some(handover) = &account_handover {
+        player.revision = handover.revision();
+    }
+
     Some(LoginClient {
         addr: client.addr,
         blowfish_key: Arc::from(client.blowfish_key.as_slice()),
         player,
+        account_handover,
     })
 
 }

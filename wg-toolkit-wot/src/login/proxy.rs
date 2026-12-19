@@ -7,13 +7,11 @@ use std::sync::Arc;
 use rsa::{RsaPrivateKey, RsaPublicKey};
 use tracing::{info, instrument, warn};
 
+use wgtk::link::{ClientHost, LinkListener, ManagerLinkEvent, ManagerLinkListener, LINK_POLL};
 use wgtk::app::login_proxy::element::LoginError;
 use wgtk::app::login_proxy;
 
-use crate::link::{ClientHost, LinkListener, LINK_POLL};
 use crate::CliResult;
-
-use super::link::LoginLinkListener;
 
 
 /// The login app of the proxy, forwarding to the real login app and sending its
@@ -21,7 +19,7 @@ use super::link::LoginLinkListener;
 #[derive(Debug)]
 pub struct LoginProxy {
     app: login_proxy::App,
-    link_listener: LoginLinkListener,
+    link_listener: ManagerLinkListener,
 }
 
 impl LoginProxy {
@@ -45,7 +43,7 @@ impl LoginProxy {
 
         Ok(Self {
             app,
-            link_listener: LoginLinkListener::new(link_listener),
+            link_listener: ManagerLinkListener::new(link_listener),
         })
 
     }
@@ -59,7 +57,11 @@ impl LoginProxy {
 
         loop {
 
-            while let Some(hosted) = self.link_listener.poll() {
+            while let Some(event) = self.link_listener.poll() {
+
+                // A placement is answered already, to the base app placing the client.
+                let ManagerLinkEvent::Hosted(hosted) = event else { continue };
+
                 let addr = hosted.client.addr;
                 match hosted.base_app {
                     // Return the base proxy's address instead of the real one!
@@ -72,6 +74,7 @@ impl LoginProxy {
                         self.app.answer_login_error(addr, LoginError::NoBaseApp, String::new());
                     }
                 }
+
             }
 
             match self.app.poll_until(Instant::now() + LINK_POLL) {
@@ -94,6 +97,8 @@ impl LoginProxy {
                         blowfish_key: success.blowfish_key,
                         name: String::new(),
                         real_base_app: Some(success.base_app),
+                        account_id: 0,
+                        account_state: None,
                     });
                 }
                 Event::LoginError(error) => {

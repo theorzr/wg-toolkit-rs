@@ -939,7 +939,7 @@ impl Prebattle {
             Err(e) => return Ok(Err(e)),
         };
 
-        let id = app.spare_entity_id();
+        let id = app.new_entity_id();
         let name = format!("Bot {}", self.next_bot);
         self.next_bot += 1;
         let reply = format!("Added {name} to team {}: {}", team as u8, vehicle_def.name);

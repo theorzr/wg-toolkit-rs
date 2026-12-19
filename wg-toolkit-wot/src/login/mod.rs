@@ -1,14 +1,14 @@
 //! The login app, logging clients in or forwarding them to the real login app, then
 //! handing them over to a base app.
 
-mod link;
+mod account;
 mod server;
 mod proxy;
 
-use crate::{init_tracing, AppLoginArgs, CliResult};
-use crate::link::LinkListener;
+use wgtk::link::LinkListener;
 
-pub use link::LoginLinkListener;
+use crate::{init_tracing, AppLoginArgs, CliResult};
+
 pub use server::LoginThread;
 pub use proxy::LoginProxy;
 

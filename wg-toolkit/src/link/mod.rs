@@ -1,12 +1,12 @@
 //! The links between the apps of a cluster: base apps register with the apps above
-//! them, which hand them clients.
+//! them, which hand them clients. Our own protocol, not BigWorld's.
 //!
 //! Links open toward the login apps, which listen and know nobody: base apps link to a
 //! login app, or to a manager when there is one. The manager is optional: it listens for
 //! base apps and links to every login app, speaking the same protocol on both sides, so
 //! that it looks like a base app to the login apps and like a login app to the base apps.
-//! The development manager, `app dev`, is one, starting its base apps as clients come,
-//! see the `dev` module.
+//! It may start its base apps as clients come, when told none hosted one, see
+//! [`ManagerLinkEvent`].
 //! Once open, a link is two-way. Both sides are event-based, a [`LinkListener`] above and
 //! a [`LinkStream`] below, which links again whenever unlinked. Apps of one process link
 //! through channels rather than TCP.
@@ -63,11 +63,14 @@
 //!
 //! # Draining
 //!
-//! On SIGTERM, a base app unregisters with `Bye` but keeps its link, refuses the
-//! clients it is still asked to host, and places its own on other base apps: its garage's
-//! at once, the others as they leave their battle or prebattle. Each placed client is
-//! switched to its new base app, where it logs in with its session key; one placed nowhere
-//! stays, asked for again later. Once it has no client left, the base app exits:
+//! A draining base app unregisters with `Bye` but keeps its link, refuses the clients it
+//! is still asked to host, and places its own on other base apps, each when it sees fit.
+//! Each placed client is switched to its new base app, where it logs in with its session
+//! key, one placed nowhere being left to its base app, which may kick it. A client
+//! placed with its account's state keeps its account, switched without resetting its
+//! entities, for the new base app to take the account over; one placed without gets a
+//! new account there.
+//! Once it has no client left, the base app exits:
 //!
 //! ```text
 //! ┌────────┐         ┌────────────┐       ┌───────────────────┐       ┌────────────┐
@@ -87,7 +90,9 @@
 //!      ├────────────────────────────────────────────────────────────────────▶│
 //! ```
 //!
-//! [`LoginError::NoBaseApp`]: wgtk::app::login::element::LoginError::NoBaseApp
+//! [`LoginError::NoBaseApp`]: crate::app::login::element::LoginError::NoBaseApp
+
+mod manager;
 
 use std::net::{SocketAddr, SocketAddrV4, TcpListener, TcpStream, Shutdown};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -100,11 +105,17 @@ use std::thread;
 use crossbeam_channel::{Receiver, Sender};
 use tracing::{debug, info, warn};
 
-use wgtk::util::io::{WgReadExt, WgWriteExt};
+use crate::util::io::{WgReadExt, WgWriteExt};
+
+pub use manager::{ClientHosted, ManagerLinkEvent, ManagerLinkListener};
 
 
 /// The version of the protocol, links of other versions are refused.
-const VERSION: u8 = 2;
+pub const VERSION: u8 = 3;
+
+/// The `Hello` frame, message 0, introducing both sides of a link with the protocol's
+/// version.
+const HELLO: [u8; 6] = [2, 0, 0, 0, 0, VERSION];
 
 /// How often an app looks at its links when its socket doesn't wake it up.
 pub const LINK_POLL: Duration = Duration::from_millis(20);
@@ -123,9 +134,16 @@ pub struct ClientHost {
     pub addr: SocketAddr,
     /// The key its channel is encrypted with.
     pub blowfish_key: Vec<u8>,
-    /// The player's name, until accounts are stored, empty for the proxy.
+    /// The player's name, which it logged in with, empty for a proxy.
     pub name: String,
-    /// The real base app the base proxy should forward the client to.
+    /// The id of the player's account, which the login app gives each name, 0 for a
+    /// proxy.
+    pub account_id: u64,
+    /// The account a base app placing the client hands over, as base apps encode it,
+    /// for the new one to take over without the client creating it again: none for a
+    /// login, or a client leaving its battle.
+    pub account_state: Option<Vec<u8>>,
+    /// The real base app a base proxy should forward the client to.
     pub real_base_app: Option<SocketAddrV4>,
 }
 
@@ -349,7 +367,12 @@ enum StreamLink {
     /// A link over TCP, written to directly.
     Tcp(TcpStream),
     /// A link listener of this process, given its events directly.
-    Local { id: LinkId, listener: Arc<ListenerShared> },
+    Local {
+        /// The id of the link, on the listener's side.
+        id: LinkId,
+        /// What the link listener shares with its links.
+        listener: Arc<ListenerShared>,
+    },
 }
 
 /// Where a link stream sends, shared with its thread, which sets it once linked.
@@ -525,10 +548,6 @@ fn receive(
     }
 }
 
-/// The `Hello` frame, message 0, introducing both sides of a link with the protocol's
-/// version.
-const HELLO: [u8; 6] = [2, 0, 0, 0, 0, VERSION];
-
 /// Exchange `Hello` on a new link, returning the other side's address if it speaks
 /// this protocol's version.
 fn hello(stream: &mut TcpStream) -> Option<SocketAddr> {
@@ -568,6 +587,7 @@ impl Message {
         buf
     }
 
+    /// Write the message's body: its id, then its fields.
     fn write(&self, buf: &mut Vec<u8>) -> io::Result<()> {
         match self {
             Self::Bye => buf.write_u8(1)?,
@@ -599,6 +619,8 @@ impl Message {
         Ok(())
     }
 
+    /// Read a message from a frame's body, see [`Self::write`], failing on trailing
+    /// bytes.
     fn decode(mut buf: &[u8]) -> io::Result<Self> {
         let message = match buf.read_u8()? {
             1 => Self::Bye,
@@ -629,13 +651,16 @@ impl Message {
 
 }
 
-/// Write a client: its login key, address, blowfish key, name and real base app.
+/// Write a client: its login key, address, blowfish key, name, real base app, account
+/// id and account state.
 fn write_client(buf: &mut Vec<u8>, client: &ClientHost) -> io::Result<()> {
     buf.write_u32(client.login_key)?;
     buf.write_string_variable(&client.addr.to_string())?;
     buf.write_blob_variable(&client.blowfish_key)?;
     buf.write_string_variable(&client.name)?;
-    write_addr(buf, client.real_base_app)
+    write_addr(buf, client.real_base_app)?;
+    buf.write_u64(client.account_id)?;
+    write_state(buf, client.account_state.as_deref())
 }
 
 /// Read a client, see [`write_client`].
@@ -646,7 +671,29 @@ fn read_client(buf: &mut &[u8]) -> io::Result<ClientHost> {
         blowfish_key: buf.read_blob_variable()?,
         name: buf.read_string_variable()?,
         real_base_app: read_addr(buf)?,
+        account_id: buf.read_u64()?,
+        account_state: read_state(buf)?,
     })
+}
+
+/// Write a state handed over between base apps, opaque to the link: whether there is
+/// one, then its length (`u32`) and bytes.
+fn write_state(buf: &mut Vec<u8>, state: Option<&[u8]>) -> io::Result<()> {
+    buf.write_bool(state.is_some())?;
+    if let Some(state) = state {
+        buf.write_u32(state.len() as u32)?;
+        buf.write_blob(state)?;
+    }
+    Ok(())
+}
+
+/// Read a state, see [`write_state`].
+fn read_state(buf: &mut &[u8]) -> io::Result<Option<Vec<u8>>> {
+    if !buf.read_bool()? {
+        return Ok(None);
+    }
+    let len = buf.read_u32()? as usize;
+    Ok(Some(buf.read_blob(len)?))
 }
 
 /// Write an address, as a string, empty for none.
@@ -678,6 +725,8 @@ mod tests {
             blowfish_key: vec![1; 16],
             name: "Player".to_string(),
             real_base_app: Some("92.223.1.1:20017".parse().unwrap()),
+            account_id: u64::from(login_key),
+            account_state: Some(vec![7; 300]),
         }
     }
 

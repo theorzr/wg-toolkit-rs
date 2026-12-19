@@ -4,8 +4,9 @@
 use std::path::Path;
 use std::thread;
 
+use wgtk::link::{LinkListener, LinkStream};
+
 use crate::{init_tracing, CliResult, DevArgs};
-use crate::link::{LinkListener, LinkStream};
 use crate::login::LoginThread;
 use crate::dev::DevManager;
 

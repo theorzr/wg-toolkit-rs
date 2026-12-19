@@ -1,8 +1,8 @@
-//! The development manager, `app dev`: a manager of base apps, see the `link` module.
+//! The development manager, `app dev`: a manager of base apps, see [`wgtk::link`].
 //! It links with a login app as a base app would, and has its own base apps, `app base`
 //! in child processes linking with it, host the clients it is asked to, and those its
 //! draining ones place. It starts one from this program's file as it starts, and again
-//! when clients wait for one and none is starting, killed ones simply forgotten. Once
+//! when a client found none to host it, killed ones simply forgotten. Once
 //! that file is replaced, by a new build say, a new base app starts from it and takes
 //! the clients, the old one draining once the new one runs.
 
@@ -21,9 +21,9 @@ use std::thread;
 use signal_hook::consts::SIGTERM;
 use tracing::{debug, info, warn};
 
-use crate::link::{LinkEvent, LinkListener, LinkStream, Message, LINK_POLL};
+use wgtk::link::{LinkEvent, LinkListener, LinkStream, ManagerLinkEvent, ManagerLinkListener, Message, LINK_POLL};
+
 use crate::{init_tracing, AppDevArgs, BindRange, CliResult};
-use crate::login::LoginLinkListener;
 
 use self::base::DevBase;
 
@@ -32,12 +32,6 @@ use self::base::DevBase;
 /// choice.
 const WATCH_POLL: Duration = Duration::from_secs(1);
 
-/// How long it holds a client while a base app starts to host it, before telling it is
-/// hosted nowhere: a
-/// base app given many vehicles starts in about 12 s, and a client gives up about 17 s
-/// after its first login request, 10 requests 1 s apart, each waited for 8 s (BigWorld's
-/// `LoginRequestProtocol`). Our choice, within the login app's own wait for an answer.
-const BASE_START_WAIT: Duration = Duration::from_secs(16);
 
 
 pub fn run(args: AppDevArgs, game_dir: &Path) -> CliResult<()> {
@@ -72,8 +66,8 @@ pub struct DevManager {
     /// Where its base apps link with it.
     base_link: SocketAddr,
     /// Its links with its base apps, which host the clients it is asked to, and those its
-    /// draining ones place, held while none is registered.
-    base_links: LoginLinkListener,
+    /// draining ones place.
+    base_links: ManagerLinkListener,
     /// The ids of the login app's requests its base apps are asked, by their client's
     /// address.
     request_ids: HashMap<SocketAddr, u32>,
@@ -96,7 +90,7 @@ pub struct DevManager {
 enum DevBaseStart {
     /// None is.
     Done,
-    /// One is, as the manager starts, for the clients held or for a new build.
+    /// One is, as the manager starts, for the next clients or for a new build.
     Wanted,
     /// One is, waiting for a free port, every one taken.
     Delayed,
@@ -144,7 +138,7 @@ impl DevManager {
             login_link,
             load: None,
             base_link,
-            base_links: LoginLinkListener::holding(link_listener, BASE_START_WAIT),
+            base_links: ManagerLinkListener::new(link_listener),
             request_ids: HashMap::new(),
             bases: Vec::new(),
             base_start: DevBaseStart::Wanted,
@@ -156,8 +150,8 @@ impl DevManager {
 
     }
 
-    /// Have its base apps host the clients it is asked to, starting one now and when
-    /// clients wait for one, and another whenever the program's file is replaced while
+    /// Have its base apps host the clients it is asked to, starting one now and when a
+    /// client found none to host it, and another whenever the program's file is replaced while
     /// one runs, draining the older ones once it runs, until stopped.
     pub fn run(mut self) -> CliResult<()> {
 
@@ -201,8 +195,8 @@ impl DevManager {
     }
 
     /// Handle what came on its links: the login app's requests, its base apps' answers,
-    /// starting a base app for the clients held, and tell the login app its load when it
-    /// changed.
+    /// starting a base app when a client found none to host it, and tell the login app its
+    /// load when it changed.
     fn link_events(&mut self) {
 
         while let Some(event) = self.login_link.try_event() {
@@ -225,14 +219,24 @@ impl DevManager {
             }
         }
 
-        while let Some(hosted) = self.base_links.poll() {
-            if let Some(request_id) = self.request_ids.remove(&hosted.client.addr) {
-                self.answer_host(request_id, hosted.base_app);
-            }
-        }
+        while let Some(event) = self.base_links.poll() {
+            match event {
+                ManagerLinkEvent::Hosted(hosted) => {
 
-        if self.base_links.held() != 0 {
-            self.start_base_for_held();
+                    if let Some(request_id) = self.request_ids.remove(&hosted.client.addr) {
+                        self.answer_host(request_id, hosted.base_app);
+                    }
+
+                    if hosted.base_app.is_none() {
+                        self.start_base_for_unhosted();
+                    }
+
+                }
+                ManagerLinkEvent::Placed { base_app: None } => {
+                    self.start_base_for_unhosted();
+                }
+                ManagerLinkEvent::Placed { base_app: Some(_) } => {}
+            }
         }
 
         let load = self.base_links.load();
@@ -250,13 +254,17 @@ impl DevManager {
         }
     }
 
-    /// Start a base app for the clients held, when none is starting, every one left
-    /// draining.
-    fn start_base_for_held(&mut self) {
-        if self.base_start == DevBaseStart::Done && self.bases.iter().all(DevBase::draining) {
-            info!(held = self.base_links.held(), "Starting a base app for the clients waiting for one");
+    /// Start a base app for the next clients, one found none to host it: when none is
+    /// starting, every one left draining, unless stopping.
+    fn start_base_for_unhosted(&mut self) {
+
+        let stopping = self.stop_requested.load(Ordering::Relaxed);
+        let idle = self.base_start == DevBaseStart::Done && self.bases.iter().all(DevBase::draining);
+        if idle && !stopping {
+            info!(bases = self.bases.len(), "Starting a base app: a client found none to host it");
             self.base_start = DevBaseStart::Wanted;
         }
+
     }
 
     /// Start a base app from the program's file, on the first port no other takes, once

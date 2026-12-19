@@ -28,8 +28,8 @@ use glam::Vec3;
 
 use crate::net::bundle::{Bundle, NextElementReader, ElementReader};
 use crate::net::element::{Element, ElementLength, SimpleElement};
-use crate::script::{Script, Ty, Value};
 use crate::net::socket::PacketSocket;
+use crate::script::{Script, Value};
 use crate::net::proto::Protocol;
 use crate::net::codec::Codec;
 
@@ -47,6 +47,22 @@ use super::client;
 
 use element::{LoginKey, SessionKey};
 
+
+/// How long a reliable packet waits for its acknowledgment before being sent again, and
+/// for how long it is sent again before its client is assumed gone. A poll timeout (see
+/// [`App::poll_until`]) lets resends go out while no packet comes in.
+const RESEND_TIMEOUT: Duration = Duration::from_millis(400);
+const RESEND_GIVE_UP: Duration = Duration::from_secs(20);
+
+/// How long a client may go unheard before it is assumed gone, see
+/// [`Disconnection::Timeout`]. Our choice: a client sends something every few seconds,
+/// even idle in its garage.
+const CLIENT_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The first id of the client's own client-only entities: an entity of ours must have a
+/// lower one, or the client takes it for one of its own and never sends its base
+/// method calls. BigWorld's `FIRST_LOCAL_ENTITY_ID`.
+const FIRST_LOCAL_ENTITY_ID: u32 = 0x7F00_0000;
 
 // ========= //
 //    APP    //
@@ -92,8 +108,12 @@ pub struct App {
     entities: Slots<EntityState>,
     entity_keys: HashMap<u32, EntityKey<AnyEntity>>,
     /// The next id for entities, wrapping around, never giving an id in use. Ids stay
-    /// below [`FIRST_LOCAL_ENTITY_ID`], those above being the client's own entities.
+    /// below [`Self::entity_ids_end`].
     entities_next_id: Wrapping<u32>,
+    /// The end of the ids it gives entities itself: [`FIRST_LOCAL_ENTITY_ID`], those
+    /// above being the client's own entities, unless the caller keeps some below it, see
+    /// [`Self::reserve_entity_ids`].
+    entity_ids_end: u32,
     /// The spaces, and the key of each by its id.
     spaces: Slots<SpaceState>,
     space_keys: HashMap<u32, SpaceKey>,
@@ -122,6 +142,7 @@ impl App {
             entities: Slots::default(),
             entity_keys: HashMap::new(),
             entities_next_id: Wrapping(OsRng.next_u32()),
+            entity_ids_end: FIRST_LOCAL_ENTITY_ID,
             spaces: Slots::default(),
             space_keys: HashMap::new(),
             spaces_next_id: Wrapping(1),
@@ -487,20 +508,6 @@ impl App {
 
 }
 
-/// How long a reliable packet waits for its acknowledgment before being sent again, and
-/// for how long it is sent again before its client is assumed gone. A poll timeout (see
-/// [`App::poll_until`]) lets resends go out while no packet comes in.
-const RESEND_TIMEOUT: Duration = Duration::from_millis(400);
-const RESEND_GIVE_UP: Duration = Duration::from_secs(20);
-/// How long a client may go unheard before it is assumed gone, see
-/// [`Disconnection::Timeout`]. Our choice: a client sends something every few seconds,
-/// even idle in its garage.
-const CLIENT_TIMEOUT: Duration = Duration::from_secs(60);
-/// The first id of the client's own client-only entities: an entity of ours must have a
-/// lower one, or the client takes it for one of its own and never sends its base
-/// method calls. BigWorld's `FIRST_LOCAL_ENTITY_ID`.
-const FIRST_LOCAL_ENTITY_ID: u32 = 0x7F00_0000;
-
 /// Resolves a client-to-cell call's method table from the entity it names, for
 /// [`element::CellEntityMethod`].
 struct CellTables<'a> {
@@ -837,6 +844,31 @@ struct ClientState {
 
 impl App {
 
+    // -- Entity ids --
+
+    /// Keep the entity ids from this one up to the client's own for the caller to give,
+    /// see [`Self::create_base_player_with_id`] and [`Self::adopt_base_player`]: the
+    /// entities the app creates itself get lower ones.
+    pub fn reserve_entity_ids(&mut self, first: EntityId) {
+        self.entity_ids_end = first.0.clamp(2, FIRST_LOCAL_ENTITY_ID);
+    }
+
+    /// A new unique entity id, below those the caller keeps, see
+    /// [`Self::reserve_entity_ids`]: no entity of the app has it, and none gets it until
+    /// the ids wrap around. For an entity to create, or something the clients take for
+    /// an entity, none being created.
+    pub fn new_entity_id(&mut self) -> EntityId {
+        loop {
+            let id = self.entities_next_id.0 % self.entity_ids_end;
+            self.entities_next_id += 1;
+            if id != 0 && !self.entity_keys.contains_key(&id) {
+                break EntityId(id);
+            }
+        }
+    }
+
+    // -- Entities and components --
+
     /// View an entity through its schema. What its client methods and properties give
     /// goes to its client right away, or once in a space, to the clients knowing it at
     /// the end of the tick, see [`Self::end_tick`].
@@ -956,6 +988,8 @@ impl App {
         Some((component.cast(), call))
     }
 
+    // -- Base players --
+
     /// Create a new base-player entity of the given schema for a client. This becomes
     /// that client's current base-player entity, replacing any previous one (real
     /// BigWorld only ever has one at a time).
@@ -963,26 +997,35 @@ impl App {
     /// `entity_data` is of the entity's client-visible data type (see
     /// [`crate::app::dispatch::EntityDispatch::data_ty`]), checked before anything is
     /// sent: a dict of its first property values. A [`Value`] passes unchecked.
-    pub fn create_base_player<T: EntitySchema>(
+    pub fn create_base_player<T: EntitySchema, D: ScriptType>(
         &mut self,
         client: ClientKey,
-        entity_data: impl ScriptType,
+        entity_data: D,
+    ) -> io::Result<EntityKey<T>> {
+        let entity_id = self.new_entity_id();
+        self.create_base_player_with_id::<T, D>(client, entity_id, entity_data)
+    }
+
+    /// Create a new base-player entity of the given schema for a client, as
+    /// [`Self::create_base_player`] does, with this id: one of those the caller keeps,
+    /// see [`Self::reserve_entity_ids`]. An entity of this id is replaced.
+    pub fn create_base_player_with_id<T: EntitySchema, D: ScriptType>(
+        &mut self,
+        client: ClientKey,
+        entity_id: EntityId,
+        entity_data: D,
     ) -> io::Result<EntityKey<T>> {
 
         self.client(client)?;
         let entity_type_id = self.entity_schemas.type_of::<T>()?;
-        let entity_id = self.new_entity_id();
+        let entity_data = self.base_player_data::<T, D>(entity_type_id, entity_data)?;
 
         let dispatch = self.dispatch.entity_from_id(entity_type_id)
             .ok_or_else(|| io_invalid_data(format_args!("unknown entity type: {entity_type_id}")))?;
-        if !check_data(&entity_data, &dispatch.data_ty) {
-            return Err(io_invalid_data(format_args!("{} is not the data of a {}", std::any::type_name_of_val(&entity_data), T::NAME)));
-        }
-        let entity_data = entity_data.into_value(&dispatch.data_ty);
-
+        
         self.outbox.client(client.addr, &mut self.protocol, &self.socket)?.write(
             client::element::CreateBasePlayer {
-                entity_id,
+                entity_id: entity_id.0,
                 entity_type_id,
                 entity_data: Cow::Borrowed(&entity_data),
                 entity_components_count: dispatch.static_components_count,
@@ -990,22 +1033,77 @@ impl App {
             dispatch,
         )?;
 
+        let key = self.insert_base_player(client, entity_id, entity_type_id, entity_data)?;
+        Ok(key.cast())
+
+    }
+
+    /// A base player's data, of its entity's client-visible data type, checked.
+    fn base_player_data<T: EntitySchema, D: ScriptType>(&self, entity_type_id: u16, entity_data: D) -> io::Result<Value> {
+
+        let dispatch = self.dispatch.entity_from_id(entity_type_id)
+            .ok_or_else(|| io_invalid_data(format_args!("unknown entity type: {entity_type_id}")))?;
+        
+        if !D::check(&dispatch.data_ty) {
+            return Err(io_invalid_data(format_args!("{} is not the data of a {}", std::any::type_name_of_val(&entity_data), T::NAME)));
+        }
+
+        Ok(entity_data.into_value(&dispatch.data_ty))
+
+    }
+
+    /// Track a client's new base player, of these first property values, making it the
+    /// client's current one.
+    fn insert_base_player(
+        &mut self,
+        client: ClientKey,
+        entity_id: EntityId,
+        entity_type_id: u16,
+        entity_data: Value,
+    ) -> io::Result<EntityKey<AnyEntity>> {
+
+        let dispatch = self.dispatch.entity_from_id(entity_type_id)
+            .ok_or_else(|| io_invalid_data(format_args!("unknown entity type: {entity_type_id}")))?;
         let properties = match entity_data {
             Value::Dict(fields) => fields.into_iter()
                 .filter_map(|(name, value)| Some((dispatch.properties.iter().position(|def| def.name == name)?, value)))
                 .collect(),
             _ => Vec::new(),
         };
-        let key = self.insert_entity(entity_id, Some(client), entity_type_id, None);
+
+        let key = self.insert_entity(entity_id.0, Some(client), entity_type_id, None);
         self.store_properties(key, properties);
 
         if let Some(client) = self.clients.get_mut(client.slot) {
             client.player = Some(key);
         }
 
+        Ok(key)
+
+    }
+
+    /// Take over the base-player entity a client already has, of the given schema and
+    /// id, without telling the client anything: a client switched here from another base
+    /// app without resetting its entities keeps them, see [`Self::switch_base_app`].
+    /// It becomes the client's current base-player entity, as [`Self::create_base_player`]
+    /// makes one, `entity_data` being the values its properties have on the client.
+    pub fn adopt_base_player<T: EntitySchema, D: ScriptType>(
+        &mut self,
+        client: ClientKey,
+        entity_id: EntityId,
+        entity_data: D,
+    ) -> io::Result<EntityKey<T>> {
+
+        self.client(client)?;
+        let entity_type_id = self.entity_schemas.type_of::<T>()?;
+        let entity_data = self.base_player_data::<T, D>(entity_type_id, entity_data)?;
+
+        let key = self.insert_base_player(client, entity_id, entity_type_id, entity_data)?;
         Ok(key.cast())
 
     }
+
+    // -- Client calls --
 
     /// Call a method, resolved by name against the target entity's client-method table,
     /// on the client owning the given entity, selecting it first if needed: for calls a
@@ -1040,27 +1138,12 @@ impl App {
 
     }
 
-    /// A new entity id for something the clients take for an entity, none being created:
-    /// no entity gets it until the ids wrap around.
-    pub fn spare_entity_id(&mut self) -> EntityId {
-        EntityId(self.new_entity_id())
-    }
+    // -- Their states --
 
     /// An entity, if not gone.
     fn entity_state<T>(&self, key: EntityKey<T>) -> io::Result<&EntityState> {
         self.entities.get(key.slot)
             .ok_or_else(|| io_invalid_data(format_args!("no such entity: {key}")))
-    }
-
-    /// A new unique entity id.
-    fn new_entity_id(&mut self) -> u32 {
-        loop {
-            let id = self.entities_next_id.0 % FIRST_LOCAL_ENTITY_ID;
-            self.entities_next_id += 1;
-            if id != 0 && !self.entity_keys.contains_key(&id) {
-                break id;
-            }
-        }
     }
 
     /// Track a new entity, of a client or in a space, replacing any of the same id.
@@ -1190,11 +1273,6 @@ impl EntityCell {
 
 }
 
-/// Whether the given data is of the given type, see [`App::create_base_player`].
-fn check_data<D: ScriptType>(_data: &D, ty: &Ty) -> bool {
-    D::check(ty)
-}
-
 /// What of an entity's properties a client gets as it enters its area of interest, in its
 /// outer level of detail or in the inner ones: those with a known value, but those for its
 /// own client only when it is.
@@ -1284,7 +1362,7 @@ impl App {
         let client = state.client.ok_or_else(|| io_invalid_data(format_args!("entity {player} has no client")))?;
         let dispatch = self.dispatch.entity_from_id(state.type_id)
             .ok_or_else(|| io_invalid_data(format_args!("unknown entity type: {}", state.type_id)))?;
-        if !check_data(&init.data, &dispatch.cell_data_ty) || !check_data(&init.components_data, &dispatch.cell_components_data_ty) {
+        if !D::check(&dispatch.cell_data_ty) || !C::check(&dispatch.cell_components_data_ty) {
             return Err(io_invalid_data(format_args!("not the cell data of entity {player}")));
         }
         let mut cell_data = Vec::new();
@@ -1352,7 +1430,7 @@ impl App {
 
         let id = match init.id {
             Some(EntityId(id)) => id,
-            None => self.new_entity_id(),
+            None => self.new_entity_id().0,
         };
 
         let cell = EntityCell::new(space, init.position, init.direction, init.alias, init.controlled_by, init.visibility);

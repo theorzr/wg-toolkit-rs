@@ -3,8 +3,9 @@
 use std::path::Path;
 use std::thread;
 
+use wgtk::link::{LinkListener, LinkStream};
+
 use crate::{init_tracing, load_script, CliResult, ProxyArgs};
-use crate::link::{LinkListener, LinkStream};
 use crate::login::LoginProxy;
 use crate::proxy::BaseProxy;
 

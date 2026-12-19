@@ -10,13 +10,13 @@ use tracing::{info, instrument, warn};
 use rsa::rand_core::{OsRng, RngCore};
 use rsa::RsaPrivateKey;
 
+use wgtk::link::{ClientHost, LinkListener, ManagerLinkEvent, ManagerLinkListener, LINK_POLL};
 use wgtk::app::login::element::LoginError;
 use wgtk::app::login;
 
-use crate::link::{ClientHost, LinkListener, LINK_POLL};
 use crate::CliResult;
 
-use super::link::LoginLinkListener;
+use super::account::AccountIds;
 
 
 /// What the tokens this server gives start with, its player's name following, see
@@ -30,10 +30,12 @@ const NAME_LOGIN_SUFFIX: &str = "@wgtk.test";
 #[derive(Debug)]
 pub struct LoginThread {
     app: login::App,
-    link_listener: LoginLinkListener,
+    link_listener: ManagerLinkListener,
     login_challenges: HashMap<SocketAddr, bool>,
     /// The name of the players logging in without a username, by token.
     name: String,
+    /// The account id of each name, given to the base app hosting its client.
+    account_ids: AccountIds,
 }
 
 impl LoginThread {
@@ -55,9 +57,10 @@ impl LoginThread {
 
         Ok(Self {
             app,
-            link_listener: LoginLinkListener::new(link_listener),
+            link_listener: ManagerLinkListener::new(link_listener),
             login_challenges: HashMap::new(),
             name: name.to_string(),
+            account_ids: AccountIds::default(),
         })
 
     }
@@ -75,7 +78,11 @@ impl LoginThread {
 
         loop {
 
-            while let Some(hosted) = self.link_listener.poll() {
+            while let Some(event) = self.link_listener.poll() {
+
+                // A placement is answered already, to the base app placing the client.
+                let ManagerLinkEvent::Hosted(hosted) = event else { continue };
+
                 let addr = hosted.client.addr;
                 match hosted.base_app {
                     Some(base_app) => {
@@ -87,6 +94,7 @@ impl LoginThread {
                         self.app.answer_login_error(addr, LoginError::NoBaseApp, String::new());
                     }
                 }
+
             }
 
             match self.app.poll_until(Instant::now() + LINK_POLL) {
@@ -111,12 +119,15 @@ impl LoginThread {
                         // Answered once a base app hosts the client: it knows of the
                         // client before the client knows of it.
                         info!(addr = %login.addr, "Accepted a login, handing the client to a base app");
+                        let name = player_name(&login.request.username, &self.name);
                         self.link_listener.host_client(ClientHost {
                             login_key: OsRng.next_u32(),
                             addr: login.addr,
                             blowfish_key: login.request.blowfish_key.clone(),
-                            name: player_name(&login.request.username, &self.name),
+                            account_id: self.account_ids.id(&name),
+                            name,
                             real_base_app: None,
+                            account_state: None,
                         });
 
                         // app.answer_login_error(login.addr, LoginError::Banned, "{\"bans\":\"{\\\"expiryTime\\\":1726435530,\\\"reason\\\":\\\"It's the reason\\\"}\"}".to_string());

@@ -22,3 +22,4 @@ pub mod replay;
 pub mod net;
 
 pub mod app;
+pub mod link;
