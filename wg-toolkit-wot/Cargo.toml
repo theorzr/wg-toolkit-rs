@@ -30,6 +30,14 @@ clap = { version = "4.5", features = ["derive", "wrap_help", "env"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 signal-hook = "0.3"
 
+eframe = { version = "0.38.1", default-features = false, features = ["default_fonts", "glow", "persistence", "clipboard", "wayland", "x11"], optional = true }
+serde = { version = "1.0", features = ["derive"], optional = true }
+
+[features]
+default = ["gui"]
+# The `gui` command, a window to set the server up and run it.
+gui = ["dep:eframe", "dep:serde"]
+
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 

@@ -8,6 +8,8 @@ mod child;
 mod dev;
 mod tool;
 mod game;
+#[cfg(feature = "gui")]
+mod gui;
 
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::{Path, PathBuf};
@@ -42,7 +44,8 @@ use crate::base::{AdvertiseRule, DebugChannel};
 /// Each app runs on its own with `app`, base apps linking to a login app which hands
 /// its clients over to them, `app dev` running base apps from every new build. `server`,
 /// `proxy` and `dev` run the apps usually run together, from this process. `tool` works on
-/// files offline, without running any app.
+/// files offline, without running any app. `gui`, run without a command too, opens a
+/// window to set the server and the client mod up, and run them.
 ///
 /// The client should be modified to register the login app into
 /// `res/scripts_config.xml`, with the login app's public key when given its private
@@ -58,7 +61,7 @@ pub struct Cli {
     #[arg(long, global = true, env = "WOT_GAME_DIR")]
     pub game_dir: Option<PathBuf>,
     #[command(subcommand)]
-    pub cmd: Command,
+    pub cmd: Option<Command>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -68,6 +71,8 @@ pub enum Command {
     Proxy(ProxyArgs),
     Dev(DevArgs),
     Tool(ToolArgs),
+    #[cfg(feature = "gui")]
+    Gui(GuiArgs),
 }
 
 /// Run a single app.
@@ -246,6 +251,15 @@ pub struct DevArgs {
     #[arg(last = true)]
     pub base_args: Vec<OsString>,
 }
+
+/// Open a window to set the server up and run it, the command run without any.
+///
+/// It sets the game's directory, builds the client mod and installs it into the game,
+/// then runs `server`, `dev` or `proxy` with the options it is given, their log shown
+/// in it. It keeps its settings between runs.
+#[cfg(feature = "gui")]
+#[derive(Debug, Args)]
+pub struct GuiArgs {}
 
 /// Work on files offline, without running any app.
 ///
@@ -577,16 +591,20 @@ fn main() -> ExitCode {
         .ok_or_else(|| format!("The game's directory is required, give --game-dir or set WOT_GAME_DIR"));
 
     let res = match args.cmd {
-        Command::App(app) => match app.cmd {
+        Some(Command::App(app)) => match app.cmd {
             AppCommand::Login(args) => login::run(args),
             AppCommand::Base(args) => game_dir.and_then(|dir| base::run(args, dir)),
             AppCommand::Proxy(args) => game_dir.and_then(|dir| proxy::run(args, dir)),
             AppCommand::Dev(args) => game_dir.and_then(|dir| dev::run(args, dir)),
         },
-        Command::Server(args) => game_dir.and_then(|dir| cluster::server::run(args, dir)),
-        Command::Proxy(args) => game_dir.and_then(|dir| cluster::proxy::run(args, dir)),
-        Command::Dev(args) => game_dir.and_then(|dir| cluster::dev::run(args, dir)),
-        Command::Tool(args) => game_dir.and_then(|dir| tool::run(args, dir)),
+        Some(Command::Server(args)) => game_dir.and_then(|dir| cluster::server::run(args, dir)),
+        Some(Command::Proxy(args)) => game_dir.and_then(|dir| cluster::proxy::run(args, dir)),
+        Some(Command::Dev(args)) => game_dir.and_then(|dir| cluster::dev::run(args, dir)),
+        Some(Command::Tool(args)) => game_dir.and_then(|dir| tool::run(args, dir)),
+        #[cfg(feature = "gui")]
+        Some(Command::Gui(_)) | None => gui::run(args.game_dir.as_deref()),
+        #[cfg(not(feature = "gui"))]
+        None => Err(format!("A command is required, see --help")),
     };
 
     if let Err(message) = res {
