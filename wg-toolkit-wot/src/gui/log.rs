@@ -17,10 +17,12 @@ pub struct GuiLog {
 
 impl GuiLog {
 
-    /// Add a line, without its terminal's colors.
+    /// Add a line, without its terminal's colors, and only its last state when it was
+    /// redrawn in place, as progress bars are, after carriage returns.
     pub fn push(&self, line: &str) {
 
-        let line = strip_ansi(line.trim_end_matches(['\r', '\n']));
+        let last_state = line.trim_end_matches(['\r', '\n']).rsplit('\r').next().unwrap_or_default();
+        let line = strip_ansi(last_state);
         let mut lines = self.lines.lock().unwrap();
         if lines.len() == LOG_LINES {
             lines.pop_front();

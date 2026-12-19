@@ -32,11 +32,12 @@ signal-hook = "0.3"
 
 eframe = { version = "0.38.1", default-features = false, features = ["default_fonts", "glow", "persistence", "clipboard", "wayland", "x11"], optional = true }
 serde = { version = "1.0", features = ["derive"], optional = true }
+rfd = { version = "0.18.0", optional = true }
 
 [features]
 default = ["gui"]
 # The `gui` command, a window to set the server up and run it.
-gui = ["dep:eframe", "dep:serde"]
+gui = ["dep:eframe", "dep:serde", "dep:rfd"]
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

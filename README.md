@@ -65,12 +65,13 @@ World of Tanks. This crate also provides an implementation of the network protoc
 Server emulator and proxy for World of Tanks, installed as the `wot` binary. The
 script model (entities, interfaces, aliases) is loaded dynamically from the game's
 own resources at startup.
-- `gui`, also run by `wot` alone: a window to set everything up and run it
-  - The game's directory, found where it is installed by default
-  - The client mod's build and install into the game, and the Python 2.7 its build
-    needs (with micromamba)
-  - `server`, `dev` or `proxy`, with their main options, their log shown in the window
-  - Settings kept between runs; built with the default `gui` feature
+- `gui`, also run by `wot` alone: a window to set everything up and play, step by step
+  - Finds the game, installs what the client mod's build needs (Python 3 and
+    micromamba with winget, then Python 2.7), builds and installs the client mod, and
+    adds the local server to the game's server list
+  - A Play button starting the server, then the game
+  - The server's options, the `dev` and `proxy` modes and the log folded below
+  - Built with the default `gui` feature
 - `server`: a proof of concept server, running a login app and a base app
   - Hangar with configurable vehicles (`--give-vehicle`)
   - Battles against bots on a configurable map (`--map`)
@@ -90,15 +91,13 @@ own resources at startup.
   linking to a login app which hands its clients over to them
 
 ### Quick start
-With [Rust](https://rustup.rs/) and Python 3 installed, from the repository:
+With [Rust](https://rustup.rs/) installed, from the repository:
 
 ```sh
 cargo run --release -p wg-toolkit-wot
 ```
 
-The window opens: check the game's directory, click *Install Python 2.7* once (needs
-[micromamba](https://mamba.readthedocs.io/)) then *Build and install* for the client
-mod, and *Start* the server.
+The window opens: follow its checklist, each step has its button, then click *Play*.
 
 ## Contributing guidelines
 When contributing to the code base, some rules should be followed:

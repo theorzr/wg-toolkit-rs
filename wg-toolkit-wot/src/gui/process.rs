@@ -14,8 +14,6 @@ use super::log::GuiLog;
 /// A process the window runs.
 #[derive(Debug)]
 pub struct GuiProcess {
-    /// What it is named in the log.
-    name: String,
     /// Its process.
     process: Child,
     /// Whether it was asked to stop.
@@ -52,13 +50,8 @@ impl GuiProcess {
         }
 
         log.push(&format!("[gui] Started the {name}: pid {}", process.id()));
-        Ok(Self { name: name.to_string(), process, stop_requested: false })
+        Ok(Self { process, stop_requested: false })
 
-    }
-
-    /// What it is named in the log.
-    pub fn name(&self) -> &str {
-        &self.name
     }
 
     /// Whether it was asked to stop.
