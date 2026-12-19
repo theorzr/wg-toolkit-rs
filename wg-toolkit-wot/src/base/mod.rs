@@ -809,6 +809,7 @@ impl BaseThread {
         self.app.switch_base_app(client, base_app, true)?;
         self.accounts.remove(&client);
         self.players.remove(&client);
+        self.forget(client);
         info!(%client, %base_app, battle, "Created the arena, switching base app");
 
         Ok(true)
@@ -973,8 +974,7 @@ impl BaseThread {
         let Some(player) = self.players.remove(&client) else { return Ok(()) };
         let base_app = advertise::advertised(&self.advertise, self.addr, client.addr());
         self.pending_returns.insert(session_key, (client.addr().ip(), blowfish_key, player));
-        self.quit_battle(client);
-        self.battle_clients.remove(&client);
+        self.forget(client);
         self.app.switch_base_app(client, base_app, true)?;
         info!(%client, %base_app, "Left the battle, switching base app");
         Ok(())

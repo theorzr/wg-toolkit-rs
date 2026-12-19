@@ -640,12 +640,17 @@ impl App {
     }
 
     /// Tell the client to disconnect and reconnect to a (possibly different) base app
-    /// address.
+    /// address, then forget it, see [`Self::disconnect`]: it comes back, if to this app,
+    /// as another client, from another address.
     pub fn switch_base_app(&mut self, client: ClientKey, base_addr: SocketAddrV4, reset_entities: bool) -> io::Result<()> {
+
         self.send_simple(client, client::element::SwitchBaseApp {
             base_addr: base_addr.into(),
             reset_entities,
-        })
+        })?;
+
+        self.disconnect(client)
+
     }
 
     /// Push a resource to the client (`ResourceHeader` followed by one or more
