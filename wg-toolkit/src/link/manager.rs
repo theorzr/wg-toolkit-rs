@@ -26,14 +26,23 @@ const REPLY_WAIT: Duration = Duration::from_secs(5);
 pub struct ManagerLinkListener {
     /// The links with the base apps below.
     link_listener: LinkListener,
-    /// The load of every registered base app.
-    loads: HashMap<LinkId, u32>,
+    /// The registered base apps.
+    base_apps: HashMap<LinkId, RegisteredBaseApp>,
     /// The id the next request to a base app gets, wrapping around.
     next_request_id: u32,
     /// The clients being hosted, by the id of the request waiting for a reply.
     hostings: HashMap<u32, Hosting>,
     /// The clients hosted, or not, by a base app, to be told.
     events: VecDeque<ManagerLinkEvent>,
+}
+
+/// A base app registered with a login app or a manager.
+#[derive(Debug)]
+struct RegisteredBaseApp {
+    /// Its number of players.
+    load: u32,
+    /// Where it is bound, none for a manager.
+    bind: Option<SocketAddrV4>,
 }
 
 /// A client being hosted.
@@ -106,7 +115,7 @@ impl ManagerLinkListener {
     pub fn new(link_listener: LinkListener) -> Self {
         Self {
             link_listener,
-            loads: HashMap::new(),
+            base_apps: HashMap::new(),
             next_request_id: 0,
             hostings: HashMap::new(),
             events: VecDeque::new(),
@@ -130,7 +139,7 @@ impl ManagerLinkListener {
     /// asking each in a random order, see [`Self::ask_next`].
     fn host(&mut self, client: ClientHost, origin: HostingOrigin) {
 
-        let mut links = self.loads.keys()
+        let mut links = self.base_apps.keys()
             .copied()
             .filter(|&link| Some(link) != origin.placing())
             .collect::<Vec<_>>();
@@ -142,7 +151,12 @@ impl ManagerLinkListener {
 
     /// The load of its registered base apps together, their number of players.
     pub fn load(&self) -> u32 {
-        self.loads.values().sum()
+        self.base_apps.values().map(|base_app| base_app.load).sum()
+    }
+
+    /// Whether a base app bound there is registered: it runs, and doesn't drain.
+    pub fn registered(&self, bind: SocketAddrV4) -> bool {
+        self.base_apps.values().any(|base_app| base_app.bind == Some(bind))
     }
 
     /// The next event, if any.
@@ -181,7 +195,7 @@ impl ManagerLinkListener {
             let message = Message::ClientHost { request_id, client: client.clone() };
             if let Err(e) = self.link_listener.send(link, &message) {
                 debug!(?link, "Failed to ask a base app to host a client: {e}");
-                if self.loads.remove(&link).is_some() {
+                if self.base_apps.remove(&link).is_some() {
                     info!(?link, "Unregistered a base app: unlinked");
                 }
                 continue;
@@ -227,9 +241,10 @@ impl ManagerLinkListener {
     fn handle(&mut self, event: LinkEvent<LinkId>) {
         match event {
             LinkEvent::Linked(_) => {}
-            LinkEvent::Message(link, Message::BaseStatus { load }) => {
-                if self.loads.insert(link, load).is_none() {
-                    info!(?link, load, "Registered a base app");
+            LinkEvent::Message(link, Message::BaseStatus { load, bind }) => {
+                let base_app = RegisteredBaseApp { load, bind };
+                if self.base_apps.insert(link, base_app).is_none() {
+                    info!(?link, load, ?bind, "Registered a base app");
                 }
             }
             // A base app stopping may keep its link while it drains, but is no longer
@@ -260,7 +275,7 @@ impl ManagerLinkListener {
     /// asked to host.
     fn unregister(&mut self, link: LinkId) {
 
-        if self.loads.remove(&link).is_some() {
+        if self.base_apps.remove(&link).is_some() {
             info!(?link, "Unregistered a base app");
         }
 
@@ -286,6 +301,9 @@ mod tests {
 
     use super::*;
 
+    /// How long a test waits for what goes over its links, on the loopback.
+    const SETTLE: Duration = Duration::from_millis(200);
+
     fn client(port: u16) -> ClientHost {
         ClientHost {
             login_key: 1,
@@ -294,7 +312,41 @@ mod tests {
             name: "Player".to_string(),
             real_base_app: None,
             account_id: 1,
-            account_state: None,
+        }
+    }
+
+    /// A link listener on the loopback, on any free port.
+    fn listener() -> LinkListener {
+        LinkListener::bind("127.0.0.1:0".parse().unwrap()).unwrap()
+    }
+
+    /// A base app linked with this link listener.
+    fn base_app(listener: &LinkListener) -> LinkStream {
+        let stream = LinkStream::connect(listener.addr()).unwrap();
+        assert_eq!(stream.event_timeout(SETTLE * 10), Some(LinkEvent::Linked(())));
+        stream
+    }
+
+    /// The manager's next event, waited for no longer than [`SETTLE`].
+    fn settle(manager: &mut ManagerLinkListener) -> Option<ManagerLinkEvent> {
+
+        let deadline = Instant::now() + SETTLE;
+        while Instant::now() < deadline {
+            if let Some(event) = manager.poll() {
+                return Some(event);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        None
+
+    }
+
+    /// The next message this base app receives, waited for no longer than [`SETTLE`].
+    fn next_message(stream: &LinkStream) -> Option<Message> {
+        match stream.event_timeout(SETTLE)? {
+            LinkEvent::Message((), message) => Some(message),
+            _ => None,
         }
     }
 
@@ -306,28 +358,34 @@ mod tests {
     /// Answer every `ClientHost` of this base app, hosting the client if it's the given
     /// answer.
     fn answer(stream: &LinkStream, base_app: Option<SocketAddrV4>) {
-        while let Some(event) = stream.try_event() {
-            if let LinkEvent::Message((), Message::ClientHost { request_id, .. }) = event {
+        while let Some(message) = next_message(stream) {
+            if let Message::ClientHost { request_id, .. } = message {
                 stream.send(&Message::ClientHosted { request_id, base_app }).unwrap();
             }
         }
     }
 
+    /// The reply this base app gets to its `ClientPlace`.
+    fn placed(stream: &LinkStream) -> Option<Message> {
+        std::iter::from_fn(|| next_message(stream))
+            .find(|message| matches!(message, Message::ClientPlaced { .. }))
+    }
+
     #[test]
     fn host_client() {
 
-        let listener = LinkListener::local();
-        let full = LinkStream::connect_local(&listener);
-        let free = LinkStream::connect_local(&listener);
+        let listener = listener();
+        let full = base_app(&listener);
+        let free = base_app(&listener);
         let mut login = ManagerLinkListener::new(listener);
 
         // No base app registered yet, told at once.
         login.host_client(client(1));
-        assert_eq!(login.poll(), hosted(client(1), None));
+        assert_eq!(settle(&mut login), hosted(client(1), None));
 
-        full.send(&Message::BaseStatus { load: 0 }).unwrap();
-        free.send(&Message::BaseStatus { load: 0 }).unwrap();
-        assert!(login.poll().is_none());
+        full.send(&Message::BaseStatus { load: 0, bind: None }).unwrap();
+        free.send(&Message::BaseStatus { load: 0, bind: None }).unwrap();
+        assert_eq!(settle(&mut login), None);
 
         // Whichever is asked first, the full one refuses and the other hosts.
         let base_app = Some("127.0.0.1:20017".parse().unwrap());
@@ -337,79 +395,79 @@ mod tests {
         for _ in 0..2 {
             answer(&full, None);
             answer(&free, base_app);
-            event = login.poll();
+            event = settle(&mut login);
             if event.is_some() {
                 break;
             }
         }
         assert_eq!(event, hosted(client(2), base_app));
-        assert!(login.poll().is_none());
+        assert_eq!(settle(&mut login), None);
 
     }
 
     #[test]
     fn unplaced_client() {
 
-        let listener = LinkListener::local();
-        let draining = LinkStream::connect_local(&listener);
+        let listener = listener();
+        let draining = base_app(&listener);
         let mut manager = ManagerLinkListener::new(listener);
 
-        draining.send(&Message::BaseStatus { load: 1 }).unwrap();
+        draining.send(&Message::BaseStatus { load: 1, bind: None }).unwrap();
         draining.send(&Message::Bye).unwrap();
         draining.send(&Message::ClientPlace { request_id: 7, client: client(2) }).unwrap();
 
         // No other base app registered: told at once, the draining one too.
-        assert_eq!(manager.poll(), Some(ManagerLinkEvent::Placed { base_app: None }));
-        let placed = std::iter::from_fn(|| draining.try_event())
-            .find(|event| matches!(event, LinkEvent::Message((), Message::ClientPlaced { .. })));
+        assert_eq!(settle(&mut manager), Some(ManagerLinkEvent::Placed { base_app: None }));
         let reply = Message::ClientPlaced { request_id: 7, base_app: None };
-        assert_eq!(placed, Some(LinkEvent::Message((), reply)));
+        assert_eq!(placed(&draining), Some(reply));
 
     }
 
     #[test]
     fn drained_base_app() {
 
-        let listener = LinkListener::local();
-        let draining = LinkStream::connect_local(&listener);
-        let free = LinkStream::connect_local(&listener);
+        let listener = listener();
+        let draining = base_app(&listener);
+        let free = base_app(&listener);
         let mut login = ManagerLinkListener::new(listener);
 
-        draining.send(&Message::BaseStatus { load: 0 }).unwrap();
-        free.send(&Message::BaseStatus { load: 0 }).unwrap();
+        draining.send(&Message::BaseStatus { load: 0, bind: None }).unwrap();
+        free.send(&Message::BaseStatus { load: 0, bind: None }).unwrap();
         draining.send(&Message::Bye).unwrap();
-        assert!(login.poll().is_none());
+        assert_eq!(settle(&mut login), None);
 
         // Only the other one is asked, the draining one would answer any request.
         let base_app = Some("127.0.0.1:20018".parse().unwrap());
         login.host_client(client(3));
         answer(&draining, Some("127.0.0.1:20017".parse().unwrap()));
         answer(&free, base_app);
-        assert_eq!(login.poll(), hosted(client(3), base_app));
+        assert_eq!(settle(&mut login), hosted(client(3), base_app));
 
     }
 
     #[test]
     fn placed_client() {
 
-        let listener = LinkListener::local();
-        let draining = LinkStream::connect_local(&listener);
-        let free = LinkStream::connect_local(&listener);
+        let listener = listener();
+        let draining = base_app(&listener);
+        let free = base_app(&listener);
         let mut login = ManagerLinkListener::new(listener);
 
-        draining.send(&Message::BaseStatus { load: 1 }).unwrap();
-        free.send(&Message::BaseStatus { load: 0 }).unwrap();
+        // Both registered before one drains, their links being apart.
+        draining.send(&Message::BaseStatus { load: 1, bind: None }).unwrap();
+        free.send(&Message::BaseStatus { load: 0, bind: None }).unwrap();
+        assert_eq!(settle(&mut login), None);
+
         draining.send(&Message::Bye).unwrap();
         draining.send(&Message::ClientPlace { request_id: 5, client: client(4) }).unwrap();
-        assert!(login.poll().is_none());
+        assert_eq!(settle(&mut login), None);
 
         // The other base app hosts it, the draining one gets the reply.
         let base_app = Some("127.0.0.1:20018".parse().unwrap());
         answer(&free, base_app);
-        assert_eq!(login.poll(), Some(ManagerLinkEvent::Placed { base_app }));
-        let placed = std::iter::from_fn(|| draining.try_event())
-            .find(|event| matches!(event, LinkEvent::Message((), Message::ClientPlaced { .. })));
-        assert_eq!(placed, Some(LinkEvent::Message((), Message::ClientPlaced { request_id: 5, base_app })));
+        assert_eq!(settle(&mut login), Some(ManagerLinkEvent::Placed { base_app }));
+        let reply = Message::ClientPlaced { request_id: 5, base_app };
+        assert_eq!(placed(&draining), Some(reply));
 
     }
 

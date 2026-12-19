@@ -4,6 +4,7 @@ mod login;
 mod base;
 mod proxy;
 mod cluster;
+mod child;
 mod dev;
 mod tool;
 mod game;
@@ -18,13 +19,17 @@ use std::fs::File;
 use std::fmt;
 use std::fs;
 
+use tracing_subscriber::fmt::{FmtContext, FormatEvent, FormatFields};
+use tracing_subscriber::fmt::format::{Format, Writer};
 use rsa::pkcs8::{DecodePrivateKey, DecodePublicKey};
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::registry::LookupSpan;
 use tracing_subscriber::{EnvFilter, Layer};
 use tracing::level_filters::LevelFilter;
 use rsa::{RsaPrivateKey, RsaPublicKey};
 use clap::{Args, Parser, Subcommand};
+use tracing::{Event, Subscriber};
 
 use wgtk::res::fs::ResFilesystem;
 use wgtk::script::{self, Script};
@@ -151,9 +156,9 @@ pub struct AppProxyArgs {
 /// program's file when a client comes and none runs, or when every one drains, killed
 /// ones simply forgotten. Once that file is replaced, by a new build say, it starts a new
 /// base app from it if one runs, on the first free port of its `--bind` range, then has
-/// the old one drain, see `app base`: its garage's players switch to the new one at once,
-/// the others as they leave their battle. Ctrl-C stops it all at once; SIGTERM drains
-/// its base apps first.
+/// the old one drain, see `app base`: its garage's players are kicked, to log in again on
+/// the new one, the others switch to it as they leave their battle. Ctrl-C stops it all at
+/// once; SIGTERM drains its base apps first.
 #[derive(Debug, Args)]
 pub struct AppDevArgs {
     /// The address where its base apps should be bound, with the range of their ports,
@@ -171,23 +176,29 @@ pub struct AppDevArgs {
 
 /// Run a simple WoT server: a login app and a base app.
 ///
-/// This is used as a proof of concept server implementation. On SIGTERM, its base app
-/// drains, see `app base`, and the server stops with it.
+/// They run in child processes, `app login` and `app base`, given the arguments after
+/// `--`, linked over the loopback. On SIGTERM, its base app drains, see `app base`, and
+/// the server stops with it.
 #[derive(Debug, Args)]
 pub struct ServerArgs {
     #[command(flatten)]
     pub apps: AppsArgs,
     #[command(flatten)]
     pub login: LoginArgs,
-    #[command(flatten)]
-    pub base: BaseArgs,
     /// The name of the players logging in without a username, by token, until
     /// accounts are stored.
     #[arg(long, default_value = "Player")]
     pub name: String,
+    /// The arguments of its base app after `--`, as `app base` takes them but its
+    /// `--bind` and `--login-link`: `--give-vehicle`…
+    #[arg(last = true)]
+    pub base_args: Vec<OsString>,
 }
 
 /// Run a proxy of the real WoT server: a login proxy and a base proxy.
+///
+/// They run in child processes, `app login --real-login-app` and `app proxy`, linked
+/// over the loopback.
 ///
 /// The login proxy forwards login requests to the real login app by emulating a virtual
 /// client from the point of view of the real login app. Once the login process has been
@@ -210,10 +221,11 @@ pub struct ProxyArgs {
 
 /// Run a WoT server for development: a login app, and base apps from every new build.
 ///
-/// It runs the login app, and the development manager of its base apps, see `app dev`:
-/// they are `app base`, given the arguments after `--`, each in a child process, started
-/// as clients come. Ctrl-C stops it all at once; SIGTERM drains its base apps
-/// first, and it stops with them.
+/// It runs the login app, and the development manager of its base apps, see `app dev`,
+/// in child processes linked over the loopback: its base apps are `app base`, given the
+/// arguments after `--`, each in a child process of the manager, started as clients come.
+/// Ctrl-C stops it all at once; SIGTERM drains its base apps first, and it stops with
+/// them.
 #[derive(Debug, Args)]
 pub struct DevArgs {
     /// The address where the login app should be bound.
@@ -586,7 +598,8 @@ fn main() -> ExitCode {
 
 }
 
-/// Log to the console, and to this trace file.
+/// Log to the console, each line after the app's name if any, its port say, and to this
+/// trace file.
 ///
 /// The console gets the usual human-readable, env-filtered log. The trace file always
 /// gets INFO-and-up (regardless of RUST_LOG) as JSON Lines, one line per event with its
@@ -598,13 +611,17 @@ fn main() -> ExitCode {
 /// packet/channel transport bookkeeping (sequence numbers, acks, fragment reassembly,
 /// ...), not application-level protocol content -- it'd drown out the actually useful
 /// element-level events in the trace file.
-fn init_tracing(trace_path: &str) -> CliResult<()> {
+fn init_tracing(trace_path: &str, name: Option<&str>) -> CliResult<()> {
 
     let trace_file = File::create(trace_path)
         .map_err(|e| format!("Failed to create trace file at {trace_path}: {e}"))?;
 
     tracing_subscriber::registry()
         .with(tracing_subscriber::fmt::layer()
+            .event_format(AppLogFormat {
+                name: name.map(str::to_string),
+                format: Format::default(),
+            })
             .with_filter(EnvFilter::builder()
                 .with_default_directive(LevelFilter::DEBUG.into())
                 .from_env_lossy()))
@@ -616,6 +633,28 @@ fn init_tracing(trace_path: &str) -> CliResult<()> {
 
     Ok(())
 
+}
+
+/// The console's log format: each line after its app's name, if any, then as tracing's
+/// default format writes it, so that the lines of the apps of one terminal tell apart.
+struct AppLogFormat {
+    /// The app's name, its port say.
+    name: Option<String>,
+    /// How the rest of the line is written.
+    format: Format,
+}
+
+impl<S, N> FormatEvent<S, N> for AppLogFormat
+where
+    S: Subscriber + for<'a> LookupSpan<'a>,
+    N: for<'a> FormatFields<'a> + 'static,
+{
+    fn format_event(&self, ctx: &FmtContext<'_, S, N>, mut writer: Writer<'_>, event: &Event<'_>) -> fmt::Result {
+        if let Some(name) = &self.name {
+            write!(writer, "[{name}] ")?;
+        }
+        self.format.format_event(ctx, writer, event)
+    }
 }
 
 /// Load the script model (entities, interfaces, aliases) for the game installed at

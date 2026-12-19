@@ -38,7 +38,7 @@ const PYTHON_TARGET: &str = "wot::python";
 
 pub fn run(args: AppProxyArgs, game_dir: &Path) -> CliResult<()> {
 
-    init_tracing("proxy-trace.jsonl")?;
+    init_tracing("proxy-trace.jsonl", Some(&args.bind.port().to_string()))?;
 
     let script = load_script(game_dir)?;
     let link = LinkStream::connect(args.login_link)
@@ -288,7 +288,7 @@ impl BaseProxy {
         while let Some(event) = link.try_event() {
             match event {
                 LinkEvent::Linked(()) => {
-                    if let Err(e) = link.send(&Message::BaseStatus { load: 0 }) {
+                    if let Err(e) = link.send(&Message::BaseStatus { load: 0, bind: Some(self.addr) }) {
                         warn!("Failed to register with the login proxy: {e}");
                     }
                 }

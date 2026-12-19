@@ -127,7 +127,6 @@ impl LoginThread {
                             account_id: self.account_ids.id(&name),
                             name,
                             real_base_app: None,
-                            account_state: None,
                         });
 
                         // app.answer_login_error(login.addr, LoginError::Banned, "{\"bans\":\"{\\\"expiryTime\\\":1726435530,\\\"reason\\\":\\\"It's the reason\\\"}\"}".to_string());

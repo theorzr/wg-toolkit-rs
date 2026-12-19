@@ -22,7 +22,7 @@ use crate::proxy::{hex, BaseHandler, Shared};
 pub fn run(args: ToolReplayArgs, game_dir: &Path) -> CliResult<()> {
 
     // A replay gets its own trace file, so it never overwrites the live session's.
-    init_tracing("replay-trace.jsonl")?;
+    init_tracing("replay-trace.jsonl", None)?;
 
     let script = load_script(game_dir)?;
     replay(&args.capture, args.real_login_app, script, args.round_trip)

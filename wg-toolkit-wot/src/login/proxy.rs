@@ -98,7 +98,6 @@ impl LoginProxy {
                         name: String::new(),
                         real_base_app: Some(success.base_app),
                         account_id: 0,
-                        account_state: None,
                     });
                 }
                 Event::LoginError(error) => {

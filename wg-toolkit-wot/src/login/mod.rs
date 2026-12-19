@@ -15,7 +15,7 @@ pub use proxy::LoginProxy;
 
 pub fn run(args: AppLoginArgs) -> CliResult<()> {
 
-    init_tracing("login-trace.jsonl")?;
+    init_tracing("login-trace.jsonl", Some(&args.bind.port().to_string()))?;
 
     let encryption_key = args.login.encryption_key()?;
     let link_listener = LinkListener::bind(args.bind_link)

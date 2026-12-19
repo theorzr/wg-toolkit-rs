@@ -36,7 +36,7 @@ const WATCH_POLL: Duration = Duration::from_secs(1);
 
 pub fn run(args: AppDevArgs, game_dir: &Path) -> CliResult<()> {
 
-    init_tracing("dev-trace.jsonl")?;
+    init_tracing("dev-trace.jsonl", Some("dev"))?;
 
     let login_link = LinkStream::connect(args.login_link)
         .map_err(|e| format!("Failed to link with the login app: {e}"))?;
@@ -125,7 +125,7 @@ impl DevManager {
 
         let link_listener = LinkListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
             .map_err(|e| format!("Failed to listen for the base apps: {e}"))?;
-        let base_link = link_listener.addr().ok_or("The manager listens nowhere")?;
+        let base_link = link_listener.addr();
 
         DevBase::check_args(game_dir, &base_args, binds.first(), base_link)
             .map_err(|e| format!("Refused the base apps' arguments: {e}"))?;
@@ -195,8 +195,8 @@ impl DevManager {
     }
 
     /// Handle what came on its links: the login app's requests, its base apps' answers,
-    /// starting a base app when a client found none to host it, and tell the login app its
-    /// load when it changed.
+    /// starting a base app when a client found none to host it, tell its base apps whether
+    /// they are registered, and the login app its load when it changed.
     fn link_events(&mut self) {
 
         while let Some(event) = self.login_link.try_event() {
@@ -239,8 +239,12 @@ impl DevManager {
             }
         }
 
+        for base in &mut self.bases {
+            base.registered(self.base_links.registered(base.addr()));
+        }
+
         let load = self.base_links.load();
-        if self.load != Some(load) && self.login_link.send(&Message::BaseStatus { load }).is_ok() {
+        if self.load != Some(load) && self.login_link.send(&Message::BaseStatus { load, bind: None }).is_ok() {
             self.load = Some(load);
         }
 

@@ -8,8 +8,8 @@
 //! It may start its base apps as clients come, when told none hosted one, see
 //! [`ManagerLinkEvent`].
 //! Once open, a link is two-way. Both sides are event-based, a [`LinkListener`] above and
-//! a [`LinkStream`] below, which links again whenever unlinked. Apps of one process link
-//! through channels rather than TCP.
+//! a [`LinkStream`] below, which links again whenever unlinked, over TCP, apps of one
+//! machine through its loopback.
 //!
 //! # Messages
 //!
@@ -22,7 +22,7 @@
 //! | 0  | `Hello`        | both      | version              | opens a link                        |
 //! | 1  | `Bye`          | to login  |                      | unregisters a base app              |
 //! | 1  | `Bye`          | to base   |                      | exit                                |
-//! | 2  | `BaseStatus`   | to login  | load                 | registers a base app, its players   |
+//! | 2  | `BaseStatus`   | to login  | load, bind           | registers a base app, its players   |
 //! | 3  | `ClientHost`   | to base   | request id, client   | host this client                    |
 //! | 4  | `ClientHosted` | to login  | request id, base app | hosted there, or refused            |
 //! | 5  | `ClientPlace`  | to login  | request id, client   | have another base app host it       |
@@ -66,10 +66,7 @@
 //! A draining base app unregisters with `Bye` but keeps its link, refuses the clients it
 //! is still asked to host, and places its own on other base apps, each when it sees fit.
 //! Each placed client is switched to its new base app, where it logs in with its session
-//! key, one placed nowhere being left to its base app, which may kick it. A client
-//! placed with its account's state keeps its account, switched without resetting its
-//! entities, for the new base app to take the account over; one placed without gets a
-//! new account there.
+//! key, one placed nowhere being left to its base app, which may kick it.
 //! Once it has no client left, the base app exits:
 //!
 //! ```text
@@ -111,7 +108,7 @@ pub use manager::{ClientHosted, ManagerLinkEvent, ManagerLinkListener};
 
 
 /// The version of the protocol, links of other versions are refused.
-pub const VERSION: u8 = 3;
+pub const VERSION: u8 = 4;
 
 /// The `Hello` frame, message 0, introducing both sides of a link with the protocol's
 /// version.
@@ -139,10 +136,6 @@ pub struct ClientHost {
     /// The id of the player's account, which the login app gives each name, 0 for a
     /// proxy.
     pub account_id: u64,
-    /// The account a base app placing the client hands over, as base apps encode it,
-    /// for the new one to take over without the client creating it again: none for a
-    /// login, or a client leaving its battle.
-    pub account_state: Option<Vec<u8>>,
     /// The real base app a base proxy should forward the client to.
     pub real_base_app: Option<SocketAddrV4>,
 }
@@ -157,6 +150,8 @@ pub enum Message {
     BaseStatus {
         /// Its number of players.
         load: u32,
+        /// Where it is bound, as its `--bind` says, none for a manager.
+        bind: Option<SocketAddrV4>,
     },
     /// A request to a base app to host a client.
     ClientHost {
@@ -191,24 +186,15 @@ pub enum Message {
     },
 }
 
-/// What a link listener shares with its threads and its local link streams.
+/// What a link listener shares with its threads.
 #[derive(Debug)]
 struct ListenerShared {
     /// The id the next link gets.
     next_id: AtomicU64,
     /// Where to send to every link.
-    links: Mutex<HashMap<LinkId, ListenerLink>>,
+    links: Mutex<HashMap<LinkId, TcpStream>>,
     /// Where its links' events go, to the link listener.
     sender: Sender<LinkEvent<LinkId>>,
-}
-
-/// Where a link listener sends to a link.
-#[derive(Debug)]
-enum ListenerLink {
-    /// A link over TCP, written to directly.
-    Tcp(TcpStream),
-    /// A link stream of this process, given its events directly.
-    Local(Sender<LinkEvent>),
 }
 
 /// The id of a link accepted by a [`LinkListener`].
@@ -229,9 +215,9 @@ pub enum LinkEvent<L = ()> {
 /// Listening for the links of the apps below.
 #[derive(Debug)]
 pub struct LinkListener {
-    /// Where it listens, none for the apps of this process only.
-    addr: Option<SocketAddr>,
-    /// What it shares with its threads and the local link streams.
+    /// Where it listens.
+    addr: SocketAddr,
+    /// What it shares with its threads.
     shared: Arc<ListenerShared>,
     /// Its links' events.
     events: Receiver<LinkEvent<LinkId>>,
@@ -239,33 +225,26 @@ pub struct LinkListener {
 
 impl LinkListener {
 
-    /// Listen at this address for the apps below to link with, those of this process
-    /// can also link with [`LinkStream::connect_local`].
+    /// Listen at this address for the apps below to link with, on the port it is given
+    /// if it is 0.
     pub fn bind(addr: SocketAddr) -> io::Result<Self> {
 
         let listener = TcpListener::bind(addr)?;
         let addr = listener.local_addr()?;
-        let link_listener = Self::new(Some(addr));
-        info!("Linked on: {addr}");
+        let link_listener = Self::new(addr);
+        info!("Listening for apps below on: {addr}");
 
         let shared = Arc::clone(&link_listener.shared);
         thread::Builder::new()
-            .name(format!("link-on-{}", addr.port()))
+            .name(format!("link-{}", addr.port()))
             .spawn(move || listener_thread(listener, shared))?;
 
         Ok(link_listener)
 
     }
 
-    /// Listen for the apps below of this process only, see
-    /// [`LinkStream::connect_local`].
-    pub fn local() -> Self {
-        info!("Linked on: process");
-        Self::new(None)
-    }
-
     /// A link listener listening there, with no link yet.
-    fn new(addr: Option<SocketAddr>) -> Self {
+    fn new(addr: SocketAddr) -> Self {
         let (sender, events) = crossbeam_channel::unbounded();
         let shared = Arc::new(ListenerShared {
             next_id: AtomicU64::new(0),
@@ -275,20 +254,15 @@ impl LinkListener {
         Self { addr, shared, events }
     }
 
-    /// Where it listens, the port it was given if any, none for the apps of this process
-    /// only.
-    pub fn addr(&self) -> Option<SocketAddr> {
+    /// Where it listens, on the port it was given.
+    pub fn addr(&self) -> SocketAddr {
         self.addr
     }
 
     /// Send a message on this link.
     pub fn send(&self, link: LinkId, message: &Message) -> io::Result<()> {
         match self.shared.links.lock().unwrap().get_mut(&link) {
-            Some(ListenerLink::Tcp(stream)) => 
-                stream.write_all(&message.encode()),
-            Some(ListenerLink::Local(sender)) => 
-                sender.send(LinkEvent::Message((), message.clone()))
-                    .map_err(|_| io::ErrorKind::NotConnected.into()),
+            Some(stream) => stream.write_all(&message.encode()),
             None => Err(io::ErrorKind::NotConnected.into()),
         }
     }
@@ -345,7 +319,7 @@ fn listener_link_thread(mut stream: TcpStream, id: LinkId, shared: Arc<ListenerS
     let Some(addr) = hello(&mut stream) else { return };
     let Ok(write_stream) = stream.try_clone() else { return };
 
-    shared.links.lock().unwrap().insert(id, ListenerLink::Tcp(write_stream));
+    shared.links.lock().unwrap().insert(id, write_stream);
     info!(%addr, ?id, "Linked with an app below");
 
     // Events fail to send once the link listener is dropped.
@@ -361,27 +335,13 @@ fn listener_link_thread(mut stream: TcpStream, id: LinkId, shared: Arc<ListenerS
 
 }
 
-/// Where a link stream sends to its link listener, while linked.
-#[derive(Debug)]
-enum StreamLink {
-    /// A link over TCP, written to directly.
-    Tcp(TcpStream),
-    /// A link listener of this process, given its events directly.
-    Local {
-        /// The id of the link, on the listener's side.
-        id: LinkId,
-        /// What the link listener shares with its links.
-        listener: Arc<ListenerShared>,
-    },
-}
-
 /// Where a link stream sends, shared with its thread, which sets it once linked.
-type SharedStream = Arc<Mutex<Option<StreamLink>>>;
+type SharedStream = Arc<Mutex<Option<TcpStream>>>;
 
 /// The link to the app above, linking again whenever unlinked, until dropped.
 #[derive(Debug)]
 pub struct LinkStream {
-    /// Whether it no longer links again: dropped, or local.
+    /// Whether it no longer links again, dropped.
     stopped: Arc<AtomicBool>,
     /// Where to send to the link listener, while linked.
     stream: SharedStream,
@@ -397,7 +357,7 @@ impl LinkStream {
         let stopped = Arc::new(AtomicBool::new(false));
         let stream = Arc::new(Mutex::new(None));
         let (sender, events) = crossbeam_channel::unbounded();
-        info!("Linked to: {up_link}");
+        info!("Linking to the app above: {up_link}");
 
         let thread_stopped = Arc::clone(&stopped);
         let thread_stream = Arc::clone(&stream);
@@ -409,34 +369,10 @@ impl LinkStream {
 
     }
 
-    /// Link with this link listener of this process, through channels: linked right
-    /// away, never linking again.
-    pub fn connect_local(listener: &LinkListener) -> Self {
-
-        let shared = &listener.shared;
-        let id = LinkId(shared.next_id.fetch_add(1, Ordering::Relaxed));
-        let (sender, events) = crossbeam_channel::unbounded();
-        info!(?id, "Linked to: process");
-
-        shared.links.lock().unwrap().insert(id, ListenerLink::Local(sender.clone()));
-        let _ = sender.send(LinkEvent::Linked(()));
-        let _ = shared.sender.send(LinkEvent::Linked(id));
-
-        let stream = StreamLink::Local { id, listener: Arc::clone(shared) };
-        Self {
-            stopped: Arc::new(AtomicBool::new(true)),
-            stream: Arc::new(Mutex::new(Some(stream))),
-            events,
-        }
-
-    }
-
     /// Send a message on the link, failing if unlinked.
     pub fn send(&self, message: &Message) -> io::Result<()> {
         match self.stream.lock().unwrap().as_mut() {
-            Some(StreamLink::Tcp(stream)) => stream.write_all(&message.encode()),
-            Some(StreamLink::Local { id, listener }) => listener.sender.send(LinkEvent::Message(*id, message.clone()))
-                .map_err(|_| io::ErrorKind::NotConnected.into()),
+            Some(stream) => stream.write_all(&message.encode()),
             None => Err(io::ErrorKind::NotConnected.into()),
         }
     }
@@ -446,10 +382,10 @@ impl LinkStream {
         self.events.try_recv().ok()
     }
 
-    /// The next event, waiting for it.
+    /// The next event, waiting for it no longer than this.
     #[cfg(test)]
-    pub fn event(&self) -> Option<LinkEvent> {
-        self.events.recv().ok()
+    pub fn event_timeout(&self, timeout: Duration) -> Option<LinkEvent> {
+        self.events.recv_timeout(timeout).ok()
     }
 
 }
@@ -457,15 +393,8 @@ impl LinkStream {
 impl Drop for LinkStream {
     fn drop(&mut self) {
         self.stopped.store(true, Ordering::Relaxed);
-        match self.stream.lock().unwrap().take() {
-            Some(StreamLink::Tcp(stream)) => {
-                let _ = stream.shutdown(Shutdown::Both);
-            }
-            Some(StreamLink::Local { id, listener }) => {
-                listener.links.lock().unwrap().remove(&id);
-                let _ = listener.sender.send(LinkEvent::Unlinked(id));
-            }
-            None => {}
+        if let Some(stream) = self.stream.lock().unwrap().take() {
+            let _ = stream.shutdown(Shutdown::Both);
         }
     }
 }
@@ -493,7 +422,7 @@ fn link_thread(
             let Some(_) = hello(&mut stream) else { break 'link };
             let Ok(write_stream) = stream.try_clone() else { break 'link };
 
-            *shared.lock().unwrap() = Some(StreamLink::Tcp(write_stream));
+            *shared.lock().unwrap() = Some(write_stream);
             info!(%up_link, "Linked with the app above");
 
             // Events fail to send once the link stream is dropped, then stopped.
@@ -591,9 +520,10 @@ impl Message {
     fn write(&self, buf: &mut Vec<u8>) -> io::Result<()> {
         match self {
             Self::Bye => buf.write_u8(1)?,
-            Self::BaseStatus { load } => {
+            Self::BaseStatus { load, bind } => {
                 buf.write_u8(2)?;
                 buf.write_u32(*load)?;
+                write_addr(buf, *bind)?;
             }
             Self::ClientHost { request_id, client } => {
                 buf.write_u8(3)?;
@@ -624,7 +554,10 @@ impl Message {
     fn decode(mut buf: &[u8]) -> io::Result<Self> {
         let message = match buf.read_u8()? {
             1 => Self::Bye,
-            2 => Self::BaseStatus { load: buf.read_u32()? },
+            2 => Self::BaseStatus {
+                load: buf.read_u32()?,
+                bind: read_addr(&mut buf)?,
+            },
             3 => Self::ClientHost {
                 request_id: buf.read_u32()?,
                 client: read_client(&mut buf)?,
@@ -651,16 +584,15 @@ impl Message {
 
 }
 
-/// Write a client: its login key, address, blowfish key, name, real base app, account
-/// id and account state.
+/// Write a client: its login key, address, blowfish key, name, real base app and account
+/// id.
 fn write_client(buf: &mut Vec<u8>, client: &ClientHost) -> io::Result<()> {
     buf.write_u32(client.login_key)?;
     buf.write_string_variable(&client.addr.to_string())?;
     buf.write_blob_variable(&client.blowfish_key)?;
     buf.write_string_variable(&client.name)?;
     write_addr(buf, client.real_base_app)?;
-    buf.write_u64(client.account_id)?;
-    write_state(buf, client.account_state.as_deref())
+    buf.write_u64(client.account_id)
 }
 
 /// Read a client, see [`write_client`].
@@ -672,28 +604,7 @@ fn read_client(buf: &mut &[u8]) -> io::Result<ClientHost> {
         name: buf.read_string_variable()?,
         real_base_app: read_addr(buf)?,
         account_id: buf.read_u64()?,
-        account_state: read_state(buf)?,
     })
-}
-
-/// Write a state handed over between base apps, opaque to the link: whether there is
-/// one, then its length (`u32`) and bytes.
-fn write_state(buf: &mut Vec<u8>, state: Option<&[u8]>) -> io::Result<()> {
-    buf.write_bool(state.is_some())?;
-    if let Some(state) = state {
-        buf.write_u32(state.len() as u32)?;
-        buf.write_blob(state)?;
-    }
-    Ok(())
-}
-
-/// Read a state, see [`write_state`].
-fn read_state(buf: &mut &[u8]) -> io::Result<Option<Vec<u8>>> {
-    if !buf.read_bool()? {
-        return Ok(None);
-    }
-    let len = buf.read_u32()? as usize;
-    Ok(Some(buf.read_blob(len)?))
 }
 
 /// Write an address, as a string, empty for none.
@@ -726,14 +637,16 @@ mod tests {
             name: "Player".to_string(),
             real_base_app: Some("92.223.1.1:20017".parse().unwrap()),
             account_id: u64::from(login_key),
-            account_state: Some(vec![7; 300]),
         }
     }
 
     #[test]
     fn message_round_trip() {
         for message in [
-            Message::BaseStatus { load: 3 },
+            Message::BaseStatus {
+                load: 3,
+                bind: Some("0.0.0.0:20017".parse().unwrap()),
+            },
             Message::Bye,
             Message::ClientHost {
                 request_id: 7,
@@ -760,18 +673,9 @@ mod tests {
     }
 
     #[test]
-    fn tcp_events() {
-        // A free port, the listener doesn't tell the one it is given.
-        let addr = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
-        let listener = LinkListener::bind(addr).unwrap();
-        let stream = LinkStream::connect(addr).unwrap();
-        events(listener, stream);
-    }
-
-    #[test]
-    fn local_events() {
-        let listener = LinkListener::local();
-        let stream = LinkStream::connect_local(&listener);
+    fn link_events() {
+        let listener = LinkListener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let stream = LinkStream::connect(listener.addr()).unwrap();
         events(listener, stream);
     }
 
@@ -781,14 +685,14 @@ mod tests {
         const WAIT: Duration = Duration::from_secs(5);
 
         let Some(LinkEvent::Linked(id)) = listener.event_timeout(WAIT) else { panic!("not linked") };
-        assert_eq!(stream.event(), Some(LinkEvent::Linked(())));
+        assert_eq!(stream.event_timeout(WAIT), Some(LinkEvent::Linked(())));
 
-        stream.send(&Message::BaseStatus { load: 1 }).unwrap();
-        assert_eq!(listener.event_timeout(WAIT), Some(LinkEvent::Message(id, Message::BaseStatus { load: 1 })));
+        stream.send(&Message::BaseStatus { load: 1, bind: None }).unwrap();
+        assert_eq!(listener.event_timeout(WAIT), Some(LinkEvent::Message(id, Message::BaseStatus { load: 1, bind: None })));
 
         let host = Message::ClientHost { request_id: 3, client: client(1) };
         listener.send(id, &host).unwrap();
-        assert_eq!(stream.event(), Some(LinkEvent::Message((), host)));
+        assert_eq!(stream.event_timeout(WAIT), Some(LinkEvent::Message((), host)));
 
         drop(stream);
         assert_eq!(listener.event_timeout(WAIT), Some(LinkEvent::Unlinked(id)));

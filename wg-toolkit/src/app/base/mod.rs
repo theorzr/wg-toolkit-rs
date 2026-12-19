@@ -847,8 +847,8 @@ impl App {
     // -- Entity ids --
 
     /// Keep the entity ids from this one up to the client's own for the caller to give,
-    /// see [`Self::create_base_player_with_id`] and [`Self::adopt_base_player`]: the
-    /// entities the app creates itself get lower ones.
+    /// see [`Self::create_base_player_with_id`]: the entities the app creates itself get
+    /// lower ones.
     pub fn reserve_entity_ids(&mut self, first: EntityId) {
         self.entity_ids_end = first.0.clamp(2, FIRST_LOCAL_ENTITY_ID);
     }
@@ -1079,27 +1079,6 @@ impl App {
         }
 
         Ok(key)
-
-    }
-
-    /// Take over the base-player entity a client already has, of the given schema and
-    /// id, without telling the client anything: a client switched here from another base
-    /// app without resetting its entities keeps them, see [`Self::switch_base_app`].
-    /// It becomes the client's current base-player entity, as [`Self::create_base_player`]
-    /// makes one, `entity_data` being the values its properties have on the client.
-    pub fn adopt_base_player<T: EntitySchema, D: ScriptType>(
-        &mut self,
-        client: ClientKey,
-        entity_id: EntityId,
-        entity_data: D,
-    ) -> io::Result<EntityKey<T>> {
-
-        self.client(client)?;
-        let entity_type_id = self.entity_schemas.type_of::<T>()?;
-        let entity_data = self.base_player_data::<T, D>(entity_type_id, entity_data)?;
-
-        let key = self.insert_base_player(client, entity_id, entity_type_id, entity_data)?;
-        Ok(key.cast())
 
     }
 
