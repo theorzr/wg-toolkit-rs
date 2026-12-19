@@ -4,8 +4,8 @@
 //! game. The server's options, the developer's modes and the log are folded below.
 //!
 //! It runs this program's own commands, `server`, `dev` and `proxy`, in a child process,
-//! as they would be typed in a terminal, and the setup's steps, winget, micromamba and
-//! the client mod's `build.py`, each in its own. It keeps its settings between runs.
+//! as they would be typed in a terminal, and the setup's steps, winget and the client
+//! mod's `build.py`, each in its own. It keeps its settings between runs.
 
 mod settings;
 mod process;
@@ -377,7 +377,7 @@ impl GuiApp {
         };
         let tools_detail = match &tools {
             None => String::from("Checking..."),
-            Some(tools) if tools.ready() => String::from("Python 3 and Python 2.7 are ready."),
+            Some(tools) if tools.ready() => String::from("Python 3 and Python 2.7 are installed."),
             Some(tools) => tools_missing(tools),
         };
         step_row(ui, tools_state, "Mod tools", &tools_detail, |ui| {
@@ -474,7 +474,7 @@ impl GuiApp {
 
     /// Whether the setup's step running installs a tool.
     fn running_tool_step(&self) -> bool {
-        matches!(self.job_step, Some(SetupStep::Python3 | SetupStep::Micromamba | SetupStep::Python27))
+        matches!(self.job_step, Some(SetupStep::Python3 | SetupStep::Python27))
     }
 
     /// Ask for the game's directory in the system's folder picker.
@@ -659,11 +659,15 @@ impl GuiApp {
         ui.add(Label::new(RichText::new(self.settings.server_command()).monospace().small()).wrap());
 
         ui.add_space(4.0);
-        ui.label("Python 2.7 command of the client mod's build");
+        ui.label("Python 2.7 command of the client mod's build, found if empty");
+        let found_python27 = self.tools()
+            .and_then(|tools| tools.python27())
+            .unwrap_or_else(|| String::from("py -2"));
+
         ui.horizontal(|ui| {
 
             ui.add(TextEdit::singleline(&mut self.settings.python27)
-                .hint_text(tools::DEFAULT_PYTHON27)
+                .hint_text(found_python27)
                 .desired_width(ui.available_width() - 110.0));
 
             if ui.button("Check again").clicked() {
@@ -825,10 +829,10 @@ fn tools_missing(tools: &GuiTools) -> String {
     ];
     let missing = missing.into_iter().flatten().collect::<Vec<_>>().join(" and ");
 
-    if cfg!(windows) && !tools.has_python27() && !tools.has_micromamba() {
-        format!("Missing {missing}, needed to build the client mod. Install sets it up for you, with winget and micromamba.")
+    if cfg!(windows) {
+        format!("Missing {missing}, needed to build the client mod. Install sets it up for you, with winget.")
     } else {
-        format!("Missing {missing}, needed to build the client mod. Install sets it up for you.")
+        format!("Missing {missing}, needed to build the client mod.")
     }
 
 }
