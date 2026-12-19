@@ -11,11 +11,13 @@ mod settings;
 mod process;
 mod tools;
 mod game;
+mod key;
 mod console;
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::Duration;
 use std::process::Command;
 use std::{env, io, thread};
@@ -30,6 +32,7 @@ use self::settings::{GuiSettings, ServerMode};
 use self::tools::{GuiTools, SetupStep};
 use self::process::GuiProcess;
 use self::game::GameStatus;
+use self::key::LoginKey;
 use self::console::{Console, ConsoleLine, ConsoleRoute, ConsoleState, GuiConsoles, LogLevel};
 use self::console::{LAUNCHER_CONSOLE, SERVER_CONSOLE};
 
@@ -131,6 +134,10 @@ struct GuiApp {
     console_search: String,
     /// What it knows of the game's directory.
     game: GameStatus,
+    /// The login app's key pair, if generated.
+    login_key: Option<LoginKey>,
+    /// The thread generating a new key pair, if any.
+    key_generation: Option<JoinHandle<Result<LoginKey, String>>>,
     /// The tools found, none while they are being looked for.
     tools: Arc<Mutex<Option<GuiTools>>>,
     /// The server it runs, if any.
@@ -167,6 +174,11 @@ impl GuiApp {
             }
         }
 
+        let login_key = LoginKey::load();
+        if let Some(login_key) = &login_key {
+            settings.priv_key_path = login_key.private_key_path().display().to_string();
+        }
+
         let mut app = Self {
             exe,
             settings,
@@ -175,6 +187,8 @@ impl GuiApp {
             show_debug: false,
             console_search: String::new(),
             game: GameStatus::default(),
+            login_key,
+            key_generation: None,
             tools: Arc::new(Mutex::new(None)),
             server: None,
             job: None,
@@ -202,7 +216,14 @@ impl GuiApp {
 
     /// Read again what it knows of the game's directory.
     fn read_game(&mut self) {
-        self.game = if self.game_found() { GameStatus::read(self.game_dir()) } else { GameStatus::default() };
+        let public_key = self.login_key.as_ref().map(LoginKey::public_key);
+        self.game =
+            if self.game_found() {
+                GameStatus::read(self.game_dir(), public_key)
+            } else {
+                GameStatus::default()
+            };
+
     }
 
     /// Look for the tools again, on a thread of its own, the window repainted once found.
@@ -232,6 +253,8 @@ impl GuiApp {
     /// step once one succeeded.
     fn poll_processes(&mut self, ctx: &egui::Context) {
 
+        self.poll_key_generation();
+
         if let Some(server) = &mut self.server {
             if let Some(status) = server.exited() {
                 self.consoles.exited(server.route(), status.success(), &status.to_string(), server.stop_requested());
@@ -258,6 +281,50 @@ impl GuiApp {
             self.read_game();
             self.find_tools(ctx);
         }
+
+    }
+
+    /// See whether the key pair's generation ended, keeping the key pair if it succeeded.
+    fn poll_key_generation(&mut self) {
+
+        if !self.key_generation.as_ref().is_some_and(JoinHandle::is_finished) {
+            return;
+        }
+
+        let Some(generation) = self.key_generation.take() else { return };
+        match generation.join() {
+            Ok(Ok(login_key)) => {
+                self.consoles.launcher(LogLevel::Info, &format!("Generated the login key: {}", login_key.private_key_path().display()));
+                self.settings.priv_key_path = login_key.private_key_path().display().to_string();
+                self.login_key = Some(login_key);
+            }
+            Ok(Err(e)) => {
+                self.consoles.launcher(LogLevel::Error, &e);
+                self.error = Some(e);
+            }
+            Err(_) => {
+                self.consoles.launcher(LogLevel::Error, "Failed to generate the login key: its thread panicked");
+                self.error = Some(String::from("Failed to generate the login key."));
+            }
+        }
+
+        self.read_game();
+
+    }
+
+    /// Start generating a new key pair, on a thread of its own, the window repainted once
+    /// generated.
+    fn start_key_generation(&mut self, ctx: &egui::Context) {
+
+        self.error = None;
+        self.consoles.launcher(LogLevel::Info, "Generating the login key");
+
+        let ctx = ctx.clone();
+        self.key_generation = Some(std::thread::spawn(move || {
+            let generated = LoginKey::generate();
+            ctx.request_repaint();
+            generated
+        }));
 
     }
 
@@ -462,6 +529,40 @@ impl GuiApp {
             }
         });
 
+        // The login app's key pair.
+        let generating = self.key_generation.is_some();
+        let key_state =
+            if generating {
+                StepState::Working
+            } else if self.login_key.is_some() {
+                StepState::Done
+            } else {
+                StepState::Todo
+            };
+        let key_detail =
+            if generating {
+                "Generating..."
+            } else if self.login_key.is_some() {
+                "The game encrypts its login to your server with it."
+            } else {
+                "Encrypts the game's login to your server. Recommended once friends join."
+            };
+        step_row(ui, key_state, "Login key", key_detail, |ui| {
+
+            let server_stopped = self.server.is_none();
+            if let Some(login_key) = &self.login_key {
+                if ui.button("Copy public key")
+                    .on_hover_text("For a friend's game, to paste in its server list, with your address.")
+                    .clicked()
+                {
+                    ui.ctx().copy_text(login_key.public_key().to_string());
+                }
+            } else if ui.add_enabled(!generating && server_stopped, Button::new("Generate")).clicked() {
+                self.start_key_generation(ui.ctx());
+            }
+
+        });
+
         // Our server in the game's server list.
         let server_name = game::local_server_name();
         let listed_state =
@@ -475,11 +576,14 @@ impl GuiApp {
         let listed_detail =
             if self.game.server_listed() {
                 format!("{server_name} is in the game's server list.")
+            } else if self.login_key.is_some() {
+                format!("Adds {server_name} to the game's server list, with your login key.")
             } else {
                 format!("Adds {server_name} to the game's server list.")
             };
         step_row(ui, listed_state, "Server list", &listed_detail, |ui| {
-            if !self.game.server_listed() && ui.add_enabled(game_found, Button::new("Add")).clicked() {
+            let can_add = game_found && self.key_generation.is_none();
+            if !self.game.server_listed() && ui.add_enabled(can_add, Button::new("Add")).clicked() {
                 self.add_local_server();
             }
         });
@@ -550,7 +654,8 @@ impl GuiApp {
     /// Add our server to the game's server list.
     fn add_local_server(&mut self) {
 
-        match game::add_local_server(self.game_dir()) {
+        let public_key = self.login_key.as_ref().map(LoginKey::public_key);
+        match game::add_local_server(self.game_dir(), public_key) {
             Ok(()) => self.consoles.launcher(LogLevel::Info, "Added the server to the game's server list"),
             Err(e) => self.error = Some(format!("Failed to add the server to the game's server list: {e}")),
         }
@@ -998,7 +1103,7 @@ impl eframe::App for GuiApp {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
 
         self.poll_processes(ui.ctx());
-        if self.server.is_some() || self.job.is_some() {
+        if self.server.is_some() || self.job.is_some() || self.key_generation.is_some() {
             ui.ctx().request_repaint_after(PROCESS_POLL);
         }
 

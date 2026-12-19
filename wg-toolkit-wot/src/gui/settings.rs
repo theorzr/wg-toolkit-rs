@@ -99,6 +99,10 @@ pub struct GuiSettings {
     pub capture: String,
     /// How the client mod's build runs Python 2.7, its `WGTK_PY27`, its default if empty.
     pub python27: String,
+    /// The login app's private key, `--priv-key-path`, none if empty: the login requests
+    /// are then not encrypted. Set from the key pair the window found as it opened.
+    #[serde(skip)]
+    pub priv_key_path: String,
 }
 
 impl Default for GuiSettings {
@@ -115,6 +119,7 @@ impl Default for GuiSettings {
             real_login_app: String::new(),
             capture: String::new(),
             python27: String::new(),
+            priv_key_path: String::new(),
         }
     }
 }
@@ -147,6 +152,7 @@ impl GuiSettings {
         match self.mode {
             ServerMode::Server => {
                 args.push(OsString::from("server"));
+                args.extend(self.login_args());
                 if self.lan {
                     args.extend([
                         "--bind-login-app",
@@ -160,6 +166,7 @@ impl GuiSettings {
             }
             ServerMode::Dev => {
                 args.push(OsString::from("dev"));
+                args.extend(self.login_args());
                 if self.lan {
                     args.extend([
                         "--bind-login-app",
@@ -172,7 +179,9 @@ impl GuiSettings {
                 args.extend(self.base_args());
             }
             ServerMode::Proxy => {
-                args.extend(["proxy", "--real-login-app"].map(OsString::from));
+                args.push(OsString::from("proxy"));
+                args.extend(self.login_args());
+                args.push(OsString::from("--real-login-app"));
                 args.push(OsString::from(self.real_login_app.trim()));
                 if !self.capture.trim().is_empty() {
                     args.extend([OsString::from("--capture"), OsString::from(self.capture.trim())]);
@@ -197,6 +206,15 @@ impl GuiSettings {
             .chain(self.server_args().iter().map(|arg| shell_word(&arg.to_string_lossy())))
             .collect::<Vec<_>>()
             .join(" ")
+    }
+
+    /// The login app's arguments: its private key, if any.
+    fn login_args(&self) -> Vec<OsString> {
+        if self.priv_key_path.is_empty() {
+            Vec::new()
+        } else {
+            vec![OsString::from("--priv-key-path"), OsString::from(&self.priv_key_path)]
+        }
     }
 
     /// The arguments of the base apps, after `--`.
@@ -284,7 +302,9 @@ mod tests {
         assert!(settings.server_command().contains("--give-vehicle france:F18_Bat_Chatillon25t"));
 
         settings.mode = ServerMode::Dev;
+        settings.priv_key_path = String::from("C:\\Users\\Player\\loginapp.key");
         assert_eq!(settings.server_args_problem(), None);
+        assert!(settings.server_command().contains("dev --priv-key-path"));
 
         settings.mode = ServerMode::Proxy;
         assert!(settings.server_args_problem().is_some());

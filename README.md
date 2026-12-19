@@ -67,8 +67,9 @@ script model (entities, interfaces, aliases) is loaded dynamically from the game
 own resources at startup.
 - `gui`, also run by `wot` alone: a window to set everything up and play, step by step
   - Finds the game, installs what the client mod's build needs (Python 3 and
-    Python 2.7, with winget), builds and installs the client mod, and adds the local
-    server to the game's server list
+    Python 2.7, with winget), builds and installs the client mod, generates the login
+    app's RSA key pair, and adds the local server to the game's server list with its
+    public key
   - A Play button starting the server, then the game
   - The server's options, the `dev` and `proxy` modes and the log folded below
   - Built with the default `gui` feature
