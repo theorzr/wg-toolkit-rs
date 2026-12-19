@@ -139,8 +139,8 @@ const PLACEMENT_RETRY: Duration = Duration::from_secs(5);
 
 /// What a draining base app tells its players, in a notification in their garage, in
 /// their chat in a battle. Our choice.
-const DRAINING_TEXT: &str = "This server is being updated: you are moving to the new one, \
-    at once from your garage, once your battle or training room is over.";
+const DRAINING_TEXT: &str = "This server is draining: you are moving to another one, at once \
+    from your garage, once your battle or training room is over.";
 
 /// How long a drained base app keeps running after it last switched a client to another
 /// base app: its switch is sent at its next poll, and sent again until acknowledged.
@@ -2060,7 +2060,7 @@ fn pickle_dict(entries: impl IntoIterator<Item = (&'static str, PickleValue)>) -
 fn draining_notification(notification_id: i64) -> String {
     format!(
         "<notification><ver>2.0</ver><notification_id>{notification_id}</notification_id>\
-        <gui><popup><topic>Server update</topic><body>{DRAINING_TEXT}</body>\
+        <gui><popup><topic>Server draining</topic><body>{DRAINING_TEXT}</body>\
         <priority>high</priority></popup></gui></notification>"
     )
 }
