@@ -18,7 +18,8 @@ use crate::base::{
     VehicleSettingCode, NO_PREFAB_EFFECTS,
 };
 use crate::game::item_defs::{
-    AimingDef, GeneralWheels, MobilityDef, SecondaryGunKind, ShotDef, SiegeDef, StunEffects, VehicleDef, VisionDef,
+    AimingDef, GeneralWheels, MobilityDef, PillboxSiegeDef, SecondaryGunKind, ShotDef, SiegeDef, StunEffects, VehicleDef,
+    VisionDef,
 };
 use crate::base::ballistics::stationary_reload::{GunStationaryReload, StationaryReloadState};
 use crate::base::ballistics::charge_shot::{ChargeShotFlags, CHARGE_SHOT_PUBLIC_FLAGS};
@@ -165,12 +166,27 @@ const DEFAULT_DOG_TAG: [(i32, i8); 2] = [(300, 9), (66, 0)];
 enum SiegeState {
     /// Out of its siege mode.
     Disabled = 0,
-    /// Switching to its siege mode.
+    /// Switching to its siege mode, or to its pillbox mode.
     SwitchingOn = 1,
     /// In its siege mode.
     Enabled = 2,
-    /// Switching out of its siege mode.
+    /// Switching out of its siege mode, or out of its pillbox mode.
     SwitchingOff = 3,
+    /// In its pillbox mode.
+    PillboxEnabled = 4,
+}
+
+/// A mode a vehicle with a siege mode is in, or switches to, numbered as the clients
+/// know its steady `VEHICLE_SIEGE_STATE`s, in their order: switching to a later one
+/// switches on, to an earlier one off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum SiegeMode {
+    /// Driving, out of its siege mode.
+    Drive = 0,
+    /// In its siege mode.
+    Siege = 2,
+    /// In its pillbox mode, see [`PillboxSiegeDef`].
+    Pillbox = 4,
 }
 
 /// How near a vehicle is to drowning, numbered as the clients know it,
@@ -344,8 +360,12 @@ struct Siege {
     default_mobility_def: MobilityDef,
     /// How it aims out of siege mode.
     default_aiming_def: AimingDef,
-    /// Where it is in switching.
-    state: SiegeState,
+    /// The mode it is in, the one it switched from while it switches.
+    mode: SiegeMode,
+    /// The mode it switches to, its mode while it doesn't switch.
+    next_mode: SiegeMode,
+    /// How long its last switching took, in seconds.
+    switch_time: f32,
     /// The game time it ends switching at.
     until: f64,
     /// Its gun's shells out of siege mode.
@@ -369,11 +389,72 @@ impl Siege {
             def,
             default_mobility_def,
             default_aiming_def,
-            state: SiegeState::Disabled,
+            mode: SiegeMode::Drive,
+            next_mode: SiegeMode::Drive,
+            switch_time: 0.0,
             until: 0.0,
             default_shot_defs,
             last_siege_shot: 0.0,
         }
+    }
+
+    /// Where it is in switching, as its clients know it: switching on to a later mode,
+    /// off to an earlier one.
+    fn state(&self) -> SiegeState {
+        if self.mode == self.next_mode {
+            match self.mode {
+                SiegeMode::Drive => SiegeState::Disabled,
+                SiegeMode::Siege => SiegeState::Enabled,
+                SiegeMode::Pillbox => SiegeState::PillboxEnabled,
+            }
+        } else if self.next_mode > self.mode {
+            SiegeState::SwitchingOn
+        } else {
+            SiegeState::SwitchingOff
+        }
+    }
+
+    /// Whether it is in its siege mode or its pillbox mode, not switching.
+    fn sieged(&self) -> bool {
+        self.mode == self.next_mode && self.mode != SiegeMode::Drive
+    }
+
+    /// How long switching from its mode to the given one takes, in seconds: its pillbox
+    /// mode's own times from and to it, see [`PillboxSiegeDef`].
+    fn switch_time_to(&self, mode: SiegeMode) -> f32 {
+        let pillbox_def = self.def.pillbox_def.as_ref();
+        match (self.mode, mode) {
+            (SiegeMode::Drive, SiegeMode::Pillbox) => pillbox_def.map_or(0.0, |pillbox_def| pillbox_def.drive_to_pillbox),
+            (SiegeMode::Siege, SiegeMode::Pillbox) => pillbox_def.map_or(0.0, |pillbox_def| pillbox_def.siege_to_pillbox),
+            (SiegeMode::Pillbox, SiegeMode::Siege) => pillbox_def.map_or(0.0, |pillbox_def| pillbox_def.pillbox_to_siege),
+            (SiegeMode::Pillbox, SiegeMode::Drive) => pillbox_def.map_or(0.0, |pillbox_def| pillbox_def.pillbox_to_drive),
+            (_, SiegeMode::Siege) => self.def.switch_on,
+            (_, SiegeMode::Drive) => self.def.switch_off,
+            (SiegeMode::Pillbox, SiegeMode::Pillbox) => 0.0,
+        }
+    }
+
+    /// The pillbox mode's definition, while it is in it.
+    fn pillbox_def(&self) -> Option<&PillboxSiegeDef> {
+        self.def.pillbox_def.as_ref().filter(|_| self.sieged() && self.mode == SiegeMode::Pillbox)
+    }
+
+    /// The mode it is in and the one it switches to, as all clients show a pillbox
+    /// siege mode.
+    fn pillbox_public_status(&self) -> schema::PillboxSiegePublicStatus {
+        schema::PillboxSiegePublicStatus {
+            state: self.mode as u8,
+            nextState: self.next_mode as u8,
+        }
+    }
+
+    /// How long its switching takes, as its own client shows a pillbox siege mode, none
+    /// while it doesn't switch.
+    fn pillbox_status(&self) -> Option<schema::PillboxSiegeStatus> {
+        (self.mode != self.next_mode).then(|| schema::PillboxSiegeStatus {
+            baseTime: self.switch_time,
+            endTime: self.until as f32,
+        })
     }
 
     /// Where its shell switcher is, as its clients show it: its state follows its
@@ -381,9 +462,10 @@ impl Siege {
     /// switch.
     fn switcher_status(&self) -> schema::ShellParamsSwitcherStatus {
 
-        let (state, switching) = match self.state {
+        let (state, switching) = match self.state() {
             SiegeState::SwitchingOn => (ShellSwitcherState::SwitchingOn, true),
-            SiegeState::Enabled => (ShellSwitcherState::Charged, false),
+            SiegeState::Enabled |
+            SiegeState::PillboxEnabled => (ShellSwitcherState::Charged, false),
             SiegeState::SwitchingOff => (ShellSwitcherState::SwitchingOff, true),
             SiegeState::Disabled => (ShellSwitcherState::NotCharged, false),
         };
@@ -399,7 +481,7 @@ impl Siege {
     /// all clients show its gun.
     fn switcher_public_status(&self) -> schema::ShellParamsSwitcherPublicStatus {
         schema::ShellParamsSwitcherPublicStatus {
-            isActive: self.state == SiegeState::Enabled,
+            isActive: self.sieged(),
             lastActiveShotTimestamp: self.last_siege_shot as f32,
         }
     }
@@ -493,6 +575,9 @@ pub struct ClientDriver {
     /// The vehicle's component of its shell switcher, for one whose siege mode
     /// calibrates its shells, which every client shows it from.
     shell_switcher: Option<ComponentKey<schema::ShellParamsSwitcherController>>,
+    /// The vehicle's component of its siege modes, for one with a pillbox mode, which
+    /// the client switches them through, and every client shows them from.
+    pillbox_siege: Option<ComponentKey<schema::PillboxSiegeComponent>>,
     /// The vehicle's component of its rocket boosters, for one that has some, which the
     /// client lights them through, and every client shows them from.
     rocket_acceleration: Option<ComponentKey<schema::RocketAccelerationController>>,
@@ -616,6 +701,7 @@ impl BattleVehicle {
                 low_charge_shot: None,
                 low_charge_shot_public: None,
                 shell_switcher: None,
+                pillbox_siege: None,
                 rocket_acceleration: None,
                 staged_jet_boosters: None,
                 rechargeable_nitro: None,
@@ -776,7 +862,9 @@ impl BattleVehicle {
     /// `schema::OverheatGunComponent` of a gun that heats as it fires, which its clients
     /// show it hot from, the `schema::DualAccuracy` of a gun of two accuracies, which its
     /// clients draw its reticles from, the `schema::ShellParamsSwitcherController` of a
-    /// shell switcher, which its clients show it from, and the
+    /// shell switcher, which its clients show it from, the
+    /// `schema::PillboxSiegeComponent` of a pillbox mode, which the client switches its
+    /// modes through, and its clients show them from, and the
     /// `schema::RocketAccelerationController` of rocket boosters, or the
     /// `schema::StagedJetBoostersController` of staged ones, on their replicated prefab,
     /// which the client lights them through, and its clients show them from, the
@@ -946,6 +1034,13 @@ impl BattleVehicle {
             switcher.set_status(siege.switcher_status())?;
             switcher.set_publicStatus(siege.switcher_public_status())?;
             driver.shell_switcher = Some(switcher.key());
+        }
+
+        if let Some(siege) = self.siege.as_ref().filter(|siege| siege.def.pillbox_def.is_some()) {
+            let mut component = entity.add_component::<schema::PillboxSiegeComponent>(Audience::AllClients)?;
+            component.set_status(siege.pillbox_status())?;
+            component.set_publicStatus(siege.pillbox_public_status())?;
+            driver.pillbox_siege = Some(component.key());
         }
 
         if let Some(boosters) = self.boosters.as_ref().filter(|boosters| boosters.def.staged) {
@@ -1250,7 +1345,7 @@ impl BattleVehicle {
     /// told it fired a calibrated shell.
     fn fired_in_siege(&mut self, app: &mut base::App, now: f64) -> io::Result<()> {
 
-        let Some(siege) = self.siege.as_mut().filter(|siege| siege.state == SiegeState::Enabled) else {
+        let Some(siege) = self.siege.as_mut().filter(|siege| siege.sieged()) else {
             return Ok(());
         };
         siege.last_siege_shot = now;
@@ -1835,9 +1930,10 @@ impl BattleVehicle {
         }
 
         let low_charged = low_charge_shot.low_charged();
-        let in_siege = self.siege.as_ref().is_some_and(|siege| siege.state == SiegeState::Enabled);
+        let in_siege = self.siege.as_ref().is_some_and(Siege::sieged);
         if low_charged != in_siege {
-            self.start_switching(app, driven, now, low_charged)?;
+            let mode = if low_charged { SiegeMode::Siege } else { SiegeMode::Drive };
+            self.start_switching(app, driven, now, mode)?;
         }
         self.show_low_charge_shot(app, now)
 
@@ -2075,13 +2171,16 @@ impl BattleVehicle {
         };
 
         let factors = self.mobility_factors;
+        let pillbox_def = self.siege.as_ref().and_then(Siege::pillbox_def).cloned();
+        let pillbox_def = pillbox_def.as_ref();
         let mobility = &mut driven.hull.mobility_def;
         mobility.engine_power *= factors.engine_power;
-        mobility.speed_forward *= factors.top_speed;
-        mobility.speed_backward *= factors.top_speed;
+        mobility.speed_forward *= factors.top_speed * pillbox_def.map_or(1.0, |pillbox_def| pillbox_def.speed_forward);
+        mobility.speed_backward *= factors.top_speed * pillbox_def.map_or(1.0, |pillbox_def| pillbox_def.speed_backward);
 
+        let pillbox_rotation = pillbox_def.map_or(1.0, |pillbox_def| pillbox_def.rotation_speed);
         for speed in &mut mobility.rotation_speed {
-            *speed *= factors.traverse;
+            *speed *= factors.traverse * pillbox_rotation;
         }
 
         if let Some(boosters) = self.boosters.as_ref().filter(|boosters| boosters.burning()) {
@@ -2114,13 +2213,15 @@ impl BattleVehicle {
         let propellant_stage_def = self.gun.propellant_gun().map(GunPropellant::stage_def);
         let propellant_dispersion = propellant_stage_def.map_or(1.0, |stage_def| stage_def.dispersion_factor);
         let low_charge_dispersion = self.gun.low_charge_shot().map_or(1.0, GunLowChargeShot::dispersion_factor);
+        let pillbox_dispersion = pillbox_def.map_or(1.0, |pillbox_def| pillbox_def.dispersion);
         driven.turret.aiming_def.aiming_time *= propellant_stage_def.map_or(1.0, |stage_def| stage_def.aiming_time_factor);
         driven.turret.aiming_def.turret_rotation_speed *= turret_rotation_factor;
         driven.turret.aiming_def.dispersion_angle *= heat_dispersion
             * dual_dispersion
             * stacks_dispersion
             * propellant_dispersion
-            * low_charge_dispersion;
+            * low_charge_dispersion
+            * pillbox_dispersion;
         self.apply_reload_factor();
 
         let Some(own_vehicle) = self.client_driver().and_then(|driver| driver.own_vehicle) else { return Ok(()) };
@@ -2130,7 +2231,8 @@ impl BattleVehicle {
             * heat_dispersion
             * stacks_dispersion
             * propellant_dispersion
-            * low_charge_dispersion;
+            * low_charge_dispersion
+            * pillbox_dispersion;
 
         let mut own_vehicle = app.component(own_vehicle)?;
         own_vehicle.set_targetingInfo(Some(targeting_info(&turret.aiming_def, dispersion_factor, turret.yaw, turret.pitch)))?;
@@ -2151,14 +2253,14 @@ impl BattleVehicle {
     pub fn step_siege(&mut self, app: &mut base::App, driven: &mut Vehicle, now: f64) -> io::Result<()> {
 
         let auto = self.siege.as_ref()
-            .and_then(|siege| siege.def.auto_siege_def.as_ref().map(|auto| (siege.state, auto.on_below, auto.off_above)));
+            .and_then(|siege| siege.def.auto_siege_def.as_ref().map(|auto| (siege.state(), auto.on_below, auto.off_above)));
 
         if let Some((state, on_below, off_above)) = auto {
             let speed = driven.hull.speed.abs();
             if state == SiegeState::Disabled && speed < on_below {
-                self.start_switching(app, driven, now, true)?;
+                self.start_switching(app, driven, now, SiegeMode::Siege)?;
             } else if state == SiegeState::Enabled && speed > off_above {
-                self.start_switching(app, driven, now, false)?;
+                self.start_switching(app, driven, now, SiegeMode::Drive)?;
             }
         }
 
@@ -2179,34 +2281,70 @@ impl BattleVehicle {
             debug!(%client, on, "Refused a siege mode switch: its low charge switches it");
             return Ok(());
         }
-        self.start_switching(app, driven, now, on)
+        let mode = if on { SiegeMode::Siege } else { SiegeMode::Drive };
+        self.start_switching(app, driven, now, mode)
     }
 
-    /// Switch its siege mode on or off at game time `now`, `driven` in the world, unless
-    /// it is already: it takes its definition's time to, stopped meanwhile if its
-    /// definition stops its engine, its gun at its static yaw and pitch, then moves and
-    /// aims as in its new mode, see [`Self::finish_switching`].
-    fn start_switching(&mut self, app: &mut base::App, driven: &mut Vehicle, now: f64, on: bool) -> io::Result<()> {
+    /// Its client pressed its siege key, shortly or held, at game time `now`, `driven`
+    /// in the world: a vehicle with a pillbox mode switches from the mode it is in, or
+    /// switches to, as its client's hints tell, see [`Self::start_switching`].
+    ///
+    /// ```text
+    /// from      short    held
+    /// drive     siege    pillbox
+    /// siege     drive    pillbox
+    /// pillbox   siege    drive
+    /// ```
+    pub fn switch_pillbox_siege(
+        &mut self,
+        app: &mut base::App,
+        driven: &mut Vehicle,
+        client: ClientKey,
+        now: f64,
+        held: bool,
+    ) -> io::Result<()> {
+
+        let Some(siege) = self.siege.as_ref().filter(|siege| siege.def.pillbox_def.is_some()) else {
+            warn!(%client, held, "Ignored a pillbox mode switch without one");
+            return Ok(());
+        };
+
+        let mode = match (siege.next_mode, held) {
+            (SiegeMode::Drive, false) => SiegeMode::Siege,
+            (SiegeMode::Siege, false) => SiegeMode::Drive,
+            (SiegeMode::Pillbox, false) => SiegeMode::Siege,
+            (SiegeMode::Pillbox, true) => SiegeMode::Drive,
+            (_, true) => SiegeMode::Pillbox,
+        };
+
+        self.start_switching(app, driven, now, mode)
+
+    }
+
+    /// Switch to the given mode at game time `now`, `driven` in the world, unless it
+    /// switches to it already: it takes its definition's time from the mode it is in,
+    /// from the one it switched to if it switched, see [`Siege::switch_time_to`],
+    /// stopped meanwhile if its definition stops its engine, its gun at its static yaw
+    /// and pitch, then moves and aims as in its new mode, see [`Self::finish_switching`].
+    fn start_switching(&mut self, app: &mut base::App, driven: &mut Vehicle, now: f64, mode: SiegeMode) -> io::Result<()> {
 
         let entity_id = self.entity.id();
         let Some(siege) = &mut self.siege else { return Ok(()) };
 
-        let (state, time) = if on {
-            (SiegeState::SwitchingOn, siege.def.switch_on)
-        } else {
-            (SiegeState::SwitchingOff, siege.def.switch_off)
-        };
-
-        let done = if on { SiegeState::Enabled } else { SiegeState::Disabled };
-        if siege.state != done {
-            siege.state = state;
+        if siege.next_mode != mode {
+            siege.mode = siege.next_mode;
+            let time = siege.switch_time_to(mode);
+            siege.next_mode = mode;
+            siege.switch_time = time;
             siege.until = now + f64::from(time);
-            if !on {
+            if mode == SiegeMode::Drive {
                 self.gun.set_shot_defs(&siege.default_shot_defs);
             }
             driven.hull.engine_stopped = siege.def.stop_engine;
             driven.turret.switching = true;
-            info!(%entity_id, on, time, "Switched the siege mode");
+            // Out of its pillbox mode, it no longer moves and aims as in it.
+            self.apply_modifiers(app, driven)?;
+            info!(%entity_id, ?mode, time, "Switched the siege mode");
         }
 
         self.show_siege(app, now)?;
@@ -2219,7 +2357,7 @@ impl BattleVehicle {
     fn show_siege(&self, app: &mut base::App, now: f64) -> io::Result<()> {
 
         let Some(siege) = &self.siege else { return Ok(()) };
-        app.entity(self.entity)?.set_siegeState(siege.state as u8)?;
+        app.entity(self.entity)?.set_siegeState(siege.state() as u8)?;
 
         if let Some(switcher) = self.client_driver().and_then(|driver| driver.shell_switcher) {
             let mut switcher = app.component(switcher)?;
@@ -2227,11 +2365,17 @@ impl BattleVehicle {
             switcher.set_publicStatus(siege.switcher_public_status())?;
         }
 
+        if let Some(component) = self.client_driver().and_then(|driver| driver.pillbox_siege) {
+            let mut component = app.component(component)?;
+            component.set_status(siege.pillbox_status())?;
+            component.set_publicStatus(siege.pillbox_public_status())?;
+        }
+
         let Some(own_vehicle) = self.client_driver()
             .and_then(|driver| driver.own_vehicle) else { return Ok(()) };
 
         app.component(own_vehicle)?.set_siegeStateStatus(Some(schema::SiegeStateStatus {
-            status: siege.state as u8,
+            status: siege.state() as u8,
             endTime: siege.until as f32,
             timeLeft: (siege.until - now).max(0.0) as f32,
         }))
@@ -2245,22 +2389,19 @@ impl BattleVehicle {
     fn finish_switching(&mut self, app: &mut base::App, driven: &mut Vehicle, now: f64) -> io::Result<()> {
 
         let Some(siege) = &mut self.siege else { return Ok(()) };
-        if now < siege.until {
+        if now < siege.until || siege.mode == siege.next_mode {
             return Ok(());
         }
 
-        let (state, mobility_def, aiming_def) = match siege.state {
-            SiegeState::SwitchingOn => (SiegeState::Enabled, &siege.def.mobility_def, &siege.def.aiming_def),
-            SiegeState::SwitchingOff => (SiegeState::Disabled, &siege.default_mobility_def, &siege.default_aiming_def),
-            SiegeState::Disabled |
-            SiegeState::Enabled => return Ok(()),
-        };
-        siege.state = state;
-        if state == SiegeState::Enabled {
+        siege.mode = siege.next_mode;
+        if siege.mode == SiegeMode::Drive {
+            self.mobility_def = siege.default_mobility_def.clone();
+            self.aiming_def = siege.default_aiming_def.clone();
+        } else {
             self.gun.set_shot_defs(&siege.def.shot_defs);
+            self.mobility_def = siege.def.mobility_def.clone();
+            self.aiming_def = siege.def.aiming_def.clone();
         }
-        self.mobility_def = mobility_def.clone();
-        self.aiming_def = aiming_def.clone();
         driven.hull.engine_stopped = false;
         driven.turret.switching = false;
         self.apply_modifiers(app, driven)?;
@@ -2303,7 +2444,10 @@ impl BattleVehicle {
     fn apply_reload_factor(&mut self) {
         let stun_reload = self.stun.as_ref().map_or(1.0, |stun| stun.effects.scaled(stun.effect).reload_time);
         let fury_reload = self.fury.as_ref().map_or(1.0, BattleFury::reload_factor);
-        self.gun.set_reload_factor(stun_reload * fury_reload);
+        let pillbox_reload = self.siege.as_ref()
+            .and_then(Siege::pillbox_def)
+            .map_or(1.0, |pillbox_def| pillbox_def.reload_time);
+        self.gun.set_reload_factor(stun_reload * fury_reload * pillbox_reload);
     }
 
     /// Tell the clients its semi-automatic loading's level, if a client drives it.

@@ -385,6 +385,68 @@ pub struct SiegeDef {
     /// `mechanics/shellParamsSwitcher`: the German heavies' calibrated shells, which its
     /// clients show through its `ShellParamsSwitcherController`.
     pub shell_switcher: bool,
+    /// Its pillbox mode, if it has one, `mechanics/pillboxSiegeMode`: a Strv 107-12's.
+    pub pillbox_def: Option<PillboxSiegeDef>,
+}
+
+/// A vehicle's pillbox mode, its `mechanics/pillboxSiegeMode` section, as
+/// `PillboxSiegeModeParams` reads it: a third mode beside driving and its siege mode,
+/// moving and aiming as its siege mode does, its `modifiers` then stopping it, slowing
+/// its turning, and reloading and aiming its gun better. Its switching times, in
+/// seconds, are its own from and to it, its siege mode's between the two others.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PillboxSiegeDef {
+    /// How long switching from driving to it takes: `switchDriveToPillboxTime`.
+    pub drive_to_pillbox: f32,
+    /// How long switching from its siege mode to it takes: `switchSiegeToPillboxTime`.
+    pub siege_to_pillbox: f32,
+    /// How long switching from it to its siege mode takes: `switchPillboxToSiegeTime`.
+    pub pillbox_to_siege: f32,
+    /// How long switching from it to driving takes: `switchPillboxToDriveTime`.
+    pub pillbox_to_drive: f32,
+    /// What its top speed forward is multiplied by in it:
+    /// `dynAttrs/vehicle/maxSpeed/forward`.
+    pub speed_forward: f32,
+    /// What its top speed backward is multiplied by in it:
+    /// `dynAttrs/vehicle/maxSpeed/backward`.
+    pub speed_backward: f32,
+    /// What how fast its hull turns is multiplied by in it:
+    /// `dynAttrs/vehicle/rotationSpeed`.
+    pub rotation_speed: f32,
+    /// What its gun's reload time is multiplied by in it: `dynAttrs/gun/reloadTime`.
+    pub reload_time: f32,
+    /// What its gun's dispersion is multiplied by in it:
+    /// `dynAttrs/multShotDispersionFactor`.
+    pub dispersion: f32,
+}
+
+impl PillboxSiegeDef {
+
+    /// Read a vehicle's `mechanics/pillboxSiegeMode` section, of the vehicle of the
+    /// given name.
+    fn read(section: &Element, name: &str) -> io::Result<Self> {
+
+        let modifiers = section.get_child_element("modifiers");
+        Ok(Self {
+            drive_to_pillbox: Self::read_switch_time(section, "switchDriveToPillboxTime", name)?,
+            siege_to_pillbox: Self::read_switch_time(section, "switchSiegeToPillboxTime", name)?,
+            pillbox_to_siege: Self::read_switch_time(section, "switchPillboxToSiegeTime", name)?,
+            pillbox_to_drive: Self::read_switch_time(section, "switchPillboxToDriveTime", name)?,
+            speed_forward: ChargeableBurstDef::read_factor(modifiers, "dynAttrs/vehicle/maxSpeed/forward"),
+            speed_backward: ChargeableBurstDef::read_factor(modifiers, "dynAttrs/vehicle/maxSpeed/backward"),
+            rotation_speed: ChargeableBurstDef::read_factor(modifiers, "dynAttrs/vehicle/rotationSpeed"),
+            reload_time: ChargeableBurstDef::read_factor(modifiers, "dynAttrs/gun/reloadTime"),
+            dispersion: ChargeableBurstDef::read_factor(modifiers, "dynAttrs/multShotDispersionFactor"),
+        })
+
+    }
+
+    /// One of its switching times, in seconds, of the vehicle of the given name.
+    fn read_switch_time(section: &Element, key: &str, name: &str) -> io::Result<f32> {
+        section.get_child_float(key)
+            .ok_or_else(|| invalid(format!("{name} has a pillbox mode without {key}")))
+    }
+
 }
 
 /// When a vehicle tagged `autoSiege` switches its siege mode on its own, as
@@ -2430,6 +2492,10 @@ impl VehicleDef {
                 shot_defs: siege_shot_defs,
                 shell_switcher: gun.child("mechanics")
                     .is_some_and(|mechanics| mechanics.get_child_element("shellParamsSwitcher").is_some()),
+                pillbox_def: vehicle.get_child_element("mechanics")
+                    .and_then(|mechanics| mechanics.get_child_element("pillboxSiegeMode"))
+                    .map(|section| PillboxSiegeDef::read(section, name))
+                    .transpose()?,
             })
 
         } else {
@@ -3929,6 +3995,29 @@ mod tests {
         let pitch = siege_aiming.pitch.unwrap();
         assert_eq!([pitch.min, pitch.max].map(|angle| angle.to_degrees().round()), [-11.0, 11.0]);
         assert!((pitch.speed.to_degrees() - 7.5).abs() < 1e-4);
+        assert!(siege.pillbox_def.is_none());
+    }
+
+    /// With the game's `res` directory in `WGT_RES_PATH`: the Strv 107-12's pillbox
+    /// mode beside its siege mode, its switching times to and from it, stopping it,
+    /// turning it slower, and reloading and aiming its gun better.
+    #[test]
+    fn real_pillbox_siege_mode() {
+        let Ok(res) = std::env::var("WGT_RES_PATH") else { return };
+        let fs = ResFilesystem::new(res).unwrap();
+        let def = VehicleDef::load(&fs, "sweden", "S36_Strv_107_12").unwrap();
+        let siege = def.siege_def.unwrap();
+        assert_eq!([siege.switch_on, siege.switch_off], [2.0, 1.0]);
+        let pillbox = siege.pillbox_def.unwrap();
+        let times = [
+            pillbox.drive_to_pillbox,
+            pillbox.siege_to_pillbox,
+            pillbox.pillbox_to_siege,
+            pillbox.pillbox_to_drive,
+        ];
+        assert_eq!(times, [5.0, 3.0, 3.0, 4.0]);
+        assert_eq!([pillbox.speed_forward, pillbox.speed_backward, pillbox.rotation_speed], [0.0, 0.0, 0.4]);
+        assert_eq!([pillbox.reload_time, pillbox.dispersion], [0.925, 0.85]);
     }
 
     /// With the game's `res` directory in `WGT_RES_PATH`: the Kampfpanzer 67's siege

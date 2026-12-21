@@ -27,6 +27,7 @@ pub fn register(app: &mut base::App) -> Result<(), BindError> {
     app.register_component::<OverheatGunComponent>()?;
     app.register_component::<DualAccuracy>()?;
     app.register_component::<ShellParamsSwitcherController>()?;
+    app.register_component::<PillboxSiegeComponent>()?;
     app.register_component::<BattleFuryController>()?;
     app.register_component::<ChargeableBurstComponent>()?;
     app.register_component::<ChargeShotComponent>()?;
@@ -1073,6 +1074,49 @@ script_dict! {
         pub isActive: bool,
         /// The game time it last fired a calibrated shell at, 0 before it does.
         pub lastActiveShotTimestamp: f32,
+    }
+}
+
+component_schema! {
+    /// The siege modes of a vehicle of `mechanics/pillboxSiegeMode`, driving, its siege
+    /// mode and its pillbox mode: the client binds its siege key through it, switching
+    /// them, and shows them from it.
+    pub PillboxSiegeComponent {
+        cell {
+            /// How long its switching takes, none while it doesn't switch, for its own
+            /// client only.
+            status: Option<PillboxSiegeStatus>,
+            /// The mode it is in, and the one it switches to.
+            publicStatus: PillboxSiegePublicStatus,
+            /// Its siege key was pressed shortly.
+            fn handleShortKeyEvent();
+            /// Its siege key was held.
+            fn handleLongKeyEvent();
+        }
+    }
+}
+
+script_dict! {
+    /// `PILLBOX_SIEGE_STATUS`: how long a pillbox siege mode's switching takes.
+    #[derive(Debug, Clone)]
+    pub struct PillboxSiegeStatus {
+        /// How long it takes in all, in seconds.
+        pub baseTime: f32,
+        /// The game time it ends at.
+        pub endTime: f32,
+    }
+}
+
+script_dict! {
+    /// `PILLBOX_SIEGE_PUBLIC_STATUS`: the mode a pillbox siege mode is in, and the one
+    /// it switches to, the same while it doesn't switch.
+    #[derive(Debug, Clone)]
+    pub struct PillboxSiegePublicStatus {
+        /// The mode it is in, its `VEHICLE_SIEGE_STATE`: disabled, enabled or
+        /// pillbox enabled.
+        pub state: u8,
+        /// The mode it switches to, as `state`.
+        pub nextState: u8,
     }
 }
 

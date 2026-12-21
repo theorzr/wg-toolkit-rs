@@ -1745,6 +1745,8 @@ impl BaseThread {
             battle.staged_rocket_call(app, client, call);
         } else if let Some((_, call)) = app.decode_component::<schema::RechargeableNitroControllerCell>(component, call) {
             battle.nitro_call(app, client, call);
+        } else if let Some((_, call)) = app.decode_component::<schema::PillboxSiegeComponentCell>(component, call) {
+            battle.pillbox_siege_call(app, client, call);
         } else if let Some((_, call)) = app.decode_component::<schema::SightPointerComponentCell>(component, call) {
             battle.scanner_call(app, client, call);
         } else if let Some((_, call)) = app.decode_component::<schema::TargetDesignatorControllerCell>(component, call) {

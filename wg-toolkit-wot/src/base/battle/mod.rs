@@ -770,6 +770,28 @@ impl Battle {
 
     }
 
+    /// A cell method of its vehicle's siege modes a client called, for one with a
+    /// pillbox mode: its siege key pressed shortly or held switches them, see
+    /// [`BattleVehicle::switch_pillbox_siege`].
+    pub fn pillbox_siege_call(&mut self, app: &mut base::App, client: ClientKey, call: schema::PillboxSiegeComponentCell) {
+
+        let now = self.game_time();
+        let Some(own) = self.own(client) else { return };
+        let vehicle = &mut self.vehicles[own];
+        let driven = self.world.vehicle_mut(vehicle.id);
+
+        debug!(%client, "Received a pillbox mode's call: {call:?}");
+        let held = match call {
+            schema::PillboxSiegeComponentCell::HandleShortKeyEvent {} => false,
+            schema::PillboxSiegeComponentCell::HandleLongKeyEvent {} => true,
+        };
+
+        if let Err(e) = vehicle.switch_pillbox_siege(app, driven, client, now, held) {
+            warn!(%client, "Failed to switch the pillbox mode: {e}");
+        }
+
+    }
+
     /// A cell method of its vehicle's liquid fuel boosters a client called: they light
     /// or go out, see [`BattleVehicle::switch_liquid_boosters`].
     pub fn nitro_call(&mut self, app: &mut base::App, client: ClientKey, call: schema::RechargeableNitroControllerCell) {
