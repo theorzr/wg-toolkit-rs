@@ -168,9 +168,11 @@ const DRAINING_TEXT: &str = "This server is draining: once your battle is over, 
 /// Our choice.
 const SWITCH_LINGER: Duration = Duration::from_secs(2);
 
-/// The least time between two prebattle lists sent to a client. Our choice: each of the
-/// client's list requesters (its prebattle mode's, each mode selector's) asks again 5 s
-/// after any list it gets, so answering every request would multiply them each round.
+/// The least time between two prebattle lists sent to a client, a request sooner being
+/// answered once it is over. Our choice: each of the client's list requesters (its
+/// prebattle mode's, each mode selector's) asks again 5 s after any list it gets, so
+/// answering every request at once would multiply them each round. A requester asking
+/// gets a list, or waits for one forever.
 const PREBATTLE_LIST_INTERVAL: Duration = Duration::from_secs(1);
 
 
@@ -250,6 +252,9 @@ pub struct BaseThread {
     prebattle_of: HashMap<ClientKey, EntityId>,
     /// When each client was last sent a prebattle list, see [`PREBATTLE_LIST_INTERVAL`].
     prebattles_listed: HashMap<ClientKey, Instant>,
+    /// The prebattle list requests each client made too soon after its last list, one
+    /// per request id, answered once [`PREBATTLE_LIST_INTERVAL`] is over.
+    prebattle_lists_due: HashMap<ClientKey, Vec<PrebattleListRequest>>,
     /// The clients it asked the login app to place on another base app, draining, by the
     /// id of the request waiting for a reply, see [`Self::place`].
     placements: HashMap<u32, ClientKey>,
@@ -257,6 +262,18 @@ pub struct BaseThread {
     next_placement: u32,
     /// When it last switched a client to another base app, see [`SWITCH_LINGER`].
     last_switch: Option<Instant>,
+}
+
+/// A prebattle list request of a client answered later, see
+/// [`PREBATTLE_LIST_INTERVAL`].
+#[derive(Debug)]
+struct PrebattleListRequest {
+    /// The account it came from.
+    account: EntityKey<schema::Account>,
+    /// Its request id, which its answer goes to.
+    request_id: i16,
+    /// What it asks, see [`BaseThread::list_prebattles`].
+    args: Vec<i32>,
 }
 
 /// A client connected for a battle.
@@ -396,6 +413,7 @@ impl BaseThread {
             next_prebattle: 1,
             prebattle_of: HashMap::new(),
             prebattles_listed: HashMap::new(),
+            prebattle_lists_due: HashMap::new(),
             placements: HashMap::new(),
             next_placement: 0,
             last_switch: None,
@@ -435,6 +453,7 @@ impl BaseThread {
                 next_tick += TICK;
                 self.launch_battle();
                 self.battle_tick();
+                self.list_due_prebattles();
             }
 
             // Wait for packets until the next tick is due, no longer.
@@ -1116,6 +1135,7 @@ impl BaseThread {
         self.quit_battle(client);
         self.battle_clients.remove(&client);
         self.prebattles_listed.remove(&client);
+        self.prebattle_lists_due.remove(&client);
     }
 
     /// Take a client gone out of its prebattle, closing the prebattle if it was its
@@ -1513,17 +1533,56 @@ impl BaseThread {
     }
 
     /// The list of the prebattles of the kind the client asks, `[prebattle type, sort
-    /// key, idle only, first, last]`, which every list requester of the client gets: none
-    /// if it was just sent one, see [`PREBATTLE_LIST_INTERVAL`].
+    /// key, idle only, first, last]`, which every list requester of the client gets:
+    /// later if it was just sent one, see [`PREBATTLE_LIST_INTERVAL`].
     fn list_prebattles(&mut self, client: ClientKey, account: EntityKey<schema::Account>, request_id: i16, args: &[i32]) -> io::Result<()> {
 
         let just_listed = self.prebattles_listed.get(&client)
             .is_some_and(|listed| listed.elapsed() < PREBATTLE_LIST_INTERVAL);
         if just_listed {
-            debug!(%client, "Ignored a prebattle list request: just listed");
+            let due = self.prebattle_lists_due.entry(client).or_default();
+            due.retain(|request| request.request_id != request_id);
+            due.push(PrebattleListRequest { account, request_id, args: args.to_vec() });
+            debug!(%client, request_id, "Delayed a prebattle list request: just listed");
             return Ok(());
         }
+
         self.prebattles_listed.insert(client, Instant::now());
+        self.send_prebattle_list(client, account, request_id, args)
+
+    }
+
+    /// Answer the prebattle list requests delayed of each client whose
+    /// [`PREBATTLE_LIST_INTERVAL`] is over, see [`Self::list_prebattles`].
+    fn list_due_prebattles(&mut self) {
+
+        let due_clients = self.prebattle_lists_due.keys()
+            .copied()
+            .filter(|client| {
+                self.prebattles_listed.get(client)
+                    .is_none_or(|listed| listed.elapsed() >= PREBATTLE_LIST_INTERVAL)
+            })
+            .collect::<Vec<_>>();
+
+        for client in due_clients {
+
+            let Some(requests) = self.prebattle_lists_due.remove(&client) else { continue };
+            self.prebattles_listed.insert(client, Instant::now());
+
+            for request in requests {
+                let sent = self.send_prebattle_list(client, request.account, request.request_id, &request.args);
+                if let Err(e) = sent {
+                    warn!(%client, "Failed to list the prebattles: {e}");
+                }
+            }
+
+        }
+
+    }
+
+    /// Send the client the list of the prebattles of the kind it asks, see
+    /// [`Self::list_prebattles`].
+    fn send_prebattle_list(&mut self, client: ClientKey, account: EntityKey<schema::Account>, request_id: i16, args: &[i32]) -> io::Result<()> {
 
         let prebattle_type = args.first().copied().unwrap_or_default();
         let wanted_type = PrebattleType::from_wire(prebattle_type.into());
