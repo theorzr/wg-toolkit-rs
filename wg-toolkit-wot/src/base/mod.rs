@@ -1381,14 +1381,18 @@ impl BaseThread {
             schema::AccountBase::DoCmdInt3 { cmd: CMD_PRB_JOIN, arg0: prebattle_id, .. } => {
                 self.join_prebattle(client, account, EntityId(prebattle_id as u32))?;
             }
-            // `[vehicle inventory id]`, the vehicle the client readies with in its room.
+            // `[vehicle inventory id]`, the vehicle the client readies with in its room,
+            // refused if it has none of that id, the observer's included: the client
+            // then shows its error, and turns its spectator switch back off.
             schema::AccountBase::DoCmdInt3 { request_id, cmd: CMD_PRB_READY, arg0: vehicle_id, .. } => {
-                let vehicle_descr = self.garage.vehicle(vehicle_id)
-                    .ok_or_else(|| invalid_data("Readying with no such vehicle"))?
-                    .descr
-                    .encode();
-                let command = PrebattleCommand::Ready { vehicle_id, vehicle_descr };
-                self.prebattle_command(client, account, request_id, command)?;
+                let vehicle_descr = self.garage.vehicle(vehicle_id).map(|vehicle| vehicle.descr.encode());
+                if let Some(vehicle_descr) = vehicle_descr {
+                    let command = PrebattleCommand::Ready { vehicle_id, vehicle_descr };
+                    self.prebattle_command(client, account, request_id, command)?;
+                } else {
+                    info!(%client, vehicle_id, "Refused readying in a prebattle: no such vehicle");
+                    self.app.entity(account)?.onCmdResponse(request_id, RES_FAILURE, String::new())?;
+                }
             }
             schema::AccountBase::DoCmdInt3 { request_id, cmd: CMD_PRB_NOT_READY, .. } => {
                 self.prebattle_command(client, account, request_id, PrebattleCommand::NotReady)?;
