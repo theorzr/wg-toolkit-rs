@@ -163,6 +163,11 @@ const CONSUMABLES: [i64; 3] = [1531, 1019, 507];
 const DRAINING_TEXT: &str = "This server is draining: once your battle is over, you will move \
     to another one, and once you leave your training room, you will have to log in again.";
 
+/// What a player picking a training room's map that isn't played in training rooms is
+/// told, in a notification in their garage, the map or its mode refused. Our choice.
+const UNPLAYED_MAP_TEXT: &str = "This map or this game mode isn't played in training rooms \
+    on this server: pick another map, in standard battle.";
+
 /// How long a drained base app keeps running after it last switched a client to another
 /// base app: its switch is sent at its next poll, and sent again until acknowledged.
 /// Our choice.
@@ -675,10 +680,7 @@ impl BaseThread {
     /// or on their team's channel while it is made.
     fn tell_draining(&mut self) {
 
-        let notification_id = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(1, |since| since.as_millis() as i64);
-        let notification = draining_notification(notification_id);
+        let notification = popup_notification("Server draining", DRAINING_TEXT);
 
         for (client, &account) in &self.accounts {
             let res = self.app.entity(account)
@@ -1407,15 +1409,21 @@ impl BaseThread {
             schema::AccountBase::DoCmdIntArr { request_id, cmd: CMD_REQ_PREBATTLES, args, .. } => {
                 self.list_prebattles(client, account, request_id, &args)?;
             }
+            // Refused on a map not played in training rooms, see `Self::training_map`.
             schema::AccountBase::AccountPrebattleCreateTraining { arena_type_id, round_length, opened, comment } => {
-                let settings = PrebattleSettings {
-                    arena_type_id,
-                    round_length,
-                    opened,
-                    comment,
-                    arena_voip: PrebattleArenaVoip::default(),
-                };
-                self.create_prebattle(client, account, PrebattleType::Training, settings)?;
+                if self.training_map(arena_type_id).is_some() {
+                    let settings = PrebattleSettings {
+                        arena_type_id,
+                        round_length,
+                        opened,
+                        comment,
+                        arena_voip: PrebattleArenaVoip::default(),
+                    };
+                    self.create_prebattle(client, account, PrebattleType::Training, settings)?;
+                } else {
+                    self.refuse_training_map(client, account, arena_type_id)?;
+                    self.app.entity(account)?.onPrebattleJoinFailure(PrebattleJoinFailure::CannotCreate as u8)?;
+                }
             }
             // `[prebattle id, cluster id, 0]`, never answered: the client is shown the
             // prebattle, or told why not.
@@ -1463,9 +1471,17 @@ impl BaseThread {
                 let command = PrebattleCommand::Kick { member: EntityId(member as u32) };
                 self.prebattle_command(client, account, request_id, command)?;
             }
+            // `[arena type id]`, refused on a map not played in training rooms, see
+            // `Self::training_map`.
             schema::AccountBase::DoCmdInt3 { request_id, cmd: CMD_PRB_CH_ARENA, arg0: arena_type_id, .. } => {
-                let change = PrebattleSettingChange::Arena(arena_type_id as i32);
-                self.prebattle_command(client, account, request_id, PrebattleCommand::ChangeSetting(change))?;
+                let arena_type_id = arena_type_id as i32;
+                if self.training_map(arena_type_id).is_some() {
+                    let change = PrebattleSettingChange::Arena(arena_type_id);
+                    self.prebattle_command(client, account, request_id, PrebattleCommand::ChangeSetting(change))?;
+                } else {
+                    self.refuse_training_map(client, account, arena_type_id)?;
+                    self.app.entity(account)?.onCmdResponse(request_id, RES_FAILURE, String::new())?;
+                }
             }
             schema::AccountBase::DoCmdInt3 { request_id, cmd: CMD_PRB_CH_ROUND, arg0: round_length, .. } => {
                 let change = PrebattleSettingChange::RoundLength(round_length as i32);
@@ -1599,6 +1615,22 @@ impl BaseThread {
         let data = account::compress(&list)?;
         self.stream(client, account, request_id, &data)
 
+    }
+
+    /// The map of a training room's arena type id, if played in training rooms: of a map
+    /// in their pool, in standard battle, the only gameplay its battles have.
+    fn training_map(&self, arena_type_id: i32) -> Option<MapId> {
+        self.maps.played(arena_type_id, MapModes::TRAINING)
+            .filter(|_| ArenaGameplay::of_arena_type(arena_type_id) == Some(ArenaGameplay::Ctf))
+    }
+
+    /// Refuse a training room's map to the client, not played in training rooms, see
+    /// [`Self::training_map`], telling it why in a notification, see
+    /// [`UNPLAYED_MAP_TEXT`].
+    fn refuse_training_map(&mut self, client: ClientKey, account: EntityKey<schema::Account>, arena_type_id: i32) -> io::Result<()> {
+        info!(%client, arena_type_id, "Refused a training room's map: not played in training rooms");
+        let notification = popup_notification("Map not available", UNPLAYED_MAP_TEXT);
+        self.app.entity(account)?.receiveNotification(notification)
     }
 
     /// A prebattle of this kind the client creates from its account, with the settings
@@ -1748,9 +1780,7 @@ impl BaseThread {
         let prebattle_type = prebattle.prebattle_type;
         let (players, lineup) = prebattle.lineup();
 
-        let arena_type_id = prebattle.settings.arena_type_id;
-        let gameplay_played = ArenaGameplay::of_arena_type(arena_type_id) == Some(ArenaGameplay::Ctf);
-        let played = self.maps.played(arena_type_id, MapModes::TRAINING).filter(|_| gameplay_played);
+        let played = self.training_map(prebattle.settings.arena_type_id);
         let map = played.unwrap_or_else(|| self.maps.draw(MapModes::TRAINING));
         if played.is_none() {
             let text = format!("The room's map or gameplay isn't played in training rooms here: the battle is on {}", self.maps.def(map).name);
@@ -2160,15 +2190,21 @@ fn pickle_dict(entries: impl IntoIterator<Item = (&'static str, PickleValue)>) -
     PickleValue::Dict(entries.into_iter().map(|(key, value)| (PickleValue::Bytes(key.as_bytes().to_vec()), value)).collect())
 }
 
-/// The notification center's notification of this id telling a player its base app
-/// drains, see [`DRAINING_TEXT`]: a pop-up, kept in the center, as the client's WGNC 2.0
-/// parser (`gui.wgnc.xml`) reads it.
-fn draining_notification(notification_id: i64) -> String {
+/// A notification center's notification telling a player this, with this topic: a
+/// pop-up, kept in the center, as the client's WGNC 2.0 parser (`gui.wgnc.xml`) reads
+/// it. Its id is the time it is made at, in milliseconds.
+fn popup_notification(topic: &str, body: &str) -> String {
+
+    let notification_id = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(1, |since| since.as_millis() as i64);
+
     format!(
         "<notification><ver>2.0</ver><notification_id>{notification_id}</notification_id>\
-        <gui><popup><topic>Server draining</topic><body>{DRAINING_TEXT}</body>\
+        <gui><popup><topic>{topic}</topic><body>{body}</body>\
         <priority>high</priority></popup></gui></notification>"
     )
+
 }
 
 /// The random battle queue as a player sees it: this many players, waiting with

@@ -272,6 +272,8 @@ pub enum PrebattleTeamState {
 pub enum PrebattleJoinFailure {
     /// No prebattle of that id.
     NotFound = 2,
+    /// The prebattle could not be created, its settings refused: its map, say.
+    CannotCreate = 9,
     /// The prebattle is closed, only for those invited.
     Privacy = 10,
 }
