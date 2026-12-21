@@ -205,6 +205,8 @@ pub struct Battle {
     /// Whether its guns are loaded as it starts fighting, instead of reloading whole from
     /// then, see [`Self::start_fighting`].
     start_loaded: bool,
+    /// Its bonus type, as its clients know it: whether it has all-chat say.
+    bonus_type: ArenaBonusType,
 }
 
 /// How big a battle's teams are, and what it draws to be debugged, as the server is
@@ -243,6 +245,8 @@ pub struct BattleSetup<'a> {
     pub own_def: Option<VehicleDef>,
     /// Who fights it besides its clients, and on which team.
     pub lineup: Lineup,
+    /// Its bonus type, as its clients know it.
+    pub bonus_type: ArenaBonusType,
 }
 
 /// A client entering a battle, with its avatar.
@@ -323,7 +327,7 @@ impl Battle {
     /// allies and the enemies its team spots, see [`Participant::spot`].
     pub fn new(app: &mut base::App, setup: BattleSetup, space: SpaceKey, id: u32, arrivals: Vec<Arrival>) -> io::Result<Self> {
 
-        let BattleSetup { map, space: map_space, options, own_def, lineup } = setup;
+        let BattleSetup { map, space: map_space, options, own_def, lineup, bonus_type } = setup;
         let terrain = &map_space.terrain;
         let mut world = World::new(map_space.clone(), Some(map.def().bounds));
 
@@ -460,6 +464,7 @@ impl Battle {
             history: ShotTargetHistory::default(),
             running: false,
             start_loaded: options.start_loaded,
+            bonus_type,
         })
 
     }
@@ -483,6 +488,21 @@ impl Battle {
     /// Its clients.
     pub fn clients(&self) -> impl Iterator<Item = ClientKey> + '_ {
         self.participants.iter().map(|participant| participant.client)
+    }
+
+    /// Tell one of its clients a message of the server, on [`Self::server_channel`].
+    pub fn tell_server_message(&self, app: &mut base::App, client: ClientKey, text: &str) -> io::Result<()> {
+        let Some(participant) = self.participants.iter().find(|participant| participant.client == client) else {
+            return Ok(());
+        };
+        ChatReceiver::Avatar(participant.avatar).server_message(app, self.server_channel(), text, false)
+    }
+
+    /// The channel it tells its clients the server's messages on: all-chat if it has it,
+    /// else their team's. The client drops a message on a channel it turned off: all-chat
+    /// in a battle without it, the team's of a player alone on its team.
+    fn server_channel(&self) -> BattleChannel {
+        if self.bonus_type.has_common_chat() { BattleChannel::Common } else { BattleChannel::Team }
     }
 
     /// Its winner once a team has no vehicle left alive: the other team, or nobody, a
@@ -1092,7 +1112,7 @@ impl Battle {
                 let text = String::from_utf8_lossy(&args.strArg1.0);
                 let channel = BattleChannel::from_wire(args.int32Arg1);
                 match text.strip_prefix('/') {
-                    Some(line) => self.command(app, from, channel, line)?,
+                    Some(line) => self.command(app, from, line)?,
                     None => self.broadcast(app, from, &text, channel)?,
                 }
 
@@ -1123,8 +1143,8 @@ impl Battle {
 
     }
 
-    /// A participant's command to the server, its chat line after its `/`, sent on this
-    /// channel, answered to it alone on it, as a message of the server, see
+    /// A participant's command to the server, its chat line after its `/`, answered to it
+    /// alone on [`Self::server_channel`], as a message of the server, see
     /// `ChatReceiver::server_message`:
     ///
     /// ```text
@@ -1146,7 +1166,7 @@ impl Battle {
     ///   /noclip                its vehicle flying through everything if it wasn't,
     ///                          else falling again, see `noclip_command`
     /// ```
-    fn command(&mut self, app: &mut base::App, from: usize, channel: BattleChannel, line: &str) -> io::Result<()> {
+    fn command(&mut self, app: &mut base::App, from: usize, line: &str) -> io::Result<()> {
 
         let mut words = line.split_whitespace();
         let reply = match words.next() {
@@ -1164,6 +1184,7 @@ impl Battle {
         };
 
         let avatar = self.participants[from].avatar;
+        let channel = self.server_channel();
         match reply {
             Ok(text) => ChatReceiver::Avatar(avatar).server_message(app, channel, &text, false),
             Err(text) => ChatReceiver::Avatar(avatar).server_message(app, channel, &text, true),

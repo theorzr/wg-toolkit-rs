@@ -13,6 +13,15 @@ pub enum ArenaBonusType {
     Training = 2,
 }
 
+impl ArenaBonusType {
+
+    /// Whether its battles have all-chat, their common channel.
+    pub fn has_common_chat(self) -> bool {
+        matches!(self, Self::Training)
+    }
+
+}
+
 /// How the client shows a battle, numbered as its `ARENA_GUI_TYPE`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArenaGuiType {

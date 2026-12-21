@@ -652,7 +652,8 @@ impl BaseThread {
     }
 
     /// Tell its players it drains, see [`DRAINING_TEXT`]: those in their garage with a
-    /// notification, those in a battle in its chat.
+    /// notification, those in a battle in its chat, see [`Battle::tell_server_message`],
+    /// or on their team's channel while it is made.
     fn tell_draining(&mut self) {
 
         let notification_id = SystemTime::now()
@@ -670,16 +671,25 @@ impl BaseThread {
         }
 
         for (client, battle_client) in &self.battle_clients {
-            let Some(avatar) = battle_client.avatar else { continue };
-            let res = ChatReceiver::Avatar(avatar).server_message(
-                &mut self.app,
-                BattleChannel::Team,
-                DRAINING_TEXT,
-                false,
-            );
+
+            let res =
+                if let Some(battle) = self.battles.get(&battle_client.battle) {
+                    battle.tell_server_message(&mut self.app, *client, DRAINING_TEXT)
+                } else if let Some(avatar) = battle_client.avatar {
+                    ChatReceiver::Avatar(avatar).server_message(
+                        &mut self.app,
+                        BattleChannel::Team,
+                        DRAINING_TEXT,
+                        false,
+                    )
+                } else {
+                    continue;
+                };
+
             if let Err(e) = res {
                 warn!(%client, "Failed to tell a client the server drains: {e}");
             }
+
         }
 
     }
@@ -892,7 +902,15 @@ impl BaseThread {
                 continue;
             }
             
-            if let Err(e) = self.make_battle(id, gathering.map, gathering.gameplay, gathering.arrivals, gathering.lineup) {
+            let made = self.make_battle(
+                id,
+                gathering.map,
+                gathering.gameplay,
+                gathering.arrivals,
+                gathering.lineup,
+                gathering.bonus_type,
+            );
+            if let Err(e) = made {
                 warn!(battle = id, "Failed to make a battle: {e}");
             }
 
@@ -901,7 +919,8 @@ impl BaseThread {
     }
 
     /// Make a battle for these clients, in a space of its own with its map of
-    /// [`Self::maps`], its space of this gameplay loaded, with this lineup.
+    /// [`Self::maps`], its space of this gameplay loaded, with this lineup, of this bonus
+    /// type.
     fn make_battle(
         &mut self,
         id: u32,
@@ -909,6 +928,7 @@ impl BaseThread {
         gameplay: ArenaGameplay,
         arrivals: Vec<Arrival>,
         lineup: Lineup,
+        bonus_type: ArenaBonusType,
     ) -> io::Result<()> {
 
         let map_space = self.maps.space(map, gameplay)
@@ -945,6 +965,7 @@ impl BaseThread {
             options: self.battle_options.clone(),
             own_def,
             lineup,
+            bonus_type,
         };
 
         let clients = arrivals.len();
