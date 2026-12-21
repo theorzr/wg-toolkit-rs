@@ -61,6 +61,11 @@
 //!    the server must use to say it broke: its 100 m chunk's id and its index there.
 //!    One destructible can be several placed models, all numbered the same, or one
 //!    speed tree of [`bin::Sptr`], its kind its `.srt` file's in `destructibles.xml`.
+//! 6. [`bin::Gobj`] places CGF prefabs whole, a map's scenario, and [`prefab::Prefab`]
+//!    reads each `.prefab` file and those it refers to: its active objects that are
+//!    static obstacles each give a model's `.havok` collision, in the prefab's frame.
+//!    Their triangles go into the statics too, solid ones in the usual case. Mountain
+//!    Pass's bridge is one.
 //!
 //! # Foliage
 //!
@@ -101,6 +106,7 @@ pub mod foliage;
 pub mod contact;
 pub mod water;
 pub mod files;
+pub mod prefab;
 mod grid;
 
 use std::io;

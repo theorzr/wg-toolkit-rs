@@ -13,6 +13,7 @@ mod bsmi;
 mod wgde;
 mod sptr;
 mod bwwa;
+mod gobj;
 
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
 
@@ -23,6 +24,7 @@ use crate::util::fnv::fnv1a_64;
 pub use bwt2::{Bwt2, TerrainSettings1, TerrainSettings2, TerrainChunk, OutlandCascade};
 pub use wgde::{Wgde, WgdeDestructible, TREE_INSTANCE};
 pub use sptr::{Sptr, SpeedTreeId, SpeedTreeInstance};
+pub use gobj::{Gobj, PrefabInstance, PREFAB_INSTANCE};
 pub use bwsg::{Bwsg, ModelInfo, PositionInfo};
 pub use bwwa::{Bwwa, WaterBody, WaterVertex};
 pub use bwal::{Bwal, AssetInfo, AssetType};

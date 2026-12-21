@@ -1,7 +1,9 @@
 //! A space's static models, what its `space.bin` places: each placed model of
 //! [`Bsmi`] is one of [`Bsmo`]'s, whose [`Collision`], when it has one, is a `.havok`
 //! file. Models without one are decor nothing collides with, fallen branches or bricks.
-//! See the [`super`] module for how this fits with the other sources.
+//! Some maps also place CGF prefabs whole, see [`Gobj`] and [`Prefab`], Mountain Pass's
+//! bridge say: their static obstacles' collisions are `.havok` files the same way. See
+//! the [`super`] module for how this fits with the other sources.
 //!
 //! # What the statics hold
 //!
@@ -10,8 +12,9 @@
 //! - **Triangles**: every triangle of every body of every placed model visible in the
 //!   battle, moved into the world by its placement's transform. Each [`StaticTriangle`]
 //!   keeps its bounds and normal, computed once, and where it came from: its placed
-//!   model (`instance`, its index in [`Bsmi`]), its body's material kind and its
-//!   [`StaticBodyKind`]. Malinovka has about 1.2 million.
+//!   model (`instance`, its index in [`Bsmi`], or its placed prefab's
+//!   [`PrefabInstance::instance`]), its body's material kind and its
+//!   [`StaticBodyKind`]. Malinovka has about 460,000.
 //! - **Grids**: one per [`StaticBodyKind`], so a test asks only for the kind it cares
 //!   about. Each maps a square cell of the ground plane, `GRID_CELL` (8 m) wide, to the
 //!   triangles whose bounds overlap it. A triangle across several cells is in each of
@@ -108,10 +111,11 @@ use crate::speedtree::SpeedTree;
 use super::destructibles::{
     scaled_health, DestructibleDefs, DestructibleFallDef, DestructibleKind, DestructibleModuleDef,
 };
-use super::bin::{StaticModelInstance, SpeedTreeId, Bsmi, Bsmo, Bwst, Wgde};
+use super::bin::{StaticModelInstance, PrefabInstance, SpeedTreeId, Bsmi, Bsmo, Bwst, Gobj, Wgde};
 use super::contact::nearest_on_triangle;
 use super::files::SpaceFiles;
 use super::grid::SpaceGrid;
+use super::prefab::Prefab;
 
 
 /// How wide a cell of the triangles' grids is, in metres. Our choice: about a hull's
@@ -202,7 +206,8 @@ pub struct DestructibleSpeedTree {
     pub fall: Option<DestructibleFallDef>,
 }
 
-/// A static model's collision as it is placed, loaded once for all its placements.
+/// A static model's collision as it is placed, loaded once for all its placements: a
+/// placed model's of [`Bsmi`], or a placed prefab's obstacle's, see [`Prefab`].
 struct ModelCollision {
     /// Its bodies.
     collision: Arc<Collision>,
@@ -221,7 +226,8 @@ pub struct StaticTriangle {
     pub bounds: [Vec3; 2],
     /// Its unit normal, its vertices' winding deciding its side; zero if degenerate.
     pub normal: Vec3,
-    /// Which placed model it is of, its index in [`Bsmi`], or which tree's trunk, its
+    /// Which placed model it is of, its index in [`Bsmi`], which placed prefab, its
+    /// [`PrefabInstance::instance`], or which tree's trunk, its
     /// [`SpeedTreeId::instance`].
     pub instance: u32,
     /// Its body's material kind, see [`crate::havok::collision::CollisionBody`].
@@ -388,21 +394,15 @@ impl Statics {
                 continue;
             }
             let Some(havok) = models.models.get(instance.model as usize).and_then(|model| model.havok_fnv) else { continue };
-            let collision = collisions.entry(havok).or_insert_with(|| {
+            let model_collision = collisions.entry(havok).or_insert_with(|| {
                 let Some(path) = files.strings.get_string(havok) else {
                     warn!(space = space_dir, hash = havok, "Failed to find a static model's collision path");
                     return None;
                 };
-                let collision = Collision::load(files.fs, path)
-                    .inspect_err(|e| warn!(space = space_dir, path, "Failed to load a static model's collision: {e}"))
-                    .ok()?;
-                let kinds = collision.bodies.iter()
-                    .map(|body| StaticBodyKind::of(definitions, path, &body.name, body.material_kind))
-                    .collect::<Vec<_>>();
-                let under_ramps = under_ramps(&collision, &kinds);
-                Some(ModelCollision { collision: Arc::new(collision), kinds, under_ramps })
+                ModelCollision::load(files, definitions, path)
             });
-            let Some(ModelCollision { collision, kinds, under_ramps }) = &*collision else { continue };
+            let Some(model_collision) = &*model_collision else { continue };
+            let collision = &model_collision.collision;
 
             // Of a model placed in parts, the bodies of its part only.
             let together = &parts[&(havok, placement_key(instance))];
@@ -410,23 +410,54 @@ impl Statics {
                 .map(|&part| part_material_kind(collision, &files.strings, &models, &instances.instances[part]))
                 .collect::<Vec<_>>();
 
-            for ((body, &kind), under_ramps) in collision.bodies.iter().zip(kinds.iter()).zip(under_ramps) {
+            for (body_index, body) in collision.bodies.iter().enumerate() {
                 let owner = together.iter()
                     .zip(&part_kinds)
                     .find(|(_, part_kind)| **part_kind == Some(body.material_kind))
                     .map_or(together[0], |(&part, _)| part);
-                if owner != index {
-                    continue;
-                }
-                for (triangle, &under_ramp) in body.triangles.iter().zip(under_ramps) {
-                    let vertices = triangle.map(|vertex| instance.transform.transform_point3(vertex));
-                    triangles.push(StaticTriangle {
-                        shells_pass: body.shells_pass(),
-                        vehicles_pass: body.vehicles_pass() || under_ramp,
-                        ..StaticTriangle::new(vertices, index as u32, body.material_kind, kind)
-                    });
+                if owner == index {
+                    model_collision.push_body(body_index, instance.transform, index as u32, &mut triangles);
                 }
             }
+        }
+
+        // The prefabs placed whole, their static obstacles' bodies all.
+        let prefabs = match files.bin.read_section::<Gobj>() {
+            Ok(section) => section.prefabs,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => {
+                warn!(space = space_dir, "Failed to read the placed prefabs: {e}");
+                Vec::new()
+            }
+        };
+        let mut prefab_collisions: HashMap<String, Option<ModelCollision>> = HashMap::new();
+        for (index, prefab_instance) in prefabs.iter().enumerate() {
+
+            if prefab_instance.visibility_mask & visibility_mask == 0 {
+                continue;
+            }
+            let Some(path) = files.strings.get_string(prefab_instance.prefab_fnv) else {
+                warn!(space = space_dir, hash = prefab_instance.prefab_fnv, "Failed to find a placed prefab's path");
+                continue;
+            };
+            let prefab = match Prefab::load(files.fs, path) {
+                Ok(prefab) => prefab,
+                Err(e) => {
+                    warn!(space = space_dir, path, "Failed to load a placed prefab: {e}");
+                    continue;
+                }
+            };
+
+            for obstacle in prefab.obstacles() {
+                let model_collision = prefab_collisions.entry(obstacle.collision_path().to_string())
+                    .or_insert_with(|| ModelCollision::load(files, definitions, obstacle.collision_path()));
+                let Some(model_collision) = model_collision else { continue };
+                let transform = prefab_instance.transform * obstacle.transform();
+                for body_index in 0..model_collision.collision.bodies.len() {
+                    model_collision.push_body(body_index, transform, PrefabInstance::instance(index), &mut triangles);
+                }
+            }
+
         }
 
         // Those that the client numbers and the game lists as destructible, models and
@@ -605,6 +636,49 @@ fn placement_key(instance: &StaticModelInstance) -> [u32; 12] {
 /// [`UNDER_RAMP_MARGIN`] above it. A vehicle sinking into a ramp, a house's floor or a
 /// pile of sandbags, drives over the detailed body inside it, the solid one shells hit:
 /// these triangles are those vehicles pass. A ramp's own triangles aren't.
+impl ModelCollision {
+
+    /// Load a model's collision, a `.havok` resource of the space's files, its bodies'
+    /// kinds from these destructibles: none if it fails to, which is logged.
+    fn load(files: &SpaceFiles, definitions: &DestructibleDefs, path: &str) -> Option<Self> {
+
+        let collision = Collision::load(files.fs, path)
+            .inspect_err(|e| warn!(space = files.dir, path, "Failed to load a static model's collision: {e}"))
+            .ok()?;
+
+        let kinds = collision.bodies.iter()
+            .map(|body| StaticBodyKind::of(definitions, path, &body.name, body.material_kind))
+            .collect::<Vec<_>>();
+        let under_ramps = under_ramps(&collision, &kinds);
+
+        Some(Self {
+            collision: Arc::new(collision),
+            kinds,
+            under_ramps,
+        })
+
+    }
+
+    /// Push the triangles of one of its bodies, placed by this transform, of this
+    /// instance.
+    fn push_body(&self, body_index: usize, transform: Affine3A, instance: u32, triangles: &mut Vec<StaticTriangle>) {
+
+        let body = &self.collision.bodies[body_index];
+        let kind = self.kinds[body_index];
+
+        for (triangle, &under_ramp) in body.triangles.iter().zip(&self.under_ramps[body_index]) {
+            let vertices = triangle.map(|vertex| transform.transform_point3(vertex));
+            triangles.push(StaticTriangle {
+                shells_pass: body.shells_pass(),
+                vehicles_pass: body.vehicles_pass() || under_ramp,
+                ..StaticTriangle::new(vertices, instance, body.material_kind, kind)
+            });
+        }
+
+    }
+
+}
+
 fn under_ramps(collision: &Collision, kinds: &[StaticBodyKind]) -> Vec<Vec<bool>> {
 
     let ramps = collision.bodies.iter()
@@ -672,6 +746,7 @@ mod tests {
 
     use glam::Quat;
 
+    use crate::space::bin::PREFAB_INSTANCE;
     use crate::res::fs::ResFilesystem;
 
     use super::*;
@@ -729,7 +804,7 @@ mod tests {
         let fs = ResFilesystem::new(res).unwrap();
         let destructibles = DestructibleDefs::load(&fs).unwrap();
         let mut files = SpaceFiles::open(&fs, "spaces/02_malinovka").unwrap();
-        assert_eq!(Statics::load(&mut files, &destructibles, u32::MAX).unwrap().len(), 1_295_620);
+        assert_eq!(Statics::load(&mut files, &destructibles, u32::MAX).unwrap().len(), 461_225);
 
         let mut files = SpaceFiles::open(&fs, "spaces/120_graf_zeppelin_scc").unwrap();
         let statics = Statics::load(&mut files, &destructibles, u32::MAX).unwrap();
@@ -751,6 +826,26 @@ mod tests {
         assert_eq!((post.chunk_id, post.index, post.kind, post.health), (0x8083, 21, DestructibleKind::FallingAtom, 10.0));
         let crate_box = statics.destructible(5396).unwrap();
         assert_eq!((crate_box.chunk_id, crate_box.index, crate_box.kind), (0x8083, 9, DestructibleKind::Fragile));
+    }
+
+    /// With the game's `res` directory in `WGT_RES_PATH`: Mountain Pass's bridge, of
+    /// the prefab its scenario places, its deck 0.9 m above the river's bank where a
+    /// vehicle drives onto it.
+    #[test]
+    fn real_prefab_statics() {
+
+        let Ok(res) = std::env::var("WGT_RES_PATH") else { return };
+        let fs = ResFilesystem::new(res).unwrap();
+        let destructibles = DestructibleDefs::load(&fs).unwrap();
+        let mut files = SpaceFiles::open(&fs, "spaces/37_caucasus").unwrap();
+        let statics = Statics::load(&mut files, &destructibles, u32::MAX).unwrap();
+
+        let deck = statics.triangles_at(StaticBodyKind::Solid, Vec2::new(50.98, 74.61))
+            .filter(|(triangle, _)| triangle.instance & PREFAB_INSTANCE != 0)
+            .map(|(_, height)| height)
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!((0.8..1.1).contains(&deck), "{deck}");
+
     }
 
 }
