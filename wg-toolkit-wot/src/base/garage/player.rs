@@ -1,9 +1,11 @@
 //! The players, standing in for their stored accounts: each has the account id the
 //! login app gives its name. They all have the same garage, see `Garage`.
 
+use serde::{Deserialize, Serialize};
+
 
 /// A client's player, standing in for its stored account.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Player {
     /// Its account's id, its `databaseID`.
     pub id: u64,

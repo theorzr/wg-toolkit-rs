@@ -1,9 +1,11 @@
 //! A battle's two teams, see [`Team`].
 
+use serde::{Deserialize, Serialize};
+
 
 /// One of a battle's two teams, numbered as the clients know them: a vehicle's `team`
 /// in `vehiclesInfo`, the arena's `team1` and `team2` spawns, a battle's winner.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Team {
     /// Team one.
     One = 1,

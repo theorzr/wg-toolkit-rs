@@ -7,10 +7,9 @@
 //!   advertise   the address each client is told to reach it at
 //!   garage      who a player is, their account and its vehicles, the shop
 //!   map         the maps battles are on, in which modes, their spaces loaded as needed
-//!   prebattle   the rooms players gather in before a battle: training rooms
 //!   messenger   the chat protocol of battles and prebattles
 //!   courier     how calls reach players' accounts, here or on other base apps
-//!   load        how busy it is, as it tells the app above
+//!   global      what lives once in the cluster: the training list, each prebattle
 //!   battle      its battles, each with its vehicles and bots
 //!   physics     how vehicles move in a battle's world
 //!   ballistics  what shells do: guns, flights, armour
@@ -20,9 +19,9 @@
 mod advertise;
 mod garage;
 mod map;
-mod prebattle;
 mod messenger;
 mod courier;
+mod global;
 mod battle;
 pub mod physics;
 mod ballistics;
@@ -72,18 +71,20 @@ use crate::game::arena_defs::ArenaGameplay;
 use crate::game::item_prices::ItemPrices;
 use crate::game::schema;
 
-use prebattle::{
-    Prebattle, PrebattleArenaVoip, PrebattleCommand, PrebattleCommandOutcome, PrebattleJoinFailure,
-    PrebattleMember, PrebattleRoster, PrebattleSettingChange, PrebattleSettings, PrebattleType,
+use global::prebattle::{
+    Prebattle, PrebattleArenaVoip, PrebattleCall, PrebattleCallOutcome, PrebattleCommand, PrebattleJoinFailure,
+    PrebattleRoster, PrebattleSettingChange, PrebattleSettings, PrebattleSetup,
 };
 use battle::{
     ArenaBonusType, ArenaGuiType, Arrival, Battle, BattleOptions, BattleSetup, Gathering, Lineup, Team,
 };
+use messenger::{BattleChannel, ChatAction, BROADCAST_UNIT_MESSAGE};
 use garage::contacts::{self, REQUEST_USERS_ROSTER_COMMAND};
-use messenger::{BattleChannel, ChatAction};
-use courier::AccountCourier;
-use garage::account::{self, Garage};
+use global::training::{Training, TrainingCall};
+use courier::{AccountCourier, AccountMail};
 use map::{MapId, MapModes, MapRegistry};
+use garage::account::{self, Garage};
+use global::{Global, GlobalName};
 use garage::player::Player;
 use ballistics::gun::Gun;
 use debug::DebugChannels;
@@ -173,6 +174,11 @@ const DRAINING_TEXT: &str = "This server is draining: once your battle is over, 
 /// told, in a notification in their garage, the map or its mode refused. Our choice.
 const UNPLAYED_MAP_TEXT: &str = "This map or this game mode isn't played in training rooms \
     on this server: pick another map, in standard battle.";
+
+/// What a prebattle's players are told when its battle can't start, some of its players
+/// on another base app than the prebattle's. Our choice.
+const REMOTE_FIGHTERS_TEXT: &str = "Some players of this room are on another server: \
+    their battles can't start yet.";
 
 /// How long a drained base app keeps running after it last switched a client to another
 /// base app: its switch is sent at its next poll, and sent again until acknowledged.
@@ -285,12 +291,18 @@ pub struct BaseThread {
     battles: HashMap<u32, Battle>,
     /// The id of the next battle.
     next_battle: u32,
-    /// The prebattles, by id.
-    prebattles: HashMap<EntityId, Prebattle>,
-    /// The id of the next prebattle.
-    next_prebattle: u32,
-    /// The prebattle each client in one is in.
-    prebattle_of: HashMap<ClientKey, EntityId>,
+    /// The globals it hosts, by name, see the `global` module.
+    globals: HashMap<GlobalName, Global>,
+    /// The globals each of its players is in, on its account or away in a battle, by
+    /// account id, as they tell it, see [`AccountMail::Joined`].
+    globals_joined: HashMap<u64, Vec<GlobalName>>,
+    /// The call to the training global each player makes once out of its prebattle,
+    /// which it leaves first, by account id, see [`Self::leave_then_call_training`].
+    training_after_leave: HashMap<u64, TrainingCall>,
+    /// The account ids of the creators of the prebattles it asked the login app to
+    /// place, as the training global, by the id of the request waiting for a reply, see
+    /// [`Self::place_prebattle`].
+    prebattle_placements: HashMap<u32, u64>,
     /// When each client was last sent a prebattle list, see [`PREBATTLE_LIST_INTERVAL`].
     prebattles_listed: HashMap<ClientKey, Instant>,
     /// The prebattle list requests each client made too soon after its last list, one
@@ -309,8 +321,6 @@ pub struct BaseThread {
 /// [`PREBATTLE_LIST_INTERVAL`].
 #[derive(Debug)]
 struct PrebattleListRequest {
-    /// The account it came from.
-    account: EntityKey<schema::Account>,
     /// Its request id, which its answer goes to.
     request_id: i16,
     /// What it asks, see [`BaseThread::list_prebattles`].
@@ -454,9 +464,10 @@ impl BaseThread {
             gatherings: HashMap::new(),
             battles: HashMap::new(),
             next_battle: 1,
-            prebattles: HashMap::new(),
-            next_prebattle: 1,
-            prebattle_of: HashMap::new(),
+            globals: HashMap::new(),
+            globals_joined: HashMap::new(),
+            training_after_leave: HashMap::new(),
+            prebattle_placements: HashMap::new(),
             prebattles_listed: HashMap::new(),
             prebattle_lists_due: HashMap::new(),
             placements: HashMap::new(),
@@ -502,6 +513,7 @@ impl BaseThread {
 
             if self.draining {
                 self.kick_garage();
+                self.drop_empty_training();
             }
 
             if self.draining && self.drained() {
@@ -598,19 +610,29 @@ impl BaseThread {
                                 warn!(client = %event.client, action_id, "Failed to answer a chat action: {e}");
                             }
                         }
-                        None => match self.app.decode::<schema::AccountBase>(event.entity, &event.call) {
-                            Some((account, request)) => {
-                                if let Err(e) = self.account_request(event.client, account, request, name) {
-                                    warn!(client = %event.client, "Failed to answer {name}: {e}");
+                        None => {
+                            match self.app.decode::<schema::AccountBase>(event.entity, &event.call) {
+                                Some((account, request)) => {
+                                    if let Err(e) = self.account_request(event.client, account, request, name) {
+                                        warn!(client = %event.client, "Failed to answer {name}: {e}");
+                                    }
+                                }
+                                None => {
+                                    warn!(client = %event.client, "Left a request unanswered: {name}");
                                 }
                             }
-                            None => warn!(client = %event.client, "Left a request unanswered: {name}"),
                         }
                     }
                 }
-                base::Event::CellMethod(event) => self.cell_method(event.client, event.entity, &event.call),
-                base::Event::Entered(event) => self.entity_entered(event.client, event.entity),
-                base::Event::ComponentMethod(event) => self.component_method(event.client, event.component, &event.call),
+                base::Event::CellMethod(event) => {
+                    self.cell_method(event.client, event.entity, &event.call);
+                }
+                base::Event::Entered(event) => {
+                    self.entity_entered(event.client, event.entity);
+                }
+                base::Event::ComponentMethod(event) => {
+                    self.component_method(event.client, event.component, &event.call);
+                }
                 base::Event::NrlToCell(event) => {
                     info!(client = %event.client, "Ignored an NRL message to the cell: {:?}", event.stream);
                 }
@@ -663,22 +685,83 @@ impl BaseThread {
                 }
                 LinkEvent::Message((), Message::Bye) => return false,
                 LinkEvent::Message((), Message::ClientCall { account_id, data }) => {
-                    let mut courier = AccountCourier::new(&mut self.app, &self.link);
-                    if let Err(e) = courier.deliver(account_id, &data) {
-                        warn!(account_id, "Failed to make a call of another base app: {e}");
-                    }
+                    self.receive_mail(account_id, &data);
                 }
-                LinkEvent::Message((), Message::GlobalHost { request_id, name, .. }) => {
-                    debug!(name, "Refused to host a global: none known");
-                    if let Err(e) = self.link.send(&Message::GlobalHosted { request_id, hosted: false }) {
-                        warn!(name, "Failed to answer the login app: {e}");
-                    }
+                LinkEvent::Message((), Message::GlobalHost { request_id, name, state }) => {
+                    self.host_global(request_id, name, &state);
+                }
+                LinkEvent::Message((), Message::GlobalPlaced { request_id, placed }) => {
+                    self.prebattle_placed(request_id, placed);
+                }
+                LinkEvent::Message((), Message::GlobalCall { name, data }) => {
+                    self.global_call(&name, &data);
                 }
                 LinkEvent::Message((), message) => warn!("Received an unexpected message from the login app: {message:?}"),
             }
         }
 
         true
+
+    }
+
+    /// A mail to the account of this account id, from another base app or from itself
+    /// through the login app, see [`AccountMail`]. A player said in a global but gone
+    /// from here meanwhile is said gone to it. One out of its prebattle makes the call to
+    /// the training global it left it for, see [`Self::leave_then_call_training`].
+    fn receive_mail(&mut self, account_id: u64, data: &[u8]) {
+
+        let mail = match AccountMail::from_bytes(data) {
+            Ok(mail) => mail,
+            Err(e) => {
+                warn!(account_id, "Failed to read a mail to an account: {e}");
+                return;
+            }
+        };
+
+        match mail {
+            AccountMail::Call(call) => {
+                let mut courier = AccountCourier::new(&mut self.app, &self.link);
+                if let Err(e) = courier.deliver(account_id, &call) {
+                    warn!(account_id, "Failed to make a call of another base app: {e}");
+                }
+            }
+            AccountMail::Stream { request_id, data } => {
+                let Some(client) = self.account_client(account_id) else {
+                    debug!(account_id, "Ignored a stream to an account not here");
+                    return;
+                };
+                let Some(&account) = self.accounts.get(&client) else { return };
+                if let Err(e) = self.stream(client, account, request_id, &data) {
+                    warn!(%client, "Failed to stream to an account: {e}");
+                }
+            }
+            AccountMail::Joined(name) => {
+                if self.players.values().any(|player| player.id == account_id) {
+                    let joined = self.globals_joined.entry(account_id).or_default();
+                    if !joined.contains(&name) {
+                        joined.push(name);
+                    }
+                } else {
+                    self.global_gone(name, account_id);
+                }
+            }
+            AccountMail::Left(name) => {
+
+                if let Some(joined) = self.globals_joined.get_mut(&account_id) {
+                    joined.retain(|joined_name| *joined_name != name);
+                    if joined.is_empty() {
+                        self.globals_joined.remove(&account_id);
+                    }
+                }
+
+                if matches!(name, GlobalName::Prebattle(_)) {
+                    if let Some(call) = self.training_after_leave.remove(&account_id) {
+                        self.call_global(GlobalName::Training, call.to_bytes());
+                    }
+                }
+
+            }
+        }
 
     }
 
@@ -782,14 +865,14 @@ impl BaseThread {
 
     }
 
-    /// Kick the clients of its garage, but those in a prebattle, see [`KICKED_DRAINING`]:
+    /// Kick the clients of its garage, but those in a global, see [`KICKED_DRAINING`]:
     /// the client hangs when switched to another base app from its garage, resetting its
     /// entities, and logs off when switched without.
     fn kick_garage(&mut self) {
 
         let clients = self.accounts.keys()
             .copied()
-            .filter(|client| !self.prebattle_of.contains_key(client))
+            .filter(|client| !self.players.get(client).is_some_and(|player| self.globals_joined.contains_key(&player.id)))
             .collect::<Vec<_>>();
 
         for client in clients {
@@ -799,13 +882,39 @@ impl BaseThread {
 
     }
 
+    /// Drop the training global once its list is empty, draining, see
+    /// [`Self::drained`]: the next call hosts it on another base app.
+    fn drop_empty_training(&mut self) {
+
+        let training_empty = self.globals.get(&GlobalName::Training)
+            .and_then(Global::training)
+            .is_some_and(Training::is_empty);
+        if !training_empty {
+            return;
+        }
+
+        self.globals.remove(&GlobalName::Training);
+        self.drop_global(GlobalName::Training);
+        info!("Dropped the training global: draining, its list empty");
+
+    }
+
+    /// Tell the login app it no longer hosts the global of this name.
+    fn drop_global(&self, name: GlobalName) {
+        if let Err(e) = self.link.send(&Message::GlobalDropped { name: name.to_link() }) {
+            warn!(?name, "Failed to tell the login app it dropped a global: {e}");
+        }
+    }
+
     /// Whether it has no client left, nor any switching to it, the last it switched to
-    /// another base app given time to receive it, see [`SWITCH_LINGER`].
+    /// another base app given time to receive it, see [`SWITCH_LINGER`], and no longer
+    /// hosts any global, see [`Self::drop_empty_training`].
     fn drained(&self) -> bool {
         let switches_sent = self.last_switch.is_none_or(|last_switch| last_switch.elapsed() >= SWITCH_LINGER);
         self.players.is_empty()
             && self.pending_switches.is_empty()
             && self.pending_returns.is_empty()
+            && self.globals.is_empty()
             && switches_sent
     }
 
@@ -941,30 +1050,39 @@ impl BaseThread {
     }
 
     /// Forget a client gone: its player, its account or its battle, its place in the
-    /// queue, and its prebattle, quitting from its garage or its prebattle's battle. A
+    /// queue, and its globals, quitting from its garage or a prebattle's battle. A
     /// client switching between them is no longer its player's then. A client whose
-    /// player it forgets left this base app: the login app is told it no longer hosts it.
+    /// player it forgets left this base app: the login app is told it no longer hosts it,
+    /// and the globals it is in that it is gone.
     fn forget(&mut self, client: ClientKey) {
 
-        let player = self.players.remove(&client);
-        if let Some(player) = &player {
+        if let Some(player) = self.players.remove(&client) {
+
             if let Err(e) = self.link.send(&Message::ClientGone { account_id: player.id }) {
                 debug!(%client, "Failed to tell the login app a client left: {e}");
             }
+
+            self.training_after_leave.remove(&player.id);
+            for name in self.globals_joined.remove(&player.id).unwrap_or_default() {
+                self.global_gone(name, player.id);
+            }
+
         }
 
-        if let Some(account) = self.accounts.remove(&client) {
-            self.drop_prebattle_member(client, account);
-        } else if let Some(player) = player.filter(|_| self.battle_clients.contains_key(&client)) {
-            self.drop_prebattle_fighter(player.id);
-        }
-
+        self.accounts.remove(&client);
         self.dequeue(client);
         self.quit_battle(client);
         self.battle_clients.remove(&client);
         self.prebattles_listed.remove(&client);
         self.prebattle_lists_due.remove(&client);
 
+    }
+
+    /// The client of the player of this account id, on its account here.
+    fn account_client(&self, account_id: u64) -> Option<ClientKey> {
+        self.accounts.keys()
+            .copied()
+            .find(|client| self.players.get(client).is_some_and(|player| player.id == account_id))
     }
 
     // -- Accounts --
@@ -983,7 +1101,9 @@ impl BaseThread {
         info!(%client, %account, "Created the account");
 
         self.app.entity(account)?.showGUI(show_gui_ctx(id))?;
-        self.rejoin_prebattle(client, account, id)
+        self.back_to_globals(id);
+
+        Ok(())
 
     }
 
@@ -1097,11 +1217,11 @@ impl BaseThread {
                 debug!(%client, "Ignored a chat action: {action}");
             }
             schema::AccountBase::MessengerOnActionByClientChat2 { action_id, request_id, args } => {
-                self.prebattle_chat(client, account, action_id, request_id, args)?;
+                self.prebattle_chat(client, action_id, request_id, args);
             }
             // `[prebattle type, sort key, idle only, first, last]`.
             schema::AccountBase::DoCmdIntArr { request_id, cmd: CMD_REQ_PREBATTLES, args, .. } => {
-                self.list_prebattles(client, account, request_id, &args)?;
+                self.list_prebattles(client, request_id, &args);
             }
             // Refused on a map not played in training rooms, see `Self::training_map`.
             schema::AccountBase::AccountPrebattleCreateTraining { arena_type_id, round_length, opened, comment } => {
@@ -1113,7 +1233,7 @@ impl BaseThread {
                         comment,
                         arena_voip: PrebattleArenaVoip::default(),
                     };
-                    self.create_prebattle(client, account, PrebattleType::Training, settings)?;
+                    self.create_prebattle(client, settings)?;
                 } else {
                     self.refuse_training_map(client, account, arena_type_id)?;
                     self.app.entity(account)?.onPrebattleJoinFailure(PrebattleJoinFailure::CannotCreate as u8)?;
@@ -1122,7 +1242,7 @@ impl BaseThread {
             // `[prebattle id, cluster id, 0]`, never answered: the client is shown the
             // prebattle, or told why not.
             schema::AccountBase::DoCmdInt3 { cmd: CMD_PRB_JOIN, arg0: prebattle_id, .. } => {
-                self.join_prebattle(client, account, EntityId(prebattle_id as u32))?;
+                self.join_prebattle(client, EntityId(prebattle_id as u32))?;
             }
             // `[vehicle inventory id]`, the vehicle the client readies with in its room,
             // refused if it has none of that id, the observer's included: the client
@@ -1197,7 +1317,7 @@ impl BaseThread {
             }
             schema::AccountBase::DoCmdInt3 { request_id, cmd: CMD_PRB_LEAVE, .. } => {
                 self.app.entity(account)?.onCmdResponse(request_id, RES_SUCCESS, String::new())?;
-                self.leave_prebattle(client, account)?;
+                self.leave_prebattle(client);
             }
             // Accepted without effect, as nothing depends on them yet.
             schema::AccountBase::DoCmdInt2 { request_id, cmd: CMD_SET_ACTIVE_VEH_SEASON, .. }
@@ -1636,9 +1756,9 @@ impl BaseThread {
 
     }
 
-    // -- Prebattles --
+    // -- Globals --
 
-    /// Answer the prebattle list requests delayed of each client whose
+    /// Ask the training global the prebattle lists delayed of each client whose
     /// [`PREBATTLE_LIST_INTERVAL`] is over, see [`Self::list_prebattles`].
     fn tick_prebattle_lists(&mut self) {
 
@@ -1656,157 +1776,133 @@ impl BaseThread {
             self.prebattles_listed.insert(client, Instant::now());
 
             for request in requests {
-                let sent = self.send_prebattle_list(client, request.account, request.request_id, &request.args);
-                if let Err(e) = sent {
-                    warn!(%client, "Failed to list the prebattles: {e}");
-                }
+                self.ask_prebattle_list(client, request.request_id, request.args);
             }
 
         }
 
     }
 
-    /// The list of the prebattles of the kind the client asks, `[prebattle type, sort
-    /// key, idle only, first, last]`, which every list requester of the client gets:
-    /// later if it was just sent one, see [`PREBATTLE_LIST_INTERVAL`].
-    fn list_prebattles(&mut self, client: ClientKey, account: EntityKey<schema::Account>, request_id: i16, args: &[i32]) -> io::Result<()> {
+    /// The list of the prebattles of the kind the client asks, `[prebattle type, sort key,
+    /// idle only, first, last]`, which every list requester of the client gets: later if
+    /// it was just sent one, see [`PREBATTLE_LIST_INTERVAL`].
+    fn list_prebattles(&mut self, client: ClientKey, request_id: i16, args: &[i32]) {
 
         let just_listed = self.prebattles_listed.get(&client)
             .is_some_and(|listed| listed.elapsed() < PREBATTLE_LIST_INTERVAL);
         if just_listed {
             let due = self.prebattle_lists_due.entry(client).or_default();
             due.retain(|request| request.request_id != request_id);
-            due.push(PrebattleListRequest { account, request_id, args: args.to_vec() });
+            due.push(PrebattleListRequest { request_id, args: args.to_vec() });
             debug!(%client, request_id, "Delayed a prebattle list request: just listed");
-            return Ok(());
+            return;
         }
 
         self.prebattles_listed.insert(client, Instant::now());
-        self.send_prebattle_list(client, account, request_id, args)
+        self.ask_prebattle_list(client, request_id, args.to_vec());
 
     }
 
-    /// Send the client the list of the prebattles of the kind it asks, see
-    /// [`Self::list_prebattles`].
-    fn send_prebattle_list(&mut self, client: ClientKey, account: EntityKey<schema::Account>, request_id: i16, args: &[i32]) -> io::Result<()> {
-
-        let prebattle_type = args.first().copied().unwrap_or_default();
-        let wanted_type = PrebattleType::from_wire(prebattle_type.into());
-        let prebattles = self.prebattles.values()
-            .filter(|prebattle| Some(prebattle.prebattle_type) == wanted_type)
-            .map(Prebattle::list_entry)
-            .collect::<Vec<_>>();
-
-        let list = PickleValue::Tuple(vec![
-            PickleValue::from(prebattle_type),
-            PickleValue::I64(prebattles.len() as i64),
-            PickleValue::List(prebattles),
-        ]);
-        let data = account::compress(&list)?;
-        self.stream(client, account, request_id, &data)
-
+    /// Ask the training global the list of the prebattles for the client, see
+    /// [`Training::list`], which comes back as a stream for its account, see
+    /// [`Self::receive_mail`].
+    fn ask_prebattle_list(&self, client: ClientKey, request_id: i16, args: Vec<i32>) {
+        let Some(player) = self.players.get(&client) else { return };
+        let call = TrainingCall::List { account_id: player.id, request_id, args };
+        self.call_global(GlobalName::Training, call.to_bytes());
     }
 
-    /// A chat action of the client in its prebattle, see `Prebattle::chat`.
-    fn prebattle_chat(
-        &mut self,
-        client: ClientKey,
-        account: EntityKey<schema::Account>,
-        action_id: i16,
-        request_id: u16,
-        args: schema::ChatArgs,
-    ) -> io::Result<()> {
+    /// Send a call to the global of this name, wherever it is.
+    fn call_global(&self, name: GlobalName, data: Vec<u8>) {
+        let message = Message::GlobalCall { name: name.to_link(), data };
+        if let Err(e) = self.link.send(&message) {
+            warn!(?name, "Failed to call a global: {e}");
+        }
+    }
 
-        let Some(prebattle) = self.prebattle_of.get(&client).and_then(|id| self.prebattles.get_mut(id)) else {
+    /// A chat action of the client in its prebattle: a message goes to the prebattle's
+    /// global, see [`Prebattle::chat`], and other actions are ignored.
+    fn prebattle_chat(&mut self, client: ClientKey, action_id: i16, request_id: u16, args: schema::ChatArgs) {
+
+        let Some(player) = self.players.get(&client) else { return };
+        let prebattle = self.prebattle_of(player.id);
+        let Some(prebattle) = prebattle.filter(|_| action_id == BROADCAST_UNIT_MESSAGE) else {
             debug!(%client, "Ignored a chat action out of a prebattle: {action_id}");
-            return Ok(());
+            return;
         };
 
-        let mut courier = AccountCourier::new(&mut self.app, &self.link);
-        prebattle.chat(&mut courier, &self.fs, account, action_id, request_id, args)
+        let text = String::from_utf8_lossy(&args.strArg1.0).into_owned();
+        let call = PrebattleCall::Chat { account_id: player.id, request_id, text };
+        self.call_global(GlobalName::Prebattle(prebattle), call.to_bytes());
 
     }
 
-    /// A prebattle of this kind the client creates from its account, with the settings
-    /// it chose, leaving the one it is in first, see [`Prebattle::create`].
-    fn create_prebattle(
-        &mut self,
-        client: ClientKey,
-        account: EntityKey<schema::Account>,
-        prebattle_type: PrebattleType,
-        settings: PrebattleSettings,
-    ) -> io::Result<()> {
+    /// The prebattle the player of this account id is in, as its global told it.
+    fn prebattle_of(&self, account_id: u64) -> Option<EntityId> {
+        self.globals_joined.get(&account_id)?
+            .iter()
+            .find_map(|name| match name {
+                GlobalName::Prebattle(id) => Some(*id),
+                GlobalName::Training => None,
+            })
+    }
+
+    /// A training prebattle the client creates with the settings it chose, see
+    /// [`Training::create`].
+    fn create_prebattle(&mut self, client: ClientKey, settings: PrebattleSettings) -> io::Result<()> {
 
         let player = self.players.get(&client)
             .ok_or_else(|| invalid_data("Creating a prebattle for no player"))?
             .clone();
-        self.leave_prebattle(client, account)?;
-
-        let id = EntityId(self.next_prebattle);
-        self.next_prebattle += 1;
-        let mut courier = AccountCourier::new(&mut self.app, &self.link);
-        let prebattle = Prebattle::create(&mut courier, id, prebattle_type, settings, client, account, player)?;
-        info!(%client, prebattle = %id, ?prebattle_type, "Created a prebattle");
-        self.prebattles.insert(id, prebattle);
-        self.prebattle_of.insert(client, id);
+        let account_id = player.id;
+        self.leave_then_call_training(account_id, TrainingCall::Create { player, settings });
 
         Ok(())
 
     }
 
-    /// The client joins the prebattle of this id from its account, leaving the one it is
-    /// in first, or is told why it can't, see [`Prebattle::join`].
-    fn join_prebattle(&mut self, client: ClientKey, account: EntityKey<schema::Account>, id: EntityId) -> io::Result<()> {
-
-        if self.prebattle_of.get(&client) == Some(&id) {
-            return Ok(());
+    /// Make this call to the training global for the player of this account id, once it
+    /// left its prebattle, if in one: the prebattle's global then tells the player it
+    /// left before another tells it it joined, see [`Self::receive_mail`].
+    fn leave_then_call_training(&mut self, account_id: u64, call: TrainingCall) {
+        match self.prebattle_of(account_id) {
+            Some(prebattle) => {
+                self.call_global(GlobalName::Prebattle(prebattle), PrebattleCall::Leave { account_id }.to_bytes());
+                self.training_after_leave.insert(account_id, call);
+            }
+            None => {
+                self.call_global(GlobalName::Training, call.to_bytes());
+            }
         }
+    }
+
+    /// The client joins the prebattle of this id, unless already in it, through the
+    /// training global, see [`Training::is_listed`].
+    fn join_prebattle(&mut self, client: ClientKey, id: EntityId) -> io::Result<()> {
 
         let player = self.players.get(&client)
             .ok_or_else(|| invalid_data("Joining a prebattle for no player"))?
             .clone();
-        self.leave_prebattle(client, account)?;
-
-        let mut courier = AccountCourier::new(&mut self.app, &self.link);
-        let joined = match self.prebattles.get_mut(&id) {
-            Some(prebattle) => prebattle.join(&mut courier, client, account, player)?,
-            None => Err(PrebattleJoinFailure::NotFound),
-        };
-
-        match joined {
-            Ok(()) => {
-                info!(%client, prebattle = %id, "Joined a prebattle");
-                self.prebattle_of.insert(client, id);
-            }
-            Err(failure) => {
-                info!(%client, prebattle = %id, "Refused a prebattle join: {failure:?}");
-                self.app.entity(account)?.onPrebattleJoinFailure(failure as u8)?;
-            }
+        let account_id = player.id;
+        if self.prebattle_of(account_id) == Some(id) {
+            return Ok(());
         }
 
+        self.leave_then_call_training(account_id, TrainingCall::Join { player, prebattle: id });
         Ok(())
 
     }
 
-    /// Take a client out of its prebattle, if in one, telling it it left, see
-    /// [`Prebattle::leave`], and closing the prebattle if it was its creator's.
-    fn leave_prebattle(&mut self, client: ClientKey, account: EntityKey<schema::Account>) -> io::Result<()> {
-
-        let Some(id) = self.prebattle_of.remove(&client) else { return Ok(()) };
-        let Some(prebattle) = self.prebattles.get_mut(&id) else { return Ok(()) };
-        let creator_left = prebattle.leave(&mut AccountCourier::new(&mut self.app, &self.link), account)?;
-        info!(%client, prebattle = %id, "Left a prebattle");
-
-        if creator_left {
-            self.close_prebattle(id);
+    /// Take the client out of its prebattle, if in one, see [`Prebattle::leave`].
+    fn leave_prebattle(&mut self, client: ClientKey) {
+        let Some(player) = self.players.get(&client) else { return };
+        if let Some(prebattle) = self.prebattle_of(player.id) {
+            self.call_global(GlobalName::Prebattle(prebattle), PrebattleCall::Leave { account_id: player.id }.to_bytes());
         }
-
-        Ok(())
-
     }
 
-    /// A command of the client on its prebattle, as its request of this id, answered
-    /// with whether it was done, see [`Prebattle::command`].
+    /// A command of the client on its prebattle, as its request of this id, see
+    /// [`Prebattle::command`], which its global answers: refused here if it is in none.
     fn prebattle_command(
         &mut self,
         client: ClientKey,
@@ -1815,93 +1911,335 @@ impl BaseThread {
         command: PrebattleCommand,
     ) -> io::Result<()> {
 
-        let changes_team_states = matches!(
-            command,
-            PrebattleCommand::TeamReady { .. } |
-            PrebattleCommand::TeamNotReady { .. }
-        );
-        // A draining base app starts no battle: the last team set ready would start it.
-        let draining_ready = self.draining && matches!(command, PrebattleCommand::TeamReady { .. });
-        let id = self.prebattle_of.get(&client).copied();
-        let outcome = match id.and_then(|id| self.prebattles.get_mut(&id)) {
-            Some(prebattle) if draining_ready => {
-                let text = "This server is being replaced, its battles no longer start: leave the room to move to the new one";
-                prebattle.tell_server_message(&mut AccountCourier::new(&mut self.app, &self.link), text, true)?;
-                PrebattleCommandOutcome::Refused("draining")
-            }
-            Some(prebattle) => prebattle.command(&mut AccountCourier::new(&mut self.app, &self.link), account, command)?,
-            None => PrebattleCommandOutcome::Refused("not in a prebattle"),
+        let account_id = self.players.get(&client)
+            .ok_or_else(|| invalid_data("Commanding a prebattle for no player"))?
+            .id;
+        let Some(prebattle) = self.prebattle_of(account_id) else {
+            info!(%client, "Refused a prebattle command: not in a prebattle");
+            return self.app.entity(account)?.onCmdResponse(request_id, RES_FAILURE, String::new());
         };
 
-        let result = match outcome {
-            PrebattleCommandOutcome::Done |
-            PrebattleCommandOutcome::BattleDue => RES_SUCCESS,
-            PrebattleCommandOutcome::Kicked(kicked) => {
-                info!(%client, %kicked, "Kicked a member out of a prebattle");
-                self.prebattle_of.remove(&kicked);
-                RES_SUCCESS
-            }
-            PrebattleCommandOutcome::Refused(why) => {
-                info!(%client, "Refused a prebattle command: {why}");
-                RES_FAILURE
-            }
-        };
-
-        self.app.entity(account)?.onCmdResponse(request_id, result, String::new())?;
-
-        // The teams' states once answered, see `Prebattle::tell_team_states`.
-        let prebattle = id.and_then(|id| self.prebattles.get(&id));
-        if changes_team_states && outcome == PrebattleCommandOutcome::Done {
-            if let Some(prebattle) = prebattle {
-                prebattle.tell_team_states(&mut AccountCourier::new(&mut self.app, &self.link))?;
-            }
-        }
-
-        if let (PrebattleCommandOutcome::BattleDue, Some(id)) = (outcome, id) {
-            self.start_prebattle_battle(id);
-        }
+        let call = PrebattleCall::Command { account_id, request_id, command };
+        self.call_global(GlobalName::Prebattle(prebattle), call.to_bytes());
 
         Ok(())
+
+    }
+
+    /// The map of a training room's arena type id, if played in training rooms: of a map
+    /// in their pool, in standard battle, the only gameplay its battles have.
+    fn training_map(&self, arena_type_id: i32) -> Option<MapId> {
+        self.maps.played(arena_type_id, MapModes::TRAINING)
+            .filter(|_| ArenaGameplay::of_arena_type(arena_type_id) == Some(ArenaGameplay::Ctf))
+    }
+
+    /// Refuse a training room's map to the client, not played in training rooms, see
+    /// [`Self::training_map`], telling it why in a notification, see
+    /// [`UNPLAYED_MAP_TEXT`].
+    fn refuse_training_map(&mut self, client: ClientKey, account: EntityKey<schema::Account>, arena_type_id: i32) -> io::Result<()> {
+        info!(%client, arena_type_id, "Refused a training room's map: not played in training rooms");
+        let notification = popup_notification("Map not available", UNPLAYED_MAP_TEXT);
+        self.app.entity(account)?.receiveNotification(notification)
+    }
+
+    /// The player of this account id came back from a battle, on its account: the
+    /// globals it is in are told, see [`Self::global_back`].
+    fn back_to_globals(&self, account_id: u64) {
+        for name in self.globals_joined.get(&account_id).into_iter().flatten() {
+            self.global_back(*name, account_id);
+        }
+    }
+
+    /// Tell the global of this name that the player of this account id came back from
+    /// a battle, on its account, for the kinds that care.
+    fn global_back(&self, name: GlobalName, account_id: u64) {
+        match name {
+            GlobalName::Training => {}
+            GlobalName::Prebattle(_) => {
+                self.call_global(name, PrebattleCall::Back { account_id }.to_bytes());
+            }
+        }
+    }
+
+    /// Tell the global of this name that the client of the player of this account id is
+    /// gone, for the kinds that care.
+    fn global_gone(&self, name: GlobalName, account_id: u64) {
+        match name {
+            GlobalName::Training => {}
+            GlobalName::Prebattle(_) => {
+                self.call_global(name, PrebattleCall::Gone { account_id }.to_bytes());
+            }
+        }
+    }
+
+    /// Host a global the login app asks, as its request of this id, by its name, from
+    /// this state, while not draining. Hosting one again keeps it: the login app
+    /// forgets its globals when their link is lost.
+    fn host_global(&mut self, request_id: u32, name: String, state: &[u8]) {
+
+        let hosted =
+            if self.draining {
+                debug!(name, "Refused to host a global: draining");
+                false
+            } else {
+                match GlobalName::from_link(&name) {
+                    Some(GlobalName::Training) => {
+                        self.globals.entry(GlobalName::Training)
+                            .or_insert_with(|| Global::Training(Training::new()));
+                        info!(name, "Hosted a global");
+                        true
+                    }
+                    Some(GlobalName::Prebattle(id)) => {
+                        self.host_prebattle(id, state)
+                    }
+                    None => {
+                        debug!(name, "Refused to host a global: unknown");
+                        false
+                    }
+                }
+            };
+
+        if let Err(e) = self.link.send(&Message::GlobalHosted { request_id, hosted }) {
+            warn!(name, "Failed to answer the login app: {e}");
+        }
+
+    }
+
+    /// Host the prebattle of this id, from its setup as this state, see
+    /// [`Prebattle::create`], if not hosting it already. Whether it hosts it.
+    fn host_prebattle(&mut self, id: EntityId, state: &[u8]) -> bool {
+
+        let name = GlobalName::Prebattle(id);
+        if self.globals.contains_key(&name) {
+            return true;
+        }
+
+        let setup = match PrebattleSetup::from_bytes(state) {
+            Ok(setup) if setup.id() == id => setup,
+            Ok(_) |
+            Err(_) => {
+                debug!(prebattle = %id, "Refused to host a prebattle: no setup of its id");
+                return false;
+            }
+        };
+
+        let mut courier = AccountCourier::new(&mut self.app, &self.link);
+        match Prebattle::create(&mut courier, &setup) {
+            Ok(prebattle) => {
+                self.globals.insert(name, Global::Prebattle(prebattle));
+                self.list_prebattle(id);
+                info!(prebattle = %id, creator = setup.creator().id, "Created a prebattle");
+                true
+            }
+            Err(e) => {
+                warn!(prebattle = %id, "Failed to create a prebattle: {e}");
+                false
+            }
+        }
+
+    }
+
+    /// Tell the training global what its list shows of the prebattle of this id, see
+    /// [`Prebattle::listing`].
+    fn list_prebattle(&self, id: EntityId) {
+        let Some(prebattle) = self.globals.get(&GlobalName::Prebattle(id)).and_then(Global::prebattle) else { return };
+        self.call_global(GlobalName::Training, TrainingCall::Listed(prebattle.listing()).to_bytes());
+    }
+
+    /// A call to a global, by its name: read for its kind, see
+    /// [`Self::training_call`] and [`Self::prebattle_call`], and else ignored.
+    fn global_call(&mut self, name: &str, data: &[u8]) {
+        match GlobalName::from_link(name) {
+            Some(GlobalName::Training) => {
+                match TrainingCall::from_bytes(data) {
+                    Ok(call) => self.training_call(call),
+                    Err(e) => warn!("Failed to read a call to the training global: {e}"),
+                }
+            }
+            Some(GlobalName::Prebattle(id)) => {
+                match PrebattleCall::from_bytes(data) {
+                    Ok(call) => self.prebattle_call(id, call),
+                    Err(e) => warn!(prebattle = %id, "Failed to read a call to a prebattle: {e}"),
+                }
+            }
+            None => {
+                debug!(name, "Ignored a call to a global: unknown");
+            }
+        }
+    }
+
+    /// A call to the training global, if it hosts it, see [`Training`]: a prebattle
+    /// created is placed by the login app, see [`Self::place_prebattle`], and a join
+    /// forwarded to its prebattle, if listed.
+    fn training_call(&mut self, call: TrainingCall) {
+
+        let Some(training) = self.globals.get_mut(&GlobalName::Training).and_then(Global::training_mut) else {
+            debug!("Ignored a call to the training global: not hosted here");
+            return;
+        };
+
+        match call {
+            TrainingCall::Create { player, settings } => {
+                let setup = training.create(player, settings);
+                self.place_prebattle(&setup);
+            }
+            TrainingCall::Join { player, prebattle } => {
+                if training.is_listed(prebattle) {
+                    self.call_global(GlobalName::Prebattle(prebattle), PrebattleCall::Join { player }.to_bytes());
+                } else {
+                    info!(account_id = player.id, %prebattle, "Refused a prebattle join: not listed");
+                    let failure = PrebattleJoinFailure::NotFound as u8;
+                    let mut courier = AccountCourier::new(&mut self.app, &self.link);
+                    if let Err(e) = courier.call([player.id], |account| account.onPrebattleJoinFailure(failure)) {
+                        warn!(account_id = player.id, "Failed to refuse a prebattle join: {e}");
+                    }
+                }
+            }
+            TrainingCall::List { account_id, request_id, args } => {
+                match training.list(&args) {
+                    Ok(data) => {
+                        let courier = AccountCourier::new(&mut self.app, &self.link);
+                        courier.mail(account_id, &AccountMail::Stream { request_id, data });
+                    }
+                    Err(e) => {
+                        warn!(account_id, "Failed to list the prebattles: {e}");
+                    }
+                }
+            }
+            TrainingCall::Listed(listing) => {
+                training.listed(listing);
+            }
+            TrainingCall::Closed { prebattle } => {
+                training.closed(prebattle);
+            }
+        }
+
+    }
+
+    /// Ask the login app to place the global of the prebattle of this setup, on its
+    /// least loaded base app, see [`Self::host_prebattle`]: its creator is told if none
+    /// hosts it, see [`Self::prebattle_placed`].
+    fn place_prebattle(&mut self, setup: &PrebattleSetup) {
+
+        let request_id = self.next_placement;
+        self.next_placement = self.next_placement.wrapping_add(1);
+        let message = Message::GlobalPlace {
+            request_id,
+            name: GlobalName::Prebattle(setup.id()).to_link(),
+            state: setup.to_bytes(),
+        };
+
+        self.prebattle_placements.insert(request_id, setup.creator().id);
+        if let Err(e) = self.link.send(&message) {
+            warn!(prebattle = %setup.id(), "Failed to place a prebattle: {e}");
+            self.prebattle_placed(request_id, false);
+        }
+
+    }
+
+    /// The login app answered the placement of a prebattle, as the request of this id:
+    /// its creator is told if none hosts it.
+    fn prebattle_placed(&mut self, request_id: u32, placed: bool) {
+
+        let Some(creator_id) = self.prebattle_placements.remove(&request_id) else { return };
+        if placed {
+            return;
+        }
+
+        info!(creator_id, "Refused a prebattle creation: no base app hosts it");
+        let failure = PrebattleJoinFailure::CannotCreate as u8;
+        let mut courier = AccountCourier::new(&mut self.app, &self.link);
+        if let Err(e) = courier.call([creator_id], |account| account.onPrebattleJoinFailure(failure)) {
+            warn!(creator_id, "Failed to refuse a prebattle creation: {e}");
+        }
+
+    }
+
+    /// A call to the prebattle of this id, if it hosts it, see [`Prebattle::call`]: the
+    /// training global is told what changed, its battle due starts here, see
+    /// [`Self::start_prebattle_battle`], and it closes once its creator is gone, see
+    /// [`Self::close_prebattle`].
+    fn prebattle_call(&mut self, id: EntityId, call: PrebattleCall) {
+
+        let Some(prebattle) = self.globals.get_mut(&GlobalName::Prebattle(id)).and_then(Global::prebattle_mut) else {
+            debug!(prebattle = %id, "Ignored a call to a prebattle: not hosted here");
+            return;
+        };
+
+        let mut courier = AccountCourier::new(&mut self.app, &self.link);
+        match prebattle.call(&mut courier, &self.fs, call, self.draining) {
+            Ok(PrebattleCallOutcome::Done) => {
+                self.list_prebattle(id);
+            }
+            Ok(PrebattleCallOutcome::BattleDue) => {
+                self.start_prebattle_battle(id);
+                self.list_prebattle(id);
+            }
+            Ok(PrebattleCallOutcome::Closing) => {
+                self.close_prebattle(id);
+            }
+            Err(e) => {
+                warn!(prebattle = %id, "Failed to handle a call to a prebattle: {e}");
+            }
+        }
 
     }
 
     /// Start the battle of the prebattle of this id, both its teams ready: its members
     /// assigned and ready go into it, see [`Prebattle::lineup`], on its map, or on one
     /// drawn at random if that map or its gameplay isn't played in training rooms, which
-    /// its players are told. The prebattle stays, its players in the battle away from it,
-    /// see [`Prebattle::battle_started`].
+    /// its players are told. Its players must all be on their accounts here, else it is
+    /// refused, see [`REMOTE_FIGHTERS_TEXT`]. The prebattle stays, its players in the
+    /// battle away from it, see [`Prebattle::battle_started`].
     fn start_prebattle_battle(&mut self, id: EntityId) {
 
-        let Some(prebattle) = self.prebattles.get(&id) else { return };
+        let name = GlobalName::Prebattle(id);
+        let Some(prebattle) = self.globals.get(&name).and_then(Global::prebattle) else { return };
         let prebattle_type = prebattle.prebattle_type;
+        let arena_type_id = prebattle.settings.arena_type_id;
         let (players, lineup) = prebattle.lineup();
 
-        let played = self.training_map(prebattle.settings.arena_type_id);
+        let all_here = players.iter().all(|player| self.account_client(player.0).is_some());
+        if !all_here {
+            info!(prebattle = %id, "Refused a prebattle's battle: players on another base app");
+            let mut courier = AccountCourier::new(&mut self.app, &self.link);
+            if let Some(prebattle) = self.globals.get_mut(&name).and_then(Global::prebattle_mut) {
+                let refused = prebattle.tell_server_message(&mut courier, REMOTE_FIGHTERS_TEXT, true)
+                    .and_then(|()| prebattle.battle_refused(&mut courier));
+                if let Err(e) = refused {
+                    warn!(prebattle = %id, "Failed to tell a prebattle its battle was refused: {e}");
+                }
+            }
+            return;
+        }
+
+        let played = self.training_map(arena_type_id);
         let map = played.unwrap_or_else(|| self.maps.draw(MapModes::TRAINING));
         if played.is_none() {
             let text = format!("The room's map or gameplay isn't played in training rooms here: the battle is on {}", self.maps.def(map).name);
             let mut courier = AccountCourier::new(&mut self.app, &self.link);
-            if let Err(e) = prebattle.tell_server_message(&mut courier, &text, true) {
-                warn!(prebattle = %id, "Failed to tell a prebattle its map: {e}");
+            if let Some(prebattle) = self.globals.get(&name).and_then(Global::prebattle) {
+                if let Err(e) = prebattle.tell_server_message(&mut courier, &text, true) {
+                    warn!(prebattle = %id, "Failed to tell a prebattle its map: {e}");
+                }
             }
         }
 
         let battle = self.next_battle;
         self.next_battle += 1;
         let mut fighters = Vec::new();
-        for (client, vehicle_id) in players {
+        for (account_id, vehicle_id) in players {
+            let Some(client) = self.account_client(account_id) else { continue };
             match self.start_battle(client, vehicle_id, battle) {
-                Ok(true) => fighters.push(client),
+                Ok(true) => fighters.push(account_id),
                 Ok(false) => {}
                 Err(e) => warn!(%client, battle, "Failed to start the battle: {e}"),
             }
         }
 
-        for client in &fighters {
-            self.prebattle_of.remove(client);
-        }
-        if let Some(prebattle) = self.prebattles.get_mut(&id) {
-            if let Err(e) = prebattle.battle_started(&mut AccountCourier::new(&mut self.app, &self.link), &fighters) {
+        let mut courier = AccountCourier::new(&mut self.app, &self.link);
+        if let Some(prebattle) = self.globals.get_mut(&name).and_then(Global::prebattle_mut) {
+            if let Err(e) = prebattle.battle_started(&mut courier, &fighters) {
                 warn!(prebattle = %id, "Failed to tell a prebattle its battle started: {e}");
             }
         }
@@ -1925,91 +2263,23 @@ impl BaseThread {
 
     }
 
-    /// The map of a training room's arena type id, if played in training rooms: of a map
-    /// in their pool, in standard battle, the only gameplay its battles have.
-    fn training_map(&self, arena_type_id: i32) -> Option<MapId> {
-        self.maps.played(arena_type_id, MapModes::TRAINING)
-            .filter(|_| ArenaGameplay::of_arena_type(arena_type_id) == Some(ArenaGameplay::Ctf))
-    }
-
-    /// Refuse a training room's map to the client, not played in training rooms, see
-    /// [`Self::training_map`], telling it why in a notification, see
-    /// [`UNPLAYED_MAP_TEXT`].
-    fn refuse_training_map(&mut self, client: ClientKey, account: EntityKey<schema::Account>, arena_type_id: i32) -> io::Result<()> {
-        info!(%client, arena_type_id, "Refused a training room's map: not played in training rooms");
-        let notification = popup_notification("Map not available", UNPLAYED_MAP_TEXT);
-        self.app.entity(account)?.receiveNotification(notification)
-    }
-
-    /// Bring the player of this account id, back from its prebattle's battle to its new
-    /// account of this client, back to the prebattle, if still in it, see
-    /// [`Prebattle::rejoin`].
-    fn rejoin_prebattle(&mut self, client: ClientKey, account: EntityKey<schema::Account>, player_id: u64) -> io::Result<()> {
-
-        let away = self.prebattles.iter_mut().find(|(_, prebattle)| prebattle.is_away(player_id));
-        let Some((&id, prebattle)) = away else { return Ok(()) };
-
-        let mut courier = AccountCourier::new(&mut self.app, &self.link);
-        if prebattle.rejoin(&mut courier, client, account, player_id)? {
-            self.prebattle_of.insert(client, id);
-            info!(%client, prebattle = %id, "Rejoined a prebattle after its battle");
-        }
-
-        Ok(())
-
-    }
-
-    /// Take a client gone out of its prebattle, closing the prebattle if it was its
-    /// creator's, see [`Prebattle::close`].
-    fn drop_prebattle_member(&mut self, client: ClientKey, account: EntityKey<schema::Account>) {
-
-        let Some(id) = self.prebattle_of.remove(&client) else { return };
-        let Some(prebattle) = self.prebattles.get_mut(&id) else { return };
-        let mut courier = AccountCourier::new(&mut self.app, &self.link);
-        let creator_left = prebattle.remove(&mut courier, account).unwrap_or_else(|e| {
-            warn!(%client, prebattle = %id, "Failed to tell a prebattle a member left: {e}");
-            false
-        });
-
-        if creator_left {
-            self.close_prebattle(id);
-        }
-
-    }
-
-    /// Take a player gone from its prebattle's battle out of the prebattle, closing it if
-    /// it was its creator, see [`Prebattle::remove_away`].
-    fn drop_prebattle_fighter(&mut self, player_id: u64) {
-
-        let away = self.prebattles.iter_mut().find(|(_, prebattle)| prebattle.is_away(player_id));
-        let Some((&id, prebattle)) = away else { return };
-        let mut courier = AccountCourier::new(&mut self.app, &self.link);
-        let creator_left = prebattle.remove_away(&mut courier, player_id).unwrap_or_else(|e| {
-            warn!(prebattle = %id, player_id, "Failed to tell a prebattle a member left: {e}");
-            false
-        });
-
-        if creator_left {
-            self.close_prebattle(id);
-        }
-
-    }
-
-    /// Close the prebattle of this id, its members out of it, see [`Prebattle::close`].
+    /// Close the prebattle of this id, its creator gone, see [`Prebattle::close`]: it is
+    /// no longer hosted here, nor listed.
     fn close_prebattle(&mut self, id: EntityId) {
 
-        let Some(prebattle) = self.prebattles.remove(&id) else { return };
-        for client in prebattle.members.iter().filter_map(PrebattleMember::client) {
-            self.prebattle_of.remove(&client);
+        let name = GlobalName::Prebattle(id);
+        let Some(Global::Prebattle(prebattle)) = self.globals.remove(&name) else { return };
+
+        let mut courier = AccountCourier::new(&mut self.app, &self.link);
+        if let Err(e) = prebattle.close(&mut courier) {
+            warn!(prebattle = %id, "Failed to close a prebattle: {e}");
         }
 
-        if let Err(e) = prebattle.close(&mut AccountCourier::new(&mut self.app, &self.link)) {
-            warn!(prebattle = %id, "Failed to close the prebattle: {e}");
-        }
+        self.drop_global(name);
+        self.call_global(GlobalName::Training, TrainingCall::Closed { prebattle: id }.to_bytes());
         info!(prebattle = %id, "Closed a prebattle");
 
     }
-
 }
 
 /// A setting of a vehicle its client changes, numbered as it knows it,

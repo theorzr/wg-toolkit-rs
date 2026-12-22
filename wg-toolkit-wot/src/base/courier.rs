@@ -1,15 +1,19 @@
-//! How the base app calls players' accounts, those it hosts and those of the other base
-//! apps of its cluster alike, by account id. Each call is encoded once, see
-//! [`EncodedCall`], for every account it goes to: made right away on an account here,
-//! else sent to the login app, which routes it to the base app hosting the account's
-//! client, see [`Message::ClientCall`]:
+//! How the base app reaches players' accounts, those it hosts and those of the other
+//! base apps of its cluster alike, by account id. A call is encoded once, see
+//! [`EncodedCall`], for every account it goes to. It is made right away on an account
+//! here, and otherwise sent to the login app, which routes it to the base app hosting
+//! the account's client, see [`Message::ClientCall`]:
 //!
 //! ```text
 //!   base app A                    login app              base app B
 //!   AccountCourier::call    ->    ClientCall       ->    AccountCourier::deliver
 //!                                   account id             made on the account
-//!                                   call encoded           of that id, if there
+//!                                   mail                   of that id, if there
 //! ```
+//!
+//! What a `ClientCall` carries is an [`AccountMail`]: a call, or what only the base app
+//! of the account can handle, such as a stream for its client. Those always go through
+//! the login app, even to an account here, and come back to the base app as calls do.
 //!
 //! An account is found by its entity id, given by its account id, see
 //! [`account_entity_id`]. A call for a client no longer on its account, in a battle say,
@@ -25,7 +29,18 @@ use wgtk::app::base;
 
 use crate::game::schema;
 
-use super::account_entity_id;
+use super::{account_entity_id, invalid_data};
+use super::global::GlobalName;
+
+
+/// The first byte of an [`AccountMail::Call`]. Our choice.
+const MAIL_CALL: u8 = 0;
+/// The first byte of an [`AccountMail::Stream`]. Our choice.
+const MAIL_STREAM: u8 = 1;
+/// The first byte of an [`AccountMail::Joined`]. Our choice.
+const MAIL_JOINED: u8 = 2;
+/// The first byte of an [`AccountMail::Left`]. Our choice.
+const MAIL_LEFT: u8 = 3;
 
 
 /// What calls players' accounts, here and on the other base apps of the cluster, see
@@ -35,6 +50,26 @@ pub struct AccountCourier<'a> {
     app: &'a mut base::App,
     /// Its link with the login app, which routes the calls to the other base apps.
     link: &'a LinkStream,
+}
+
+/// What reaches an account of the cluster, as the data of a `ClientCall`: its kind in
+/// its first byte, then what it holds.
+#[derive(Debug)]
+pub enum AccountMail {
+    /// A call of one of its methods.
+    Call(EncodedCall),
+    /// The data answering the account's command request of this id, streamed to its
+    /// client.
+    Stream {
+        /// The request's id.
+        request_id: i16,
+        /// The data, compressed as the client reads it.
+        data: Vec<u8>,
+    },
+    /// Its player joined the global of this name, see the `global` module.
+    Joined(GlobalName),
+    /// Its player left the global of this name.
+    Left(GlobalName),
 }
 
 impl<'a> AccountCourier<'a> {
@@ -63,10 +98,7 @@ impl<'a> AccountCourier<'a> {
             if let Some(account) = self.account(account_id) {
                 self.app.call_encoded(account, &call)?;
             } else {
-                let message = Message::ClientCall { account_id, data: call.to_bytes() };
-                if let Err(e) = self.link.send(&message) {
-                    warn!(account_id, "Failed to send a call to an account: {e}");
-                }
+                self.send(account_id, AccountMail::call_bytes(&call));
             }
         }
 
@@ -80,16 +112,126 @@ impl<'a> AccountCourier<'a> {
         self.app.cast(entity)
     }
 
+    /// Send this mail's bytes to the account of this account id, through the login app.
+    fn send(&self, account_id: u64, data: Vec<u8>) {
+        if let Err(e) = self.link.send(&Message::ClientCall { account_id, data }) {
+            warn!(account_id, "Failed to send a mail to an account: {e}");
+        }
+    }
+
+    /// Send a mail to the account of this account id through the login app, even if
+    /// the account is here: the base app hosting it handles it, see the module's
+    /// documentation.
+    pub fn mail(&self, account_id: u64, mail: &AccountMail) {
+        self.send(account_id, mail.to_bytes());
+    }
+
     /// Make a call another base app encoded, see [`Self::call`], on the account here of
     /// this account id, dropped if none.
-    pub fn deliver(&mut self, account_id: u64, data: &[u8]) -> io::Result<()> {
+    pub fn deliver(&mut self, account_id: u64, call: &EncodedCall) -> io::Result<()> {
 
         let Some(account) = self.account(account_id) else {
             debug!(account_id, "Ignored a call to an account not here");
             return Ok(());
         };
 
-        self.app.call_encoded(account, &EncodedCall::from_bytes(data)?)
+        self.app.call_encoded(account, call)
+
+    }
+
+}
+
+impl AccountMail {
+
+    /// Read a mail from the data of a `ClientCall`.
+    pub fn from_bytes(data: &[u8]) -> io::Result<Self> {
+
+        let Some((&kind, rest)) = data.split_first() else {
+            return Err(invalid_data("Empty mail to an account"));
+        };
+
+        match kind {
+            MAIL_CALL => Ok(Self::Call(EncodedCall::from_bytes(rest)?)),
+            MAIL_STREAM => {
+                let Some((request_id, data)) = rest.split_first_chunk::<2>() else {
+                    return Err(invalid_data("Stream mail without its request id"));
+                };
+                Ok(Self::Stream {
+                    request_id: i16::from_le_bytes(*request_id),
+                    data: data.to_vec(),
+                })
+            }
+            MAIL_JOINED => Ok(Self::Joined(Self::global_name(rest)?)),
+            MAIL_LEFT => Ok(Self::Left(Self::global_name(rest)?)),
+            _ => Err(invalid_data("Mail of an unknown kind to an account")),
+        }
+
+    }
+
+    /// The global named by a mail, as the login app knows it.
+    fn global_name(data: &[u8]) -> io::Result<GlobalName> {
+        str::from_utf8(data).ok()
+            .and_then(GlobalName::from_link)
+            .ok_or_else(|| invalid_data("Mail naming no global of ours"))
+    }
+
+    /// Its bytes, as a `ClientCall` carries them.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        match self {
+            Self::Call(call) => Self::call_bytes(call),
+            Self::Stream { request_id, data } => {
+                let mut bytes = vec![MAIL_STREAM];
+                bytes.extend_from_slice(&request_id.to_le_bytes());
+                bytes.extend_from_slice(data);
+                bytes
+            }
+            Self::Joined(name) => {
+                let mut bytes = vec![MAIL_JOINED];
+                bytes.extend_from_slice(name.to_link().as_bytes());
+                bytes
+            }
+            Self::Left(name) => {
+                let mut bytes = vec![MAIL_LEFT];
+                bytes.extend_from_slice(name.to_link().as_bytes());
+                bytes
+            }
+        }
+    }
+
+    /// The bytes of a mail of this call, see [`Self::Call`].
+    fn call_bytes(call: &EncodedCall) -> Vec<u8> {
+        let mut bytes = vec![MAIL_CALL];
+        bytes.extend_from_slice(&call.to_bytes());
+        bytes
+    }
+
+}
+
+
+#[cfg(test)]
+mod tests {
+
+    use wgtk::app::entity::EntityId;
+
+    use super::*;
+
+    /// Each kind of mail reads back as it was written.
+    #[test]
+    fn mails_round_trip() {
+
+        let stream = AccountMail::Stream { request_id: -3, data: vec![1, 2, 3] };
+        let read = AccountMail::from_bytes(&stream.to_bytes()).unwrap();
+        assert!(matches!(read, AccountMail::Stream { request_id: -3, data } if data == [1, 2, 3]));
+
+        let joined = AccountMail::Joined(GlobalName::Prebattle(EntityId(7)));
+        let read = AccountMail::from_bytes(&joined.to_bytes()).unwrap();
+        assert!(matches!(read, AccountMail::Joined(GlobalName::Prebattle(EntityId(7)))));
+
+        let left = AccountMail::from_bytes(&AccountMail::Left(GlobalName::Training).to_bytes()).unwrap();
+        assert!(matches!(left, AccountMail::Left(GlobalName::Training)));
+
+        assert!(AccountMail::from_bytes(&[]).is_err());
+        assert!(AccountMail::from_bytes(&[9]).is_err());
 
     }
 
