@@ -10,6 +10,7 @@
 //!   prebattle   the rooms players gather in before a battle: training rooms
 //!   messenger   the chat protocol of battles and prebattles
 //!   courier     how calls reach players' accounts, here or on other base apps
+//!   load        how busy it is, as it tells the app above
 //!   battle      its battles, each with its vehicles and bots
 //!   physics     how vehicles move in a battle's world
 //!   ballistics  what shells do: guns, flights, armour
@@ -22,6 +23,7 @@ mod map;
 mod prebattle;
 mod messenger;
 mod courier;
+mod load;
 mod battle;
 pub mod physics;
 mod ballistics;
@@ -81,6 +83,7 @@ use battle::{
 use garage::contacts::{self, REQUEST_USERS_ROSTER_COMMAND};
 use messenger::{BattleChannel, ChatAction};
 use courier::AccountCourier;
+use load::TickLoad;
 use garage::account::{self, Garage};
 use map::{MapId, MapModes, MapRegistry};
 use garage::player::Player;
@@ -207,8 +210,11 @@ pub struct BaseThread {
     addr: SocketAddrV4,
     advertise: Vec<AdvertiseRule>,
     link: LinkStream,
-    /// The load last told to the login app, none when it should be told again.
-    load: Option<u32>,
+    /// How busy it is.
+    tick_load: TickLoad,
+    /// The number of players and the load last told to the login app, none when they
+    /// should be told again.
+    told_status: Option<(u32, f32)>,
     /// Set on SIGTERM, which has it drain, see [`Self::drain`].
     drain_requested: Arc<AtomicBool>,
     /// Whether it drains: it told the login app it takes no more clients, and stops once
@@ -396,7 +402,8 @@ impl BaseThread {
             addr,
             advertise: args.advertise.clone(),
             link,
-            load: None,
+            tick_load: TickLoad::new(),
+            told_status: None,
             drain_requested,
             draining: false,
             login_clients: HashMap::new(),
@@ -462,10 +469,15 @@ impl BaseThread {
                 self.launch_battle();
                 self.battle_tick();
                 self.list_due_prebattles();
+                self.tick_load.ticked();
             }
 
             // Wait for packets until the next tick is due, no longer.
-            match self.app.poll_until(next_tick) {
+            let waiting = Instant::now();
+            let event = self.app.poll_until(next_tick);
+            self.tick_load.waited(waiting.elapsed());
+
+            match event {
                 base::Event::IoError(error) => {
                     if let Some(addr) = error.addr {
                         warn!(%addr, "Failed to talk with a client: {}", error.error);
@@ -585,14 +597,14 @@ impl BaseThread {
 
     }
 
-    /// Handle the events of the link with the login app, and tell it the load if it
+    /// Handle the events of the link with the login app, and tell it the status if it
     /// changed, returning false once stopped.
     fn link_events(&mut self) -> bool {
 
         while let Some(event) = self.link.try_event() {
             match event {
                 LinkEvent::Linked(()) |
-                LinkEvent::Unlinked(()) => self.load = None,
+                LinkEvent::Unlinked(()) => self.told_status = None,
                 LinkEvent::Message((), Message::ClientHost { request_id, client }) => {
                     
                     let hosted = !self.draining && login_client(&client)
@@ -622,20 +634,30 @@ impl BaseThread {
                         warn!(account_id, "Failed to make a call of another base app: {e}");
                     }
                 }
+                LinkEvent::Message((), Message::GlobalHost { request_id, name, .. }) => {
+                    debug!(name, "Refused to host a global: none known");
+                    if let Err(e) = self.link.send(&Message::GlobalHosted { request_id, hosted: false }) {
+                        warn!(name, "Failed to answer the login app: {e}");
+                    }
+                }
                 LinkEvent::Message((), message) => warn!("Received an unexpected message from the login app: {message:?}"),
             }
         }
 
-        // Draining, it no longer tells its load, which would register it again once it
+        self.tick_load.measure();
+
+        // Draining, it no longer tells its status, which would register it again once it
         // links again.
-        let load = self.players.len() as u32;
+        let players = self.players.len() as u32;
+        let load = self.tick_load.load();
+        let told = self.told_status.is_some_and(|told| told.0 == players && !self.tick_load.differs(told.1));
         let bind = match self.app.addr() {
             Ok(SocketAddr::V4(bind)) => Some(bind),
             _ => None,
         };
 
-        if !self.draining && self.load != Some(load) && self.link.send(&Message::BaseStatus { load, bind }).is_ok() {
-            self.load = Some(load);
+        if !self.draining && !told && self.link.send(&Message::Status { players, load, bind }).is_ok() {
+            self.told_status = Some((players, load));
         }
 
         true

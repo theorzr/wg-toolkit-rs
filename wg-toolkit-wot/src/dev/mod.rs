@@ -61,8 +61,10 @@ pub struct DevManager {
     binds: BindRange,
     /// Its link with the login app, which it registers with as a base app.
     login_link: LinkStream,
-    /// The load last told to the login app, none when it should be told again.
-    load: Option<u32>,
+    /// The number of players and the load last told to the login app, none when they
+    /// should be told again: its base apps' players together, and the load of the least
+    /// loaded, which hosts next.
+    told_status: Option<(u32, f32)>,
     /// Where its base apps link with it.
     base_link: SocketAddr,
     /// Its links with its base apps, which host the clients it is asked to, and those its
@@ -136,7 +138,7 @@ impl DevManager {
             base_args,
             binds,
             login_link,
-            load: None,
+            told_status: None,
             base_link,
             base_links: ManagerLinkListener::new(link_listener),
             request_ids: HashMap::new(),
@@ -197,13 +199,13 @@ impl DevManager {
     /// Handle what came on its links: the login app's requests and calls, its base apps'
     /// answers, starting a base app when a client found none to host it, the calls and
     /// departures of clients none of its base apps hosts sent up, tell its base apps
-    /// whether they are registered, and the login app its load when it changed.
+    /// whether they are registered, and the login app its status when it changed.
     fn link_events(&mut self) {
 
         while let Some(event) = self.login_link.try_event() {
             match event {
                 LinkEvent::Linked(()) => {
-                    self.load = None;
+                    self.told_status = None;
                 }
                 LinkEvent::Message((), Message::ClientHost { request_id, client }) => {
                     self.request_ids.insert(client.addr, request_id);
@@ -225,7 +227,7 @@ impl DevManager {
 
         while let Some(event) = self.base_links.poll() {
             match event {
-                ManagerLinkEvent::Hosted(hosted) => {
+                ManagerLinkEvent::ClientHosted(hosted) => {
 
                     if let Some(request_id) = self.request_ids.remove(&hosted.client.addr) {
                         self.answer_host(request_id, hosted.base_app);
@@ -236,14 +238,14 @@ impl DevManager {
                     }
 
                 }
-                ManagerLinkEvent::Placed { base_app: None } => {
+                ManagerLinkEvent::ClientPlaced { base_app: None } => {
                     self.start_base_for_unhosted();
                 }
-                ManagerLinkEvent::Placed { base_app: Some(_) } => {}
-                ManagerLinkEvent::Call { account_id, data } => {
+                ManagerLinkEvent::ClientPlaced { base_app: Some(_) } => {}
+                ManagerLinkEvent::ClientCall { account_id, data } => {
                     self.send_up(&Message::ClientCall { account_id, data });
                 }
-                ManagerLinkEvent::Gone { account_id } => {
+                ManagerLinkEvent::ClientGone { account_id } => {
                     self.send_up(&Message::ClientGone { account_id });
                 }
             }
@@ -253,9 +255,11 @@ impl DevManager {
             base.registered(self.base_links.registered(base.addr()));
         }
 
-        let load = self.base_links.load();
-        if self.load != Some(load) && self.login_link.send(&Message::BaseStatus { load, bind: None }).is_ok() {
-            self.load = Some(load);
+        let players = self.base_links.players();
+        let load = self.base_links.lowest_load().unwrap_or(0.0);
+        let status = Message::Status { players, load, bind: None };
+        if self.told_status != Some((players, load)) && self.login_link.send(&status).is_ok() {
+            self.told_status = Some((players, load));
         }
 
     }

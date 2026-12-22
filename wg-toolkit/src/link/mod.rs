@@ -17,18 +17,24 @@
 //! the message's fields. Both sides open a link with `Hello`, closing it if of another
 //! [`VERSION`], and leave it with `Bye`.
 //!
-//! | Id | Message        | Direction | Fields               | Meaning                             |
-//! |----|----------------|-----------|----------------------|-------------------------------------|
-//! | 0  | `Hello`        | both      | version              | opens a link                        |
-//! | 1  | `Bye`          | to login  |                      | unregisters a base app              |
-//! | 1  | `Bye`          | to base   |                      | exit                                |
-//! | 2  | `BaseStatus`   | to login  | load, bind           | registers a base app, its players   |
-//! | 3  | `ClientHost`   | to base   | request id, client   | host this client                    |
-//! | 4  | `ClientHosted` | to login  | request id, base app | hosted there, or refused            |
-//! | 5  | `ClientPlace`  | to login  | request id, client   | have another base app host it       |
-//! | 6  | `ClientPlaced` | to base   | request id, base app | placed there, or nowhere            |
-//! | 7  | `ClientCall`   | both      | account id, data     | for the base app hosting the client |
-//! | 8  | `ClientGone`   | to login  | account id           | no longer hosts this client         |
+//! | Id | Message         | Direction | Fields                  | Meaning                             |
+//! |----|-----------------|-----------|-------------------------|-------------------------------------|
+//! | 0  | `Hello`         | both      | version                 | opens a link                        |
+//! | 1  | `Bye`           | to login  |                         | unregisters a base app              |
+//! | 1  | `Bye`           | to base   |                         | exit                                |
+//! | 2  | `Status`        | to login  | players, load, bind     | registers a base app, its load      |
+//! | 3  | `ClientHost`    | to base   | request id, client      | host this client                    |
+//! | 4  | `ClientHosted`  | to login  | request id, base app    | hosted there, or refused            |
+//! | 5  | `ClientPlace`   | to login  | request id, client      | have another base app host it       |
+//! | 6  | `ClientPlaced`  | to base   | request id, base app    | placed there, or nowhere            |
+//! | 7  | `ClientCall`    | both      | account id, data        | for the base app hosting the client |
+//! | 8  | `ClientGone`    | to login  | account id              | no longer hosts this client         |
+//! | 9  | `GlobalHost`    | to base   | request id, name, state | host this global                    |
+//! | 10 | `GlobalHosted`  | to login  | request id, hosted      | hosted it, or refused               |
+//! | 11 | `GlobalCall`    | both      | name, data              | for the base app hosting the global |
+//! | 12 | `GlobalDropped` | to login  | name                    | no longer hosts this global         |
+//! | 13 | `GlobalPlace`   | to login  | request id, name, state | have a base app host this global    |
+//! | 14 | `GlobalPlaced`  | to base   | request id, placed      | hosted somewhere, or nowhere        |
 //!
 //! A reply gives its request's id back, ids being local to a link: a manager forwarding a
 //! request gives it a new one. A base app's address is the one its clients are told, none
@@ -37,11 +43,12 @@
 //!
 //! # Hosting
 //!
-//! A login app has one of its base apps host each client logging in, picked at random, a
-//! manager forwarding the request to the base app it picks by load. A refusal, or no
-//! answer in time, has it ask another, and once none is left, it refuses the client with
-//! [`LoginError::NoBaseApp`]. The client then logs in to its base app with the request's
-//! login key:
+//! Each base app tells the app above its players and its load in `Status`: the share of
+//! its ticks it spends working, above 1 when it falls behind. For each client logging
+//! in, the login app asks its least loaded base app first, a manager doing the same with
+//! its own. On a refusal, or no answer in time, it asks the next one, and once none is
+//! left, it refuses the client with [`LoginError::NoBaseApp`]. The client then logs in to
+//! its base app with the request's login key:
 //!
 //! ```text
 //! ┌────────┐             ┌───────────┐            ┌─────────┐            ┌──────────┐
@@ -115,6 +122,36 @@
 //!        │                               │◀───────────────────────────────┤
 //! ```
 //!
+//! # Globals
+//!
+//! A global exists once for the whole cluster, such as the training rooms or a battle.
+//! The app above hosts it on its least loaded base app, and forwards the `GlobalCall`s
+//! sent up for it, asking a base app to host it first if none does. A base app starts
+//! one with a state of its own, a battle say, by `GlobalPlace`. A draining base app
+//! keeps its globals until it drops them with `GlobalDropped`:
+//!
+//! ```text
+//! ┌────────────┐               ┌───────────────────┐               ┌────────────┐
+//! │ Base app A │               │ Login app/manager │               │ Base app B │
+//! └──────┬─────┘               └─────────┬─────────┘               └──────┬─────┘
+//!        │ GlobalCall {"training", data} │ (B least loaded)               │
+//!        ├──────────────────────────────▶│ GlobalHost {3, "training", []} │
+//!        │                               ├───────────────────────────────▶│
+//!        │                               │ GlobalHosted {3, true}         │
+//!        │                               │◀───────────────────────────────┤
+//!        │                               │ GlobalCall {"training", data}  │
+//!        │                               ├───────────────────────────────▶│
+//!        │ GlobalPlace {4, "battle", state}                               │
+//!        ├──────────────────────────────▶│ GlobalHost {5, "battle", state}│
+//!        │                               ├───────────────────────────────▶│
+//!        │                               │ GlobalHosted {5, true}         │
+//!        │ GlobalPlaced {4, true}        │◀───────────────────────────────┤
+//!        │◀──────────────────────────────┤                                │
+//! ```
+//!
+//! Each app above only knows the globals of its own base apps: a login app doesn't see
+//! those of a manager's.
+//!
 //! [`LoginError::NoBaseApp`]: crate::app::login::element::LoginError::NoBaseApp
 //! [`EncodedCall`]: crate::app::entity::EncodedCall
 
@@ -170,15 +207,18 @@ pub struct ClientHost {
 }
 
 /// A message on a link, see the module's documentation.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Message {
     /// Its sender leaves the link: from a base app, it unregisters, taking no more
     /// clients, its link kept for those it has until it exits; to one, it should exit.
     Bye,
     /// A base app's load, registering it with the first one.
-    BaseStatus {
+    Status {
         /// Its number of players.
-        load: u32,
+        players: u32,
+        /// How busy it is: the share of its ticks it works, its wait for packets aside,
+        /// above 1 when it can't keep its tick rate.
+        load: f32,
         /// Where it is bound, as its `--bind` says, none for a manager.
         bind: Option<SocketAddrV4>,
     },
@@ -225,6 +265,50 @@ pub enum Message {
         /// The id of the client's account, as its `ClientHost` gives it.
         account_id: u64,
     },
+    /// A request to a base app to host a global.
+    GlobalHost {
+        /// The request's id, which its reply gives back.
+        request_id: u32,
+        /// The global's name.
+        name: String,
+        /// The state to host it from, the apps' own, empty for a new global.
+        state: Vec<u8>,
+    },
+    /// The reply to a `GlobalHost`.
+    GlobalHosted {
+        /// The id of the request it answers.
+        request_id: u32,
+        /// Whether the base app hosts the global.
+        hosted: bool,
+    },
+    /// A call for the base app hosting a global, routed by the app above.
+    GlobalCall {
+        /// The global's name.
+        name: String,
+        /// What the call says, the apps' own.
+        data: Vec<u8>,
+    },
+    /// A base app no longer hosting a global, which it dropped.
+    GlobalDropped {
+        /// The global's name.
+        name: String,
+    },
+    /// A request of a base app to the app above, to have a base app host a global.
+    GlobalPlace {
+        /// The request's id, which its reply gives back.
+        request_id: u32,
+        /// The global's name, which no global may have yet.
+        name: String,
+        /// The state to host it from, the apps' own.
+        state: Vec<u8>,
+    },
+    /// The reply to a `GlobalPlace`.
+    GlobalPlaced {
+        /// The id of the request it answers.
+        request_id: u32,
+        /// Whether a base app hosts the global.
+        placed: bool,
+    },
 }
 
 /// What a link listener shares with its threads.
@@ -243,7 +327,7 @@ struct ListenerShared {
 pub struct LinkId(u64);
 
 /// An event of a link, of this id on the listener's side, of none on the stream's.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum LinkEvent<L = ()> {
     /// The link opened, or opened again.
     Linked(L),
@@ -562,9 +646,10 @@ impl Message {
     fn write(&self, buf: &mut Vec<u8>) -> io::Result<()> {
         match self {
             Self::Bye => buf.write_u8(1)?,
-            Self::BaseStatus { load, bind } => {
+            Self::Status { players, load, bind } => {
                 buf.write_u8(2)?;
-                buf.write_u32(*load)?;
+                buf.write_u32(*players)?;
+                buf.write_f32(*load)?;
                 write_addr(buf, *bind)?;
             }
             Self::ClientHost { request_id, client } => {
@@ -590,12 +675,42 @@ impl Message {
             Self::ClientCall { account_id, data } => {
                 buf.write_u8(7)?;
                 buf.write_u64(*account_id)?;
-                buf.write_u32(data.len() as u32)?;
-                buf.write_blob(data)?;
+                write_data(buf, data)?;
             }
             Self::ClientGone { account_id } => {
                 buf.write_u8(8)?;
                 buf.write_u64(*account_id)?;
+            }
+            Self::GlobalHost { request_id, name, state } => {
+                buf.write_u8(9)?;
+                buf.write_u32(*request_id)?;
+                buf.write_string_variable(name)?;
+                write_data(buf, state)?;
+            }
+            Self::GlobalHosted { request_id, hosted } => {
+                buf.write_u8(10)?;
+                buf.write_u32(*request_id)?;
+                buf.write_u8(u8::from(*hosted))?;
+            }
+            Self::GlobalCall { name, data } => {
+                buf.write_u8(11)?;
+                buf.write_string_variable(name)?;
+                write_data(buf, data)?;
+            }
+            Self::GlobalDropped { name } => {
+                buf.write_u8(12)?;
+                buf.write_string_variable(name)?;
+            }
+            Self::GlobalPlace { request_id, name, state } => {
+                buf.write_u8(13)?;
+                buf.write_u32(*request_id)?;
+                buf.write_string_variable(name)?;
+                write_data(buf, state)?;
+            }
+            Self::GlobalPlaced { request_id, placed } => {
+                buf.write_u8(14)?;
+                buf.write_u32(*request_id)?;
+                buf.write_u8(u8::from(*placed))?;
             }
         }
         Ok(())
@@ -606,8 +721,9 @@ impl Message {
     fn decode(mut buf: &[u8]) -> io::Result<Self> {
         let message = match buf.read_u8()? {
             1 => Self::Bye,
-            2 => Self::BaseStatus {
-                load: buf.read_u32()?,
+            2 => Self::Status {
+                players: buf.read_u32()?,
+                load: buf.read_f32()?,
                 bind: read_addr(&mut buf)?,
             },
             3 => Self::ClientHost {
@@ -632,6 +748,31 @@ impl Message {
             },
             8 => Self::ClientGone {
                 account_id: buf.read_u64()?,
+            },
+            9 => Self::GlobalHost {
+                request_id: buf.read_u32()?,
+                name: buf.read_string_variable()?,
+                state: read_data(&mut buf)?,
+            },
+            10 => Self::GlobalHosted {
+                request_id: buf.read_u32()?,
+                hosted: buf.read_u8()? != 0,
+            },
+            11 => Self::GlobalCall {
+                name: buf.read_string_variable()?,
+                data: read_data(&mut buf)?,
+            },
+            12 => Self::GlobalDropped {
+                name: buf.read_string_variable()?,
+            },
+            13 => Self::GlobalPlace {
+                request_id: buf.read_u32()?,
+                name: buf.read_string_variable()?,
+                state: read_data(&mut buf)?,
+            },
+            14 => Self::GlobalPlaced {
+                request_id: buf.read_u32()?,
+                placed: buf.read_u8()? != 0,
             },
             id => return Err(io::Error::new(io::ErrorKind::InvalidData, format!("unknown message {id}"))),
         };
@@ -666,7 +807,13 @@ fn read_client(buf: &mut &[u8]) -> io::Result<ClientHost> {
     })
 }
 
-/// Read a call's data, its length (`u32`) then its bytes.
+/// Write a call's data or a global's state, its length (`u32`) then its bytes.
+fn write_data(buf: &mut Vec<u8>, data: &[u8]) -> io::Result<()> {
+    buf.write_u32(data.len() as u32)?;
+    buf.write_blob(data)
+}
+
+/// Read a call's data or a global's state, see [`write_data`].
 fn read_data(buf: &mut &[u8]) -> io::Result<Vec<u8>> {
     let len = buf.read_u32()?;
     buf.read_blob(len as usize)
@@ -708,8 +855,9 @@ mod tests {
     #[test]
     fn message_round_trip() {
         for message in [
-            Message::BaseStatus {
-                load: 3,
+            Message::Status {
+                players: 3,
+                load: 0.25,
                 bind: Some("0.0.0.0:20017".parse().unwrap()),
             },
             Message::Bye,
@@ -733,6 +881,20 @@ mod tests {
             Message::ClientCall { account_id: 42, data: vec![1, 2, 3] },
             Message::ClientCall { account_id: 42, data: Vec::new() },
             Message::ClientGone { account_id: 42 },
+            Message::GlobalHost {
+                request_id: 9,
+                name: "training".to_string(),
+                state: Vec::new(),
+            },
+            Message::GlobalHosted { request_id: 9, hosted: true },
+            Message::GlobalCall { name: "training".to_string(), data: vec![4, 5] },
+            Message::GlobalDropped { name: "training".to_string() },
+            Message::GlobalPlace {
+                request_id: 10,
+                name: "battle".to_string(),
+                state: vec![6],
+            },
+            Message::GlobalPlaced { request_id: 10, placed: false },
         ] {
             let frame = message.encode();
             assert_eq!(u32::from_le_bytes(frame[..4].try_into().unwrap()) as usize, frame.len() - 4);
@@ -755,8 +917,9 @@ mod tests {
         let Some(LinkEvent::Linked(id)) = listener.event_timeout(WAIT) else { panic!("not linked") };
         assert_eq!(stream.event_timeout(WAIT), Some(LinkEvent::Linked(())));
 
-        stream.send(&Message::BaseStatus { load: 1, bind: None }).unwrap();
-        assert_eq!(listener.event_timeout(WAIT), Some(LinkEvent::Message(id, Message::BaseStatus { load: 1, bind: None })));
+        let status = Message::Status { players: 1, load: 0.5, bind: None };
+        stream.send(&status).unwrap();
+        assert_eq!(listener.event_timeout(WAIT), Some(LinkEvent::Message(id, status)));
 
         let host = Message::ClientHost { request_id: 3, client: client(1) };
         listener.send(id, &host).unwrap();

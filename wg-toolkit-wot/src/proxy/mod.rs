@@ -288,7 +288,7 @@ impl BaseProxy {
         while let Some(event) = link.try_event() {
             match event {
                 LinkEvent::Linked(()) => {
-                    if let Err(e) = link.send(&Message::BaseStatus { load: 0, bind: Some(self.addr) }) {
+                    if let Err(e) = link.send(&Message::Status { players: 0, load: 0.0, bind: Some(self.addr) }) {
                         warn!("Failed to register with the login proxy: {e}");
                     }
                 }

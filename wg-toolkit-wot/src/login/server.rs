@@ -81,7 +81,7 @@ impl LoginThread {
             while let Some(event) = self.link_listener.poll() {
 
                 // A placement is answered already, to the base app placing the client.
-                let ManagerLinkEvent::Hosted(hosted) = event else { continue };
+                let ManagerLinkEvent::ClientHosted(hosted) = event else { continue };
 
                 let addr = hosted.client.addr;
                 match hosted.base_app {
