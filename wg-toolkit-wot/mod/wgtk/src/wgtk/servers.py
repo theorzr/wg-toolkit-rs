@@ -5,12 +5,14 @@
 
     {"servers": [
         {"short_name": "Home", "address": "192.168.1.10:20016", "login": "Player"},
-        {"short_name": "EU1", "name": "Friend EU1", "address": "203.0.113.7:20016", "public_key": "-----BEGIN PUBLIC KEY-----\n..."}
+        {"short_name": "EU1", "name": "Friend EU1", "address": "203.0.113.7:20016", "public_key": "-----BEGIN PUBLIC KEY-----\n...", "url": "https://example.org/wgtk.json"}
     ]}
 
 As the client's own, in `scripts_config.xml`: a server has a short name, and a name, the
 login screen's, its short name if none. It has the name last logged into it as, its
-`login`, which the login form is filled with, see [`ServerList.remember_login`].
+`login`, which the login form is filled with, see [`ServerList.remember_login`]. A server
+added from the HTTPS link its host publishes it at keeps that link, its `url`, see
+`published`.
 
 A server's key is written in `res_mods/wgtk/keys`, which the client reads the key of the
 server it logs into from, by a resource path out of its resources, `../`, and purged
@@ -140,7 +142,9 @@ def dump_servers(servers):
 def save_server(index, short_name, name, address, key):
     """Change the server at this index of the servers file, or add one where there is
     none, of an index below 0; its short name its address if empty, its name and key
-    left out if empty, its login kept."""
+    left out if empty, its login and link kept. Servers are unique by their name, see
+    [`server_name`]: a new one replaces the one of its name, and another of its name is
+    removed."""
     servers = read_servers()
     server = {
         'short_name': short_name.strip() or address.strip(),
@@ -151,13 +155,55 @@ def save_server(index, short_name, name, address, key):
     key = pem_key(key)
     if key:
         server['public_key'] = key
-    if 0 <= index < len(servers):
-        if servers[index].get('login'):
-            server['login'] = servers[index]['login']
+    name = server_name(server)
+    if not 0 <= index < len(servers):
+        index = next((position for position, other in enumerate(servers) if server_name(other) == name), -1)
+    if index >= 0:
+        for kept in ('login', 'url'):
+            if servers[index].get(kept):
+                server[kept] = servers[index][kept]
         servers[index] = server
     else:
         servers.append(server)
+    servers = [other for other in servers if other is server or server_name(other) != name]
     write_servers(servers)
+
+
+def save_published(url, published):
+    """Put the servers published at this link in the servers file, see `published`, in
+    place of those it published before and of those of the same name, see
+    [`server_name`], where the first of them was, else after the others. Each keeps the
+    login of the one it replaces of its name."""
+    servers = read_servers()
+    names = set(server_name(server) for server in published)
+    logins = {}
+    kept = []
+    position = None
+    for server in servers:
+        name = server_name(server)
+        if server.get('url') != url and name not in names:
+            kept.append(server)
+            continue
+        if position is None:
+            position = len(kept)
+        if server.get('login'):
+            logins[name] = server['login']
+    if position is None:
+        position = len(kept)
+    added = []
+    for server in published:
+        server = dict(server, url=url)
+        if server_name(server) in logins:
+            server['login'] = logins[server_name(server)]
+        added.append(server)
+    kept[position:position] = added
+    write_servers(kept)
+
+
+def server_name(server):
+    """A server's name, the login screen's, which servers are unique by: its name, else
+    its short name, else its address."""
+    return (server.get('name') or server.get('short_name') or server.get('address', '')).strip()
 
 
 def remove_server(index):
@@ -245,7 +291,7 @@ class ServerList(object):
             try:
                 address = server['address'].strip()
                 short_name = server.get('short_name') or server.get('name') or address
-                name = server.get('name') or short_name
+                name = server_name(server)
                 periphery_id = PERIPHERY_BASE + position
                 if address in hosts._urlMap:
                     warn('Left out a server of an address already listed', name, address)

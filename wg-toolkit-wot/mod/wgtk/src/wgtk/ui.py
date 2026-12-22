@@ -1,7 +1,8 @@
 # -*- coding: utf-8 -*-
 """The mod's windows on the login screen, Gameface views of its own, see
 `res/gui/gen_resources/wgtk_servers.json`: a button in a corner, which opens the servers'
-editor, listing them, to add, change or remove one, each with its address and key.
+editor, listing them, to add, change or remove one, each with its address and key, or
+to add those published at a link, see `published`.
 
 Each page sizes its window two frames after it is ready, as the game's own pages do, the
 client ignoring a size given before, then giving up after 3 s at a default size. Both
@@ -24,8 +25,9 @@ from helpers import dependency
 from skeletons.account_helpers.settings_core import ISettingsCore
 
 from gui.mods.wgtk import log
-from gui.mods.wgtk.hooks import ClientHooks
 from gui.mods.wgtk.servers import read_servers, remove_server, save_server
+from gui.mods.wgtk.published import g_publishedFetcher
+from gui.mods.wgtk.hooks import ClientHooks
 
 
 # How far from the screen's bottom right corner the button is, in pixels.
@@ -63,22 +65,34 @@ class ServerModel(ViewModel):
 
 class EditorModel(ViewModel):
     """The editor: the servers, and what its page asks of them, a server by its index
-    in the list, a new one below 0."""
-    __slots__ = ('onSave', 'onRemove', 'onClose', 'onLog')
+    in the list, a new one below 0, or those published at a link, see `published`."""
+    __slots__ = ('onSave', 'onRemove', 'onAddLink', 'onClose', 'onLog')
 
-    def __init__(self, properties=1, commands=4):
+    def __init__(self, properties=3, commands=5):
         super(EditorModel, self).__init__(properties=properties, commands=commands)
 
     def getServers(self):
         return self._getArray(0)
 
+    def setStatus(self, value):
+        self._setString(1, value)
+
+    def setFetching(self, value):
+        self._setBool(2, value)
+
     def _initialize(self):
         super(EditorModel, self)._initialize()
         self._addArrayProperty('servers', Array())
+        # What the last link added gave, for the player, empty before.
+        self._addStringProperty('status', '')
+        # Whether a link is being fetched.
+        self._addBoolProperty('fetching', False)
         # `{index, shortName, name, address, key}`.
         self.onSave = self._addCommand('onSave')
         # `{index}`.
         self.onRemove = self._addCommand('onRemove')
+        # `{url}`.
+        self.onAddLink = self._addCommand('onAddLink')
         self.onClose = self._addCommand('onClose')
         # `{message}`, of the page, for the client's log.
         self.onLog = self._addCommand('onLog')
@@ -114,12 +128,14 @@ class EditorView(ViewImpl):
         super(EditorView, self)._initialize(*args, **kwargs)
         self.viewModel.onSave += self.__onSave
         self.viewModel.onRemove += self.__onRemove
+        self.viewModel.onAddLink += self.__onAddLink
         self.viewModel.onClose += self.__onClose
         self.viewModel.onLog += self.__onLog
 
     def _finalize(self):
         self.viewModel.onSave -= self.__onSave
         self.viewModel.onRemove -= self.__onRemove
+        self.viewModel.onAddLink -= self.__onAddLink
         self.viewModel.onClose -= self.__onClose
         self.viewModel.onLog -= self.__onLog
         g_loginWindows.editor = None
@@ -143,6 +159,12 @@ class EditorView(ViewImpl):
                 servers.addViewModel(item)
             servers.invalidate()
 
+    def show_status(self, status, fetching):
+        """Show what the link added gives, and whether it is still being fetched."""
+        with self.viewModel.transaction() as model:
+            model.setStatus(status)
+            model.setFetching(fetching)
+
     def __onSave(self, args):
         try:
             save_server(
@@ -162,6 +184,15 @@ class EditorView(ViewImpl):
             self.refresh()
         except Exception:
             LOG_CURRENT_EXCEPTION()
+
+    def __onAddLink(self, args):
+        try:
+            url = args.get('url', '')
+            self.show_status('Fetching %s...' % url.strip(), True)
+            g_publishedFetcher.start(url, g_loginWindows.link_added)
+        except Exception:
+            LOG_CURRENT_EXCEPTION()
+            self.show_status('Failed to add the link: see the game\'s log.', False)
 
     def __onClose(self, *args):
         g_loginWindows.hide_editor()
@@ -269,6 +300,14 @@ class LoginWindows(object):
             self.editor.content.refresh()
         self.editor.want(True)
         log('Opened the servers editor')
+
+    def link_added(self, message):
+        """A link added, see `published`: the editor shows its servers and the message,
+        if it is still there."""
+        if self.editor is None or not self.editor.isReady:
+            return
+        self.editor.content.refresh()
+        self.editor.content.show_status(message, False)
 
     def hide_editor(self):
         if self.editor is not None:

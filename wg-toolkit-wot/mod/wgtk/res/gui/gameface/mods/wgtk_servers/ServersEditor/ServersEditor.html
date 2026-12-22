@@ -1,6 +1,8 @@
 <!doctype html>
 <!-- The servers' editor, on the login screen, see the mod's `ui`: the servers listed,
-     one picked to change or remove, or a new one, with its name, address and key. -->
+     one picked to change or remove, then a new server, with its name, address and key,
+     and the quick import, adding those published at an HTTPS link, see the mod's
+     `published`. -->
 <html>
 <head>
     <meta charset="utf-8">
@@ -11,9 +13,11 @@
 <body>
     <div id="root">
         <div id="editor">
-            <div id="title">Servers</div>
+            <div id="title">
+                <span>Servers</span>
+                <button id="close">Close</button>
+            </div>
             <div id="list"></div>
-            <button id="new">New server</button>
             <div id="form">
                 <div class="row">
                     <label>Short name <input id="shortName" type="text" placeholder="the address"></label>
@@ -21,10 +25,16 @@
                 </div>
                 <label>Address <input id="address" type="text" placeholder="host:port"></label>
                 <label>Public key <input id="key" type="text" placeholder="paste it whole, its lines as they come (none: the login is not encrypted)"></label>
-                <div id="actions">
+                <div class="actions">
                     <button id="save">Save</button>
                     <button id="remove">Remove</button>
-                    <button id="close">Close</button>
+                </div>
+            </div>
+            <div id="import">
+                <label>Link <input id="url" type="text" placeholder="https://... the link its host gives"></label>
+                <div id="status"></div>
+                <div class="actions">
+                    <button id="addLink">Import</button>
                 </div>
             </div>
         </div>

@@ -24,7 +24,7 @@ from pathlib import Path
 
 # The mod, as its `meta.xml` has it.
 MOD_ID = 'wgtk'
-VERSION = '0.5.0'
+VERSION = '0.6.0'
 DESCRIPTION = "wg-toolkit for the client, for wg-toolkit-wot's servers: ours in the login screen, logged into by name, and their debug drawing in battle."
 # The ids of the mods this one replaces, which the game would load besides it.
 REPLACES = ('wgtk_servers', 'wgtk_debug')
