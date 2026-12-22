@@ -84,10 +84,10 @@ use global::training::{Training, TrainingCall, TrainingRequests};
 use courier::{AccountCourier, AccountMail};
 use map::{MapId, MapModes, MapRegistry};
 use garage::account::{self, Garage};
-use global::{Global, GlobalName};
 use garage::player::Player;
 use ballistics::gun::Gun;
 use debug::DebugChannels;
+use global::GlobalName;
 use garage::shop::Shop;
 
 pub use advertise::AdvertiseRule;
@@ -285,8 +285,10 @@ pub struct BaseServer {
     battles: HashMap<u32, Battle>,
     /// The id of the next battle.
     next_battle: u32,
-    /// The globals it hosts, by name, see the `global` module.
-    globals: HashMap<GlobalName, Global>,
+    /// The training global, if it hosts it, see the `global` module.
+    training: Option<Training>,
+    /// The prebattles' globals it hosts, by id.
+    prebattles: HashMap<EntityId, Prebattle>,
     /// The globals each of its players is in, on its account or away in a battle, by
     /// account id, as they tell it, see [`AccountMail::Joined`].
     globals_joined: HashMap<u64, Vec<GlobalName>>,
@@ -440,7 +442,8 @@ impl BaseServer {
             gatherings: HashMap::new(),
             battles: HashMap::new(),
             next_battle: 1,
-            globals: HashMap::new(),
+            training: None,
+            prebattles: HashMap::new(),
             globals_joined: HashMap::new(),
             training_requests: TrainingRequests::new(),
             placements: HashMap::new(),
@@ -859,14 +862,12 @@ impl BaseServer {
     /// [`Self::drained`]: the next call hosts it on another base app.
     fn drop_empty_training(&mut self) {
 
-        let training_empty = self.globals.get(&GlobalName::Training)
-            .and_then(Global::training)
-            .is_some_and(Training::is_empty);
+        let training_empty = self.training.as_ref().is_some_and(Training::is_empty);
         if !training_empty {
             return;
         }
 
-        self.globals.remove(&GlobalName::Training);
+        self.training = None;
         self.drop_global(GlobalName::Training);
         info!("Dropped the training global: draining, its list empty");
 
@@ -887,7 +888,8 @@ impl BaseServer {
         self.players.is_empty()
             && self.pending_switches.is_empty()
             && self.pending_returns.is_empty()
-            && self.globals.is_empty()
+            && self.training.is_none()
+            && self.prebattles.is_empty()
             && switches_sent
     }
 
@@ -1944,8 +1946,7 @@ impl BaseServer {
             } else {
                 match GlobalName::from_link(&name) {
                     Some(GlobalName::Training) => {
-                        self.globals.entry(GlobalName::Training)
-                            .or_insert_with(|| Global::Training(Training::new()));
+                        self.training.get_or_insert_with(Training::new);
                         info!(name, "Hosted a global");
                         true
                     }
@@ -1969,8 +1970,7 @@ impl BaseServer {
     /// [`Prebattle::create`], if not hosting it already. Whether it hosts it.
     fn host_prebattle(&mut self, id: EntityId, state: &[u8]) -> bool {
 
-        let name = GlobalName::Prebattle(id);
-        if self.globals.contains_key(&name) {
+        if self.prebattles.contains_key(&id) {
             return true;
         }
 
@@ -1986,7 +1986,7 @@ impl BaseServer {
         let mut courier = AccountCourier::new(&mut self.app, &self.link);
         match Prebattle::create(&mut courier, &setup) {
             Ok(prebattle) => {
-                self.globals.insert(name, Global::Prebattle(prebattle));
+                self.prebattles.insert(id, prebattle);
                 self.list_prebattle(id);
                 info!(prebattle = %id, creator = setup.creator().id, "Created a prebattle");
                 true
@@ -2002,7 +2002,7 @@ impl BaseServer {
     /// Tell the training global what its list shows of the prebattle of this id, see
     /// [`Prebattle::listing`].
     fn list_prebattle(&self, id: EntityId) {
-        let Some(prebattle) = self.globals.get(&GlobalName::Prebattle(id)).and_then(Global::prebattle) else { return };
+        let Some(prebattle) = self.prebattles.get(&id) else { return };
         self.call_global(GlobalName::Training, TrainingCall::Listed(prebattle.listing()).to_bytes());
     }
 
@@ -2033,7 +2033,7 @@ impl BaseServer {
     /// forwarded to its prebattle, if listed.
     fn training_call(&mut self, call: TrainingCall) {
 
-        let Some(training) = self.globals.get_mut(&GlobalName::Training).and_then(Global::training_mut) else {
+        let Some(training) = &mut self.training else {
             debug!("Ignored a call to the training global: not hosted here");
             return;
         };
@@ -2089,7 +2089,7 @@ impl BaseServer {
             state: setup.to_bytes(),
         };
 
-        if let Some(training) = self.globals.get_mut(&GlobalName::Training).and_then(Global::training_mut) {
+        if let Some(training) = &mut self.training {
             training.add_placement(request_id, setup.creator().id);
         }
         if let Err(e) = self.link.send(&message) {
@@ -2103,9 +2103,7 @@ impl BaseServer {
     /// its creator is told if none hosts it.
     fn prebattle_placed(&mut self, request_id: u32, placed: bool) {
 
-        let creator_id = self.globals.get_mut(&GlobalName::Training)
-            .and_then(Global::training_mut)
-            .and_then(|training| training.take_placement(request_id));
+        let creator_id = self.training.as_mut().and_then(|training| training.take_placement(request_id));
         let Some(creator_id) = creator_id else { return };
         if placed {
             return;
@@ -2126,7 +2124,7 @@ impl BaseServer {
     /// [`Self::close_prebattle`].
     fn prebattle_call(&mut self, id: EntityId, call: PrebattleCall) {
 
-        let Some(prebattle) = self.globals.get_mut(&GlobalName::Prebattle(id)).and_then(Global::prebattle_mut) else {
+        let Some(prebattle) = self.prebattles.get_mut(&id) else {
             debug!(prebattle = %id, "Ignored a call to a prebattle: not hosted here");
             return;
         };
@@ -2158,8 +2156,7 @@ impl BaseServer {
     /// battle away from it, see [`Prebattle::battle_started`].
     fn start_prebattle_battle(&mut self, id: EntityId) {
 
-        let name = GlobalName::Prebattle(id);
-        let Some(prebattle) = self.globals.get(&name).and_then(Global::prebattle) else { return };
+        let Some(prebattle) = self.prebattles.get(&id) else { return };
         let prebattle_type = prebattle.prebattle_type;
         let arena_type_id = prebattle.settings.arena_type_id;
         let (players, lineup) = prebattle.lineup();
@@ -2168,7 +2165,7 @@ impl BaseServer {
         if !all_here {
             info!(prebattle = %id, "Refused a prebattle's battle: players on another base app");
             let mut courier = AccountCourier::new(&mut self.app, &self.link);
-            if let Some(prebattle) = self.globals.get_mut(&name).and_then(Global::prebattle_mut) {
+            if let Some(prebattle) = self.prebattles.get_mut(&id) {
                 let refused = prebattle.tell_server_message(&mut courier, REMOTE_FIGHTERS_TEXT, true)
                     .and_then(|()| prebattle.battle_refused(&mut courier));
                 if let Err(e) = refused {
@@ -2183,7 +2180,7 @@ impl BaseServer {
         if played.is_none() {
             let text = format!("The room's map or gameplay isn't played in training rooms here: the battle is on {}", self.maps.def(map).name);
             let mut courier = AccountCourier::new(&mut self.app, &self.link);
-            if let Some(prebattle) = self.globals.get(&name).and_then(Global::prebattle) {
+            if let Some(prebattle) = self.prebattles.get(&id) {
                 if let Err(e) = prebattle.tell_server_message(&mut courier, &text, true) {
                     warn!(prebattle = %id, "Failed to tell a prebattle its map: {e}");
                 }
@@ -2203,7 +2200,7 @@ impl BaseServer {
         }
 
         let mut courier = AccountCourier::new(&mut self.app, &self.link);
-        if let Some(prebattle) = self.globals.get_mut(&name).and_then(Global::prebattle_mut) {
+        if let Some(prebattle) = self.prebattles.get_mut(&id) {
             if let Err(e) = prebattle.battle_started(&mut courier, &fighters) {
                 warn!(prebattle = %id, "Failed to tell a prebattle its battle started: {e}");
             }
@@ -2232,15 +2229,14 @@ impl BaseServer {
     /// no longer hosted here, nor listed.
     fn close_prebattle(&mut self, id: EntityId) {
 
-        let name = GlobalName::Prebattle(id);
-        let Some(Global::Prebattle(prebattle)) = self.globals.remove(&name) else { return };
+        let Some(prebattle) = self.prebattles.remove(&id) else { return };
 
         let mut courier = AccountCourier::new(&mut self.app, &self.link);
         if let Err(e) = prebattle.close(&mut courier) {
             warn!(prebattle = %id, "Failed to close a prebattle: {e}");
         }
 
-        self.drop_global(name);
+        self.drop_global(GlobalName::Prebattle(id));
         self.call_global(GlobalName::Training, TrainingCall::Closed { prebattle: id }.to_bytes());
         info!(prebattle = %id, "Closed a prebattle");
 

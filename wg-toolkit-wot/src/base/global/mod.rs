@@ -10,6 +10,7 @@
 //! ```
 //!
 //! Each global is a module of its own directory, with its calls in its `call` module.
+//! The base app keeps each kind in a field of its own, a name only meeting the link.
 //!
 //! A global tells the base app of each of its players that it joined or left it, see
 //! [`AccountMail::Joined`], so that the base app knows which globals to tell when the
@@ -19,9 +20,6 @@ pub mod prebattle;
 pub mod training;
 
 use wgtk::app::entity::EntityId;
-
-use prebattle::Prebattle;
-use training::Training;
 
 #[cfg(doc)]
 use super::courier::AccountMail;
@@ -39,19 +37,10 @@ const PREBATTLE_KIND: &str = "prebattle";
 /// The name of a global, see the module's documentation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum GlobalName {
-    /// The training prebattles' list, and their ids, see [`Training`].
+    /// The training prebattles' list, and their ids, see [`training::Training`].
     Training,
-    /// The prebattle of this id, see [`Prebattle`].
+    /// The prebattle of this id, see [`prebattle::Prebattle`].
     Prebattle(EntityId),
-}
-
-/// A global a base app hosts, of each kind.
-#[derive(Debug)]
-pub enum Global {
-    /// The training prebattles' list, see [`GlobalName::Training`].
-    Training(Training),
-    /// A prebattle, see [`GlobalName::Prebattle`].
-    Prebattle(Prebattle),
 }
 
 impl GlobalName {
@@ -101,41 +90,6 @@ impl GlobalName {
 
 }
 
-impl Global {
-
-    /// The training prebattles' list, if this global is it.
-    pub fn training(&self) -> Option<&Training> {
-        match self {
-            Self::Training(training) => Some(training),
-            Self::Prebattle(_) => None,
-        }
-    }
-
-    /// The training prebattles' list, if this global is it.
-    pub fn training_mut(&mut self) -> Option<&mut Training> {
-        match self {
-            Self::Training(training) => Some(training),
-            Self::Prebattle(_) => None,
-        }
-    }
-
-    /// The prebattle, if this global is one.
-    pub fn prebattle(&self) -> Option<&Prebattle> {
-        match self {
-            Self::Training(_) => None,
-            Self::Prebattle(prebattle) => Some(prebattle),
-        }
-    }
-
-    /// The prebattle, if this global is one.
-    pub fn prebattle_mut(&mut self) -> Option<&mut Prebattle> {
-        match self {
-            Self::Training(_) => None,
-            Self::Prebattle(prebattle) => Some(prebattle),
-        }
-    }
-
-}
 
 
 #[cfg(test)]
