@@ -145,7 +145,12 @@ enum GlobalHostingOrigin {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ManagerLinkEvent {
     /// A client logging in hosted by a base app, or by none.
-    ClientHosted(ClientHosted),
+    ClientHosted {
+        /// The client.
+        client: ClientHost,
+        /// The address of the base app hosting it, as it is told it, none if none does.
+        base_app: Option<SocketAddrV4>,
+    },
     /// A client a draining base app placed hosted by another base app, or by none, the
     /// draining one told so.
     ClientPlaced {
@@ -164,15 +169,6 @@ pub enum ManagerLinkEvent {
         /// The id of the client's account.
         account_id: u64,
     },
-}
-
-/// A client logging in hosted by a base app at this address, or by none.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ClientHosted {
-    /// The client.
-    pub client: ClientHost,
-    /// The address of the base app hosting it, as it is told it, none if none does.
-    pub base_app: Option<SocketAddrV4>,
 }
 
 impl ManagerLinkListener {
@@ -434,7 +430,7 @@ impl ManagerLinkListener {
     ) {
         match origin {
             ClientHostingOrigin::Login => {
-                self.events.push_back(ManagerLinkEvent::ClientHosted(ClientHosted { client, base_app }));
+                self.events.push_back(ManagerLinkEvent::ClientHosted { client, base_app });
             }
             ClientHostingOrigin::Placement { link, request_id } => {
                 debug!(?link, addr = %client.addr, ?base_app, "Placed a client");
@@ -701,7 +697,7 @@ mod tests {
 
     /// The event of a client logging in hosted by this base app, or by none.
     fn hosted(client: ClientHost, base_app: Option<SocketAddrV4>) -> Option<ManagerLinkEvent> {
-        Some(ManagerLinkEvent::ClientHosted(ClientHosted { client, base_app }))
+        Some(ManagerLinkEvent::ClientHosted { client, base_app })
     }
 
     /// Answer every `ClientHost` of this base app, hosting the client if it's the given

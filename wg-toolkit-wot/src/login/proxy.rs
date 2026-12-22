@@ -60,10 +60,10 @@ impl LoginProxy {
             while let Some(event) = self.link_listener.poll() {
 
                 // A placement is answered already, to the base app placing the client.
-                let ManagerLinkEvent::ClientHosted(hosted) = event else { continue };
+                let ManagerLinkEvent::ClientHosted { client, base_app } = event else { continue };
 
-                let addr = hosted.client.addr;
-                match hosted.base_app {
+                let addr = client.addr;
+                match base_app {
                     // Return the base proxy's address instead of the real one!
                     Some(base_app) => {
                         info!(%addr, %base_app, "Logged in, handed to a base proxy");

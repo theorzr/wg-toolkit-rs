@@ -64,7 +64,7 @@ pub struct DevManager {
     /// The number of players and the load last told to the login app, none when they
     /// should be told again: its base apps' players together, and the load of the least
     /// loaded, which hosts next.
-    told_status: Option<(u32, f32)>,
+    last_link_status: Option<(u32, f32)>,
     /// Where its base apps link with it.
     base_link: SocketAddr,
     /// Its links with its base apps, which host the clients it is asked to, and those its
@@ -138,7 +138,7 @@ impl DevManager {
             base_args,
             binds,
             login_link,
-            told_status: None,
+            last_link_status: None,
             base_link,
             base_links: ManagerLinkListener::new(link_listener),
             request_ids: HashMap::new(),
@@ -164,6 +164,7 @@ impl DevManager {
 
             thread::sleep(LINK_POLL);
             self.link_events();
+            self.link_status();
 
             if self.base_start != DevBaseStart::Done {
                 self.start_base();
@@ -198,14 +199,15 @@ impl DevManager {
 
     /// Handle what came on its links: the login app's requests and calls, its base apps'
     /// answers, starting a base app when a client found none to host it, the calls and
-    /// departures of clients none of its base apps hosts sent up, tell its base apps
-    /// whether they are registered, and the login app its status when it changed.
+    /// departures of clients none of its base apps hosts sent up, and tell its base apps
+    /// whether they are registered.
     fn link_events(&mut self) {
 
         while let Some(event) = self.login_link.try_event() {
             match event {
+                // Linked again, it tells its status again, see `link_status`.
                 LinkEvent::Linked(()) => {
-                    self.told_status = None;
+                    self.last_link_status = None;
                 }
                 LinkEvent::Message((), Message::ClientHost { request_id, client }) => {
                     self.request_ids.insert(client.addr, request_id);
@@ -227,13 +229,13 @@ impl DevManager {
 
         while let Some(event) = self.base_links.poll() {
             match event {
-                ManagerLinkEvent::ClientHosted(hosted) => {
+                ManagerLinkEvent::ClientHosted { client, base_app } => {
 
-                    if let Some(request_id) = self.request_ids.remove(&hosted.client.addr) {
-                        self.answer_host(request_id, hosted.base_app);
+                    if let Some(request_id) = self.request_ids.remove(&client.addr) {
+                        self.answer_host(request_id, base_app);
                     }
 
-                    if hosted.base_app.is_none() {
+                    if base_app.is_none() {
                         self.start_base_for_unhosted();
                     }
 
@@ -255,11 +257,19 @@ impl DevManager {
             base.registered(self.base_links.registered(base.addr()));
         }
 
+    }
+
+    /// Tell the login app its status if it changed since it was last told, or if the link
+    /// came back since: its base apps' players together, and the load of the least
+    /// loaded.
+    fn link_status(&mut self) {
+
         let players = self.base_links.players();
         let load = self.base_links.lowest_load().unwrap_or(0.0);
         let status = Message::Status { players, load, bind: None };
-        if self.told_status != Some((players, load)) && self.login_link.send(&status).is_ok() {
-            self.told_status = Some((players, load));
+
+        if self.last_link_status != Some((players, load)) && self.login_link.send(&status).is_ok() {
+            self.last_link_status = Some((players, load));
         }
 
     }

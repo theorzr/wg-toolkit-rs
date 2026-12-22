@@ -23,7 +23,6 @@ mod map;
 mod prebattle;
 mod messenger;
 mod courier;
-mod load;
 mod battle;
 pub mod physics;
 mod ballistics;
@@ -83,7 +82,6 @@ use battle::{
 use garage::contacts::{self, REQUEST_USERS_ROSTER_COMMAND};
 use messenger::{BattleChannel, ChatAction};
 use courier::AccountCourier;
-use load::TickLoad;
 use garage::account::{self, Garage};
 use map::{MapId, MapModes, MapRegistry};
 use garage::player::Player;
@@ -121,6 +119,8 @@ const KICKED_DRAINING: &str = "This server is draining: log in again to play on 
 /// shows. Our choice.
 const KICKED_UNPLACED: &str = "This server is draining and no other one could take you: \
     log in again in a moment";
+/// The reason a client is kicked for, as `onKickedFromServer` gives it:
+/// `ACCOUNT_KICK_REASONS.UNKNOWN`, which has the client show the text it comes with.
 const KICK_REASON_UNKNOWN: u8 = 0;
 /// The `UpdateFrequencyNotification`'s field of unknown meaning, as captured.
 const UPDATE_FREQUENCY_UNKNOWN: u16 = 1;
@@ -185,8 +185,15 @@ const SWITCH_LINGER: Duration = Duration::from_secs(2);
 /// answering every request at once would multiply them each round. A requester asking
 /// gets a list, or waits for one forever.
 const PREBATTLE_LIST_INTERVAL: Duration = Duration::from_secs(1);
+/// How long each measure of the load lasts. Our choice: the login app is told it at most
+/// once a second.
+const LOAD_MEASURE: Duration = Duration::from_secs(1);
+/// How much the load changes before the login app is told it again. Our choice.
+const LOAD_NOTICEABLE_CHANGE: f32 = 0.05;
 
 
+/// Run a base app with these arguments, from the game in this directory: linked with
+/// the login app, until it stops, drained or told to.
 pub fn run(args: AppBaseArgs, game_dir: &Path) -> CliResult<()> {
 
     let port = args.bind.port().to_string();
@@ -202,19 +209,32 @@ pub fn run(args: AppBaseArgs, game_dir: &Path) -> CliResult<()> {
 }
 
 
+/// A base app, on the thread running it: its clients, in their garage, their prebattles
+/// or their battles, and its link with the login app, see the module's documentation.
 #[derive(Debug)]
 pub struct BaseThread {
+    /// The app talking with the clients, holding their entities.
     app: base::App,
-    /// Where it is bound, and what address it tells its clients, see the `advertise`
-    /// module.
+    /// Where it is bound.
     addr: SocketAddrV4,
+    /// What address each client is told to reach it at, by the client's network, see
+    /// the `advertise` module.
     advertise: Vec<AdvertiseRule>,
+    /// Its link with the login app, or a manager, which hands it clients and globals.
     link: LinkStream,
-    /// How busy it is.
-    tick_load: TickLoad,
+    /// How busy it is, as the login app is told: the time its ticks take to run over the
+    /// time they last at their rate, see [`Self::tick_load`]. Above 1, it falls behind.
+    /// It is 0 before the first measure.
+    load: f32,
+    /// When the current measure of the load started.
+    load_since: Instant,
+    /// How long the ticks of the current measure took to run.
+    load_ticking: Duration,
+    /// How many ticks the current measure counts.
+    load_ticks: u32,
     /// The number of players and the load last told to the login app, none when they
     /// should be told again.
-    told_status: Option<(u32, f32)>,
+    last_link_status: Option<(u32, f32)>,
     /// Set on SIGTERM, which has it drain, see [`Self::drain`].
     drain_requested: Arc<AtomicBool>,
     /// Whether it drains: it told the login app it takes no more clients, and stops once
@@ -224,6 +244,7 @@ pub struct BaseThread {
     login_clients: HashMap<u32, LoginClient>,
     /// Every player's garage, until accounts are stored.
     garage: Garage,
+    /// The shop, what the clients may buy and its prices, the same for every player.
     shop: Shop,
     /// The client version required, the client's own.
     required_version: String,
@@ -231,7 +252,7 @@ pub struct BaseThread {
     /// and give the vehicles named in chats.
     fs: ResFilesystem,
     /// The maps battles are on, a random battle's drawn among those played in random
-    /// battles, see [`Self::launch_battle`].
+    /// battles, see [`Self::tick_queue`].
     maps: MapRegistry,
     /// Who the battles have besides the player.
     battle_options: BattleOptions,
@@ -239,11 +260,14 @@ pub struct BaseThread {
     players: HashMap<ClientKey, Player>,
     /// Each client's account, outside of battles.
     accounts: HashMap<ClientKey, EntityKey<schema::Account>>,
-    /// Clients waiting in the battle queue, with the inventory id of their vehicle, and
-    /// since when the first of them waits: they all go into a battle [`Self::queue_wait`]
-    /// later, see [`Self::launch_battle`].
+    /// Clients waiting in the battle queue, with the inventory id of their vehicle: they
+    /// all go into a battle [`Self::queue_wait`] after the first, see
+    /// [`Self::tick_queue`].
     enqueued: HashMap<ClientKey, i64>,
+    /// Since when the first client in the queue waits, none while it is empty.
     queued_since: Option<Instant>,
+    /// How long the queue waits for more clients after the first, as `--queue-wait`
+    /// says.
     queue_wait: Duration,
     /// Clients told to switch base app for their battle, by the session key they will
     /// log in again with, with the IP they will come from, their blowfish key, their
@@ -255,12 +279,15 @@ pub struct BaseThread {
     /// Clients connected for a battle, which get a `schema::Avatar` rather than a
     /// `schema::Account`.
     battle_clients: HashMap<ClientKey, BattleClient>,
-    /// The battles waiting for their clients, those made, by id, and the next battle's.
+    /// The battles waiting for their clients, by id.
     gatherings: HashMap<u32, Gathering>,
+    /// The battles made from their gatherings, see [`Self::make_battles`], by id.
     battles: HashMap<u32, Battle>,
+    /// The id of the next battle.
     next_battle: u32,
-    /// The prebattles, by id, and the next prebattle's id.
+    /// The prebattles, by id.
     prebattles: HashMap<EntityId, Prebattle>,
+    /// The id of the next prebattle.
     next_prebattle: u32,
     /// The prebattle each client in one is in.
     prebattle_of: HashMap<ClientKey, EntityId>,
@@ -402,8 +429,11 @@ impl BaseThread {
             addr,
             advertise: args.advertise.clone(),
             link,
-            tick_load: TickLoad::new(),
-            told_status: None,
+            load: 0.0,
+            load_since: Instant::now(),
+            load_ticking: Duration::ZERO,
+            load_ticks: 0,
+            last_link_status: None,
             drain_requested,
             draining: false,
             login_clients: HashMap::new(),
@@ -445,10 +475,26 @@ impl BaseThread {
 
         loop {
 
+            // Every tick due, late ones included, so that no tick number is skipped: those
+            // due while they run come at once, the wait for packets ending at once.
+            let now = Instant::now();
+            let mut ticks = 0;
+            while next_tick <= now {
+                next_tick += TICK;
+                self.tick_queue();
+                self.tick_battles();
+                self.tick_prebattle_lists();
+                ticks += 1;
+            }
+
+            self.tick_load(now, ticks);
+            
             if !self.link_events() {
                 info!("Stopped by the login app");
                 return;
             }
+            
+            self.link_status();
 
             if self.drain_requested.load(Ordering::Relaxed) && !self.draining {
                 self.drain();
@@ -463,21 +509,8 @@ impl BaseThread {
                 return;
             }
 
-            // Every tick due, late ones included, so that no tick number is skipped.
-            while Instant::now() >= next_tick {
-                next_tick += TICK;
-                self.launch_battle();
-                self.battle_tick();
-                self.list_due_prebattles();
-                self.tick_load.ticked();
-            }
-
             // Wait for packets until the next tick is due, no longer.
-            let waiting = Instant::now();
-            let event = self.app.poll_until(next_tick);
-            self.tick_load.waited(waiting.elapsed());
-
-            match event {
+            match self.app.poll_until(next_tick) {
                 base::Event::IoError(error) => {
                     if let Some(addr) = error.addr {
                         warn!(%addr, "Failed to talk with a client: {}", error.error);
@@ -597,14 +630,15 @@ impl BaseThread {
 
     }
 
-    /// Handle the events of the link with the login app, and tell it the status if it
-    /// changed, returning false once stopped.
+    // -- Its link --
+
+    /// Handle the events of the link with the login app, returning false once stopped.
     fn link_events(&mut self) -> bool {
 
         while let Some(event) = self.link.try_event() {
             match event {
                 LinkEvent::Linked(()) |
-                LinkEvent::Unlinked(()) => self.told_status = None,
+                LinkEvent::Unlinked(()) => self.last_link_status = None,
                 LinkEvent::Message((), Message::ClientHost { request_id, client }) => {
                     
                     let hosted = !self.draining && login_client(&client)
@@ -644,50 +678,56 @@ impl BaseThread {
             }
         }
 
-        self.tick_load.measure();
+        true
 
-        // Draining, it no longer tells its status, which would register it again once it
-        // links again.
+    }
+
+    /// Tell the login app the status if it changed since it was last told, or if the link
+    /// came back since. Draining, it no longer tells it, which would register it again
+    /// once it links again.
+    fn link_status(&mut self) {
+
         let players = self.players.len() as u32;
-        let load = self.tick_load.load();
-        let told = self.told_status.is_some_and(|told| told.0 == players && !self.tick_load.differs(told.1));
+        let load = self.load;
+        let told = self.last_link_status.is_some_and(|told| told.0 == players && (load - told.1).abs() < LOAD_NOTICEABLE_CHANGE);
         let bind = match self.app.addr() {
             Ok(SocketAddr::V4(bind)) => Some(bind),
             _ => None,
         };
 
         if !self.draining && !told && self.link.send(&Message::Status { players, load, bind }).is_ok() {
-            self.told_status = Some((players, load));
+            self.last_link_status = Some((players, load));
         }
-
-        true
 
     }
 
-    /// A client leaving its battle placed on the base app at this address, or on none:
-    /// switched to it, resetting its entities, and forgotten, else kicked.
-    fn placed(&mut self, client: ClientKey, base_app: Option<SocketAddrV4>) {
+    // -- Its load --
 
-        if !self.players.contains_key(&client) {
+    /// The base app ran this many ticks from this time, none maybe, measuring its load:
+    /// the current measure ends if it lasted long enough by then, the next starting. One
+    /// without a tick keeps the last load.
+    fn tick_load(&mut self, started: Instant, ticks: u32) {
+
+        if ticks > 0 {
+            self.load_ticks += ticks;
+            self.load_ticking += started.elapsed();
+        }
+
+        if started - self.load_since < LOAD_MEASURE {
             return;
         }
 
-        // The client logs off when switched without resetting its entities.
-        if let Some(base_app) = base_app {
-            self.forget(client);
-            match self.app.switch_base_app(client, base_app, true) {
-                Ok(()) => {
-                    info!(%client, %base_app, "Switched a client to another base app, draining");
-                    self.last_switch = Some(Instant::now());
-                }
-                Err(e) => warn!(%client, "Failed to switch a client to another base app: {e}"),
-            }
-        } else {
-            self.kick_client(client, KICKED_UNPLACED);
-            info!(%client, "Kicked a client: no other base app took it");
+        if self.load_ticks > 0 {
+            self.load = self.load_ticking.as_secs_f32() / (self.load_ticks as f32 * TICK.as_secs_f32());
         }
 
+        self.load_since = started;
+        self.load_ticking = Duration::ZERO;
+        self.load_ticks = 0;
+
     }
+
+    // -- Draining --
 
     /// Take no more clients, keeping those it has: it unregisters from the login app, which
     /// no longer hands it any. Those of its garage are then kicked, at once or as they
@@ -759,6 +799,16 @@ impl BaseThread {
 
     }
 
+    /// Whether it has no client left, nor any switching to it, the last it switched to
+    /// another base app given time to receive it, see [`SWITCH_LINGER`].
+    fn drained(&self) -> bool {
+        let switches_sent = self.last_switch.is_none_or(|last_switch| last_switch.elapsed() >= SWITCH_LINGER);
+        self.players.is_empty()
+            && self.pending_switches.is_empty()
+            && self.pending_returns.is_empty()
+            && switches_sent
+    }
+
     /// Ask the login app to place a client leaving its battle on another base app, giving
     /// its session key as its login key, see [`Self::placed`]: kicked if it can't ask.
     fn place(&mut self, client: ClientKey) {
@@ -792,292 +842,32 @@ impl BaseThread {
 
     }
 
-    /// Whether it has no client left, nor any switching to it, the last it switched to
-    /// another base app given time to receive it, see [`SWITCH_LINGER`].
-    fn drained(&self) -> bool {
-        let switches_sent = self.last_switch.is_none_or(|last_switch| last_switch.elapsed() >= SWITCH_LINGER);
-        self.players.is_empty()
-            && self.pending_switches.is_empty()
-            && self.pending_returns.is_empty()
-            && switches_sent
-    }
+    /// A client leaving its battle placed on the base app at this address, or on none:
+    /// switched to it, resetting its entities, and forgotten, else kicked.
+    fn placed(&mut self, client: ClientKey, base_app: Option<SocketAddrV4>) {
 
-    /// Launch a battle for the clients in the queue once due: [`Self::queue_wait`] after
-    /// the first enqueued, everyone queued then goes into one battle, switched into it,
-    /// see [`Self::start_battle`], which gathers them as they enter it, see
-    /// [`Self::gather`].
-    fn launch_battle(&mut self) {
-
-        // A draining base app starts no battle, its queued clients placed on another.
-        if self.draining || !self.queued_since.is_some_and(|since| since.elapsed() >= self.queue_wait) {
+        if !self.players.contains_key(&client) {
             return;
         }
 
-        self.queued_since = None;
-        let id = self.next_battle;
-        self.next_battle += 1;
-        let map = self.maps.draw(MapModes::RANDOM);
-
-        let queued: Vec<_> = self.enqueued.drain().collect();
-        let mut switched = 0;
-        for (client, vehicle_id) in queued {
-            match self.start_battle(client, vehicle_id, id) {
-                Ok(true) => switched += 1,
-                Ok(false) => {}
-                Err(e) => warn!(%client, battle = id, "Failed to start the battle: {e}"),
+        // The client logs off when switched without resetting its entities.
+        if let Some(base_app) = base_app {
+            self.forget(client);
+            match self.app.switch_base_app(client, base_app, true) {
+                Ok(()) => {
+                    info!(%client, %base_app, "Switched a client to another base app, draining");
+                    self.last_switch = Some(Instant::now());
+                }
+                Err(e) => warn!(%client, "Failed to switch a client to another base app: {e}"),
             }
-        }
-        if switched > 0 {
-            let gathering = Gathering::new(
-                switched,
-                map,
-                ArenaGameplay::Ctf,
-                Lineup::Queue,
-                ArenaBonusType::Regular,
-                ArenaGuiType::Random,
-            );
-            self.gatherings.insert(id, gathering);
-            self.maps.load_space(map, ArenaGameplay::Ctf);
-            info!(battle = id, clients = switched, "Launched a battle on {}", self.maps.def(map).name);
-        }
-
-    }
-
-    /// The client's arena is ready, that of the battle of this id: tell its account, then
-    /// switch it to the base app holding its avatar, this one, as the captured server
-    /// did. Whether it was switched.
-    fn start_battle(&mut self, client: ClientKey, vehicle_id: i64, battle: u32) -> io::Result<bool> {
-
-        let Some(&account) = self.accounts.get(&client) else { return Ok(false) };
-        let Some(player) = self.players.get(&client).cloned() else { return Ok(false) };
-        let Some(session_key) = self.app.session_key(client) else { return Ok(false) };
-        let Some(blowfish_key) = self.app.blowfish_key(client) else { return Ok(false) };
-        let loadout = match self.vehicle_loadout(vehicle_id) {
-            Ok(loadout) => loadout,
-            Err(e) => {
-                warn!(%client, vehicle_id, "Failed to read the vehicle: {e}");
-                return Ok(false);
-            }
-        };
-
-        self.app.entity(account)?.onArenaCreated()?;
-
-        let base_app = advertise::advertised(&self.advertise, self.addr, client.addr());
-        self.pending_switches.insert(session_key, (client.addr().ip(), blowfish_key, player, loadout, battle));
-        self.app.switch_base_app(client, base_app, true)?;
-        self.accounts.remove(&client);
-        self.players.remove(&client);
-        self.forget(client);
-        info!(%client, %base_app, battle, "Created the arena, switching base app");
-
-        Ok(true)
-
-    }
-
-    /// The configuration of the vehicle of the given inventory id: its descriptor, crew
-    /// and setups from the account, the rest from the game's definitions.
-    fn vehicle_loadout(&self, vehicle_id: i64) -> io::Result<VehicleLoadout> {
-        let vehicle = self.garage.vehicle(vehicle_id).ok_or_else(|| invalid_data("no such vehicle"))?;
-        let def = VehicleDef::load_by_id(&self.fs, vehicle.descr.nation, vehicle.descr.type_id)?;
-        info!(vehicle_id, "Read the battle vehicle: {}, {} health", def.name, def.max_health);
-        let ammo = def.default_ammo().into_iter().map(|(cd, count)| (cd.to_int(), count)).collect();
-        Ok(VehicleLoadout {
-            descr: vehicle.descr.encode(),
-            class: def.class,
-            max_health: def.max_health,
-            crew: vehicle.crew_descrs.iter().map(TankmanDescr::encode).collect(),
-            setups: vehicle.setups(),
-            setup_indexes: wgtk::pickle!({}),
-            mobility_def: def.mobility_def,
-            ammo,
-            shot_defs: def.shot_defs,
-            aiming_def: def.aiming_def,
-            magazine_def: def.magazine_def,
-            type_descr: vehicle.descr.int_descr(),
-            gun_prefab: def.gun_prefab,
-            vision_def: def.vision_def,
-            collision: def.collision,
-            siege_def: def.siege_def,
-            rocket_acceleration_def: def.rocket_acceleration_def,
-            rechargeable_nitro_def: def.rechargeable_nitro_def,
-            battle_fury_def: def.battle_fury_def,
-            secondary_gun_def: def.secondary_gun_def,
-            sight_pointer_def: def.sight_pointer_def,
-            target_designator_def: def.target_designator_def,
-        })
-    }
-
-    /// End a tick: make the battles due, tick every battle, see [`Battle::tick`], send
-    /// the clients of those done back to their garage, see [`Self::leave_battle`], which
-    /// ends them, then give the clients what changed.
-    fn battle_tick(&mut self) {
-
-        self.make_battles();
-        for battle in self.battles.values_mut() {
-            battle.tick(&mut self.app);
-        }
-
-        let done = self.battles.values()
-            .filter(|battle| battle.is_done())
-            .flat_map(Battle::clients)
-            .collect::<Vec<_>>();
-        for client in done {
-            if let Err(e) = self.leave_battle(client) {
-                warn!(%client, "Failed to send a client back from its battle: {e}");
-            }
-        }
-
-        self.app.end_tick();
-
-    }
-
-    /// Make the battles due, see [`Gathering::due`], with the maps' spaces loaded since
-    /// last time: each in a space of its own with the map, see [`Battle::new`].
-    fn make_battles(&mut self) {
-
-        self.maps.join_loaded_spaces();
-
-        let due: Vec<u32> = self.gatherings.iter()
-            .filter(|(_, gathering)| gathering.due(self.maps.is_space_loading(gathering.map, gathering.gameplay)))
-            .map(|(&id, _)| id)
-            .collect();
-
-        for id in due {
-            
-            let Some(gathering) = self.gatherings.remove(&id) else { continue };
-            if gathering.arrivals.is_empty() {
-                warn!(battle = id, expected = gathering.expected, "Dropped a battle: none of its clients entered it");
-                continue;
-            }
-            
-            let made = self.make_battle(
-                id,
-                gathering.map,
-                gathering.gameplay,
-                gathering.arrivals,
-                gathering.lineup,
-                gathering.bonus_type,
-            );
-            if let Err(e) = made {
-                warn!(battle = id, "Failed to make a battle: {e}");
-            }
-
-        }
-
-    }
-
-    /// Make a battle for these clients, in a space of its own with its map of
-    /// [`Self::maps`], its space of this gameplay loaded, with this lineup, of this bonus
-    /// type.
-    fn make_battle(
-        &mut self,
-        id: u32,
-        map: MapId,
-        gameplay: ArenaGameplay,
-        arrivals: Vec<Arrival>,
-        lineup: Lineup,
-        bonus_type: ArenaBonusType,
-    ) -> io::Result<()> {
-
-        let map_space = self.maps.space(map, gameplay)
-            .ok_or_else(|| invalid_data("its map's space failed to load"))?;
-        let map_def = self.maps.def(map);
-
-        // No `SetCellAppExtAddress`, which the captured server sends: given one, the
-        // client opens a direct connection to the cell app and waits for a cell login we
-        // can't answer yet, holding back its cell traffic. Without one, everything
-        // comes through this base app. No arena updates either, which the client
-        // defaults to, see the capture.
-        let space = self.app.create_space();
-        for data in space_properties(space.id()) {
-            self.app.set_space_property(space, data)?;
-        }
-        
-        let SocketAddr::V4(entry_id) = self.app.addr()? else {
-            return Err(io::Error::new(io::ErrorKind::Unsupported, "base app not on IPv4"));
-        };
-
-        self.app.add_space_geometry_mapping(space, entry_id, &map_def.geometry)?;
-
-        let own_def = match (self.battle_options.bot_vehicle_defs.is_empty(), arrivals.first()) {
-            (true, Some(first)) => {
-                let decoded = VehicleDescr::decode(&first.loadout.descr).map_err(|e| invalid_data(&e.to_string()))?;
-                Some(VehicleDef::load_by_id(&self.fs, decoded.nation, decoded.type_id)?)
-            }
-            _ => None,
-        };
-
-        let setup = BattleSetup {
-            map: self.maps.map(map),
-            space: map_space,
-            options: self.battle_options.clone(),
-            own_def,
-            lineup,
-            bonus_type,
-        };
-
-        let clients = arrivals.len();
-        let battle = Battle::new(&mut self.app, setup, space, id, arrivals)?;
-        self.battles.insert(id, battle);
-        info!(battle = id, clients, %space, "Made a battle: {}", map_def.geometry);
-        Ok(())
-
-    }
-
-    /// Leave the client's battle, as the captured server does: switch it to a base app
-    /// again, where it logs in back to its account. Draining, another, which the login
-    /// app places it on, see [`Self::place`], else this one.
-    fn leave_battle(&mut self, client: ClientKey) -> io::Result<()> {
-        if self.draining {
-            self.place(client);
-            Ok(())
         } else {
-            self.return_from_battle(client)
-        }
-    }
-
-    /// Switch a client leaving its battle back to this base app.
-    fn return_from_battle(&mut self, client: ClientKey) -> io::Result<()> {
-        let Some(session_key) = self.app.session_key(client) else { return Ok(()) };
-        let Some(blowfish_key) = self.app.blowfish_key(client) else { return Ok(()) };
-        let Some(player) = self.players.remove(&client) else { return Ok(()) };
-        let base_app = advertise::advertised(&self.advertise, self.addr, client.addr());
-        self.pending_returns.insert(session_key, (client.addr().ip(), blowfish_key, player));
-        self.forget(client);
-        self.app.switch_base_app(client, base_app, true)?;
-        info!(%client, %base_app, "Left the battle, switching base app");
-        Ok(())
-    }
-
-    /// Take a client out of its battle, or of the one gathering it, see [`Battle::leave`]:
-    /// a battle left without clients is gone, with its space, its map's space unloaded
-    /// unless kept, see [`MapRegistry::unload_unused_spaces`].
-    fn quit_battle(&mut self, client: ClientKey) {
-
-        let Some(id) = self.battle_clients.get(&client).map(|c| c.battle) else { return };
-        if let Some(gathering) = self.gatherings.get_mut(&id) {
-            let before = gathering.arrivals.len();
-            gathering.arrivals.retain(|arrival| arrival.client != client);
-            gathering.expected -= before - gathering.arrivals.len();
-        }
-
-        let Some(battle) = self.battles.get_mut(&id) else { return };
-        battle.leave(client);
-        if battle.is_empty() {
-
-            let space = battle.space();
-            self.battles.remove(&id);
-            self.app.destroy_space(space);
-            info!(battle = id, "Ended a battle: its last client left");
-
-            self.maps.unload_unused_spaces(|map, gameplay| {
-                self.gatherings.values()
-                    .any(|gathering| gathering.map == map && gathering.gameplay == gameplay)
-            });
-
+            self.kick_client(client, KICKED_UNPLACED);
+            info!(%client, "Kicked a client: no other base app took it");
         }
 
     }
+
+    // -- Its clients --
 
     /// Accept a client's login, its channel encrypted with this key: it gets the update
     /// frequency, and plays as this player.
@@ -1177,122 +967,7 @@ impl BaseThread {
 
     }
 
-    /// Take a client gone out of its prebattle, closing the prebattle if it was its
-    /// creator's, see [`Prebattle::close`].
-    fn drop_prebattle_member(&mut self, client: ClientKey, account: EntityKey<schema::Account>) {
-
-        let Some(id) = self.prebattle_of.remove(&client) else { return };
-        let Some(prebattle) = self.prebattles.get_mut(&id) else { return };
-        let mut courier = AccountCourier::new(&mut self.app, &self.link);
-        let creator_left = prebattle.remove(&mut courier, account).unwrap_or_else(|e| {
-            warn!(%client, prebattle = %id, "Failed to tell a prebattle a member left: {e}");
-            false
-        });
-
-        if creator_left {
-            self.close_prebattle(id);
-        }
-
-    }
-
-    /// Take a player gone from its prebattle's battle out of the prebattle, closing it if
-    /// it was its creator, see [`Prebattle::remove_away`].
-    fn drop_prebattle_fighter(&mut self, player_id: u64) {
-
-        let away = self.prebattles.iter_mut().find(|(_, prebattle)| prebattle.is_away(player_id));
-        let Some((&id, prebattle)) = away else { return };
-        let mut courier = AccountCourier::new(&mut self.app, &self.link);
-        let creator_left = prebattle.remove_away(&mut courier, player_id).unwrap_or_else(|e| {
-            warn!(prebattle = %id, player_id, "Failed to tell a prebattle a member left: {e}");
-            false
-        });
-
-        if creator_left {
-            self.close_prebattle(id);
-        }
-
-    }
-
-    /// Close the prebattle of this id, its members out of it, see [`Prebattle::close`].
-    fn close_prebattle(&mut self, id: EntityId) {
-
-        let Some(prebattle) = self.prebattles.remove(&id) else { return };
-        for client in prebattle.members.iter().filter_map(PrebattleMember::client) {
-            self.prebattle_of.remove(&client);
-        }
-
-        if let Err(e) = prebattle.close(&mut AccountCourier::new(&mut self.app, &self.link)) {
-            warn!(prebattle = %id, "Failed to close the prebattle: {e}");
-        }
-        info!(prebattle = %id, "Closed a prebattle");
-
-    }
-
-    /// Take a client out of the battle queue, which waits no more once empty.
-    fn dequeue(&mut self, client: ClientKey) {
-        self.enqueued.remove(&client);
-        if self.enqueued.is_empty() {
-            self.queued_since = None;
-        }
-    }
-
-    /// Bring a client that reconnected for its battle to its avatar.
-    fn enter_battle(&mut self, client: ClientKey) -> io::Result<()> {
-
-        let Some(player) = self.players.get(&client).cloned() else { return Ok(()) };
-
-        // Its battle's map and kind, those of a random battle on a drawn map if it was
-        // made already, which sends it back to its account, see [`Self::gather`].
-        let gathering = self.battle_clients.get(&client)
-            .and_then(|battle_client| self.gatherings.get(&battle_client.battle));
-        let map = gathering.map_or_else(|| self.maps.draw(MapModes::RANDOM), |gathering| gathering.map);
-        let bonus_type = gathering.map_or(ArenaBonusType::Regular, |gathering| gathering.bonus_type);
-        let gui_type = gathering.map_or(ArenaGuiType::Random, |gathering| gathering.gui_type);
-        let data = avatar_data(player.name.clone(), self.maps.def(map).type_id, bonus_type, gui_type);
-        let avatar = self.app.create_base_player::<schema::Avatar, _>(client, data)?;
-        if let Some(battle) = self.battle_clients.get_mut(&client) {
-            battle.avatar = Some(avatar);
-        }
-        info!(%client, %avatar, "Created the avatar");
-
-        // Then its cell side, once its battle is made, see [`Self::gather`].
-        self.gather(client, avatar, player)
-
-    }
-
-    /// A client switched into a battle entered it, with its avatar: the battle gathers it,
-    /// and is made once due, see [`Self::make_battles`]. One coming after its battle was
-    /// made is sent back to its account.
-    fn gather(&mut self, client: ClientKey, avatar: EntityKey<schema::Avatar>, player: Player) -> io::Result<()> {
-
-        let Some(battle_client) = self.battle_clients.get(&client) else { return Ok(()) };
-        let (id, loadout) = (battle_client.battle, battle_client.loadout.clone());
-        let Some(gathering) = self.gatherings.get_mut(&id) else {
-            warn!(%client, battle = id, "Sent a client back: its battle was made without it");
-            return self.leave_battle(client);
-        };
-        gathering.arrivals.push(Arrival {
-            client,
-            avatar,
-            player,
-            loadout,
-        });
-        info!(%client, battle = id, entered = gathering.arrivals.len(), expected = gathering.expected, "Gathered a client for its battle");
-        self.make_battles();
-        Ok(())
-
-    }
-
-    /// The first values of the properties of this player's account, as the client is
-    /// given them.
-    fn account_data(&self, player: &Player) -> schema::AccountData {
-        schema::AccountData {
-            name: player.name.clone(),
-            incarnationID: ACCOUNT_SESSIONS,
-            requiredVersion_2420: self.required_version.clone(),
-            initialServerSettings: server_settings(),
-        }
-    }
+    // -- Accounts --
 
     /// Bring a client that enabled entities to its account, as the captured server did:
     /// the `schema::Account` entity, then `showGUI`.
@@ -1312,36 +987,15 @@ impl BaseThread {
 
     }
 
-    /// Bring the player of this account id, back from its prebattle's battle to its new
-    /// account of this client, back to the prebattle, if still in it, see
-    /// [`Prebattle::rejoin`].
-    fn rejoin_prebattle(&mut self, client: ClientKey, account: EntityKey<schema::Account>, player_id: u64) -> io::Result<()> {
-
-        let away = self.prebattles.iter_mut().find(|(_, prebattle)| prebattle.is_away(player_id));
-        let Some((&id, prebattle)) = away else { return Ok(()) };
-
-        let mut courier = AccountCourier::new(&mut self.app, &self.link);
-        if prebattle.rejoin(&mut courier, client, account, player_id)? {
-            self.prebattle_of.insert(client, id);
-            info!(%client, prebattle = %id, "Rejoined a prebattle after its battle");
+    /// The first values of the properties of this player's account, as the client is
+    /// given them.
+    fn account_data(&self, player: &Player) -> schema::AccountData {
+        schema::AccountData {
+            name: player.name.clone(),
+            incarnationID: ACCOUNT_SESSIONS,
+            requiredVersion_2420: self.required_version.clone(),
+            initialServerSettings: server_settings(),
         }
-
-        Ok(())
-
-    }
-
-    /// A client of a battle is ready, see [`Battle::ready`].
-    fn client_ready(&mut self, client: ClientKey) -> io::Result<()> {
-        let Self { app, battle_clients, battles, .. } = self;
-        let Some(battle) = battle_clients.get(&client).and_then(|c| battles.get_mut(&c.battle)) else { return Ok(()) };
-        battle.ready(app, client)
-    }
-
-    /// A chat action of the client in its battle, see `Battle::chat`.
-    fn battle_chat(&mut self, client: ClientKey, action_id: i16, request_id: u16, args: schema::ChatArgs) -> io::Result<()> {
-        let Self { app, battle_clients, battles, .. } = self;
-        let Some(battle) = battle_clients.get(&client).and_then(|c| battles.get_mut(&c.battle)) else { return Ok(()) };
-        battle.chat(app, client, action_id, request_id, args)
     }
 
     /// A request of the client's account, those we don't know being left unanswered. The
@@ -1571,49 +1225,422 @@ impl BaseThread {
         self.app.entity(account)?.update(Pickle(pickle_dict(diff.into_iter().chain(revs))))
     }
 
-    /// A chat action of the client in its prebattle, see `Prebattle::chat`.
-    fn prebattle_chat(
-        &mut self,
-        client: ClientKey,
-        account: EntityKey<schema::Account>,
-        action_id: i16,
-        request_id: u16,
-        args: schema::ChatArgs,
-    ) -> io::Result<()> {
+    // -- The queue --
 
-        let Some(prebattle) = self.prebattle_of.get(&client).and_then(|id| self.prebattles.get_mut(id)) else {
-            debug!(%client, "Ignored a chat action out of a prebattle: {action_id}");
-            return Ok(());
-        };
+    /// Launch a battle for the clients in the queue once due: [`Self::queue_wait`] after
+    /// the first enqueued, everyone queued then goes into one battle, switched into it,
+    /// see [`Self::start_battle`], which gathers them as they enter it, see
+    /// [`Self::gather`].
+    fn tick_queue(&mut self) {
 
-        let mut courier = AccountCourier::new(&mut self.app, &self.link);
-        prebattle.chat(&mut courier, &self.fs, account, action_id, request_id, args)
-
-    }
-
-    /// The list of the prebattles of the kind the client asks, `[prebattle type, sort
-    /// key, idle only, first, last]`, which every list requester of the client gets:
-    /// later if it was just sent one, see [`PREBATTLE_LIST_INTERVAL`].
-    fn list_prebattles(&mut self, client: ClientKey, account: EntityKey<schema::Account>, request_id: i16, args: &[i32]) -> io::Result<()> {
-
-        let just_listed = self.prebattles_listed.get(&client)
-            .is_some_and(|listed| listed.elapsed() < PREBATTLE_LIST_INTERVAL);
-        if just_listed {
-            let due = self.prebattle_lists_due.entry(client).or_default();
-            due.retain(|request| request.request_id != request_id);
-            due.push(PrebattleListRequest { account, request_id, args: args.to_vec() });
-            debug!(%client, request_id, "Delayed a prebattle list request: just listed");
-            return Ok(());
+        // A draining base app starts no battle, its queued clients placed on another.
+        if self.draining || !self.queued_since.is_some_and(|since| since.elapsed() >= self.queue_wait) {
+            return;
         }
 
-        self.prebattles_listed.insert(client, Instant::now());
-        self.send_prebattle_list(client, account, request_id, args)
+        self.queued_since = None;
+        let id = self.next_battle;
+        self.next_battle += 1;
+        let map = self.maps.draw(MapModes::RANDOM);
+
+        let queued: Vec<_> = self.enqueued.drain().collect();
+        let mut switched = 0;
+        for (client, vehicle_id) in queued {
+            match self.start_battle(client, vehicle_id, id) {
+                Ok(true) => switched += 1,
+                Ok(false) => {}
+                Err(e) => warn!(%client, battle = id, "Failed to start the battle: {e}"),
+            }
+        }
+        if switched > 0 {
+            let gathering = Gathering::new(
+                switched,
+                map,
+                ArenaGameplay::Ctf,
+                Lineup::Queue,
+                ArenaBonusType::Regular,
+                ArenaGuiType::Random,
+            );
+            self.gatherings.insert(id, gathering);
+            self.maps.load_space(map, ArenaGameplay::Ctf);
+            info!(battle = id, clients = switched, "Launched a battle on {}", self.maps.def(map).name);
+        }
 
     }
+
+    /// Take a client out of the battle queue, which waits no more once empty.
+    fn dequeue(&mut self, client: ClientKey) {
+        self.enqueued.remove(&client);
+        if self.enqueued.is_empty() {
+            self.queued_since = None;
+        }
+    }
+
+    // -- Battles --
+
+    /// End a tick: make the battles due, tick every battle, see [`Battle::tick`], send
+    /// the clients of those done back to their garage, see [`Self::leave_battle`], which
+    /// ends them, then give the clients what changed.
+    fn tick_battles(&mut self) {
+
+        self.make_battles();
+        for battle in self.battles.values_mut() {
+            battle.tick(&mut self.app);
+        }
+
+        let done = self.battles.values()
+            .filter(|battle| battle.is_done())
+            .flat_map(Battle::clients)
+            .collect::<Vec<_>>();
+        for client in done {
+            if let Err(e) = self.leave_battle(client) {
+                warn!(%client, "Failed to send a client back from its battle: {e}");
+            }
+        }
+
+        self.app.end_tick();
+
+    }
+
+    /// Make the battles due, see [`Gathering::due`], with the maps' spaces loaded since
+    /// last time: each in a space of its own with the map, see [`Battle::new`].
+    fn make_battles(&mut self) {
+
+        self.maps.join_loaded_spaces();
+
+        let due: Vec<u32> = self.gatherings.iter()
+            .filter(|(_, gathering)| gathering.due(self.maps.is_space_loading(gathering.map, gathering.gameplay)))
+            .map(|(&id, _)| id)
+            .collect();
+
+        for id in due {
+            
+            let Some(gathering) = self.gatherings.remove(&id) else { continue };
+            if gathering.arrivals.is_empty() {
+                warn!(battle = id, expected = gathering.expected, "Dropped a battle: none of its clients entered it");
+                continue;
+            }
+            
+            let made = self.make_battle(
+                id,
+                gathering.map,
+                gathering.gameplay,
+                gathering.arrivals,
+                gathering.lineup,
+                gathering.bonus_type,
+            );
+            if let Err(e) = made {
+                warn!(battle = id, "Failed to make a battle: {e}");
+            }
+
+        }
+
+    }
+
+    /// Make a battle for these clients, in a space of its own with its map of
+    /// [`Self::maps`], its space of this gameplay loaded, with this lineup, of this bonus
+    /// type.
+    fn make_battle(
+        &mut self,
+        id: u32,
+        map: MapId,
+        gameplay: ArenaGameplay,
+        arrivals: Vec<Arrival>,
+        lineup: Lineup,
+        bonus_type: ArenaBonusType,
+    ) -> io::Result<()> {
+
+        let map_space = self.maps.space(map, gameplay)
+            .ok_or_else(|| invalid_data("its map's space failed to load"))?;
+        let map_def = self.maps.def(map);
+
+        // No `SetCellAppExtAddress`, which the captured server sends: given one, the
+        // client opens a direct connection to the cell app and waits for a cell login we
+        // can't answer yet, holding back its cell traffic. Without one, everything
+        // comes through this base app. No arena updates either, which the client
+        // defaults to, see the capture.
+        let space = self.app.create_space();
+        for data in space_properties(space.id()) {
+            self.app.set_space_property(space, data)?;
+        }
+        
+        let SocketAddr::V4(entry_id) = self.app.addr()? else {
+            return Err(io::Error::new(io::ErrorKind::Unsupported, "base app not on IPv4"));
+        };
+
+        self.app.add_space_geometry_mapping(space, entry_id, &map_def.geometry)?;
+
+        let own_def = match (self.battle_options.bot_vehicle_defs.is_empty(), arrivals.first()) {
+            (true, Some(first)) => {
+                let decoded = VehicleDescr::decode(&first.loadout.descr).map_err(|e| invalid_data(&e.to_string()))?;
+                Some(VehicleDef::load_by_id(&self.fs, decoded.nation, decoded.type_id)?)
+            }
+            _ => None,
+        };
+
+        let setup = BattleSetup {
+            map: self.maps.map(map),
+            space: map_space,
+            options: self.battle_options.clone(),
+            own_def,
+            lineup,
+            bonus_type,
+        };
+
+        let clients = arrivals.len();
+        let battle = Battle::new(&mut self.app, setup, space, id, arrivals)?;
+        self.battles.insert(id, battle);
+        info!(battle = id, clients, %space, "Made a battle: {}", map_def.geometry);
+        Ok(())
+
+    }
+
+    /// Leave the client's battle, as the captured server does: switch it to a base app
+    /// again, where it logs in back to its account. Draining, another, which the login
+    /// app places it on, see [`Self::place`], else this one.
+    fn leave_battle(&mut self, client: ClientKey) -> io::Result<()> {
+        if self.draining {
+            self.place(client);
+            Ok(())
+        } else {
+            self.return_from_battle(client)
+        }
+    }
+
+    /// Switch a client leaving its battle back to this base app.
+    fn return_from_battle(&mut self, client: ClientKey) -> io::Result<()> {
+        let Some(session_key) = self.app.session_key(client) else { return Ok(()) };
+        let Some(blowfish_key) = self.app.blowfish_key(client) else { return Ok(()) };
+        let Some(player) = self.players.remove(&client) else { return Ok(()) };
+        let base_app = advertise::advertised(&self.advertise, self.addr, client.addr());
+        self.pending_returns.insert(session_key, (client.addr().ip(), blowfish_key, player));
+        self.forget(client);
+        self.app.switch_base_app(client, base_app, true)?;
+        info!(%client, %base_app, "Left the battle, switching base app");
+        Ok(())
+    }
+
+    /// Bring a client that reconnected for its battle to its avatar.
+    fn enter_battle(&mut self, client: ClientKey) -> io::Result<()> {
+
+        let Some(player) = self.players.get(&client).cloned() else { return Ok(()) };
+
+        // Its battle's map and kind, those of a random battle on a drawn map if it was
+        // made already, which sends it back to its account, see [`Self::gather`].
+        let gathering = self.battle_clients.get(&client)
+            .and_then(|battle_client| self.gatherings.get(&battle_client.battle));
+        let map = gathering.map_or_else(|| self.maps.draw(MapModes::RANDOM), |gathering| gathering.map);
+        let bonus_type = gathering.map_or(ArenaBonusType::Regular, |gathering| gathering.bonus_type);
+        let gui_type = gathering.map_or(ArenaGuiType::Random, |gathering| gathering.gui_type);
+        let data = avatar_data(player.name.clone(), self.maps.def(map).type_id, bonus_type, gui_type);
+        let avatar = self.app.create_base_player::<schema::Avatar, _>(client, data)?;
+        if let Some(battle) = self.battle_clients.get_mut(&client) {
+            battle.avatar = Some(avatar);
+        }
+        info!(%client, %avatar, "Created the avatar");
+
+        // Then its cell side, once its battle is made, see [`Self::gather`].
+        self.gather(client, avatar, player)
+
+    }
+
+    /// A client switched into a battle entered it, with its avatar: the battle gathers it,
+    /// and is made once due, see [`Self::make_battles`]. One coming after its battle was
+    /// made is sent back to its account.
+    fn gather(&mut self, client: ClientKey, avatar: EntityKey<schema::Avatar>, player: Player) -> io::Result<()> {
+
+        let Some(battle_client) = self.battle_clients.get(&client) else { return Ok(()) };
+        let (id, loadout) = (battle_client.battle, battle_client.loadout.clone());
+        let Some(gathering) = self.gatherings.get_mut(&id) else {
+            warn!(%client, battle = id, "Sent a client back: its battle was made without it");
+            return self.leave_battle(client);
+        };
+        gathering.arrivals.push(Arrival {
+            client,
+            avatar,
+            player,
+            loadout,
+        });
+        info!(%client, battle = id, entered = gathering.arrivals.len(), expected = gathering.expected, "Gathered a client for its battle");
+        self.make_battles();
+        Ok(())
+
+    }
+
+    /// A client of a battle is ready, see [`Battle::ready`].
+    fn client_ready(&mut self, client: ClientKey) -> io::Result<()> {
+        let Self { app, battle_clients, battles, .. } = self;
+        let Some(battle) = battle_clients.get(&client).and_then(|c| battles.get_mut(&c.battle)) else { return Ok(()) };
+        battle.ready(app, client)
+    }
+
+    /// A chat action of the client in its battle, see `Battle::chat`.
+    fn battle_chat(&mut self, client: ClientKey, action_id: i16, request_id: u16, args: schema::ChatArgs) -> io::Result<()> {
+        let Self { app, battle_clients, battles, .. } = self;
+        let Some(battle) = battle_clients.get(&client).and_then(|c| battles.get_mut(&c.battle)) else { return Ok(()) };
+        battle.chat(app, client, action_id, request_id, args)
+    }
+
+    /// The client called a cell method.
+    fn cell_method(&mut self, client: ClientKey, entity: EntityKey<AnyEntity>, call: &MethodCall) {
+        let Self { app, battle_clients, battles, .. } = self;
+        let Some(battle) = battle_clients.get(&client).and_then(|c| battles.get_mut(&c.battle)) else {
+            debug!(%client, %entity, "Ignored a cell method call out of a battle: {call:?}");
+            return;
+        };
+        if let Some((_, call)) = app.decode::<schema::AvatarCell>(entity, call) {
+            battle.avatar_call(app, client, call);
+        } else if let Some((_, call)) = app.decode::<schema::VehicleCell>(entity, call) {
+            battle.vehicle_call(app, client, call);
+        } else {
+            debug!(%client, %entity, "Ignored a cell method call: {call:?}");
+        }
+    }
+
+    /// An entity of its battle was created on the client.
+    fn entity_entered(&mut self, client: ClientKey, entity: EntityKey<AnyEntity>) {
+        let Self { app, battle_clients, battles, .. } = self;
+        let Some(battle) = battle_clients.get(&client).and_then(|c| battles.get_mut(&c.battle)) else { return };
+        if let Err(e) = battle.entity_entered(app, client, entity) {
+            warn!(%client, "Failed to drive the vehicle: {e}");
+        }
+    }
+
+    /// The client called a cell method of one of its vehicle's components.
+    fn component_method(&mut self, client: ClientKey, component: ComponentKey<AnyComponent>, call: &MethodCall) {
+        let Self { app, battle_clients, battles, .. } = self;
+        let Some(battle) = battle_clients.get(&client).and_then(|c| battles.get_mut(&c.battle)) else {
+            debug!(%client, ?component, "Ignored a component's cell method call out of a battle: {call:?}");
+            return;
+        };
+        if let Some((_, call)) = app.decode_component::<schema::AutoShootGunControllerCell>(component, call) {
+            battle.auto_shoot_call(client, call);
+        } else if let Some((_, call)) = app.decode_component::<schema::RocketAccelerationControllerCell>(component, call) {
+            battle.rocket_call(app, client, call);
+        } else if let Some((_, call)) = app.decode_component::<schema::StagedJetBoostersControllerCell>(component, call) {
+            battle.staged_rocket_call(app, client, call);
+        } else if let Some((_, call)) = app.decode_component::<schema::RechargeableNitroControllerCell>(component, call) {
+            battle.nitro_call(app, client, call);
+        } else if let Some((_, call)) = app.decode_component::<schema::PillboxSiegeComponentCell>(component, call) {
+            battle.pillbox_siege_call(app, client, call);
+        } else if let Some((_, call)) = app.decode_component::<schema::SightPointerComponentCell>(component, call) {
+            battle.scanner_call(app, client, call);
+        } else if let Some((_, call)) = app.decode_component::<schema::TargetDesignatorControllerCell>(component, call) {
+            battle.designator_call(app, client, call);
+        } else if let Some((_, call)) = app.decode_component::<schema::ChargeShotComponentCell>(component, call) {
+            battle.charge_shot_call(app, client, call);
+        } else if let Some((_, call)) = app.decode_component::<schema::AutoreloaderSurgeControllerCell>(component, call) {
+            battle.auto_reload_surge_call(app, client, call);
+        } else if let Some((_, call)) = app.decode_component::<schema::PropellantGunControllerCell>(component, call) {
+            battle.propellant_gun_call(client, call);
+        } else if let Some((_, call)) = app.decode_component::<schema::AuxiliaryRocketLauncherComponentCell>(component, call) {
+            battle.rocket_launcher_call(app, client, call);
+        } else if let Some((_, call)) = app.decode_component::<schema::SupportWeaponComponentCell>(component, call) {
+            battle.support_weapon_call(app, client, call);
+        } else {
+            debug!(%client, ?component, "Ignored a component's cell method call: {call:?}");
+        }
+    }
+
+    /// The client's arena is ready, that of the battle of this id: tell its account, then
+    /// switch it to the base app holding its avatar, this one, as the captured server
+    /// did. Whether it was switched.
+    fn start_battle(&mut self, client: ClientKey, vehicle_id: i64, battle: u32) -> io::Result<bool> {
+
+        let Some(&account) = self.accounts.get(&client) else { return Ok(false) };
+        let Some(player) = self.players.get(&client).cloned() else { return Ok(false) };
+        let Some(session_key) = self.app.session_key(client) else { return Ok(false) };
+        let Some(blowfish_key) = self.app.blowfish_key(client) else { return Ok(false) };
+        let loadout = match self.vehicle_loadout(vehicle_id) {
+            Ok(loadout) => loadout,
+            Err(e) => {
+                warn!(%client, vehicle_id, "Failed to read the vehicle: {e}");
+                return Ok(false);
+            }
+        };
+
+        self.app.entity(account)?.onArenaCreated()?;
+
+        let base_app = advertise::advertised(&self.advertise, self.addr, client.addr());
+        self.pending_switches.insert(session_key, (client.addr().ip(), blowfish_key, player, loadout, battle));
+        self.app.switch_base_app(client, base_app, true)?;
+        self.accounts.remove(&client);
+        self.players.remove(&client);
+        self.forget(client);
+        info!(%client, %base_app, battle, "Created the arena, switching base app");
+
+        Ok(true)
+
+    }
+
+    /// The configuration of the vehicle of the given inventory id: its descriptor, crew
+    /// and setups from the account, the rest from the game's definitions.
+    fn vehicle_loadout(&self, vehicle_id: i64) -> io::Result<VehicleLoadout> {
+        let vehicle = self.garage.vehicle(vehicle_id).ok_or_else(|| invalid_data("no such vehicle"))?;
+        let def = VehicleDef::load_by_id(&self.fs, vehicle.descr.nation, vehicle.descr.type_id)?;
+        info!(vehicle_id, "Read the battle vehicle: {}, {} health", def.name, def.max_health);
+        let ammo = def.default_ammo().into_iter().map(|(cd, count)| (cd.to_int(), count)).collect();
+        Ok(VehicleLoadout {
+            descr: vehicle.descr.encode(),
+            class: def.class,
+            max_health: def.max_health,
+            crew: vehicle.crew_descrs.iter().map(TankmanDescr::encode).collect(),
+            setups: vehicle.setups(),
+            setup_indexes: wgtk::pickle!({}),
+            mobility_def: def.mobility_def,
+            ammo,
+            shot_defs: def.shot_defs,
+            aiming_def: def.aiming_def,
+            magazine_def: def.magazine_def,
+            type_descr: vehicle.descr.int_descr(),
+            gun_prefab: def.gun_prefab,
+            vision_def: def.vision_def,
+            collision: def.collision,
+            siege_def: def.siege_def,
+            rocket_acceleration_def: def.rocket_acceleration_def,
+            rechargeable_nitro_def: def.rechargeable_nitro_def,
+            battle_fury_def: def.battle_fury_def,
+            secondary_gun_def: def.secondary_gun_def,
+            sight_pointer_def: def.sight_pointer_def,
+            target_designator_def: def.target_designator_def,
+        })
+    }
+
+    /// Take a client out of its battle, or of the one gathering it, see [`Battle::leave`]:
+    /// a battle left without clients is gone, with its space, its map's space unloaded
+    /// unless kept, see [`MapRegistry::unload_unused_spaces`].
+    fn quit_battle(&mut self, client: ClientKey) {
+
+        let Some(id) = self.battle_clients.get(&client).map(|c| c.battle) else { return };
+        if let Some(gathering) = self.gatherings.get_mut(&id) {
+            let before = gathering.arrivals.len();
+            gathering.arrivals.retain(|arrival| arrival.client != client);
+            gathering.expected -= before - gathering.arrivals.len();
+        }
+
+        let Some(battle) = self.battles.get_mut(&id) else { return };
+        battle.leave(client);
+        if battle.is_empty() {
+
+            let space = battle.space();
+            self.battles.remove(&id);
+            self.app.destroy_space(space);
+            info!(battle = id, "Ended a battle: its last client left");
+
+            self.maps.unload_unused_spaces(|map, gameplay| {
+                self.gatherings.values()
+                    .any(|gathering| gathering.map == map && gathering.gameplay == gameplay)
+            });
+
+        }
+
+    }
+
+    // -- Prebattles --
 
     /// Answer the prebattle list requests delayed of each client whose
     /// [`PREBATTLE_LIST_INTERVAL`] is over, see [`Self::list_prebattles`].
-    fn list_due_prebattles(&mut self) {
+    fn tick_prebattle_lists(&mut self) {
 
         let due_clients = self.prebattle_lists_due.keys()
             .copied()
@@ -1639,6 +1666,26 @@ impl BaseThread {
 
     }
 
+    /// The list of the prebattles of the kind the client asks, `[prebattle type, sort
+    /// key, idle only, first, last]`, which every list requester of the client gets:
+    /// later if it was just sent one, see [`PREBATTLE_LIST_INTERVAL`].
+    fn list_prebattles(&mut self, client: ClientKey, account: EntityKey<schema::Account>, request_id: i16, args: &[i32]) -> io::Result<()> {
+
+        let just_listed = self.prebattles_listed.get(&client)
+            .is_some_and(|listed| listed.elapsed() < PREBATTLE_LIST_INTERVAL);
+        if just_listed {
+            let due = self.prebattle_lists_due.entry(client).or_default();
+            due.retain(|request| request.request_id != request_id);
+            due.push(PrebattleListRequest { account, request_id, args: args.to_vec() });
+            debug!(%client, request_id, "Delayed a prebattle list request: just listed");
+            return Ok(());
+        }
+
+        self.prebattles_listed.insert(client, Instant::now());
+        self.send_prebattle_list(client, account, request_id, args)
+
+    }
+
     /// Send the client the list of the prebattles of the kind it asks, see
     /// [`Self::list_prebattles`].
     fn send_prebattle_list(&mut self, client: ClientKey, account: EntityKey<schema::Account>, request_id: i16, args: &[i32]) -> io::Result<()> {
@@ -1660,20 +1707,24 @@ impl BaseThread {
 
     }
 
-    /// The map of a training room's arena type id, if played in training rooms: of a map
-    /// in their pool, in standard battle, the only gameplay its battles have.
-    fn training_map(&self, arena_type_id: i32) -> Option<MapId> {
-        self.maps.played(arena_type_id, MapModes::TRAINING)
-            .filter(|_| ArenaGameplay::of_arena_type(arena_type_id) == Some(ArenaGameplay::Ctf))
-    }
+    /// A chat action of the client in its prebattle, see `Prebattle::chat`.
+    fn prebattle_chat(
+        &mut self,
+        client: ClientKey,
+        account: EntityKey<schema::Account>,
+        action_id: i16,
+        request_id: u16,
+        args: schema::ChatArgs,
+    ) -> io::Result<()> {
 
-    /// Refuse a training room's map to the client, not played in training rooms, see
-    /// [`Self::training_map`], telling it why in a notification, see
-    /// [`UNPLAYED_MAP_TEXT`].
-    fn refuse_training_map(&mut self, client: ClientKey, account: EntityKey<schema::Account>, arena_type_id: i32) -> io::Result<()> {
-        info!(%client, arena_type_id, "Refused a training room's map: not played in training rooms");
-        let notification = popup_notification("Map not available", UNPLAYED_MAP_TEXT);
-        self.app.entity(account)?.receiveNotification(notification)
+        let Some(prebattle) = self.prebattle_of.get(&client).and_then(|id| self.prebattles.get_mut(id)) else {
+            debug!(%client, "Ignored a chat action out of a prebattle: {action_id}");
+            return Ok(());
+        };
+
+        let mut courier = AccountCourier::new(&mut self.app, &self.link);
+        prebattle.chat(&mut courier, &self.fs, account, action_id, request_id, args)
+
     }
 
     /// A prebattle of this kind the client creates from its account, with the settings
@@ -1698,23 +1749,6 @@ impl BaseThread {
         info!(%client, prebattle = %id, ?prebattle_type, "Created a prebattle");
         self.prebattles.insert(id, prebattle);
         self.prebattle_of.insert(client, id);
-
-        Ok(())
-
-    }
-
-    /// Take a client out of its prebattle, if in one, telling it it left, see
-    /// [`Prebattle::leave`], and closing the prebattle if it was its creator's.
-    fn leave_prebattle(&mut self, client: ClientKey, account: EntityKey<schema::Account>) -> io::Result<()> {
-
-        let Some(id) = self.prebattle_of.remove(&client) else { return Ok(()) };
-        let Some(prebattle) = self.prebattles.get_mut(&id) else { return Ok(()) };
-        let creator_left = prebattle.leave(&mut AccountCourier::new(&mut self.app, &self.link), account)?;
-        info!(%client, prebattle = %id, "Left a prebattle");
-
-        if creator_left {
-            self.close_prebattle(id);
-        }
 
         Ok(())
 
@@ -1748,6 +1782,23 @@ impl BaseThread {
                 info!(%client, prebattle = %id, "Refused a prebattle join: {failure:?}");
                 self.app.entity(account)?.onPrebattleJoinFailure(failure as u8)?;
             }
+        }
+
+        Ok(())
+
+    }
+
+    /// Take a client out of its prebattle, if in one, telling it it left, see
+    /// [`Prebattle::leave`], and closing the prebattle if it was its creator's.
+    fn leave_prebattle(&mut self, client: ClientKey, account: EntityKey<schema::Account>) -> io::Result<()> {
+
+        let Some(id) = self.prebattle_of.remove(&client) else { return Ok(()) };
+        let Some(prebattle) = self.prebattles.get_mut(&id) else { return Ok(()) };
+        let creator_left = prebattle.leave(&mut AccountCourier::new(&mut self.app, &self.link), account)?;
+        info!(%client, prebattle = %id, "Left a prebattle");
+
+        if creator_left {
+            self.close_prebattle(id);
         }
 
         Ok(())
@@ -1874,65 +1925,89 @@ impl BaseThread {
 
     }
 
-    /// The client called a cell method.
-    fn cell_method(&mut self, client: ClientKey, entity: EntityKey<AnyEntity>, call: &MethodCall) {
-        let Self { app, battle_clients, battles, .. } = self;
-        let Some(battle) = battle_clients.get(&client).and_then(|c| battles.get_mut(&c.battle)) else {
-            debug!(%client, %entity, "Ignored a cell method call out of a battle: {call:?}");
-            return;
-        };
-        if let Some((_, call)) = app.decode::<schema::AvatarCell>(entity, call) {
-            battle.avatar_call(app, client, call);
-        } else if let Some((_, call)) = app.decode::<schema::VehicleCell>(entity, call) {
-            battle.vehicle_call(app, client, call);
-        } else {
-            debug!(%client, %entity, "Ignored a cell method call: {call:?}");
-        }
+    /// The map of a training room's arena type id, if played in training rooms: of a map
+    /// in their pool, in standard battle, the only gameplay its battles have.
+    fn training_map(&self, arena_type_id: i32) -> Option<MapId> {
+        self.maps.played(arena_type_id, MapModes::TRAINING)
+            .filter(|_| ArenaGameplay::of_arena_type(arena_type_id) == Some(ArenaGameplay::Ctf))
     }
 
-    /// The client called a cell method of one of its vehicle's components.
-    fn component_method(&mut self, client: ClientKey, component: ComponentKey<AnyComponent>, call: &MethodCall) {
-        let Self { app, battle_clients, battles, .. } = self;
-        let Some(battle) = battle_clients.get(&client).and_then(|c| battles.get_mut(&c.battle)) else {
-            debug!(%client, ?component, "Ignored a component's cell method call out of a battle: {call:?}");
-            return;
-        };
-        if let Some((_, call)) = app.decode_component::<schema::AutoShootGunControllerCell>(component, call) {
-            battle.auto_shoot_call(client, call);
-        } else if let Some((_, call)) = app.decode_component::<schema::RocketAccelerationControllerCell>(component, call) {
-            battle.rocket_call(app, client, call);
-        } else if let Some((_, call)) = app.decode_component::<schema::StagedJetBoostersControllerCell>(component, call) {
-            battle.staged_rocket_call(app, client, call);
-        } else if let Some((_, call)) = app.decode_component::<schema::RechargeableNitroControllerCell>(component, call) {
-            battle.nitro_call(app, client, call);
-        } else if let Some((_, call)) = app.decode_component::<schema::PillboxSiegeComponentCell>(component, call) {
-            battle.pillbox_siege_call(app, client, call);
-        } else if let Some((_, call)) = app.decode_component::<schema::SightPointerComponentCell>(component, call) {
-            battle.scanner_call(app, client, call);
-        } else if let Some((_, call)) = app.decode_component::<schema::TargetDesignatorControllerCell>(component, call) {
-            battle.designator_call(app, client, call);
-        } else if let Some((_, call)) = app.decode_component::<schema::ChargeShotComponentCell>(component, call) {
-            battle.charge_shot_call(app, client, call);
-        } else if let Some((_, call)) = app.decode_component::<schema::AutoreloaderSurgeControllerCell>(component, call) {
-            battle.auto_reload_surge_call(app, client, call);
-        } else if let Some((_, call)) = app.decode_component::<schema::PropellantGunControllerCell>(component, call) {
-            battle.propellant_gun_call(client, call);
-        } else if let Some((_, call)) = app.decode_component::<schema::AuxiliaryRocketLauncherComponentCell>(component, call) {
-            battle.rocket_launcher_call(app, client, call);
-        } else if let Some((_, call)) = app.decode_component::<schema::SupportWeaponComponentCell>(component, call) {
-            battle.support_weapon_call(app, client, call);
-        } else {
-            debug!(%client, ?component, "Ignored a component's cell method call: {call:?}");
-        }
+    /// Refuse a training room's map to the client, not played in training rooms, see
+    /// [`Self::training_map`], telling it why in a notification, see
+    /// [`UNPLAYED_MAP_TEXT`].
+    fn refuse_training_map(&mut self, client: ClientKey, account: EntityKey<schema::Account>, arena_type_id: i32) -> io::Result<()> {
+        info!(%client, arena_type_id, "Refused a training room's map: not played in training rooms");
+        let notification = popup_notification("Map not available", UNPLAYED_MAP_TEXT);
+        self.app.entity(account)?.receiveNotification(notification)
     }
 
-    /// An entity of its battle was created on the client.
-    fn entity_entered(&mut self, client: ClientKey, entity: EntityKey<AnyEntity>) {
-        let Self { app, battle_clients, battles, .. } = self;
-        let Some(battle) = battle_clients.get(&client).and_then(|c| battles.get_mut(&c.battle)) else { return };
-        if let Err(e) = battle.entity_entered(app, client, entity) {
-            warn!(%client, "Failed to drive the vehicle: {e}");
+    /// Bring the player of this account id, back from its prebattle's battle to its new
+    /// account of this client, back to the prebattle, if still in it, see
+    /// [`Prebattle::rejoin`].
+    fn rejoin_prebattle(&mut self, client: ClientKey, account: EntityKey<schema::Account>, player_id: u64) -> io::Result<()> {
+
+        let away = self.prebattles.iter_mut().find(|(_, prebattle)| prebattle.is_away(player_id));
+        let Some((&id, prebattle)) = away else { return Ok(()) };
+
+        let mut courier = AccountCourier::new(&mut self.app, &self.link);
+        if prebattle.rejoin(&mut courier, client, account, player_id)? {
+            self.prebattle_of.insert(client, id);
+            info!(%client, prebattle = %id, "Rejoined a prebattle after its battle");
         }
+
+        Ok(())
+
+    }
+
+    /// Take a client gone out of its prebattle, closing the prebattle if it was its
+    /// creator's, see [`Prebattle::close`].
+    fn drop_prebattle_member(&mut self, client: ClientKey, account: EntityKey<schema::Account>) {
+
+        let Some(id) = self.prebattle_of.remove(&client) else { return };
+        let Some(prebattle) = self.prebattles.get_mut(&id) else { return };
+        let mut courier = AccountCourier::new(&mut self.app, &self.link);
+        let creator_left = prebattle.remove(&mut courier, account).unwrap_or_else(|e| {
+            warn!(%client, prebattle = %id, "Failed to tell a prebattle a member left: {e}");
+            false
+        });
+
+        if creator_left {
+            self.close_prebattle(id);
+        }
+
+    }
+
+    /// Take a player gone from its prebattle's battle out of the prebattle, closing it if
+    /// it was its creator, see [`Prebattle::remove_away`].
+    fn drop_prebattle_fighter(&mut self, player_id: u64) {
+
+        let away = self.prebattles.iter_mut().find(|(_, prebattle)| prebattle.is_away(player_id));
+        let Some((&id, prebattle)) = away else { return };
+        let mut courier = AccountCourier::new(&mut self.app, &self.link);
+        let creator_left = prebattle.remove_away(&mut courier, player_id).unwrap_or_else(|e| {
+            warn!(prebattle = %id, player_id, "Failed to tell a prebattle a member left: {e}");
+            false
+        });
+
+        if creator_left {
+            self.close_prebattle(id);
+        }
+
+    }
+
+    /// Close the prebattle of this id, its members out of it, see [`Prebattle::close`].
+    fn close_prebattle(&mut self, id: EntityId) {
+
+        let Some(prebattle) = self.prebattles.remove(&id) else { return };
+        for client in prebattle.members.iter().filter_map(PrebattleMember::client) {
+            self.prebattle_of.remove(&client);
+        }
+
+        if let Err(e) = prebattle.close(&mut AccountCourier::new(&mut self.app, &self.link)) {
+            warn!(prebattle = %id, "Failed to close the prebattle: {e}");
+        }
+        info!(prebattle = %id, "Closed a prebattle");
+
     }
 
 }
@@ -2032,6 +2107,7 @@ fn required_version(fs: &ResFilesystem) -> io::Result<String> {
         .ok_or_else(|| invalid_data("No requiredVersion_2420 in AccountVersion.def, the game is another version"))
 }
 
+/// An error of invalid data, saying this.
 fn invalid_data(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.to_string())
 }

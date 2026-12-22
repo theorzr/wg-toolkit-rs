@@ -43,12 +43,12 @@
 //!
 //! # Hosting
 //!
-//! Each base app tells the app above its players and its load in `Status`: the share of
-//! its ticks it spends working, above 1 when it falls behind. For each client logging
-//! in, the login app asks its least loaded base app first, a manager doing the same with
-//! its own. On a refusal, or no answer in time, it asks the next one, and once none is
-//! left, it refuses the client with [`LoginError::NoBaseApp`]. The client then logs in to
-//! its base app with the request's login key:
+//! Each base app tells the app above its players and its load in `Status`: the time its
+//! ticks take to run over the time they last, above 1 when it falls behind. For each
+//! client logging in, the login app asks its least loaded base app first, a manager
+//! doing the same with its own. On a refusal, or no answer in time, it asks the next one,
+//! and once none is left, it refuses the client with [`LoginError::NoBaseApp`]. The
+//! client then logs in to its base app with the request's login key:
 //!
 //! ```text
 //! ┌────────┐             ┌───────────┐            ┌─────────┐            ┌──────────┐
@@ -170,7 +170,7 @@ use tracing::{debug, info, warn};
 
 use crate::util::io::{WgReadExt, WgWriteExt};
 
-pub use manager::{ClientHosted, ManagerLinkEvent, ManagerLinkListener};
+pub use manager::{ManagerLinkEvent, ManagerLinkListener};
 
 
 /// The version of the protocol, links of other versions are refused.
@@ -216,8 +216,8 @@ pub enum Message {
     Status {
         /// Its number of players.
         players: u32,
-        /// How busy it is: the share of its ticks it works, its wait for packets aside,
-        /// above 1 when it can't keep its tick rate.
+        /// How busy it is: the time its ticks take to run over the time they last, above
+        /// 1 when it can't keep its tick rate.
         load: f32,
         /// Where it is bound, as its `--bind` says, none for a manager.
         bind: Option<SocketAddrV4>,

@@ -81,13 +81,13 @@ impl LoginThread {
             while let Some(event) = self.link_listener.poll() {
 
                 // A placement is answered already, to the base app placing the client.
-                let ManagerLinkEvent::ClientHosted(hosted) = event else { continue };
+                let ManagerLinkEvent::ClientHosted { client, base_app } = event else { continue };
 
-                let addr = hosted.client.addr;
-                match hosted.base_app {
+                let addr = client.addr;
+                match base_app {
                     Some(base_app) => {
-                        info!(%addr, %base_app, name = %hosted.client.name, "Logged in, handed to a base app");
-                        self.app.answer_login_success(addr, base_app, hosted.client.login_key, login_reply(&hosted.client.name));
+                        info!(%addr, %base_app, name = %client.name, "Logged in, handed to a base app");
+                        self.app.answer_login_success(addr, base_app, client.login_key, login_reply(&client.name));
                     }
                     None => {
                         warn!(%addr, "Refused a login: no base app to hand the client to");
