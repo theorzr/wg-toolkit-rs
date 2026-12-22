@@ -94,7 +94,7 @@ impl DevBase {
         self.draining
     }
 
-    /// Have it drain, on SIGTERM, see `BaseThread::drain`.
+    /// Have it drain, on SIGTERM, see `BaseServer::drain`.
     pub fn drain(&mut self) {
 
         if let Err(e) = self.child.terminate() {

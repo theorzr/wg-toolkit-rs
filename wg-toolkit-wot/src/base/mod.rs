@@ -80,7 +80,7 @@ use battle::{
 };
 use messenger::{BattleChannel, ChatAction, BROADCAST_UNIT_MESSAGE};
 use garage::contacts::{self, REQUEST_USERS_ROSTER_COMMAND};
-use global::training::{Training, TrainingCall};
+use global::training::{Training, TrainingCall, TrainingRequests};
 use courier::{AccountCourier, AccountMail};
 use map::{MapId, MapModes, MapRegistry};
 use garage::account::{self, Garage};
@@ -113,7 +113,7 @@ const DOSSIERS_VERSION: i32 = 1;
 /// and `ACCOUNT_KICK_REASONS.UNKNOWN`, the reason shown as is.
 const KICKED_LOGGED_IN_AGAIN: &str = "Logged in again from another client";
 /// Why a client is kicked from the garage of a draining base app, what it shows: the
-/// client can't be switched to another base app from there, see `BaseThread::kick_garage`.
+/// client can't be switched to another base app from there, see `BaseServer::kick_garage`.
 /// Our choice.
 const KICKED_DRAINING: &str = "This server is draining: log in again to play on another one";
 /// Why a client is kicked once no other base app takes it from a draining one, what it
@@ -185,12 +185,6 @@ const REMOTE_FIGHTERS_TEXT: &str = "Some players of this room are on another ser
 /// Our choice.
 const SWITCH_LINGER: Duration = Duration::from_secs(2);
 
-/// The least time between two prebattle lists sent to a client, a request sooner being
-/// answered once it is over. Our choice: each of the client's list requesters (its
-/// prebattle mode's, each mode selector's) asks again 5 s after any list it gets, so
-/// answering every request at once would multiply them each round. A requester asking
-/// gets a list, or waits for one forever.
-const PREBATTLE_LIST_INTERVAL: Duration = Duration::from_secs(1);
 /// How long each measure of the load lasts. Our choice: the login app is told it at most
 /// once a second.
 const LOAD_MEASURE: Duration = Duration::from_secs(1);
@@ -208,17 +202,17 @@ pub fn run(args: AppBaseArgs, game_dir: &Path) -> CliResult<()> {
     let script = load_script(game_dir)?;
     let link = LinkStream::connect(args.login_link)
         .map_err(|e| format!("Failed to link with the login app: {e}"))?;
-    BaseThread::new(args.bind, script, game_dir, &args.base, link)?.run();
+    BaseServer::new(args.bind, script, game_dir, &args.base, link)?.run();
 
     Ok(())
 
 }
 
 
-/// A base app, on the thread running it: its clients, in their garage, their prebattles
-/// or their battles, and its link with the login app, see the module's documentation.
+/// A base app's server: its clients, in their garage, their prebattles or their
+/// battles, and its link with the login app, see the module's documentation.
 #[derive(Debug)]
-pub struct BaseThread {
+pub struct BaseServer {
     /// The app talking with the clients, holding their entities.
     app: base::App,
     /// Where it is bound.
@@ -296,18 +290,10 @@ pub struct BaseThread {
     /// The globals each of its players is in, on its account or away in a battle, by
     /// account id, as they tell it, see [`AccountMail::Joined`].
     globals_joined: HashMap<u64, Vec<GlobalName>>,
-    /// The call to the training global each player makes once out of its prebattle,
-    /// which it leaves first, by account id, see [`Self::leave_then_call_training`].
-    training_after_leave: HashMap<u64, TrainingCall>,
-    /// The account ids of the creators of the prebattles it asked the login app to
-    /// place, as the training global, by the id of the request waiting for a reply, see
-    /// [`Self::place_prebattle`].
-    prebattle_placements: HashMap<u32, u64>,
-    /// When each client was last sent a prebattle list, see [`PREBATTLE_LIST_INTERVAL`].
-    prebattles_listed: HashMap<ClientKey, Instant>,
-    /// The prebattle list requests each client made too soon after its last list, one
-    /// per request id, answered once [`PREBATTLE_LIST_INTERVAL`] is over.
-    prebattle_lists_due: HashMap<ClientKey, Vec<PrebattleListRequest>>,
+    /// What it keeps of its players' requests to the training global: the calls made
+    /// once out of their prebattle, see [`Self::leave_then_call_training`], and the
+    /// lists sent, see [`Self::list_prebattles`].
+    training_requests: TrainingRequests,
     /// The clients it asked the login app to place on another base app, draining, by the
     /// id of the request waiting for a reply, see [`Self::place`].
     placements: HashMap<u32, ClientKey>,
@@ -315,16 +301,6 @@ pub struct BaseThread {
     next_placement: u32,
     /// When it last switched a client to another base app, see [`SWITCH_LINGER`].
     last_switch: Option<Instant>,
-}
-
-/// A prebattle list request of a client answered later, see
-/// [`PREBATTLE_LIST_INTERVAL`].
-#[derive(Debug)]
-struct PrebattleListRequest {
-    /// Its request id, which its answer goes to.
-    request_id: i16,
-    /// What it asks, see [`BaseThread::list_prebattles`].
-    args: Vec<i32>,
 }
 
 /// A client connected for a battle.
@@ -357,7 +333,7 @@ enum QueueJoinFailure {
     QueueFailure = 18,
 }
 
-impl BaseThread {
+impl BaseServer {
 
     /// The base app, at this address, taking the clients of the login app it is
     /// linked with.
@@ -466,10 +442,7 @@ impl BaseThread {
             next_battle: 1,
             globals: HashMap::new(),
             globals_joined: HashMap::new(),
-            training_after_leave: HashMap::new(),
-            prebattle_placements: HashMap::new(),
-            prebattles_listed: HashMap::new(),
-            prebattle_lists_due: HashMap::new(),
+            training_requests: TrainingRequests::new(),
             placements: HashMap::new(),
             next_placement: 0,
             last_switch: None,
@@ -755,7 +728,7 @@ impl BaseThread {
                 }
 
                 if matches!(name, GlobalName::Prebattle(_)) {
-                    if let Some(call) = self.training_after_leave.remove(&account_id) {
+                    if let Some(call) = self.training_requests.take_after_leave(account_id) {
                         self.call_global(GlobalName::Training, call.to_bytes());
                     }
                 }
@@ -1062,7 +1035,7 @@ impl BaseThread {
                 debug!(%client, "Failed to tell the login app a client left: {e}");
             }
 
-            self.training_after_leave.remove(&player.id);
+            self.training_requests.take_after_leave(player.id);
             for name in self.globals_joined.remove(&player.id).unwrap_or_default() {
                 self.global_gone(name, player.id);
             }
@@ -1073,8 +1046,7 @@ impl BaseThread {
         self.dequeue(client);
         self.quit_battle(client);
         self.battle_clients.remove(&client);
-        self.prebattles_listed.remove(&client);
-        self.prebattle_lists_due.remove(&client);
+        self.training_requests.forget_lists(client);
 
     }
 
@@ -1758,25 +1730,17 @@ impl BaseThread {
 
     // -- Globals --
 
-    /// Ask the training global the prebattle lists delayed of each client whose
-    /// [`PREBATTLE_LIST_INTERVAL`] is over, see [`Self::list_prebattles`].
+    /// Ask the training global the prebattle lists delayed of each client, now due,
+    /// see [`TrainingRequests`] and [`Self::list_prebattles`].
     fn tick_prebattle_lists(&mut self) {
 
-        let due_clients = self.prebattle_lists_due.keys()
-            .copied()
-            .filter(|client| {
-                self.prebattles_listed.get(client)
-                    .is_none_or(|listed| listed.elapsed() >= PREBATTLE_LIST_INTERVAL)
-            })
-            .collect::<Vec<_>>();
+        for client in self.training_requests.due_clients() {
 
-        for client in due_clients {
-
-            let Some(requests) = self.prebattle_lists_due.remove(&client) else { continue };
-            self.prebattles_listed.insert(client, Instant::now());
+            let requests = self.training_requests.take_due_lists(client);
+            self.training_requests.listed(client);
 
             for request in requests {
-                self.ask_prebattle_list(client, request.request_id, request.args);
+                self.ask_prebattle_list(client, request.request_id(), request.args().to_vec());
             }
 
         }
@@ -1785,20 +1749,16 @@ impl BaseThread {
 
     /// The list of the prebattles of the kind the client asks, `[prebattle type, sort key,
     /// idle only, first, last]`, which every list requester of the client gets: later if
-    /// it was just sent one, see [`PREBATTLE_LIST_INTERVAL`].
+    /// it was just sent one, see [`TrainingRequests`].
     fn list_prebattles(&mut self, client: ClientKey, request_id: i16, args: &[i32]) {
 
-        let just_listed = self.prebattles_listed.get(&client)
-            .is_some_and(|listed| listed.elapsed() < PREBATTLE_LIST_INTERVAL);
-        if just_listed {
-            let due = self.prebattle_lists_due.entry(client).or_default();
-            due.retain(|request| request.request_id != request_id);
-            due.push(PrebattleListRequest { request_id, args: args.to_vec() });
+        if self.training_requests.just_listed(client) {
+            self.training_requests.delay_list(client, request_id, args);
             debug!(%client, request_id, "Delayed a prebattle list request: just listed");
             return;
         }
 
-        self.prebattles_listed.insert(client, Instant::now());
+        self.training_requests.listed(client);
         self.ask_prebattle_list(client, request_id, args.to_vec());
 
     }
@@ -1868,7 +1828,7 @@ impl BaseThread {
         match self.prebattle_of(account_id) {
             Some(prebattle) => {
                 self.call_global(GlobalName::Prebattle(prebattle), PrebattleCall::Leave { account_id }.to_bytes());
-                self.training_after_leave.insert(account_id, call);
+                self.training_requests.add_after_leave(account_id, call);
             }
             None => {
                 self.call_global(GlobalName::Training, call.to_bytes());
@@ -2129,7 +2089,9 @@ impl BaseThread {
             state: setup.to_bytes(),
         };
 
-        self.prebattle_placements.insert(request_id, setup.creator().id);
+        if let Some(training) = self.globals.get_mut(&GlobalName::Training).and_then(Global::training_mut) {
+            training.add_placement(request_id, setup.creator().id);
+        }
         if let Err(e) = self.link.send(&message) {
             warn!(prebattle = %setup.id(), "Failed to place a prebattle: {e}");
             self.prebattle_placed(request_id, false);
@@ -2141,7 +2103,10 @@ impl BaseThread {
     /// its creator is told if none hosts it.
     fn prebattle_placed(&mut self, request_id: u32, placed: bool) {
 
-        let Some(creator_id) = self.prebattle_placements.remove(&request_id) else { return };
+        let creator_id = self.globals.get_mut(&GlobalName::Training)
+            .and_then(Global::training_mut)
+            .and_then(|training| training.take_placement(request_id));
+        let Some(creator_id) = creator_id else { return };
         if placed {
             return;
         }
