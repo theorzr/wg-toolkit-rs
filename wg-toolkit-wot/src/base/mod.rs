@@ -613,6 +613,9 @@ impl BaseThread {
                     }
                 }
                 LinkEvent::Message((), Message::Bye) => return false,
+                LinkEvent::Message((), Message::ClientCall { account_id, data }) => {
+                    debug!(account_id, "Ignored a client call: {} bytes", data.len());
+                }
                 LinkEvent::Message((), message) => warn!("Received an unexpected message from the login app: {message:?}"),
             }
         }
@@ -1125,19 +1128,29 @@ impl BaseThread {
 
     /// Forget a client gone: its player, its account or its battle, its place in the
     /// queue, and its prebattle, quitting from its garage or its prebattle's battle. A
-    /// client switching between them is no longer its player's then.
+    /// client switching between them is no longer its player's then. A client whose
+    /// player it forgets left this base app: the login app is told it no longer hosts it.
     fn forget(&mut self, client: ClientKey) {
+
         let player = self.players.remove(&client);
+        if let Some(player) = &player {
+            if let Err(e) = self.link.send(&Message::ClientGone { account_id: player.id }) {
+                debug!(%client, "Failed to tell the login app a client left: {e}");
+            }
+        }
+
         if let Some(account) = self.accounts.remove(&client) {
             self.drop_prebattle_member(client, account);
         } else if let Some(player) = player.filter(|_| self.battle_clients.contains_key(&client)) {
             self.drop_prebattle_fighter(player.id);
         }
+
         self.dequeue(client);
         self.quit_battle(client);
         self.battle_clients.remove(&client);
         self.prebattles_listed.remove(&client);
         self.prebattle_lists_due.remove(&client);
+
     }
 
     /// Take a client gone out of its prebattle, closing the prebattle if it was its

@@ -1,7 +1,8 @@
 //! The managing side of the links with the base apps, a login app's or a manager's: it
 //! registers them, has them host the clients logging in, and places the clients a
 //! draining one hands over, telling at once when no base app hosts one, for a manager to
-//! start one for the next.
+//! start one for the next. It routes the calls for clients to the base apps hosting
+//! them, see the [`super`] module's "Calls".
 
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
@@ -32,6 +33,8 @@ pub struct ManagerLinkListener {
     next_request_id: u32,
     /// The clients being hosted, by the id of the request waiting for a reply.
     hostings: HashMap<u32, Hosting>,
+    /// The base app hosting each client, by its account id, the last one that hosted it.
+    routes: HashMap<u64, LinkId>,
     /// The clients hosted, or not, by a base app, to be told.
     events: VecDeque<ManagerLinkEvent>,
 }
@@ -98,6 +101,18 @@ pub enum ManagerLinkEvent {
         /// The address of the base app hosting it, as it is told it, none if none does.
         base_app: Option<SocketAddrV4>,
     },
+    /// A call of a base app for a client none of them hosts, for the app above, if any.
+    Call {
+        /// The id of the client's account.
+        account_id: u64,
+        /// What the call says.
+        data: Vec<u8>,
+    },
+    /// A client none of its base apps hosts any longer, for the app above, if any.
+    Gone {
+        /// The id of the client's account.
+        account_id: u64,
+    },
 }
 
 /// A client logging in hosted by a base app at this address, or by none.
@@ -118,6 +133,7 @@ impl ManagerLinkListener {
             base_apps: HashMap::new(),
             next_request_id: 0,
             hostings: HashMap::new(),
+            routes: HashMap::new(),
             events: VecDeque::new(),
         }
     }
@@ -147,6 +163,22 @@ impl ManagerLinkListener {
         links.shuffle(&mut rand::thread_rng());
         self.ask_next(client, origin, links);
 
+    }
+
+    /// Send a call to the base app hosting this client, dropping it if none does: a call
+    /// from the app above, or of this app.
+    pub fn call_client(&mut self, account_id: u64, data: Vec<u8>) {
+        match self.routes.get(&account_id) {
+            Some(&link) => self.send_call(link, account_id, data),
+            None => debug!(account_id, "Dropped a call: no base app hosts its client"),
+        }
+    }
+
+    /// Send a call to this base app, hosting its client.
+    fn send_call(&mut self, link: LinkId, account_id: u64, data: Vec<u8>) {
+        if let Err(e) = self.link_listener.send(link, &Message::ClientCall { account_id, data }) {
+            debug!(?link, account_id, "Failed to send a call to a base app: {e}");
+        }
     }
 
     /// The load of its registered base apps together, their number of players.
@@ -248,15 +280,30 @@ impl ManagerLinkListener {
                 }
             }
             // A base app stopping may keep its link while it drains, but is no longer
-            // picked.
-            LinkEvent::Message(link, Message::Bye) |
+            // picked, keeping its clients.
+            LinkEvent::Message(link, Message::Bye) => {
+                self.unregister(link);
+            }
             LinkEvent::Unlinked(link) => {
                 self.unregister(link);
+                self.unroute_all(link);
+            }
+            LinkEvent::Message(_, Message::ClientCall { account_id, data }) => {
+                match self.routes.get(&account_id) {
+                    Some(&link) => self.send_call(link, account_id, data),
+                    None => self.events.push_back(ManagerLinkEvent::Call { account_id, data }),
+                }
+            }
+            LinkEvent::Message(link, Message::ClientGone { account_id }) => {
+                self.unroute(link, account_id);
             }
             LinkEvent::Message(_, Message::ClientHosted { request_id, base_app }) => {
                 if let Some(hosting) = self.hostings.remove(&request_id) {
                     match base_app {
-                        Some(_) => self.hosted(hosting.client, hosting.origin, base_app),
+                        Some(_) => {
+                            self.route(hosting.client.account_id, hosting.link);
+                            self.hosted(hosting.client, hosting.origin, base_app);
+                        }
                         None => self.ask_next(hosting.client, hosting.origin, hosting.links),
                     }
                 }
@@ -269,6 +316,37 @@ impl ManagerLinkListener {
                 warn!(?link, "Received an unexpected message from a base app: {message:?}");
             }
         }
+    }
+
+    /// Route the calls for this client to this base app, which hosts it now: none for a
+    /// proxy's, of no account.
+    fn route(&mut self, account_id: u64, link: LinkId) {
+        if account_id != 0 {
+            self.routes.insert(account_id, link);
+        }
+    }
+
+    /// Forget the route to this client if this base app hosted it, telling the app above.
+    fn unroute(&mut self, link: LinkId, account_id: u64) {
+        if self.routes.get(&account_id) == Some(&link) {
+            self.routes.remove(&account_id);
+            self.events.push_back(ManagerLinkEvent::Gone { account_id });
+        }
+    }
+
+    /// Forget the routes to every client of this base app, unlinked, telling the app
+    /// above.
+    fn unroute_all(&mut self, link: LinkId) {
+
+        let account_ids = self.routes.iter()
+            .filter(|(_, route)| **route == link)
+            .map(|(&account_id, _)| account_id)
+            .collect::<Vec<_>>();
+
+        for account_id in account_ids {
+            self.unroute(link, account_id);
+        }
+
     }
 
     /// Unregister this base app, asking the next base app for the clients it was
@@ -442,6 +520,56 @@ mod tests {
         answer(&draining, Some("127.0.0.1:20017".parse().unwrap()));
         answer(&free, base_app);
         assert_eq!(settle(&mut login), hosted(client(3), base_app));
+
+    }
+
+    /// A call goes to the base app hosting its client, until it says it no longer does,
+    /// a base app that didn't host it saying so changing nothing. Then it goes to the app
+    /// above, and one from above is dropped.
+    #[test]
+    fn routed_call() {
+
+        let listener = listener();
+        let caller = base_app(&listener);
+        let host = base_app(&listener);
+        let mut login = ManagerLinkListener::new(listener);
+
+        caller.send(&Message::BaseStatus { load: 0, bind: None }).unwrap();
+        host.send(&Message::BaseStatus { load: 0, bind: None }).unwrap();
+        assert_eq!(settle(&mut login), None);
+
+        // Asked in a random order, the caller refusing.
+        let base_app = Some("127.0.0.1:20018".parse().unwrap());
+        login.host_client(client(5));
+        let mut event = None;
+        for _ in 0..2 {
+            answer(&caller, None);
+            answer(&host, base_app);
+            event = settle(&mut login);
+            if event.is_some() {
+                break;
+            }
+        }
+        assert_eq!(event, hosted(client(5), base_app));
+
+        let call = Message::ClientCall { account_id: 1, data: vec![7, 8] };
+        caller.send(&call).unwrap();
+        assert_eq!(settle(&mut login), None);
+        assert_eq!(next_message(&host), Some(call.clone()));
+
+        caller.send(&Message::ClientGone { account_id: 1 }).unwrap();
+        assert_eq!(settle(&mut login), None);
+        login.call_client(1, vec![9]);
+        assert_eq!(next_message(&host), Some(Message::ClientCall { account_id: 1, data: vec![9] }));
+
+        host.send(&Message::ClientGone { account_id: 1 }).unwrap();
+        assert_eq!(settle(&mut login), Some(ManagerLinkEvent::Gone { account_id: 1 }));
+
+        caller.send(&call).unwrap();
+        let unrouted = ManagerLinkEvent::Call { account_id: 1, data: vec![7, 8] };
+        assert_eq!(settle(&mut login), Some(unrouted));
+        login.call_client(1, vec![9]);
+        assert_eq!(next_message(&host), None);
 
     }
 

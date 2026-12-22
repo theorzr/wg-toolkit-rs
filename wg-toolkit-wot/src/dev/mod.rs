@@ -194,9 +194,10 @@ impl DevManager {
         })
     }
 
-    /// Handle what came on its links: the login app's requests, its base apps' answers,
-    /// starting a base app when a client found none to host it, tell its base apps whether
-    /// they are registered, and the login app its load when it changed.
+    /// Handle what came on its links: the login app's requests and calls, its base apps'
+    /// answers, starting a base app when a client found none to host it, the calls and
+    /// departures of clients none of its base apps hosts sent up, tell its base apps
+    /// whether they are registered, and the login app its load when it changed.
     fn link_events(&mut self) {
 
         while let Some(event) = self.login_link.try_event() {
@@ -207,6 +208,9 @@ impl DevManager {
                 LinkEvent::Message((), Message::ClientHost { request_id, client }) => {
                     self.request_ids.insert(client.addr, request_id);
                     self.base_links.host_client(client);
+                }
+                LinkEvent::Message((), Message::ClientCall { account_id, data }) => {
+                    self.base_links.call_client(account_id, data);
                 }
                 LinkEvent::Message((), Message::Bye) => {
                     info!("Received a bye from the login app");
@@ -236,6 +240,12 @@ impl DevManager {
                     self.start_base_for_unhosted();
                 }
                 ManagerLinkEvent::Placed { base_app: Some(_) } => {}
+                ManagerLinkEvent::Call { account_id, data } => {
+                    self.send_up(&Message::ClientCall { account_id, data });
+                }
+                ManagerLinkEvent::Gone { account_id } => {
+                    self.send_up(&Message::ClientGone { account_id });
+                }
             }
         }
 
@@ -248,6 +258,14 @@ impl DevManager {
             self.load = Some(load);
         }
 
+    }
+
+    /// Send a call or a client's departure up to the login app, for a client none of its
+    /// base apps hosts.
+    fn send_up(&self, message: &Message) {
+        if let Err(e) = self.login_link.send(message) {
+            debug!("Failed to send to the login app: {e}");
+        }
     }
 
     /// Answer the login app's request to host a client: hosted by the base app at this

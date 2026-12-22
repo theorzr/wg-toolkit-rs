@@ -27,6 +27,8 @@
 //! | 4  | `ClientHosted` | to login  | request id, base app | hosted there, or refused            |
 //! | 5  | `ClientPlace`  | to login  | request id, client   | have another base app host it       |
 //! | 6  | `ClientPlaced` | to base   | request id, base app | placed there, or nowhere            |
+//! | 7  | `ClientCall`   | both      | account id, data     | for the base app hosting the client |
+//! | 8  | `ClientGone`   | to login  | account id           | no longer hosts this client         |
 //!
 //! A reply gives its request's id back, ids being local to a link: a manager forwarding a
 //! request gives it a new one. A base app's address is the one its clients are told, none
@@ -87,6 +89,31 @@
 //!      ├────────────────────────────────────────────────────────────────────▶│
 //! ```
 //!
+//! # Calls
+//!
+//! An app reaches a client of another base app with `ClientCall`, by its account id,
+//! the one its `ClientHost` gives, which follows it from base app to base app. Its data
+//! is the apps' own, which the link doesn't read. The apps above route it down to the
+//! base app hosting that client, as they last had one host it, a manager sending up what
+//! none of its own hosts, the app at the top dropping it. A base app tells it no longer
+//! hosts a client with `ClientGone`, which only forgets the route if it was the one
+//! hosting it, the client gone elsewhere being routed there already. A link closing
+//! forgets its routes:
+//!
+//! ```text
+//! ┌────────────┐               ┌───────────────────┐               ┌────────────┐
+//! │ Base app A │               │ Login app/manager │               │ Base app B │
+//! └──────┬─────┘               └─────────┬─────────┘               └──────┬─────┘
+//!        │                               │ ClientHosted {8, B}            │
+//!        │                               │◀───────────────────────────────┤
+//!        │                               │ (routes account 42 to B)       │
+//!        │ ClientCall {42, data}         │                                │
+//!        ├──────────────────────────────▶│ ClientCall {42, data}          │
+//!        │                               ├───────────────────────────────▶│
+//!        │                               │ ClientGone {42}                │
+//!        │                               │◀───────────────────────────────┤
+//! ```
+//!
 //! [`LoginError::NoBaseApp`]: crate::app::login::element::LoginError::NoBaseApp
 
 mod manager;
@@ -108,7 +135,7 @@ pub use manager::{ClientHosted, ManagerLinkEvent, ManagerLinkListener};
 
 
 /// The version of the protocol, links of other versions are refused.
-pub const VERSION: u8 = 4;
+pub const VERSION: u8 = 5;
 
 /// The `Hello` frame, message 0, introducing both sides of a link with the protocol's
 /// version.
@@ -183,6 +210,18 @@ pub enum Message {
         /// The address of the base app hosting the client, as the client is told it, none
         /// if none does.
         base_app: Option<SocketAddrV4>,
+    },
+    /// A call for the base app hosting a client, routed by the apps above.
+    ClientCall {
+        /// The id of the client's account, as its `ClientHost` gives it.
+        account_id: u64,
+        /// What the call says, the apps' own.
+        data: Vec<u8>,
+    },
+    /// A base app no longer hosting a client, which left it.
+    ClientGone {
+        /// The id of the client's account, as its `ClientHost` gives it.
+        account_id: u64,
     },
 }
 
@@ -327,9 +366,10 @@ fn listener_link_thread(mut stream: TcpStream, id: LinkId, shared: Arc<ListenerS
     receive(&mut stream, addr, |message| {
         shared.sender.send(LinkEvent::Message(id, message)).is_ok()
     });
-    let _ = shared.sender.send(LinkEvent::Unlinked(id));
 
+    // Removed before telling, so that nothing is sent to it once unlinked.
     shared.links.lock().unwrap().remove(&id);
+    let _ = shared.sender.send(LinkEvent::Unlinked(id));
     let _ = stream.shutdown(Shutdown::Both);
     info!(%addr, ?id, "Unlinked from an app below");
 
@@ -545,6 +585,16 @@ impl Message {
                 buf.write_u32(*request_id)?;
                 write_addr(buf, *base_app)?;
             }
+            Self::ClientCall { account_id, data } => {
+                buf.write_u8(7)?;
+                buf.write_u64(*account_id)?;
+                buf.write_u32(data.len() as u32)?;
+                buf.write_blob(data)?;
+            }
+            Self::ClientGone { account_id } => {
+                buf.write_u8(8)?;
+                buf.write_u64(*account_id)?;
+            }
         }
         Ok(())
     }
@@ -573,6 +623,13 @@ impl Message {
             6 => Self::ClientPlaced {
                 request_id: buf.read_u32()?,
                 base_app: read_addr(&mut buf)?,
+            },
+            7 => Self::ClientCall {
+                account_id: buf.read_u64()?,
+                data: read_data(&mut buf)?,
+            },
+            8 => Self::ClientGone {
+                account_id: buf.read_u64()?,
             },
             id => return Err(io::Error::new(io::ErrorKind::InvalidData, format!("unknown message {id}"))),
         };
@@ -605,6 +662,12 @@ fn read_client(buf: &mut &[u8]) -> io::Result<ClientHost> {
         real_base_app: read_addr(buf)?,
         account_id: buf.read_u64()?,
     })
+}
+
+/// Read a call's data, its length (`u32`) then its bytes.
+fn read_data(buf: &mut &[u8]) -> io::Result<Vec<u8>> {
+    let len = buf.read_u32()?;
+    buf.read_blob(len as usize)
 }
 
 /// Write an address, as a string, empty for none.
@@ -665,6 +728,9 @@ mod tests {
                 request_id: 8,
                 base_app: Some("127.0.0.1:20018".parse().unwrap()),
             },
+            Message::ClientCall { account_id: 42, data: vec![1, 2, 3] },
+            Message::ClientCall { account_id: 42, data: Vec::new() },
+            Message::ClientGone { account_id: 42 },
         ] {
             let frame = message.encode();
             assert_eq!(u32::from_le_bytes(frame[..4].try_into().unwrap()) as usize, frame.len() - 4);
