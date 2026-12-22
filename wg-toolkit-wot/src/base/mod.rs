@@ -9,6 +9,7 @@
 //!   map         the maps battles are on, in which modes, their spaces loaded as needed
 //!   prebattle   the rooms players gather in before a battle: training rooms
 //!   messenger   the chat protocol of battles and prebattles
+//!   courier     how calls reach players' accounts, here or on other base apps
 //!   battle      its battles, each with its vehicles and bots
 //!   physics     how vehicles move in a battle's world
 //!   ballistics  what shells do: guns, flights, armour
@@ -20,6 +21,7 @@ mod garage;
 mod map;
 mod prebattle;
 mod messenger;
+mod courier;
 mod battle;
 pub mod physics;
 mod ballistics;
@@ -77,7 +79,8 @@ use battle::{
     ArenaBonusType, ArenaGuiType, Arrival, Battle, BattleOptions, BattleSetup, Gathering, Lineup, Team,
 };
 use garage::contacts::{self, REQUEST_USERS_ROSTER_COMMAND};
-use messenger::{BattleChannel, ChatReceiver};
+use messenger::{BattleChannel, ChatAction};
+use courier::AccountCourier;
 use garage::account::{self, Garage};
 use map::{MapId, MapModes, MapRegistry};
 use garage::player::Player;
@@ -614,7 +617,10 @@ impl BaseThread {
                 }
                 LinkEvent::Message((), Message::Bye) => return false,
                 LinkEvent::Message((), Message::ClientCall { account_id, data }) => {
-                    debug!(account_id, "Ignored a client call: {} bytes", data.len());
+                    let mut courier = AccountCourier::new(&mut self.app, &self.link);
+                    if let Err(e) = courier.deliver(account_id, &data) {
+                        warn!(account_id, "Failed to make a call of another base app: {e}");
+                    }
                 }
                 LinkEvent::Message((), message) => warn!("Received an unexpected message from the login app: {message:?}"),
             }
@@ -700,12 +706,8 @@ impl BaseThread {
                 if let Some(battle) = self.battles.get(&battle_client.battle) {
                     battle.tell_server_message(&mut self.app, *client, DRAINING_TEXT)
                 } else if let Some(avatar) = battle_client.avatar {
-                    ChatReceiver::Avatar(avatar).server_message(
-                        &mut self.app,
-                        BattleChannel::Team,
-                        DRAINING_TEXT,
-                        false,
-                    )
+                    ChatAction::battle_server_message(BattleChannel::Team, DRAINING_TEXT, false)
+                        .send_to_avatar(&mut self.app, avatar)
                 } else {
                     continue;
                 };
@@ -1159,7 +1161,8 @@ impl BaseThread {
 
         let Some(id) = self.prebattle_of.remove(&client) else { return };
         let Some(prebattle) = self.prebattles.get_mut(&id) else { return };
-        let creator_left = prebattle.remove(&mut self.app, account).unwrap_or_else(|e| {
+        let mut courier = AccountCourier::new(&mut self.app, &self.link);
+        let creator_left = prebattle.remove(&mut courier, account).unwrap_or_else(|e| {
             warn!(%client, prebattle = %id, "Failed to tell a prebattle a member left: {e}");
             false
         });
@@ -1176,7 +1179,8 @@ impl BaseThread {
 
         let away = self.prebattles.iter_mut().find(|(_, prebattle)| prebattle.is_away(player_id));
         let Some((&id, prebattle)) = away else { return };
-        let creator_left = prebattle.remove_away(&mut self.app, player_id).unwrap_or_else(|e| {
+        let mut courier = AccountCourier::new(&mut self.app, &self.link);
+        let creator_left = prebattle.remove_away(&mut courier, player_id).unwrap_or_else(|e| {
             warn!(prebattle = %id, player_id, "Failed to tell a prebattle a member left: {e}");
             false
         });
@@ -1195,7 +1199,7 @@ impl BaseThread {
             self.prebattle_of.remove(&client);
         }
 
-        if let Err(e) = prebattle.close(&mut self.app) {
+        if let Err(e) = prebattle.close(&mut AccountCourier::new(&mut self.app, &self.link)) {
             warn!(prebattle = %id, "Failed to close the prebattle: {e}");
         }
         info!(prebattle = %id, "Closed a prebattle");
@@ -1294,7 +1298,8 @@ impl BaseThread {
         let away = self.prebattles.iter_mut().find(|(_, prebattle)| prebattle.is_away(player_id));
         let Some((&id, prebattle)) = away else { return Ok(()) };
 
-        if prebattle.rejoin(&mut self.app, client, account, player_id)? {
+        let mut courier = AccountCourier::new(&mut self.app, &self.link);
+        if prebattle.rejoin(&mut courier, client, account, player_id)? {
             self.prebattle_of.insert(client, id);
             info!(%client, prebattle = %id, "Rejoined a prebattle after its battle");
         }
@@ -1553,12 +1558,15 @@ impl BaseThread {
         request_id: u16,
         args: schema::ChatArgs,
     ) -> io::Result<()> {
-        let Self { app, fs, prebattles, prebattle_of, .. } = self;
-        let Some(prebattle) = prebattle_of.get(&client).and_then(|id| prebattles.get_mut(id)) else {
+
+        let Some(prebattle) = self.prebattle_of.get(&client).and_then(|id| self.prebattles.get_mut(id)) else {
             debug!(%client, "Ignored a chat action out of a prebattle: {action_id}");
             return Ok(());
         };
-        prebattle.chat(app, fs, account, action_id, request_id, args)
+
+        let mut courier = AccountCourier::new(&mut self.app, &self.link);
+        prebattle.chat(&mut courier, &self.fs, account, action_id, request_id, args)
+
     }
 
     /// The list of the prebattles of the kind the client asks, `[prebattle type, sort
@@ -1663,7 +1671,8 @@ impl BaseThread {
 
         let id = EntityId(self.next_prebattle);
         self.next_prebattle += 1;
-        let prebattle = Prebattle::create(&mut self.app, id, prebattle_type, settings, client, account, player)?;
+        let mut courier = AccountCourier::new(&mut self.app, &self.link);
+        let prebattle = Prebattle::create(&mut courier, id, prebattle_type, settings, client, account, player)?;
         info!(%client, prebattle = %id, ?prebattle_type, "Created a prebattle");
         self.prebattles.insert(id, prebattle);
         self.prebattle_of.insert(client, id);
@@ -1678,7 +1687,7 @@ impl BaseThread {
 
         let Some(id) = self.prebattle_of.remove(&client) else { return Ok(()) };
         let Some(prebattle) = self.prebattles.get_mut(&id) else { return Ok(()) };
-        let creator_left = prebattle.leave(&mut self.app, account)?;
+        let creator_left = prebattle.leave(&mut AccountCourier::new(&mut self.app, &self.link), account)?;
         info!(%client, prebattle = %id, "Left a prebattle");
 
         if creator_left {
@@ -1702,8 +1711,9 @@ impl BaseThread {
             .clone();
         self.leave_prebattle(client, account)?;
 
+        let mut courier = AccountCourier::new(&mut self.app, &self.link);
         let joined = match self.prebattles.get_mut(&id) {
-            Some(prebattle) => prebattle.join(&mut self.app, client, account, player)?,
+            Some(prebattle) => prebattle.join(&mut courier, client, account, player)?,
             None => Err(PrebattleJoinFailure::NotFound),
         };
 
@@ -1743,10 +1753,10 @@ impl BaseThread {
         let outcome = match id.and_then(|id| self.prebattles.get_mut(&id)) {
             Some(prebattle) if draining_ready => {
                 let text = "This server is being replaced, its battles no longer start: leave the room to move to the new one";
-                prebattle.tell_server_message(&mut self.app, text, true)?;
+                prebattle.tell_server_message(&mut AccountCourier::new(&mut self.app, &self.link), text, true)?;
                 PrebattleCommandOutcome::Refused("draining")
             }
-            Some(prebattle) => prebattle.command(&mut self.app, account, command)?,
+            Some(prebattle) => prebattle.command(&mut AccountCourier::new(&mut self.app, &self.link), account, command)?,
             None => PrebattleCommandOutcome::Refused("not in a prebattle"),
         };
 
@@ -1770,7 +1780,7 @@ impl BaseThread {
         let prebattle = id.and_then(|id| self.prebattles.get(&id));
         if changes_team_states && outcome == PrebattleCommandOutcome::Done {
             if let Some(prebattle) = prebattle {
-                prebattle.tell_team_states(&mut self.app)?;
+                prebattle.tell_team_states(&mut AccountCourier::new(&mut self.app, &self.link))?;
             }
         }
 
@@ -1797,7 +1807,8 @@ impl BaseThread {
         let map = played.unwrap_or_else(|| self.maps.draw(MapModes::TRAINING));
         if played.is_none() {
             let text = format!("The room's map or gameplay isn't played in training rooms here: the battle is on {}", self.maps.def(map).name);
-            if let Err(e) = prebattle.tell_server_message(&mut self.app, &text, true) {
+            let mut courier = AccountCourier::new(&mut self.app, &self.link);
+            if let Err(e) = prebattle.tell_server_message(&mut courier, &text, true) {
                 warn!(prebattle = %id, "Failed to tell a prebattle its map: {e}");
             }
         }
@@ -1817,7 +1828,7 @@ impl BaseThread {
             self.prebattle_of.remove(client);
         }
         if let Some(prebattle) = self.prebattles.get_mut(&id) {
-            if let Err(e) = prebattle.battle_started(&mut self.app, &fighters) {
+            if let Err(e) = prebattle.battle_started(&mut AccountCourier::new(&mut self.app, &self.link), &fighters) {
                 warn!(prebattle = %id, "Failed to tell a prebattle its battle started: {e}");
             }
         }

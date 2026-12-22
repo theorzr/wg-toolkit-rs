@@ -18,21 +18,22 @@
 //! ```
 //!
 //! Its history holds its last messages, each `(sent, account id, name, text)`. The
-//! server's messages, see [`ChatReceiver::server_message`], the replies to commands
-//! say, go to some members only, kept out of the history. The client shows the
+//! server's messages, see [`ChatAction::unit_server_message`], the replies to commands
+//! say, go to some members only, kept out of the history. Its members are called by
+//! account id, wherever their accounts are, see [`AccountCourier`]. The client shows the
 //! messages once it has its contacts, see `garage::contacts`.
 
 use std::collections::VecDeque;
 use std::io;
 
 use wgtk::pickle::Value as PickleValue;
-use wgtk::app::entity::{Bytes, EntityKey};
-use wgtk::app::base;
+use wgtk::app::entity::Bytes;
 
 use crate::base::messenger::{
-    self, ChatReceiver, BROADCAST_UNIT_MESSAGE, DEINIT_UNIT_CHAT, INIT_UNIT_CHAT,
+    self, ChatAction, BROADCAST_UNIT_MESSAGE, DEINIT_UNIT_CHAT, INIT_UNIT_CHAT,
     ON_UNIT_MESSAGE_BROADCAST,
 };
+use crate::base::courier::AccountCourier;
 use crate::base::garage::player::Player;
 use crate::game::schema;
 
@@ -66,48 +67,47 @@ struct PrebattleChatMessage {
 
 impl PrebattleChat {
 
-    /// Set up the chat of a prebattle of this type for an account joining it, with the
-    /// chat's history.
-    pub fn init(&self, app: &mut base::App, account: EntityKey<schema::Account>, prebattle_type: PrebattleType) -> io::Result<()> {
+    /// Set up the chat of a prebattle of this type for the account of this account id
+    /// joining it, with the chat's history.
+    pub fn init(&self, courier: &mut AccountCourier<'_>, account_id: u64, prebattle_type: PrebattleType) -> io::Result<()> {
 
         let history = self.history.iter().map(PrebattleChatMessage::history_entry).collect();
-
-        ChatReceiver::Account(account).send(app, INIT_UNIT_CHAT, 0, schema::ChatArgs {
+        let args = schema::ChatArgs {
             int32Arg1: prebattle_type as i32,
             strArg1: messenger::compressed_history(history)?,
             ..schema::ChatArgs::default()
-        })
+        };
+
+        ChatAction::new(INIT_UNIT_CHAT, 0, args).send_to_accounts(courier, [account_id])
 
     }
 
-    /// Take down the chat for an account leaving the prebattle.
-    pub fn deinit(app: &mut base::App, account: EntityKey<schema::Account>) -> io::Result<()> {
-        ChatReceiver::Account(account).send(app, DEINIT_UNIT_CHAT, 0, schema::ChatArgs::default())
+    /// Take down the chat for the accounts of these account ids leaving the prebattle.
+    pub fn deinit(courier: &mut AccountCourier<'_>, account_ids: impl IntoIterator<Item = u64>) -> io::Result<()> {
+        ChatAction::new(DEINIT_UNIT_CHAT, 0, schema::ChatArgs::default()).send_to_accounts(courier, account_ids)
     }
 
-    /// A message a member sends, as its request of this id: it is answered, and every
-    /// member, by its account, shown the message.
+    /// A message the player of a member sends, as its request of this id: it is
+    /// answered, and the members of these account ids shown the message.
     pub fn broadcast(
         &mut self,
-        app: &mut base::App,
-        sender: EntityKey<schema::Account>,
-        sender_player: &Player,
+        courier: &mut AccountCourier<'_>,
+        sender: &Player,
         request_id: u16,
         text: String,
-        accounts: impl IntoIterator<Item = EntityKey<schema::Account>>,
+        account_ids: impl IntoIterator<Item = u64>,
     ) -> io::Result<()> {
 
-        ChatReceiver::Account(sender).answer(app, request_id, BROADCAST_UNIT_MESSAGE)?;
+        ChatAction::answer(request_id, BROADCAST_UNIT_MESSAGE).send_to_accounts(courier, [sender.id])?;
 
         let message = PrebattleChatMessage {
             sent: unix_now(),
-            sender_id: sender_player.id,
-            sender_name: sender_player.name.clone(),
+            sender_id: sender.id,
+            sender_name: sender.name.clone(),
             text,
         };
-        for account in accounts {
-            ChatReceiver::Account(account).send(app, ON_UNIT_MESSAGE_BROADCAST, 0, message.broadcast_args())?;
-        }
+        let action = ChatAction::new(ON_UNIT_MESSAGE_BROADCAST, 0, message.broadcast_args());
+        action.send_to_accounts(courier, account_ids)?;
 
         if self.history.len() == HISTORY_LEN {
             self.history.pop_front();

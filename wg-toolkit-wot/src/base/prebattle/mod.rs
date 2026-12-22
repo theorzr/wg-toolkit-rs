@@ -10,7 +10,8 @@
 //! a prebattle (`CMD_PRB_*`) are the same for every kind, what each member may do
 //! coming with its roles. A kind's list is a resource stream, asked every few seconds
 //! while shown. Each prebattle has its chat, see [`chat`], where its members also give
-//! the server's commands, adding bots say.
+//! the server's commands, adding bots say. What its players are told goes to their
+//! accounts by account id, wherever they are, see [`AccountCourier`].
 //!
 //! Its members are players, or bots of ours that the battle gets as they are. Once its
 //! creator sets both teams ready, its battle starts with the members assigned and
@@ -30,9 +31,9 @@ use wgtk::app::entity::{Bytes, EntityId, EntityKey};
 use wgtk::pickle::{self, Value as PickleValue};
 use wgtk::res::fs::ResFilesystem;
 use wgtk::app::base::ClientKey;
-use wgtk::app::base;
 
-use crate::base::messenger::{BattleChannel, ChatReceiver, BROADCAST_UNIT_MESSAGE};
+use crate::base::messenger::{ChatAction, BROADCAST_UNIT_MESSAGE};
+use crate::base::courier::AccountCourier;
 use crate::game::item_defs::VehicleDef;
 use crate::game::items::VehicleDescr;
 use crate::game::schema;
@@ -358,7 +359,7 @@ impl Prebattle {
     /// settings it chose: the player is in it, where its kind puts its creator, and told
     /// so.
     pub fn create(
-        app: &mut base::App,
+        courier: &mut AccountCourier<'_>,
         id: EntityId,
         prebattle_type: PrebattleType,
         settings: PrebattleSettings,
@@ -391,26 +392,26 @@ impl Prebattle {
             vehicle_id: None,
             vehicle_descr: Vec::new(),
         });
-        prebattle.show(app, account)?;
+        prebattle.show(courier, prebattle.creator.id)?;
 
         Ok(prebattle)
 
     }
 
-    /// Show the prebattle to the account of one of its members: joined, then its
-    /// settings, members and teams' states, and its chat.
-    fn show(&self, app: &mut base::App, account: EntityKey<schema::Account>) -> io::Result<()> {
+    /// Show the prebattle to the account of one of its members, of this account id:
+    /// joined, then its settings, members and teams' states, and its chat.
+    fn show(&self, courier: &mut AccountCourier<'_>, account_id: u64) -> io::Result<()> {
 
+        let settings = pickled(&self.settings_entry());
         let roster = pickled(&self.roster_entry());
         let team_states = pickled(&self.team_states_entry());
 
-        let mut account_entity = app.entity(account)?;
-        account_entity.onPrebattleJoined(self.id)?;
-        account_entity.updatePrebattle(PrebattleUpdate::Settings as u8, pickled(&self.settings_entry()))?;
-        account_entity.updatePrebattle(PrebattleUpdate::Roster as u8, roster)?;
-        account_entity.updatePrebattle(PrebattleUpdate::TeamStates as u8, team_states)?;
+        courier.call([account_id], |account| account.onPrebattleJoined(self.id))?;
+        courier.call([account_id], |account| account.updatePrebattle(PrebattleUpdate::Settings as u8, settings))?;
+        courier.call([account_id], |account| account.updatePrebattle(PrebattleUpdate::Roster as u8, roster))?;
+        courier.call([account_id], |account| account.updatePrebattle(PrebattleUpdate::TeamStates as u8, team_states))?;
 
-        self.chat.init(app, account, self.prebattle_type)
+        self.chat.init(courier, account_id, self.prebattle_type)
 
     }
 
@@ -483,7 +484,7 @@ impl Prebattle {
     /// prebattle being closed to those not invited.
     pub fn join(
         &mut self,
-        app: &mut base::App,
+        courier: &mut AccountCourier<'_>,
         client: ClientKey,
         account: EntityKey<schema::Account>,
         player: Player,
@@ -504,9 +505,10 @@ impl Prebattle {
             vehicle_id: None,
             vehicle_descr: Vec::new(),
         };
-        self.tell(app, PrebattleUpdate::PlayerAdded, &member.roster_entry())?;
+        let account_id = member.player.id;
+        self.tell(courier, PrebattleUpdate::PlayerAdded, &member.roster_entry())?;
         self.members.push(member);
-        self.show(app, account)?;
+        self.show(courier, account_id)?;
 
         Ok(Ok(()))
 
@@ -516,7 +518,7 @@ impl Prebattle {
     /// [`PrebattleCommand`]: every member is told what changed.
     pub fn command(
         &mut self,
-        app: &mut base::App,
+        courier: &mut AccountCourier<'_>,
         account: EntityKey<schema::Account>,
         command: PrebattleCommand,
     ) -> io::Result<PrebattleCommandOutcome> {
@@ -526,12 +528,12 @@ impl Prebattle {
         };
 
         match command {
-            PrebattleCommand::Ready { vehicle_id, vehicle_descr } => self.ready(app, account, vehicle_id, vehicle_descr),
-            PrebattleCommand::NotReady => self.not_ready(app, account),
-            PrebattleCommand::Assign { member, roster } => self.assign(app, account, roles, member, roster),
-            PrebattleCommand::SwapTeams => self.swap_teams(app, roles),
-            PrebattleCommand::Kick { member } => self.kick(app, account, roles, member),
-            PrebattleCommand::ChangeSetting(change) => self.change_setting(app, roles, change),
+            PrebattleCommand::Ready { vehicle_id, vehicle_descr } => self.ready(courier, account, vehicle_id, vehicle_descr),
+            PrebattleCommand::NotReady => self.not_ready(courier, account),
+            PrebattleCommand::Assign { member, roster } => self.assign(courier, account, roles, member, roster),
+            PrebattleCommand::SwapTeams => self.swap_teams(courier, roles),
+            PrebattleCommand::Kick { member } => self.kick(courier, account, roles, member),
+            PrebattleCommand::ChangeSetting(change) => self.change_setting(courier, roles, change),
             PrebattleCommand::TeamReady { team } => self.team_ready(roles, team),
             PrebattleCommand::TeamNotReady { team } => self.team_not_ready(roles, team),
         }
@@ -546,7 +548,7 @@ impl Prebattle {
     /// The member of this account is ready to fight with this vehicle.
     fn ready(
         &mut self,
-        app: &mut base::App,
+        courier: &mut AccountCourier<'_>,
         account: EntityKey<schema::Account>,
         vehicle_id: i64,
         vehicle_descr: Vec<u8>,
@@ -558,7 +560,7 @@ impl Prebattle {
             member.vehicle_descr = vehicle_descr;
         }
 
-        self.tell_state(app, account)?;
+        self.tell_state(courier, account)?;
         Ok(PrebattleCommandOutcome::Done)
 
     }
@@ -569,36 +571,34 @@ impl Prebattle {
     }
 
     /// Tell every member the state of the member of this account.
-    fn tell_state(&self, app: &mut base::App, account: EntityKey<schema::Account>) -> io::Result<()> {
+    fn tell_state(&self, courier: &mut AccountCourier<'_>, account: EntityKey<schema::Account>) -> io::Result<()> {
         let Some(member) = self.member(account) else { return Ok(()) };
-        self.tell(app, PrebattleUpdate::PlayerState, &member.state_entry())
+        self.tell(courier, PrebattleUpdate::PlayerState, &member.state_entry())
     }
 
     /// Tell every member an update.
-    fn tell(&self, app: &mut base::App, update: PrebattleUpdate, value: &PickleValue) -> io::Result<()> {
-
+    fn tell(&self, courier: &mut AccountCourier<'_>, update: PrebattleUpdate, value: &PickleValue) -> io::Result<()> {
         let data = pickled(value);
-        for account in self.accounts() {
-            app.entity(account)?.updatePrebattle(update as u8, data.clone())?;
-        }
-
-        Ok(())
-
+        courier.call(self.account_ids(), |account| account.updatePrebattle(update as u8, data))
     }
 
-    /// The accounts of its players.
-    fn accounts(&self) -> impl Iterator<Item = EntityKey<schema::Account>> + '_ {
-        self.members.iter().filter_map(PrebattleMember::account)
+    /// The account ids of its players on their accounts.
+    fn account_ids(&self) -> impl Iterator<Item = u64> + '_ {
+        self.members.iter().filter_map(PrebattleMember::account_id)
     }
 
     /// The member of this account is no longer ready, keeping its vehicle.
-    fn not_ready(&mut self, app: &mut base::App, account: EntityKey<schema::Account>) -> io::Result<PrebattleCommandOutcome> {
+    fn not_ready(
+        &mut self,
+        courier: &mut AccountCourier<'_>,
+        account: EntityKey<schema::Account>,
+    ) -> io::Result<PrebattleCommandOutcome> {
 
         if let Some(member) = self.member_mut(account) {
             member.state = PrebattleAccountState::NOT_READY;
         }
 
-        self.tell_state(app, account)?;
+        self.tell_state(courier, account)?;
         Ok(PrebattleCommandOutcome::Done)
 
     }
@@ -608,7 +608,7 @@ impl Prebattle {
     /// the right to move players between them.
     fn assign(
         &mut self,
-        app: &mut base::App,
+        courier: &mut AccountCourier<'_>,
         actor: EntityKey<schema::Account>,
         roles: PrebattleRoles,
         member_id: EntityId,
@@ -653,7 +653,7 @@ impl Prebattle {
             PickleValue::I64(roster.to_wire()),
             PickleValue::I64(actor.id().0.into()),
         ]);
-        self.tell(app, PrebattleUpdate::PlayerRoster, &change)?;
+        self.tell(courier, PrebattleUpdate::PlayerRoster, &change)?;
 
         Ok(PrebattleCommandOutcome::Done)
 
@@ -662,7 +662,11 @@ impl Prebattle {
     /// A member with these roles swaps the teams, which needs the right to move players
     /// between them: every member goes to the other team, keeping whether assigned, and
     /// every member is told the whole roster.
-    fn swap_teams(&mut self, app: &mut base::App, roles: PrebattleRoles) -> io::Result<PrebattleCommandOutcome> {
+    fn swap_teams(
+        &mut self,
+        courier: &mut AccountCourier<'_>,
+        roles: PrebattleRoles,
+    ) -> io::Result<PrebattleCommandOutcome> {
 
         if !roles.contains(PrebattleRoles::ASSIGNMENT_1_2) {
             return Ok(PrebattleCommandOutcome::Refused("not allowed to swap the teams"));
@@ -672,7 +676,7 @@ impl Prebattle {
             member.roster.team = member.roster.team.enemy();
         }
 
-        self.tell(app, PrebattleUpdate::Roster, &self.roster_entry())?;
+        self.tell(courier, PrebattleUpdate::Roster, &self.roster_entry())?;
         Ok(PrebattleCommandOutcome::Done)
 
     }
@@ -682,7 +686,7 @@ impl Prebattle {
     /// that it left.
     fn kick(
         &mut self,
-        app: &mut base::App,
+        courier: &mut AccountCourier<'_>,
         actor: EntityKey<schema::Account>,
         roles: PrebattleRoles,
         member_id: EntityId,
@@ -703,13 +707,14 @@ impl Prebattle {
             return Ok(PrebattleCommandOutcome::Refused("not allowed to kick from that team"));
         }
 
-        let Some(kicked) = self.remove_member(app, member_id)? else {
+        let Some(kicked) = self.remove_member(courier, member_id)? else {
             return Ok(PrebattleCommandOutcome::Refused("no such member"));
         };
         match kicked.control {
-            PrebattleMemberControl::Player { client, account } => {
-                app.entity(account)?.onKickedFromPrebattle(PrebattleKickReason::PlayerKick as u8)?;
-                PrebattleChat::deinit(app, account)?;
+            PrebattleMemberControl::Player { client, .. } => {
+                let account_id = kicked.player.id;
+                courier.call([account_id], |account| account.onKickedFromPrebattle(PrebattleKickReason::PlayerKick as u8))?;
+                PrebattleChat::deinit(courier, [account_id])?;
                 Ok(PrebattleCommandOutcome::Kicked(client))
             }
             PrebattleMemberControl::InBattle |
@@ -720,7 +725,11 @@ impl Prebattle {
 
     /// Take the member of this id out of the prebattle, if in it, the others being told
     /// it left.
-    fn remove_member(&mut self, app: &mut base::App, member_id: EntityId) -> io::Result<Option<PrebattleMember>> {
+    fn remove_member(
+        &mut self,
+        courier: &mut AccountCourier<'_>,
+        member_id: EntityId,
+    ) -> io::Result<Option<PrebattleMember>> {
 
         let Some(index) = self.members.iter().position(|member| member.id == member_id) else {
             return Ok(None);
@@ -731,7 +740,7 @@ impl Prebattle {
             PickleValue::I64(member_id.0.into()),
             PickleValue::I64(member.roster.to_wire()),
         ]);
-        self.tell(app, PrebattleUpdate::PlayerRemoved, &removed)?;
+        self.tell(courier, PrebattleUpdate::PlayerRemoved, &removed)?;
 
         Ok(Some(member))
 
@@ -740,8 +749,8 @@ impl Prebattle {
     /// Take the member of this account out of the prebattle, if in it, the others being
     /// told it left, see [`Self::remove_member`]. Whether it was its creator, the
     /// prebattle then to be closed, see [`Self::close`].
-    pub fn remove(&mut self, app: &mut base::App, account: EntityKey<schema::Account>) -> io::Result<bool> {
-        let removed = self.remove_member(app, account.id())?;
+    pub fn remove(&mut self, courier: &mut AccountCourier<'_>, account: EntityKey<schema::Account>) -> io::Result<bool> {
+        let removed = self.remove_member(courier, account.id())?;
         Ok(removed.is_some_and(|member| member.player.id == self.creator.id))
     }
 
@@ -749,7 +758,7 @@ impl Prebattle {
     /// the right to change it, see [`PrebattleSettingChange::needed_role`].
     fn change_setting(
         &mut self,
-        app: &mut base::App,
+        courier: &mut AccountCourier<'_>,
         roles: PrebattleRoles,
         change: PrebattleSettingChange,
     ) -> io::Result<PrebattleCommandOutcome> {
@@ -761,7 +770,7 @@ impl Prebattle {
         let entry = change.entry();
         change.apply(&mut self.settings);
 
-        self.tell(app, PrebattleUpdate::Setting, &entry)?;
+        self.tell(courier, PrebattleUpdate::Setting, &entry)?;
         Ok(PrebattleCommandOutcome::Done)
 
     }
@@ -820,8 +829,8 @@ impl Prebattle {
     /// Tell every member its teams' states, once a change of them is answered: the
     /// client sets both teams ready one after the other, each once the previous is
     /// answered, and only while its own team isn't ready yet.
-    pub fn tell_team_states(&self, app: &mut base::App) -> io::Result<()> {
-        self.tell(app, PrebattleUpdate::TeamStates, &self.team_states_entry())
+    pub fn tell_team_states(&self, courier: &mut AccountCourier<'_>) -> io::Result<()> {
+        self.tell(courier, PrebattleUpdate::TeamStates, &self.team_states_entry())
     }
 
     /// A chat action of the member of this account, as its request of this id, see
@@ -830,7 +839,7 @@ impl Prebattle {
     /// come from these resources.
     pub fn chat(
         &mut self,
-        app: &mut base::App,
+        courier: &mut AccountCourier<'_>,
         fs: &ResFilesystem,
         account: EntityKey<schema::Account>,
         action_id: i16,
@@ -845,10 +854,10 @@ impl Prebattle {
         if action_id == BROADCAST_UNIT_MESSAGE {
             let text = String::from_utf8_lossy(&args.strArg1.0).into_owned();
             match text.strip_prefix('/') {
-                Some(line) => self.chat_command(app, fs, account, request_id, line)?,
+                Some(line) => self.chat_command(courier, fs, account, sender.id, request_id, line)?,
                 None => {
-                    let accounts = self.accounts().collect::<Vec<_>>();
-                    self.chat.broadcast(app, account, &sender, request_id, text, accounts)?;
+                    let account_ids = self.members.iter().filter_map(PrebattleMember::account_id);
+                    self.chat.broadcast(courier, &sender, request_id, text, account_ids)?;
                 }
             }
         }
@@ -857,9 +866,9 @@ impl Prebattle {
 
     }
 
-    /// A chat command of the member of this account, the line after its `/`, as its
-    /// request of this id: the member is told what it did, or what is wrong, in the
-    /// chat.
+    /// A chat command of the member of this account, of this account id, the line after
+    /// its `/`, as its request of this id: the member is told what it did, or what is
+    /// wrong, in the chat.
     ///
     /// ```text
     ///   /help                  the commands, see `COMMANDS_HELP`
@@ -869,9 +878,10 @@ impl Prebattle {
     /// ```
     fn chat_command(
         &mut self,
-        app: &mut base::App,
+        courier: &mut AccountCourier<'_>,
         fs: &ResFilesystem,
         account: EntityKey<schema::Account>,
+        account_id: u64,
         request_id: u16,
         line: &str,
     ) -> io::Result<()> {
@@ -879,17 +889,18 @@ impl Prebattle {
         let mut words = line.split_whitespace();
         let reply = match words.next() {
             Some("help") => Ok(COMMANDS_HELP.join("\n")),
-            Some("bot") => self.bot_command(app, fs, account, words)?,
+            Some("bot") => self.bot_command(courier, fs, account, words)?,
             Some(name) => Err(format!("Unknown command: /{name}, see /help")),
             None => Err("No command after /, see /help".to_string()),
         };
 
-        let (text, error) = match reply {
-            Ok(text) => (text, false),
-            Err(text) => (text, true),
+        let message = match reply {
+            Ok(text) => ChatAction::unit_server_message(&text, false),
+            Err(text) => ChatAction::unit_server_message(&text, true),
         };
-        let receiver = ChatReceiver::Account(account);
-        receiver.reply(app, request_id, BROADCAST_UNIT_MESSAGE, BattleChannel::Common, &text, error)
+
+        ChatAction::answer(request_id, BROADCAST_UNIT_MESSAGE).send_to_accounts(courier, [account_id])?;
+        message.send_to_accounts(courier, [account_id])
 
     }
 
@@ -899,7 +910,7 @@ impl Prebattle {
     /// added, else what is wrong.
     fn bot_command<'a>(
         &mut self,
-        app: &mut base::App,
+        courier: &mut AccountCourier<'_>,
         fs: &ResFilesystem,
         account: EntityKey<schema::Account>,
         mut words: impl Iterator<Item = &'a str>,
@@ -941,7 +952,7 @@ impl Prebattle {
             Err(e) => return Ok(Err(e)),
         };
 
-        let id = app.new_entity_id();
+        let id = courier.app().new_entity_id();
         let name = format!("Bot {}", self.next_bot);
         self.next_bot += 1;
         let reply = format!("Added {name} to team {}: {}", team as u8, vehicle_def.name);
@@ -962,36 +973,35 @@ impl Prebattle {
             vehicle_id: None,
             vehicle_descr,
         };
-        self.tell(app, PrebattleUpdate::PlayerAdded, &member.roster_entry())?;
+        self.tell(courier, PrebattleUpdate::PlayerAdded, &member.roster_entry())?;
         self.members.push(member);
 
         Ok(Ok(reply))
 
     }
 
-    /// Take the member of this account out of the prebattle, telling it it left, see
-    /// [`Self::remove`].
-    pub fn leave(&mut self, app: &mut base::App, account: EntityKey<schema::Account>) -> io::Result<bool> {
+    /// Take the member of this account out of the prebattle, if in it, telling it it
+    /// left, the others too, see [`Self::remove_member`]. Whether it was its creator,
+    /// the prebattle then to be closed, see [`Self::close`].
+    pub fn leave(&mut self, courier: &mut AccountCourier<'_>, account: EntityKey<schema::Account>) -> io::Result<bool> {
 
-        let creator_left = self.remove(app, account)?;
-        app.entity(account)?.onPrebattleLeft()?;
-        PrebattleChat::deinit(app, account)?;
+        let Some(member) = self.remove_member(courier, account.id())? else {
+            return Ok(false);
+        };
 
-        Ok(creator_left)
+        let account_id = member.player.id;
+        courier.call([account_id], |account| account.onPrebattleLeft())?;
+        PrebattleChat::deinit(courier, [account_id])?;
+
+        Ok(account_id == self.creator.id)
 
     }
 
     /// Close the prebattle, its creator gone: the players left in it are kicked out,
     /// told why.
-    pub fn close(self, app: &mut base::App) -> io::Result<()> {
-
-        for account in self.accounts() {
-            app.entity(account)?.onKickedFromPrebattle(PrebattleKickReason::CreatorLeft as u8)?;
-            PrebattleChat::deinit(app, account)?;
-        }
-
-        Ok(())
-
+    pub fn close(self, courier: &mut AccountCourier<'_>) -> io::Result<()> {
+        courier.call(self.account_ids(), |account| account.onKickedFromPrebattle(PrebattleKickReason::CreatorLeft as u8))?;
+        PrebattleChat::deinit(courier, self.account_ids())
     }
 
     /// Who fights its battle, its members assigned and ready: its players' clients,
@@ -1031,20 +1041,14 @@ impl Prebattle {
     }
 
     /// Tell every player in it a message of the server's, in its chat.
-    pub fn tell_server_message(&self, app: &mut base::App, text: &str, error: bool) -> io::Result<()> {
-
-        for account in self.accounts() {
-            ChatReceiver::Account(account).server_message(app, BattleChannel::Common, text, error)?;
-        }
-
-        Ok(())
-
+    pub fn tell_server_message(&self, courier: &mut AccountCourier<'_>, text: &str, error: bool) -> io::Result<()> {
+        ChatAction::unit_server_message(text, error).send_to_accounts(courier, self.account_ids())
     }
 
     /// Its battle started with the players of these clients, switched into it: they are
     /// away in it, their accounts gone, which the others are told, until they come back,
     /// see [`Self::rejoin`]. Both teams are not ready again.
-    pub fn battle_started(&mut self, app: &mut base::App, fighters: &[ClientKey]) -> io::Result<()> {
+    pub fn battle_started(&mut self, courier: &mut AccountCourier<'_>, fighters: &[ClientKey]) -> io::Result<()> {
 
         for member in &mut self.members {
             let fighting = member.client().is_some_and(|client| fighters.contains(&client));
@@ -1055,8 +1059,8 @@ impl Prebattle {
         }
         self.team_states = [PrebattleTeamState::NotReady; 2];
 
-        self.tell(app, PrebattleUpdate::Roster, &self.roster_entry())?;
-        self.tell(app, PrebattleUpdate::TeamStates, &self.team_states_entry())
+        self.tell(courier, PrebattleUpdate::Roster, &self.roster_entry())?;
+        self.tell(courier, PrebattleUpdate::TeamStates, &self.team_states_entry())
 
     }
 
@@ -1073,7 +1077,7 @@ impl Prebattle {
     /// prebattle. Whether it was away.
     pub fn rejoin(
         &mut self,
-        app: &mut base::App,
+        courier: &mut AccountCourier<'_>,
         client: ClientKey,
         account: EntityKey<schema::Account>,
         player_id: u64,
@@ -1087,8 +1091,8 @@ impl Prebattle {
         member.control = PrebattleMemberControl::Player { client, account };
         member.state = PrebattleAccountState::NOT_READY;
 
-        self.tell(app, PrebattleUpdate::Roster, &self.roster_entry())?;
-        self.show(app, account)?;
+        self.tell(courier, PrebattleUpdate::Roster, &self.roster_entry())?;
+        self.show(courier, player_id)?;
         Ok(true)
 
     }
@@ -1096,7 +1100,7 @@ impl Prebattle {
     /// The player of this account id, away in its battle, quit: it is taken out of the
     /// prebattle, see [`Self::remove_member`]. Whether it was its creator, the prebattle
     /// then to be closed, see [`Self::close`].
-    pub fn remove_away(&mut self, app: &mut base::App, player_id: u64) -> io::Result<bool> {
+    pub fn remove_away(&mut self, courier: &mut AccountCourier<'_>, player_id: u64) -> io::Result<bool> {
 
         let away = self.members
             .iter()
@@ -1104,7 +1108,7 @@ impl Prebattle {
             .map(|member| member.id);
         let Some(member_id) = away else { return Ok(false) };
 
-        let removed = self.remove_member(app, member_id)?;
+        let removed = self.remove_member(courier, member_id)?;
         Ok(removed.is_some_and(|member| member.player.id == self.creator.id))
 
     }
@@ -1231,6 +1235,15 @@ impl PrebattleMember {
     pub fn account(&self) -> Option<EntityKey<schema::Account>> {
         match self.control {
             PrebattleMemberControl::Player { account, .. } => Some(account),
+            PrebattleMemberControl::InBattle |
+            PrebattleMemberControl::Bot { .. } => None,
+        }
+    }
+
+    /// Its player's account id, if a player on its account.
+    pub fn account_id(&self) -> Option<u64> {
+        match self.control {
+            PrebattleMemberControl::Player { .. } => Some(self.player.id),
             PrebattleMemberControl::InBattle |
             PrebattleMemberControl::Bot { .. } => None,
         }

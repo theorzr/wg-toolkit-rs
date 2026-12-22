@@ -34,8 +34,9 @@ use crate::net::proto::Protocol;
 use crate::net::codec::Codec;
 
 use super::entity::{
-    self, AnyComponent, AnyEntity, BindError, Component, ComponentKey, ComponentSchema, ComponentState, Entity, EntityComponents,
-    EntityEvent, EntityId, EntityKey, EntitySchema, EntitySink, Methods, NrlNodeIds, RawComponent, RawEntity, Registry, RemovedComponent, ScriptType,
+    self, AnyComponent, AnyEntity, BindError, Component, ComponentKey, ComponentSchema, ComponentState, EncodedCall, Entity,
+    EntityComponents, EntityEncoder, EntityEvent, EntityId, EntityKey, EntitySchema, EntitySink, Methods, NrlNodeIds, RawComponent,
+    RawEncoder, RawEntity, Registry, RemovedComponent, ScriptType,
 };
 use super::dispatch::{EntityDispatch, ScriptDispatch, MethodCall, MethodDef};
 use super::client::element::{ChangedProperties, NrlBody, NrlStream};
@@ -893,8 +894,10 @@ impl App {
         // components. Otherwise, it goes to its own client.
         let (sink, components) = match (cell, *client) {
             (Some(cell), _) => {
+
                 let space = self.spaces.get_mut(cell.space.slot)
                     .ok_or_else(|| io_invalid_data(format_args!("entity {key} is in no space")))?;
+
                 let components = EntityComponents {
                     components: &mut cell.components,
                     nrl_node: &mut cell.nrl_node,
@@ -902,12 +905,19 @@ impl App {
                     registry: &self.component_schemas,
                     script: &self.dispatch,
                 };
+
                 (EntitySink::Space(&mut space.events), Some(components))
+
             }
             (None, Some(client)) => {
-                let is_player = self.clients.get(client.slot).and_then(|c| c.player) == Some(key.any());
+
+                let is_player = self.clients.get(client.slot)
+                    .and_then(|c| c.player) == Some(key.any());
+
                 let out = self.outbox.client(client.addr, &mut self.protocol, &self.socket)?;
+                
                 (EntitySink::Client { out, is_player }, None)
+                
             }
             (None, None) => return Err(io_invalid_data(format_args!("entity {key} has no client and is in no space"))),
         };
@@ -963,6 +973,11 @@ impl App {
 
         Ok(())
 
+    }
+
+    /// The key of the entity of this id, if the app has one.
+    pub fn entity_key(&self, id: EntityId) -> Option<EntityKey<AnyEntity>> {
+        self.entity_keys.get(&id.0).copied()
     }
 
     /// The key of an entity of any type as one of the given schema, if it is one.
@@ -1100,10 +1115,28 @@ impl App {
         let dispatch = self.dispatch.entity_from_id(state.type_id)
             .ok_or_else(|| io_invalid_data(format_args!("no dispatch table for entity: {entity}")))?;
 
-        let (exposed_id, name) = dispatch.client_methods.iter().enumerate()
-            .find(|(_, m)| &*m.name == method_name)
-            .map(|(exposed_id, m)| (exposed_id as u16, m.name.clone()))
+        let exposed_id = dispatch.client_methods.iter()
+            .position(|method| &*method.name == method_name)
             .ok_or_else(|| io_invalid_data(format_args!("unknown client method: {method_name}")))?;
+
+        self.write_client_call(entity, client, exposed_id as u16, args)
+
+    }
+
+    /// Write a call of a client method, by exposed id, to the client owning the given
+    /// entity, selecting it first if needed.
+    fn write_client_call<T>(
+        &mut self,
+        entity: EntityKey<T>,
+        client: ClientKey,
+        exposed_id: u16,
+        args: Vec<Value>,
+    ) -> io::Result<()> {
+
+        let state = self.entity_state(entity)?;
+        let dispatch = self.dispatch.entity_from_id(state.type_id)
+            .ok_or_else(|| io_invalid_data(format_args!("no dispatch table for entity: {entity}")))?;
+        let name = Arc::clone(&dispatch.client_methods[exposed_id as usize].name);
 
         let is_player = self.client(client)?.player == Some(entity.any());
         let out = self.outbox.client(client.addr, &mut self.protocol, &self.socket)?;
@@ -1119,6 +1152,46 @@ impl App {
             },
             &dispatch.client_methods,
         )
+
+    }
+
+    /// The encoder of an entity type's client calls, for the clients of entities of
+    /// that type on other apps, see [`EncodedCall`] and [`Self::call_encoded`].
+    pub fn encoder<T: EntitySchema>(&self) -> io::Result<T::Encoder<'_>> {
+
+        let type_id = self.entity_schemas.type_of::<T>()?;
+        let bound = self.entity_schemas.bound(type_id)
+            .ok_or_else(|| io_invalid_data(format_args!("schema {} is not registered", T::NAME)))?;
+        let dispatch = self.dispatch.entity_from_id(type_id)
+            .ok_or_else(|| io_invalid_data(format_args!("unknown entity type: {type_id}")))?;
+
+        Ok(T::Encoder::new(RawEncoder { type_id, dispatch, bound }))
+
+    }
+
+    /// Make a call encoded here or on another app, see [`Self::encoder`], on the client
+    /// owning the given entity, selecting it first if needed. The entity must be of the
+    /// type the call is for, its arguments being decoded against that type's table.
+    pub fn call_encoded<T>(&mut self, entity: EntityKey<T>, call: &EncodedCall) -> io::Result<()> {
+
+        let state = self.entity_state(entity)?;
+        let client = state.client.ok_or_else(|| io_invalid_data(format_args!("entity {entity} has no client")))?;
+        if state.type_id != call.type_id() {
+            return Err(io_invalid_data(format_args!("entity {entity} is not of type {}", call.type_id())));
+        }
+
+        let dispatch = self.dispatch.entity_from_id(state.type_id)
+            .ok_or_else(|| io_invalid_data(format_args!("no dispatch table for entity: {entity}")))?;
+        let def = dispatch.client_methods.get(call.exposed_id() as usize)
+            .ok_or_else(|| io_invalid_data(format_args!("no client method of exposed id {}", call.exposed_id())))?;
+
+        let mut read = call.args();
+        let args = def.read_args(&mut read)?;
+        if !read.is_empty() {
+            return Err(io_invalid_data(format_args!("{} bytes left after the arguments of {}", read.len(), def.name)));
+        }
+
+        self.write_client_call(entity, client, call.exposed_id(), args)
 
     }
 

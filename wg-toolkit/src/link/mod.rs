@@ -93,7 +93,8 @@
 //!
 //! An app reaches a client of another base app with `ClientCall`, by its account id,
 //! the one its `ClientHost` gives, which follows it from base app to base app. Its data
-//! is the apps' own, which the link doesn't read. The apps above route it down to the
+//! is the apps' own, which the link doesn't read: a client method call encoded apart
+//! from its entity, an [`EncodedCall`], say. The apps above route it down to the
 //! base app hosting that client, as they last had one host it, a manager sending up what
 //! none of its own hosts, the app at the top dropping it. A base app tells it no longer
 //! hosts a client with `ClientGone`, which only forgets the route if it was the one
@@ -115,6 +116,7 @@
 //! ```
 //!
 //! [`LoginError::NoBaseApp`]: crate::app::login::element::LoginError::NoBaseApp
+//! [`EncodedCall`]: crate::app::entity::EncodedCall
 
 mod manager;
 

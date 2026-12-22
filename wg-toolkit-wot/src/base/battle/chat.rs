@@ -20,7 +20,7 @@
 //! once it is ready, and again whenever it asks. It awaits an answer to each of its
 //! messages, 10 at most. A line starting with `/` is a command to the server, answered
 //! to it alone, see `Battle::chat`, as a message of the server, see
-//! [`ChatReceiver::server_message`]: from no vehicle, 0, which the client finds no
+//! [`ChatAction::battle_server_message`]: from no vehicle, 0, which the client finds no
 //! sender for in its arena, and shows after an empty name.
 
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -29,16 +29,17 @@ use std::io;
 use wgtk::app::entity::{Bytes, EntityId, EntityKey};
 use wgtk::app::base;
 
-use crate::base::messenger::{self, BattleChannel, ChatReceiver, INIT_BATTLE_CHAT, ON_BATTLE_MESSAGE_BROADCAST};
+use crate::base::messenger::{self, BattleChannel, ChatAction, INIT_BATTLE_CHAT, ON_BATTLE_MESSAGE_BROADCAST};
 use crate::game::schema;
 
 
 /// Set up a client's battle chat, as its avatar is told: its history, none.
 pub fn init(app: &mut base::App, avatar: EntityKey<schema::Avatar>) -> io::Result<()> {
-    ChatReceiver::Avatar(avatar).send(app, INIT_BATTLE_CHAT, 0, schema::ChatArgs {
+    let args = schema::ChatArgs {
         strArg1: messenger::compressed_history(Vec::new())?,
         ..schema::ChatArgs::default()
-    })
+    };
+    ChatAction::new(INIT_BATTLE_CHAT, 0, args).send_to_avatar(app, avatar)
 }
 
 /// Show a client a message from the vehicle of this entity id, sent now, on this
@@ -55,13 +56,15 @@ pub fn message(
         .duration_since(UNIX_EPOCH)
         .map_or(0.0, |since| since.as_secs_f64());
 
-    ChatReceiver::Avatar(avatar).send(app, ON_BATTLE_MESSAGE_BROADCAST, 0, schema::ChatArgs {
+    let args = schema::ChatArgs {
         int32Arg1: channel as i32,
         int64Arg1: from.0.into(),
         floatArg1: sent,
         strArg1: Bytes(text.as_bytes().to_vec()),
         ..schema::ChatArgs::default()
-    })
+    };
+
+    ChatAction::new(ON_BATTLE_MESSAGE_BROADCAST, 0, args).send_to_avatar(app, avatar)
 
 }
 

@@ -81,7 +81,7 @@ use crate::base::ballistics::ricochet::{self, GroundMaterial};
 use crate::base::ballistics::impact::{self, ShellOutcome};
 use crate::base::ballistics::dual::DualGunChargerAction;
 use crate::base::ballistics::history::ShotTargetHistory;
-use crate::base::messenger::{self, BattleChannel, ChatReceiver};
+use crate::base::messenger::{self, BattleChannel, ChatAction};
 use crate::game::item_defs::{ShellKind, VehicleDef};
 use crate::game::arena_defs::ArenaGameplay;
 use crate::base::garage::player::Player;
@@ -495,7 +495,7 @@ impl Battle {
         let Some(participant) = self.participants.iter().find(|participant| participant.client == client) else {
             return Ok(());
         };
-        ChatReceiver::Avatar(participant.avatar).server_message(app, self.server_channel(), text, false)
+        ChatAction::battle_server_message(self.server_channel(), text, false).send_to_avatar(app, participant.avatar)
     }
 
     /// The channel it tells its clients the server's messages on: all-chat if it has it,
@@ -1116,7 +1116,7 @@ impl Battle {
                     None => self.broadcast(app, from, &text, channel)?,
                 }
 
-                ChatReceiver::Avatar(avatar).answer(app, request_id, action_id)
+                ChatAction::answer(request_id, action_id).send_to_avatar(app, avatar)
 
             }
             _ => {
@@ -1145,7 +1145,7 @@ impl Battle {
 
     /// A participant's command to the server, its chat line after its `/`, answered to it
     /// alone on [`Self::server_channel`], as a message of the server, see
-    /// `ChatReceiver::server_message`:
+    /// `ChatAction::battle_server_message`:
     ///
     /// ```text
     ///   /help                  the commands, see `COMMANDS_HELP`
@@ -1185,10 +1185,12 @@ impl Battle {
 
         let avatar = self.participants[from].avatar;
         let channel = self.server_channel();
-        match reply {
-            Ok(text) => ChatReceiver::Avatar(avatar).server_message(app, channel, &text, false),
-            Err(text) => ChatReceiver::Avatar(avatar).server_message(app, channel, &text, true),
-        }
+        let message = match reply {
+            Ok(text) => ChatAction::battle_server_message(channel, &text, false),
+            Err(text) => ChatAction::battle_server_message(channel, &text, true),
+        };
+
+        message.send_to_avatar(app, avatar)
 
     }
 
