@@ -280,6 +280,11 @@ impl<P> HubLink<P> {
     /// Have a base app host this: the least loaded, this one maybe, or the one hosting the
     /// global of the name it goes beside. Its reply comes with what is attached, see
     /// [`HubLinkEvent::Placed`], at once if the hub can't be asked.
+    ///
+    /// Placing a global it hosts moves it to another base app: it hosts it until then, and
+    /// for good if none takes it. Once moved, it is to say it [`Self::gone`]. The calls it
+    /// still gets meanwhile came before the hub knew: it sends them again with
+    /// [`Self::call`], for the global's next base app.
     pub fn place(&mut self, state: HostedState, beside: Option<String>, pending: P) {
 
         let id = state.id();

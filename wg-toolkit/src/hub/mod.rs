@@ -92,8 +92,7 @@
 //! A global exists once for the whole cluster, such as the training rooms or a battle.
 //! The hub hosts it on its least loaded base app, and forwards the `Call`s sent for it,
 //! asking a base app to host it first if none does. A base app starts one with a state of
-//! its own, a battle say, by `Place`. A draining base app keeps its globals until it
-//! drops them with `Gone`:
+//! its own, a battle say, by `Place`:
 //!
 //! ```text
 //! ┌────────────┐                 ┌─────┐                 ┌────────────┐
@@ -112,6 +111,31 @@
 //!        │                          │ Hosted {5, B}             │
 //!        │ Placed {4, B}            │◀──────────────────────────┤
 //!        │◀─────────────────────────┤                           │
+//! ```
+//!
+//! The base app hosting a global moves it to another one the same way, when it drains say,
+//! by a `Place` with the global's whole state. The hub holds the calls until the other one
+//! hosts it, and the few already on their way to the first are sent back, going to the
+//! same place. Its players don't move, as calls find it by its name. If no base app takes
+//! it, the first keeps it, and gets the calls held:
+//!
+//! ```text
+//! ┌────────────┐                     ┌─────┐                     ┌────────────┐
+//! │ Base app A │                     │ Hub │                     │ Base app B │
+//! └──────┬─────┘                     └──┬──┘                     └──────┬─────┘
+//!        │ Place {6, "prebattle:7", state}                              │
+//!        ├─────────────────────────────▶│ Host {9, "prebattle:7", state}│
+//!        │                              ├──────────────────────────────▶│
+//!        │ Call {"prebattle:7", data}   │                               │
+//!        ├─────────────────────────────▶│ (held)                        │
+//!        │                              │ Hosted {9, B}                 │
+//!        │                              │◀──────────────────────────────┤
+//!        │                              │ Call {"prebattle:7", data}    │
+//!        │                              ├──────────────────────────────▶│
+//!        │ Placed {6, B}                │                               │
+//!        │◀─────────────────────────────┤                               │
+//!        │ Gone {"prebattle:7"}         │                               │
+//!        ├─────────────────────────────▶│                               │
 //! ```
 //!
 //! # Moving to a global and back
@@ -163,7 +187,7 @@
 //!      ├─ login (key) ────▶│                              │                            │                 │
 //! ```
 //!
-//! The room stays on B all along. It keeps calling the client by its account id, and the
+//! The room stays on B all along, unless B drains. It keeps calling the client by its account id, and the
 //! hub sends these calls to C during the battle, where the apps may ignore them. Each time,
 //! the base app the client leaves gives the next one the globals the client is in, within
 //! the client's state, so it is still in the room when it comes back. It comes back to the

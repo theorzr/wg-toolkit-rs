@@ -206,7 +206,8 @@ pub enum Message {
     Place {
         /// The request's id, which its reply gives back.
         request_id: u32,
-        /// What to place. No global may have the name of a global placed.
+        /// What to place. No other global may have the name of a global placed: placed by
+        /// the base app hosting it, it moves to another one.
         state: HostedState,
         /// The name of the global whose base app should host it, a battle's say, none for
         /// the least loaded.
