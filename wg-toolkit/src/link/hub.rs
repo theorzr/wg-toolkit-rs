@@ -824,6 +824,7 @@ mod tests {
     fn app(listener: &LinkListener, role: Role) -> LinkStream {
         let stream = LinkStream::connect(listener.addr(), role, Some(bind())).unwrap();
         assert_eq!(stream.event_timeout(SETTLE * 10), Some(LinkEvent::Linked(())));
+        assert!(matches!(next_message(&stream), Some(Message::Hello { .. })));
         stream
     }
 

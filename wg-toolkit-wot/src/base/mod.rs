@@ -36,10 +36,10 @@ mod debug;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::net::{SocketAddr, SocketAddrV4};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
-use std::io;
+use std::{io, mem};
 
 use tracing::{debug, info, instrument, warn};
 use rsa::rand_core::{OsRng, RngCore};
@@ -661,6 +661,9 @@ impl BaseServer {
                         HostedId::Global(name) => self.global_lost(&name),
                     }
                 }
+                AppLinkEvent::GivenUp => {
+                    self.given_up();
+                }
                 AppLinkEvent::Bye => {
                     return false;
                 }
@@ -824,6 +827,35 @@ impl BaseServer {
                 warn!(account_id, "Failed to tell a player its prebattle is lost: {e}");
             }
             self.left_global(account_id, name);
+        }
+
+    }
+
+    /// The hub dropped this base app for a while, the others told that all here is lost: the
+    /// training list and the prebattles here are dropped, their players elsewhere out of
+    /// them already, and the players here are out of every prebattle. Its battles go on,
+    /// their fighters being here.
+    fn given_up(&mut self) {
+
+        warn!(prebattles = self.prebattles.len(), "Gave up every prebattle: the hub had dropped this base app");
+
+        if self.training.take().is_some() {
+            self.drop_global(GlobalName::Training);
+        }
+
+        for id in mem::take(&mut self.prebattles).into_keys() {
+            self.drop_global(GlobalName::Prebattle(id));
+        }
+
+        let joined = self.globals_joined.values()
+            .chain(self.login_clients.values().map(|login_client| &login_client.globals_joined))
+            .flatten()
+            .copied()
+            .collect::<HashSet<_>>();
+        for name in joined {
+            if let GlobalName::Prebattle(id) = name {
+                self.prebattle_lost(id);
+            }
         }
 
     }

@@ -27,8 +27,7 @@ pub const RELINK_DELAY: Duration = Duration::from_secs(1);
 pub enum LinkEvent<L = ()> {
     /// The link opened, or opened again.
     Linked(L),
-    /// A message came on the link, the first on the listener's side being the app's
-    /// `Hello`.
+    /// A message came on the link, the first being the other side's `Hello`.
     Message(L, Message),
     /// The link closed, an implicit `Bye`.
     Unlinked(L),
@@ -121,7 +120,7 @@ fn link_thread(
                 }
             };
 
-            let Some(_) = hello(&mut stream, &app_hello) else { break 'link };
+            let Some(hub_hello) = hello(&mut stream, &app_hello) else { break 'link };
             let Ok(write_stream) = stream.try_clone() else { break 'link };
 
             *shared.lock().unwrap() = Some(write_stream);
@@ -129,6 +128,7 @@ fn link_thread(
 
             // Events fail to send once the link stream is dropped, then stopped.
             let _ = sender.send(LinkEvent::Linked(()));
+            let _ = sender.send(LinkEvent::Message((), hub_hello));
             receive(&mut stream, up_link, |message| {
                 sender.send(LinkEvent::Message((), message)).is_ok()
             });
@@ -244,6 +244,8 @@ mod tests {
         let hello = Message::Hello { role: Some(Role::Base), bind: None, process_id: process::id() };
         assert_eq!(listener.event_timeout(WAIT), Some(LinkEvent::Message(id, hello)));
         assert_eq!(stream.event_timeout(WAIT), Some(LinkEvent::Linked(())));
+        let hello = Message::Hello { role: None, bind: None, process_id: process::id() };
+        assert_eq!(stream.event_timeout(WAIT), Some(LinkEvent::Message((), hello)));
 
         let status = Message::Status { players: 1, load: 0.5 };
         stream.send(&status).unwrap();

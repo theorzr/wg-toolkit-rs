@@ -175,6 +175,11 @@
 //! it to give up on them: a room its clients were in, or a client that was in one of its
 //! rooms.
 //!
+//! The base app may still run, only frozen for a while. Once it links again with the same
+//! hub, known by its process id, it gives up too what the others did: it closes its rooms,
+//! and takes its clients out of those of the others. A hub started again has another
+//! process id, and told nobody of any loss, so nothing is given up then.
+//!
 //! # Hubs
 //!
 //! What is where is the base apps' to say, a hub only remembering it. So a cluster may

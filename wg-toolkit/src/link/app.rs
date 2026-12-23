@@ -51,6 +51,8 @@ struct HubLink {
     link_stream: LinkStream,
     /// Whether it is linked now.
     linked: bool,
+    /// The hub's process id, none until first linked: another one is a hub started again.
+    process_id: Option<u32>,
     /// The status last told it, none when it should be told again.
     told_status: Option<ToldStatus>,
 }
@@ -114,6 +116,10 @@ pub enum AppLinkEvent<P> {
         /// What is lost.
         id: HostedId,
     },
+    /// The hub had dropped it, for its silence say, and told every other base app that all
+    /// it hosts is lost. Linked again, it is to give up what the others already did: its
+    /// globals, and its clients' places in those of the others.
+    GivenUp,
     /// The hub tells it to exit.
     Bye,
 }
@@ -127,6 +133,7 @@ impl<P> AppLinkStream<P> {
             .map(|link_stream| HubLink {
                 link_stream,
                 linked: false,
+                process_id: None,
                 told_status: None,
             })
             .collect();
@@ -173,6 +180,11 @@ impl<P> AppLinkStream<P> {
             }
             LinkEvent::Unlinked(()) => {
                 self.unlinked(hub);
+            }
+            LinkEvent::Message((), Message::Hello { process_id, .. }) => {
+                if self.hubs[hub].process_id.replace(process_id) == Some(process_id) {
+                    self.events.push_back(AppLinkEvent::GivenUp);
+                }
             }
             LinkEvent::Message((), Message::Bye) => {
                 self.events.push_back(AppLinkEvent::Bye);
@@ -555,8 +567,10 @@ mod tests {
         base.place(client(), None, 8);
         assert!(matches!(next_message(&second), Some(Message::Place { .. })));
 
-        // The first comes back, told what is here, but the second is still asked.
+        // The first comes back, told what is here, but the second is still asked. It is the
+        // same one, which had told the others that all here is lost.
         std::thread::sleep(RELINK_DELAY);
+        assert_eq!(settle(&mut base), Some(AppLinkEvent::GivenUp));
         assert_eq!(settle(&mut base), None);
         let told = std::iter::from_fn(|| first.event_timeout(SETTLE))
             .filter(|event| matches!(event, LinkEvent::Message(_, Message::Here { id: HostedId::Client(1) })))
