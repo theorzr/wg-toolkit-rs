@@ -201,9 +201,11 @@ impl ObservedHub {
         self.load_histories.retain(|link, _| snapshot.apps().iter().any(|app| app.link() == *link));
 
         for app in snapshot.apps() {
-            self.load_histories.entry(app.link())
-                .or_default()
-                .push(app.load());
+            if let Some(load) = app.load() {
+                self.load_histories.entry(app.link())
+                    .or_default()
+                    .push(load);
+            }
         }
 
         self.snapshot = Some(snapshot);
@@ -282,8 +284,13 @@ impl ObservedHub {
         ui.monospace(app.bind().map(|bind| bind.to_string()).unwrap_or_default());
         show_state(ui, app);
         show_clients(ui, app);
-        // Each app of the snapshot got its load in its history with it.
-        self.load_histories[&app.link()].show(ui, app.load());
+
+        // One that starts has none yet, its row already as tall as with one.
+        if let Some(load) = app.load() {
+            self.load_histories[&app.link()].show(ui, load);
+        } else {
+            ui.allocate_space(egui::vec2(0.0, GRAPH_SIZE.y));
+        }
 
         let globals = globals.iter()
             .filter(|global| global.host() == Some(app.link()))
@@ -396,10 +403,11 @@ fn role_name(role: Role) -> &'static str {
     }
 }
 
-/// Show whether an app takes clients: a login app always does, a base app once registered.
+/// Show whether an app takes clients: it does once started, telling its load, until it
+/// drains.
 fn show_state(ui: &mut egui::Ui, app: &HubAppSnapshot) {
     match app.state() {
-        HubAppState::Linked if app.role().hosts_clients() => ui.colored_label(WARNING_COLOR, "starting"),
+        HubAppState::Linked if app.load().is_none() => ui.colored_label(WARNING_COLOR, "starting"),
         HubAppState::Linked |
         HubAppState::Registered => ui.colored_label(GOOD_COLOR, "running"),
         HubAppState::Draining => ui.colored_label(WARNING_COLOR, "draining"),

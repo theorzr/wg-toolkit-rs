@@ -719,7 +719,7 @@ impl LinkHub {
             players,
             routed_clients.saturating_sub(logged_in_clients) + asked_here,
             left_clients + asked_elsewhere,
-            status.map_or(0.0, |status| status.load),
+            status.map(|status| status.load),
         )
 
     }
@@ -1010,6 +1010,7 @@ mod tests {
         let draining = base_app(&listener);
         let observer = app(&listener, Role::Observer);
         let mut hub = settled_hub(listener);
+        assert!(hub.snapshot().apps().iter().all(|app| app.load().is_none()));
 
         login.send(&status(3, 0.5)).unwrap();
         draining.send(&status(1, 0.25)).unwrap();
@@ -1034,9 +1035,9 @@ mod tests {
         let login_snapshot = apps.iter().find(|app| app.state() == HubAppState::Linked).unwrap();
         assert_eq!(login_snapshot.role(), Role::Login);
         assert_eq!(login_snapshot.bind(), Some(bind()));
-        assert_eq!((login_snapshot.players(), login_snapshot.load()), (3, 0.5));
+        assert_eq!((login_snapshot.players(), login_snapshot.load()), (3, Some(0.5)));
         let draining_snapshot = apps.iter().find(|app| app.state() == HubAppState::Draining).unwrap();
-        assert_eq!((draining_snapshot.players(), draining_snapshot.load()), (1, 0.25));
+        assert_eq!((draining_snapshot.players(), draining_snapshot.load()), (1, Some(0.25)));
         assert_eq!((draining_snapshot.arriving_clients(), snapshot.routed_clients()), (2, 3));
 
         let global = HubGlobalSnapshot::new("training".to_string(), Some(draining_snapshot.link()), 0);

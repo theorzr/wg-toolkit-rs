@@ -616,7 +616,7 @@ mod tests {
                 2,
                 1,
                 1,
-                0.25,
+                Some(0.25),
             )],
             vec![HubGlobalSnapshot::new("training".to_string(), Some(LinkId(3)), 0)],
             1,

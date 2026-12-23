@@ -40,10 +40,11 @@ pub struct HubAppSnapshot {
     /// How many of its players are on their way to another base app: the hub has it host
     /// them, or already sends it their calls, but they haven't left this one yet.
     leaving_clients: u32,
-    /// How busy it is, as it last told it, see [`Message::Status`], 0 if it never did.
+    /// How busy it is, as it last told it, see [`Message::Status`], none while it
+    /// starts, until it first does.
     ///
     /// [`Message::Status`]: super::Message::Status
-    load: f32,
+    load: Option<f32>,
 }
 
 /// Whether an app takes clients.
@@ -120,7 +121,7 @@ impl HubAppSnapshot {
         players: u32,
         arriving_clients: u32,
         leaving_clients: u32,
-        load: f32,
+        load: Option<f32>,
     ) -> Self {
         Self {
             link,
@@ -169,8 +170,8 @@ impl HubAppSnapshot {
         self.leaving_clients
     }
 
-    /// How busy it is, as it last told it, 0 if it never did.
-    pub fn load(&self) -> f32 {
+    /// How busy it is, as it last told it, none while it starts, until it first does.
+    pub fn load(&self) -> Option<f32> {
         self.load
     }
 
