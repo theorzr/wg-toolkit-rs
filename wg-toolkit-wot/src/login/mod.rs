@@ -13,7 +13,7 @@ pub use server::LoginThread;
 pub use proxy::LoginProxy;
 
 
-/// A login app's links with the hubs, which place each client logging in, attached to its
+/// A login app's link with the hub, which places each client logging in, attached to its
 /// own placement. It places no global.
 type LoginLink = HubLink<ClientState>;
 

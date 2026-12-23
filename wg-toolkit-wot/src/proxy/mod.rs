@@ -228,9 +228,9 @@ pub struct BaseProxy {
     app: proxy::App,
     handler: BaseHandler,
     addr: SocketAddrV4,
-    /// Its links with the hubs, which hand it clients. It places none itself.
+    /// Its link with the hub, which hands it clients. It places none itself.
     link: HubLink<()>,
-    /// How busy it is, as the hubs are told.
+    /// How busy it is, as the hub is told.
     load_meter: LoadMeter,
 }
 
@@ -299,7 +299,7 @@ impl BaseProxy {
 
     }
 
-    /// Handle the events of its links with the hubs, keeping the clients they hand over
+    /// Handle the events of its link with the hub, keeping the clients it hands over
     /// until they connect.
     fn hub_events(&mut self) {
 
@@ -326,11 +326,11 @@ impl BaseProxy {
 
                 }
                 HubLinkEvent::Bye => {
-                    info!("Stopped by a hub, no longer taking clients");
+                    info!("Stopped by the hub, no longer taking clients");
                     self.link.drain();
                 }
                 event => {
-                    warn!("Ignored an event of the hubs: {event:?}");
+                    warn!("Ignored an event of the hub: {event:?}");
                 }
             }
         }

@@ -1,41 +1,42 @@
-//! An app's side of its links with the hubs: it places clients and globals, each reply
+//! An app's side of its link with the hub: it places clients and globals, each reply
 //! given back with what the app attached to its request. A login app only places the
 //! clients logging in. A base app also registers with its status, and is asked to host
 //! clients and globals. Draining, it unregisters and refuses what it is still asked to
 //! host, see the [`super`] module's "Draining".
-//!
-//! It asks one hub at a time, and the next once that one fails, but tells them all what it
-//! is and what it hosts, see the [`super`] module's "Hubs".
 
 use std::collections::{HashMap, VecDeque};
 use std::net::{SocketAddrV4, ToSocketAddrs};
 use std::time::{Duration, Instant};
-use std::cell::Cell;
 use std::io;
 
-use tracing::{debug, info, warn};
+use tracing::{debug, warn};
 
 use super::{HostedId, HostedState, HubStream, HubStreamEvent, Message, Role};
 
 
-/// How often the hubs are told the app's status, which also tells them it still runs. Our
-/// choice, well below the silence after which a hub drops an app.
+/// How often the hub is told the app's status, which also tells them it still runs. Our
+/// choice, well below the silence after which the hub drops an app.
 const STATUS_PERIOD: Duration = Duration::from_secs(1);
 
-/// The links of an app with the hubs. Each placement it asks carries what the app attached
+/// The link of an app with the hub. Each placement it asks carries what the app attached
 /// to it, a `P`, which comes back with its reply.
 #[derive(Debug)]
 pub struct HubLink<P> {
-    /// Its links, one with each hub.
-    hubs: Vec<LinkedHub>,
-    /// The index of the hub it asks, kept until it fails, which only sending tells.
-    hub: Cell<usize>,
+    /// The link itself.
+    hub_stream: HubStream,
+    /// Whether it is linked now, as last told by the link.
+    linked: bool,
+    /// The hub's process id, none until first linked: another one is a hub started again.
+    hub_process_id: Option<u32>,
+    /// The status last told, none when it should be told again.
+    told_status: Option<ToldStatus>,
     /// Whether it drains, unregistered, see [`Self::drain`].
     draining: bool,
     /// The id its next request gets, wrapping around.
     next_request_id: u32,
-    /// What is being placed, by the id of the request waiting for a reply.
-    placements: HashMap<u32, Placement<P>>,
+    /// What the app attached to each placement, by the id of the request waiting for a
+    /// reply.
+    placements: HashMap<u32, P>,
     /// How many times it hosts each client or global: twice for a client while it is
     /// replaced by another of the same account, or switched to where it already is, never
     /// more than once for a global.
@@ -44,38 +45,7 @@ pub struct HubLink<P> {
     events: VecDeque<HubLinkEvent<P>>,
 }
 
-/// The link of an app with a hub.
-#[derive(Debug)]
-struct LinkedHub {
-    /// The link.
-    hub_stream: HubStream,
-    /// Whether it is linked now.
-    linked: bool,
-    /// The hub's process id, none until first linked: another one is a hub started again.
-    process_id: Option<u32>,
-    /// The status last told it, none when it should be told again.
-    told_status: Option<ToldStatus>,
-}
-
-/// A placement asked, waiting for its reply.
-#[derive(Debug)]
-struct Placement<P> {
-    /// The index of the hub asked.
-    hub: usize,
-    /// What the app attached to it.
-    pending: P,
-}
-
-/// The id of a hub's request to host something, which the answer gives back.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct HubRequestId {
-    /// The index of the hub asking.
-    hub: usize,
-    /// The request's id, local to that hub.
-    id: u32,
-}
-
-/// A status told a hub, see [`Message::Status`].
+/// A status told the hub, see [`Message::Status`].
 #[derive(Debug)]
 struct ToldStatus {
     /// The number of players told.
@@ -91,7 +61,7 @@ pub enum HubLinkEvent<P> {
     /// [`HubLink::hosted`].
     Host {
         /// The request's id, which the answer gives back.
-        request_id: HubRequestId,
+        request_id: u32,
         /// What to host.
         state: HostedState,
     },
@@ -126,20 +96,19 @@ pub enum HubLinkEvent<P> {
 
 impl<P> HubLink<P> {
 
-    /// The app's side of these links, one with each hub, the first asked first, nothing
-    /// told yet.
-    pub fn new(hub_streams: Vec<HubStream>) -> Self {
-        let hubs = hub_streams.into_iter()
-            .map(|hub_stream| LinkedHub {
-                hub_stream,
-                linked: false,
-                process_id: None,
-                told_status: None,
-            })
-            .collect();
+    /// Link an app of this role, bound there, with the hub listening at this address, in the
+    /// background, see [`HubStream::connect`].
+    pub fn connect(hub: impl ToSocketAddrs, role: Role, bind: SocketAddrV4) -> io::Result<Self> {
+        Ok(Self::new(HubStream::connect(hub, role, Some(bind))?))
+    }
+
+    /// The app's side of this link, nothing told yet.
+    fn new(hub_stream: HubStream) -> Self {
         Self {
-            hubs,
-            hub: Cell::new(0),
+            hub_stream,
+            linked: false,
+            hub_process_id: None,
+            told_status: None,
             draining: false,
             next_request_id: 0,
             placements: HashMap::new(),
@@ -148,38 +117,30 @@ impl<P> HubLink<P> {
         }
     }
 
-    /// Link an app of this role, bound there, with the hub listening at this address, in the
-    /// background, see [`HubStream::connect`].
-    pub fn connect(hub: impl ToSocketAddrs, role: Role, bind: SocketAddrV4) -> io::Result<Self> {
-        Ok(Self::new(vec![HubStream::connect(hub, role, Some(bind))?]))
-    }
+    // -- Its link --
 
-    // -- Its links --
-
-    /// The next event, if any, those of the links themselves handled meanwhile.
+    /// The next event, if any, those of the link itself handled meanwhile.
     pub fn poll(&mut self) -> Option<HubLinkEvent<P>> {
 
-        for hub in 0..self.hubs.len() {
-            while let Some(event) = self.hubs[hub].hub_stream.try_event() {
-                self.handle(hub, event);
-            }
+        while let Some(event) = self.hub_stream.try_event() {
+            self.handle(event);
         }
 
         self.events.pop_front()
 
     }
 
-    /// Handle an event of the link with this hub, queuing what the app is to be told.
-    fn handle(&mut self, hub: usize, event: HubStreamEvent) {
+    /// Handle an event of the link, queuing what the app is to be told.
+    fn handle(&mut self, event: HubStreamEvent) {
         match event {
             HubStreamEvent::Linked(()) => {
-                self.linked(hub);
+                self.linked();
             }
             HubStreamEvent::Unlinked(()) => {
-                self.unlinked(hub);
+                self.unlinked();
             }
             HubStreamEvent::Message((), Message::Hello { process_id, .. }) => {
-                if self.hubs[hub].process_id.replace(process_id) == Some(process_id) {
+                if self.hub_process_id.replace(process_id) == Some(process_id) {
                     self.events.push_back(HubLinkEvent::GivenUp);
                 }
             }
@@ -187,102 +148,69 @@ impl<P> HubLink<P> {
                 self.events.push_back(HubLinkEvent::Bye);
             }
             HubStreamEvent::Message((), Message::Host { request_id, state }) => {
-                self.host(HubRequestId { hub, id: request_id }, state);
+                self.host(request_id, state);
             }
             HubStreamEvent::Message((), Message::Placed { request_id, base_app }) => {
-                if let Some(placement) = self.placements.remove(&request_id) {
-                    self.events.push_back(HubLinkEvent::Placed { pending: placement.pending, base_app });
+                if let Some(pending) = self.placements.remove(&request_id) {
+                    self.events.push_back(HubLinkEvent::Placed { pending, base_app });
                 }
             }
             HubStreamEvent::Message((), Message::Call { id, data }) => {
                 self.events.push_back(HubLinkEvent::Call { id, data });
             }
-            // What it hosts itself isn't lost: a hub may tell late of where it was before.
+            // What it hosts itself isn't lost: the hub may tell late of where it was before.
             HubStreamEvent::Message((), Message::Lost { id }) => {
                 if !self.hosted.contains_key(&id) {
                     self.events.push_back(HubLinkEvent::Lost { id });
                 }
             }
             HubStreamEvent::Message((), message) => {
-                warn!("Ignored an unexpected message from a hub: {message:?}");
+                warn!("Ignored an unexpected message from the hub: {message:?}");
             }
         }
     }
 
-    /// The link with this hub opened: it is told everything the app hosts, knowing
-    /// nothing of it, that the app drains if it does, and its status again.
-    fn linked(&mut self, hub: usize) {
+    /// The link opened: the hub, knowing nothing of the app, is told everything it hosts,
+    /// that it drains if it does, and its status again.
+    fn linked(&mut self) {
 
-        let linked_hub = &mut self.hubs[hub];
-        linked_hub.linked = true;
-        linked_hub.told_status = None;
+        self.linked = true;
+        self.told_status = None;
 
         let hosted = self.hosted.keys()
             .map(|id| Message::Here { id: id.clone() });
         let bye = self.draining.then_some(Message::Bye);
 
         for message in hosted.chain(bye) {
-            if let Err(e) = linked_hub.hub_stream.send(&message) {
-                debug!(hub, "Failed to tell a hub what is here: {e}");
-                return;
-            }
+            self.tell(&message);
         }
 
     }
 
-    /// The link with this hub closed: the replies to the placements it was asked never
-    /// come, each answered at once, placed nowhere.
-    fn unlinked(&mut self, hub: usize) {
+    /// The link closed: the replies to the placements asked never come, each answered at
+    /// once, placed nowhere.
+    fn unlinked(&mut self) {
 
-        self.hubs[hub].linked = false;
+        self.linked = false;
 
-        let unanswered = self.placements
-            .extract_if(|_, placement| placement.hub == hub)
-            .map(|(_, placement)| HubLinkEvent::Placed { pending: placement.pending, base_app: None });
+        let unanswered = self.placements.drain()
+            .map(|(_, pending)| HubLinkEvent::Placed { pending, base_app: None });
         self.events.extend(unanswered);
 
     }
 
-    /// Send a message to the hub it asks, or to the next that can be sent to, asked from
-    /// then on. The index of the hub it was sent to.
-    fn send(&self, message: &Message) -> io::Result<usize> {
-
-        let mut error = io::ErrorKind::NotConnected.into();
-        for offset in 0..self.hubs.len() {
-
-            let hub = (self.hub.get() + offset) % self.hubs.len();
-            match self.hubs[hub].hub_stream.send(message) {
-                Ok(()) => {
-                    if hub != self.hub.get() {
-                        info!(hub, "Asking another hub");
-                        self.hub.set(hub);
-                    }
-                    return Ok(hub);
-                }
-                Err(e) => error = e,
-            }
-
-        }
-
-        Err(error)
-
-    }
-
-    /// Tell every hub this, but one, if any. One it fails to tell is unlinked, and told
-    /// what is here once it links again.
-    fn tell_all(&self, message: &Message, except: Option<usize>) {
-        for (hub, linked_hub) in self.hubs.iter().enumerate() {
-            if linked_hub.linked && Some(hub) != except {
-                if let Err(e) = linked_hub.hub_stream.send(message) {
-                    debug!(hub, "Failed to tell a hub: {e}");
-                }
+    /// Tell the hub this, if linked: otherwise, it is told what is here once linked again.
+    fn tell(&self, message: &Message) {
+        if self.linked {
+            if let Err(e) = self.hub_stream.send(message) {
+                debug!("Failed to tell the hub: {e}");
             }
         }
     }
 
-    /// A hub asks it to host this, as this request: refused while it drains, the app
+    /// The hub asks it to host this, as this request: refused while it drains, the app
     /// answering otherwise.
-    fn host(&mut self, request_id: HubRequestId, state: HostedState) {
+    fn host(&mut self, request_id: u32, state: HostedState) {
 
         if !self.draining {
             self.events.push_back(HubLinkEvent::Host { request_id, state });
@@ -292,7 +220,7 @@ impl<P> HubLink<P> {
         let id = state.id();
         debug!(%id, "Refused to host: draining");
         if let Err(e) = self.hosted(request_id, id, None) {
-            warn!("Failed to answer a hub: {e}");
+            warn!("Failed to answer the hub: {e}");
         }
 
     }
@@ -302,44 +230,35 @@ impl<P> HubLink<P> {
     /// [`Self::gone`].
     pub fn hosted(
         &mut self,
-        request_id: HubRequestId,
+        request_id: u32,
         id: HostedId,
         base_app: Option<SocketAddrV4>,
     ) -> io::Result<()> {
 
         // A proxy's client has no account, and gets no calls.
         if base_app.is_some() && id != HostedId::Client(0) {
-            let times = self.hosted.entry(id.clone()).or_default();
-            match id {
-                HostedId::Client(_) => *times += 1,
-                HostedId::Global(_) => *times = 1,
-            }
-            self.tell_all(&Message::Here { id }, Some(request_id.hub));
+            let is_global = matches!(id, HostedId::Global(_));
+            let times = self.hosted.entry(id).or_default();
+            *times = if is_global { 1 } else { *times + 1 };
         }
 
-        self.hubs[request_id.hub].hub_stream.send(&Message::Hosted { request_id: request_id.id, base_app })
+        self.hub_stream.send(&Message::Hosted { request_id, base_app })
 
     }
 
     // -- Its status --
 
-    /// Tell the hubs its number of players and its load, see [`Message::Status`]. To be
-    /// called often: each hub is told every [`STATUS_PERIOD`], and at once when the number
-    /// of players changes or its link comes back.
+    /// Tell the hub its number of players and its load, see [`Message::Status`]. To be
+    /// called often: the hub is told every [`STATUS_PERIOD`], and at once when the number of
+    /// players changes or the link comes back.
     pub fn tell_status(&mut self, players: u32, load: f32) {
 
-        for linked_hub in self.hubs.iter_mut().filter(|linked_hub| linked_hub.linked) {
+        let told = self.told_status.as_ref()
+            .is_some_and(|told| told.players == players && told.told_at.elapsed() < STATUS_PERIOD);
 
-            let told = linked_hub.told_status.as_ref()
-                .is_some_and(|told| told.players == players && told.told_at.elapsed() < STATUS_PERIOD);
-            if told {
-                continue;
-            }
-
-            if linked_hub.hub_stream.send(&Message::Status { players, load }).is_ok() {
-                linked_hub.told_status = Some(ToldStatus { players, told_at: Instant::now() });
-            }
-
+        if self.linked && !told {
+            self.tell(&Message::Status { players, load });
+            self.told_status = Some(ToldStatus { players, told_at: Instant::now() });
         }
 
     }
@@ -349,27 +268,27 @@ impl<P> HubLink<P> {
         self.draining
     }
 
-    /// Unregister from the hubs, which then hand it no more clients nor globals: it
-    /// refuses those it is still asked to host, and keeps its links for those it has.
+    /// Unregister from the hub, which then hands it no more clients nor globals: it refuses
+    /// those it is still asked to host, and keeps its link for those it has.
     pub fn drain(&mut self) {
         self.draining = true;
-        self.tell_all(&Message::Bye, None);
+        self.tell(&Message::Bye);
     }
 
     // -- Its clients and globals --
 
     /// Have a base app host this: the least loaded, this one maybe, or the one hosting the
     /// global of the name it goes beside. Its reply comes with what is attached, see
-    /// [`HubLinkEvent::Placed`], at once if no hub could be asked.
+    /// [`HubLinkEvent::Placed`], at once if the hub can't be asked.
     pub fn place(&mut self, state: HostedState, beside: Option<String>, pending: P) {
 
         let id = state.id();
         let request_id = self.next_request_id;
         self.next_request_id = self.next_request_id.wrapping_add(1);
 
-        match self.send(&Message::Place { request_id, state, beside }) {
-            Ok(hub) => {
-                self.placements.insert(request_id, Placement { hub, pending });
+        match self.hub_stream.send(&Message::Place { request_id, state, beside }) {
+            Ok(()) => {
+                self.placements.insert(request_id, pending);
             }
             Err(e) => {
                 warn!(%id, "Failed to place: {e}");
@@ -385,17 +304,17 @@ impl<P> HubLink<P> {
     }
 
     /// Whether it is placing something whose attachment is as told.
-    pub fn is_placing(&self, mut matches: impl FnMut(&P) -> bool) -> bool {
-        self.placements.values().any(|placement| matches(&placement.pending))
+    pub fn is_placing(&self, matches: impl FnMut(&P) -> bool) -> bool {
+        self.placements.values().any(matches)
     }
 
     /// Send a call for the client or the global of this id, wherever it is.
     pub fn call(&self, id: HostedId, data: Vec<u8>) -> io::Result<()> {
-        self.send(&Message::Call { id, data }).map(|_| ())
+        self.hub_stream.send(&Message::Call { id, data })
     }
 
     /// It no longer hosts what has this id, once for each time it did, see
-    /// [`Self::hosted`]: the hubs are told once it doesn't at all.
+    /// [`Self::hosted`]: the hub is told once it doesn't at all.
     pub fn gone(&mut self, id: HostedId) {
 
         let Some(times) = self.hosted.get_mut(&id) else { return };
@@ -403,7 +322,7 @@ impl<P> HubLink<P> {
 
         if *times == 0 {
             self.hosted.remove(&id);
-            self.tell_all(&Message::Gone { id }, None);
+            self.tell(&Message::Gone { id });
         }
 
     }
@@ -468,8 +387,8 @@ mod tests {
 
         let link = accept(&listener);
 
-        let mut base = HubLink::new(vec![stream]);
-        base.linked(0);
+        let mut base = HubLink::new(stream);
+        base.linked();
 
         TestLink { listener, link, base }
 
@@ -534,49 +453,32 @@ mod tests {
 
     }
 
-    /// It asks the next hub once the first fails, and keeps to it once the first comes
-    /// back, which is told all it hosts, as the next was at once.
+    /// Unlinked by the hub, what it asked is answered. Linked again with the same one, it
+    /// tells what is here, and gives up what the hub told the others is lost.
     #[test]
-    fn failing_hub() {
+    fn linked_again() {
 
-        let first = HubListener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
-        let second = HubListener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
-        let hub_streams = [first.addr(), second.addr()]
-            .map(|addr| HubStream::connect(addr, Role::Base, Some(bind())).unwrap());
-        let mut base = HubLink::<u8>::new(hub_streams.into());
-        let first_link = accept(&first);
-        accept(&second);
+        let listener = HubListener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let mut base = HubLink::<u8>::connect(listener.addr(), Role::Base, bind()).unwrap();
+        let link = accept(&listener);
         assert_eq!(settle(&mut base), None);
 
-        // Hosting for the first is told the second.
-        let base_app = Some("127.0.0.1:20017".parse().unwrap());
-        first.send(first_link, &Message::Host { request_id: 4, state: client() }).unwrap();
-        let Some(HubLinkEvent::Host { request_id, state }) = settle(&mut base) else {
-            panic!("not asked to host");
-        };
-        base.hosted(request_id, state.id(), base_app).unwrap();
-        assert_eq!(next_message(&first), Some(Message::Hosted { request_id: 4, base_app }));
-        assert_eq!(next_message(&second), Some(Message::Here { id: HostedId::Client(1) }));
+        listener.send(link, &Message::Host { request_id: 4, state: client() }).unwrap();
+        assert_eq!(settle(&mut base), Some(HubLinkEvent::Host { request_id: 4, state: client() }));
+        base.hosted(4, client().id(), Some(bind())).unwrap();
+        assert_eq!(next_message(&listener), Some(Message::Hosted { request_id: 4, base_app: Some(bind()) }));
 
-        // The first unlinks it: what it was asked is answered, the second asked next.
         base.place(client(), None, 7);
-        assert!(matches!(next_message(&first), Some(Message::Place { .. })));
-        first.unlink(first_link);
+        assert!(matches!(next_message(&listener), Some(Message::Place { .. })));
+        listener.unlink(link);
         assert_eq!(settle(&mut base), Some(HubLinkEvent::Placed { pending: 7, base_app: None }));
-        base.place(client(), None, 8);
-        assert!(matches!(next_message(&second), Some(Message::Place { .. })));
+        assert_eq!(listener.event_timeout(SETTLE), Some(HubStreamEvent::Unlinked(link)));
 
-        // The first comes back, told what is here, but the second is still asked. It is the
-        // same one, which had told the others that all here is lost.
         std::thread::sleep(RELINK_DELAY);
+        accept(&listener);
         assert_eq!(settle(&mut base), Some(HubLinkEvent::GivenUp));
         assert_eq!(settle(&mut base), None);
-        let told = std::iter::from_fn(|| first.event_timeout(SETTLE))
-            .filter(|event| matches!(event, HubStreamEvent::Message(_, Message::Here { id: HostedId::Client(1) })))
-            .count();
-        assert_eq!(told, 1);
-        base.call(global().id(), Vec::new()).unwrap();
-        assert!(matches!(next_message(&second), Some(Message::Call { .. })));
+        assert_eq!(next_message(&listener), Some(Message::Here { id: client().id() }));
 
     }
 
@@ -587,7 +489,7 @@ mod tests {
         let mut linked = linked();
         let base_app = Some("127.0.0.1:20017".parse().unwrap());
         for id in 0..2 {
-            linked.base.hosted(HubRequestId { hub: 0, id }, HostedId::Client(1), base_app).unwrap();
+            linked.base.hosted(id, HostedId::Client(1), base_app).unwrap();
             assert_eq!(next_message(&linked.listener), Some(Message::Hosted { request_id: id, base_app }));
         }
 
@@ -625,7 +527,7 @@ mod tests {
         assert_eq!(next_message(&linked.listener), None);
 
         linked.base.drain();
-        linked.base.hubs[0].told_status.as_mut().unwrap().told_at -= STATUS_PERIOD;
+        linked.base.told_status.as_mut().unwrap().told_at -= STATUS_PERIOD;
         linked.base.tell_status(2, 0.8);
         assert_eq!(next_message(&linked.listener), Some(Message::Bye));
         assert_eq!(next_message(&linked.listener), status(2, 0.8));

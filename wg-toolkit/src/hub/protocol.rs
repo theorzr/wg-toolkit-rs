@@ -16,7 +16,7 @@
 //! | 5  | `Place`         | to hub    | request id, state, beside  | have a base app host this           |
 //! | 6  | `Placed`        | to app    | request id, base app       | placed there, or nowhere            |
 //! | 7  | `Call`          | both      | id, data                   | for the base app hosting it         |
-//! | 8  | `Here`          | to hub    | id                         | hosts it                            |
+//! | 8  | `Here`          | to hub    | id                         | hosts it, told as it links          |
 //! | 9  | `Gone`          | to hub    | id                         | no longer hosts it                  |
 //! | 10 | `Lost`          | to app    | id                         | its base app is gone, with it       |
 //! | 11 | `Snapshot`      | to hub    |                            | asks what the hub knows             |
@@ -51,7 +51,7 @@ const CLIENT_KIND: u8 = 0;
 /// What stands for a global in what is hosted, before its id or its state.
 const GLOBAL_KIND: u8 = 1;
 
-/// What an app of a cluster is, as it introduces itself to its hubs.
+/// What an app of a cluster is, as it introduces itself to the hub.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum Role {
@@ -227,7 +227,8 @@ pub enum Message {
         /// What the call says, the apps' own.
         data: Vec<u8>,
     },
-    /// A base app hosting a client or a global, told the hubs that didn't ask it to.
+    /// A base app hosting a client or a global, told the hub as it links, not having
+    /// asked for it this time.
     Here {
         /// What it hosts.
         id: HostedId,

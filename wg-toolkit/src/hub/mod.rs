@@ -4,7 +4,8 @@
 //! A hub, a [`Hub`], listens, and every other app links with it, knowing no other:
 //! login apps, to have the clients logging in hosted, base apps, to host them and to have
 //! others host theirs, and observers, to look at it all. The hub alone decides where
-//! everything goes, and knows where it is. A cluster may have several, see "Hubs":
+//! everything goes, and knows where it is. It may be started again without stopping them,
+//! see "The hub started again":
 //!
 //! ```text
 //! login app ──┐          ┌── base app
@@ -180,19 +181,12 @@
 //! and takes its clients out of those of the others. A hub started again has another
 //! process id, and told nobody of any loss, so nothing is given up then.
 //!
-//! # Hubs
+//! # The hub started again
 //!
-//! What is where is the base apps' to say, a hub only remembering it. So a cluster may
-//! have several hubs, which don't know each other: every app links with them all, and
-//! each base app tells every hub its status, and what it hosts with `Here`, to those that
-//! didn't ask it to. A hub linking again, started again say, is told everything the app
-//! hosts. An app asks one hub, the first it was given, until it fails, then the next.
-//!
-//! A hub just started doesn't know yet what the base apps host: for a moment it holds the
-//! calls for the globals it doesn't know, before having them hosted.
-//!
-//! Two hubs asked at once to have the same global hosted, by apps not using the same one,
-//! may do so on two base apps. Each hub then keeps to the one it knew first.
+//! What is where is the base apps' to say, the hub only remembering it. So a hub started
+//! again knows nothing at first: the apps link with it again, each base app telling what it
+//! hosts, one `Here` each, then its status. For a moment, the hub holds the calls for the
+//! globals it doesn't know yet, before having them hosted.
 //!
 //! # Observing
 //!
@@ -219,5 +213,5 @@ pub use snapshot::{HubAppSnapshot, HubAppState, HubGlobalSnapshot, HubSnapshot};
 pub use protocol::{ClientState, GlobalState, HostedId, HostedState, Message, Role, VERSION};
 pub use stream::{HubStream, HubStreamEvent, HUB_POLL};
 pub use listener::{HubAppId, HubListener};
-pub use app::{HubLink, HubLinkEvent, HubRequestId};
+pub use app::{HubLink, HubLinkEvent};
 pub use hub::{Hub, HubEvent};

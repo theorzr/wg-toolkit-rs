@@ -48,7 +48,7 @@ use blowfish::cipher::KeyInit;
 use blowfish::Blowfish;
 use glam::Vec2;
 
-use wgtk::hub::{ClientState, GlobalState, HostedId, HostedState, HubLink, HubLinkEvent, HubRequestId, Role};
+use wgtk::hub::{ClientState, GlobalState, HostedId, HostedState, HubLink, HubLinkEvent, Role};
 use wgtk::app::entity::{AnyComponent, AnyEntity, ComponentKey, EntityId, EntityKey, Pickle};
 use wgtk::pickle::{self, Value as PickleValue};
 use wgtk::app::dispatch::MethodCall;
@@ -674,7 +674,7 @@ impl BaseServer {
 
     /// Host a client or a global the hub asks, as its request of this id, see
     /// [`Self::host_global`], its link refusing those asked while it drains.
-    fn host(&mut self, request_id: HubRequestId, state: HostedState) {
+    fn host(&mut self, request_id: u32, state: HostedState) {
 
         let id = state.id();
         let base_app = match state {
@@ -1127,7 +1127,7 @@ impl BaseServer {
         self.login_clients.remove(&login_key)
     }
 
-    /// Forget the clients handed over that never logged in: the hubs are told they are not
+    /// Forget the clients handed over that never logged in: the hub is told they are not
     /// here, and the globals they were in that they are gone.
     fn forget_absent_clients(&mut self) {
 
