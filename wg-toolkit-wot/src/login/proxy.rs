@@ -7,7 +7,7 @@ use std::sync::Arc;
 use rsa::{RsaPrivateKey, RsaPublicKey};
 use tracing::{info, instrument, warn};
 
-use wgtk::link::{AppLinkEvent, ClientState, LINK_POLL};
+use wgtk::link::{AppLinkEvent, ClientState, HostedState, LINK_POLL};
 use wgtk::app::login_proxy::element::LoginError;
 use wgtk::net::socket::PacketSocket;
 use wgtk::util::load::LoadMeter;
@@ -69,7 +69,7 @@ impl LoginProxy {
 
             while let Some(event) = self.link.poll() {
 
-                let AppLinkEvent::ClientPlaced { pending: client, base_app } = event else { continue };
+                let AppLinkEvent::Placed { pending: client, base_app } = event else { continue };
 
                 let addr = client.addr;
                 match base_app {
@@ -86,7 +86,7 @@ impl LoginProxy {
 
             }
 
-            self.link.tell_status(self.link.placing_clients_count() as u32, self.load_meter.load());
+            self.link.tell_status(self.link.placing_count() as u32, self.load_meter.load());
 
             let wait_start = Instant::now();
             let event = self.app.poll_until(wait_start + LINK_POLL);
@@ -119,7 +119,7 @@ impl LoginProxy {
                         account_id: 0,
                         app_state: Vec::new(),
                     };
-                    self.link.place_client(client.clone(), None, client);
+                    self.link.place(HostedState::Client(client.clone()), None, client);
                 }
                 Event::LoginError(error) => {
                     warn!(addr = %error.addr, data = ?error.data, "Failed to log in on the real login app: {:?}", error.error);

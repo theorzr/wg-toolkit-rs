@@ -7,24 +7,25 @@
 //! It asks one hub at a time, and the next once that one fails, but tells them all what it
 //! is and what it hosts, see the [`super`] module's "Hubs".
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::net::{SocketAddr, SocketAddrV4};
+use std::time::{Duration, Instant};
 use std::cell::Cell;
 use std::io;
 
 use tracing::{debug, info, warn};
 
-use super::{ClientState, LinkEvent, LinkStream, Message, Role};
+use super::{HostedId, HostedState, LinkEvent, LinkStream, Message, Role};
 
 
-/// How much the load changes before the hub is told it again. Our choice.
-const NOTICEABLE_LOAD_CHANGE: f32 = 0.0001;
+/// How often the hubs are told the app's status, which also tells them it still runs. Our
+/// choice, well below the silence after which a hub drops an app.
+const STATUS_PERIOD: Duration = Duration::from_secs(1);
 
-/// The links of an app with the hubs. Each placement it asks carries what the app
-/// attached to it, `C` for a client's and `G` for a global's, which comes back with its
-/// reply.
+/// The links of an app with the hubs. Each placement it asks carries what the app attached
+/// to it, a `P`, which comes back with its reply.
 #[derive(Debug)]
-pub struct AppLinkStream<C, G> {
+pub struct AppLinkStream<P> {
     /// Its links, one with each hub.
     hubs: Vec<HubLink>,
     /// The index of the hub it asks, kept until it fails, which only sending tells.
@@ -33,17 +34,14 @@ pub struct AppLinkStream<C, G> {
     draining: bool,
     /// The id its next request gets, wrapping around.
     next_request_id: u32,
-    /// The clients being placed, by the id of the request waiting for a reply.
-    client_placements: HashMap<u32, Placement<C>>,
-    /// The globals being placed, by the id of the request waiting for a reply.
-    global_placements: HashMap<u32, Placement<G>>,
-    /// How many times it hosts each client, by account id: twice while a client is
-    /// replaced by another of the same account, or switched to where it already is.
-    hosted_clients: HashMap<u64, u32>,
-    /// The names of the globals it hosts.
-    hosted_globals: HashSet<String>,
+    /// What is being placed, by the id of the request waiting for a reply.
+    placements: HashMap<u32, Placement<P>>,
+    /// How many times it hosts each client or global: twice for a client while it is
+    /// replaced by another of the same account, or switched to where it already is, never
+    /// more than once for a global.
+    hosted: HashMap<HostedId, u32>,
     /// What happened, for the app to be told, see [`Self::poll`].
-    events: VecDeque<AppLinkEvent<C, G>>,
+    events: VecDeque<AppLinkEvent<P>>,
 }
 
 /// The link of an app with a hub.
@@ -59,11 +57,11 @@ struct HubLink {
 
 /// A placement asked, waiting for its reply.
 #[derive(Debug)]
-struct Placement<T> {
+struct Placement<P> {
     /// The index of the hub asked.
     hub: usize,
     /// What the app attached to it.
-    pending: T,
+    pending: P,
 }
 
 /// The id of a hub's request to host something, which the answer gives back.
@@ -80,67 +78,47 @@ pub struct HubRequestId {
 struct ToldStatus {
     /// The number of players told.
     players: u32,
-    /// The load told.
-    load: f32,
+    /// When it was told.
+    told_at: Instant,
 }
 
 /// What the hub asks or answers a base app, see [`AppLinkStream::poll`].
 #[derive(Debug, Clone, PartialEq)]
-pub enum AppLinkEvent<C, G> {
-    /// The hub asks it to host a client, never while it drains: it answers with
-    /// [`AppLinkStream::client_hosted`].
-    HostClient {
+pub enum AppLinkEvent<P> {
+    /// The hub asks it to host a client or a global, never while it drains: it answers with
+    /// [`AppLinkStream::hosted`].
+    Host {
         /// The request's id, which the answer gives back.
         request_id: HubRequestId,
-        /// The client to host.
-        client: ClientState,
+        /// What to host.
+        state: HostedState,
     },
-    /// One of its clients was placed on a base app, or on none, see
-    /// [`AppLinkStream::place_client`].
-    ClientPlaced {
+    /// What it asked to place was placed on a base app, or on none, see
+    /// [`AppLinkStream::place`].
+    Placed {
         /// What it attached to the placement.
-        pending: C,
-        /// The address of the base app hosting the client, as the client is told it, none
-        /// if none does.
+        pending: P,
+        /// The address of the base app hosting it, as its clients are told it, none if
+        /// none does.
         base_app: Option<SocketAddrV4>,
     },
-    /// A call for one of its clients.
-    ClientCall {
-        /// The id of the client's account.
-        account_id: u64,
+    /// A call for a client or a global it hosts.
+    Call {
+        /// What it is for.
+        id: HostedId,
         /// What the call says, the apps' own.
         data: Vec<u8>,
     },
-    /// The hub asks it to host a global, never while it drains: it answers with
-    /// [`AppLinkStream::global_hosted`].
-    HostGlobal {
-        /// The request's id, which the answer gives back.
-        request_id: HubRequestId,
-        /// The global's name.
-        name: String,
-        /// The state to host it from, the apps' own, empty for a new global.
-        state: Vec<u8>,
-    },
-    /// One of its globals was placed on a base app, or on none, see
-    /// [`AppLinkStream::place_global`].
-    GlobalPlaced {
-        /// What it attached to the placement.
-        pending: G,
-        /// Whether a base app hosts the global.
-        placed: bool,
-    },
-    /// A call for one of its globals.
-    GlobalCall {
-        /// The global's name.
-        name: String,
-        /// What the call says, the apps' own.
-        data: Vec<u8>,
+    /// A client or a global of another base app is gone with it.
+    Lost {
+        /// What is lost.
+        id: HostedId,
     },
     /// The hub tells it to exit.
     Bye,
 }
 
-impl<C, G> AppLinkStream<C, G> {
+impl<P> AppLinkStream<P> {
 
     /// The app's side of these links, one with each hub, the first asked first, nothing
     /// told yet.
@@ -157,10 +135,8 @@ impl<C, G> AppLinkStream<C, G> {
             hub: Cell::new(0),
             draining: false,
             next_request_id: 0,
-            client_placements: HashMap::new(),
-            global_placements: HashMap::new(),
-            hosted_clients: HashMap::new(),
-            hosted_globals: HashSet::new(),
+            placements: HashMap::new(),
+            hosted: HashMap::new(),
             events: VecDeque::new(),
         }
     }
@@ -177,7 +153,7 @@ impl<C, G> AppLinkStream<C, G> {
     // -- Its links --
 
     /// The next event, if any, those of the links themselves handled meanwhile.
-    pub fn poll(&mut self) -> Option<AppLinkEvent<C, G>> {
+    pub fn poll(&mut self) -> Option<AppLinkEvent<P>> {
 
         for hub in 0..self.hubs.len() {
             while let Some(event) = self.hubs[hub].link_stream.try_event() {
@@ -201,27 +177,22 @@ impl<C, G> AppLinkStream<C, G> {
             LinkEvent::Message((), Message::Bye) => {
                 self.events.push_back(AppLinkEvent::Bye);
             }
-            LinkEvent::Message((), Message::ClientHost { request_id, client }) => {
-                self.host_client(HubRequestId { hub, id: request_id }, client);
+            LinkEvent::Message((), Message::Host { request_id, state }) => {
+                self.host(HubRequestId { hub, id: request_id }, state);
             }
-            LinkEvent::Message((), Message::ClientPlaced { request_id, base_app }) => {
-                if let Some(placement) = self.client_placements.remove(&request_id) {
-                    self.events.push_back(AppLinkEvent::ClientPlaced { pending: placement.pending, base_app });
+            LinkEvent::Message((), Message::Placed { request_id, base_app }) => {
+                if let Some(placement) = self.placements.remove(&request_id) {
+                    self.events.push_back(AppLinkEvent::Placed { pending: placement.pending, base_app });
                 }
             }
-            LinkEvent::Message((), Message::ClientCall { account_id, data }) => {
-                self.events.push_back(AppLinkEvent::ClientCall { account_id, data });
+            LinkEvent::Message((), Message::Call { id, data }) => {
+                self.events.push_back(AppLinkEvent::Call { id, data });
             }
-            LinkEvent::Message((), Message::GlobalHost { request_id, name, state }) => {
-                self.host_global(HubRequestId { hub, id: request_id }, name, state);
-            }
-            LinkEvent::Message((), Message::GlobalPlaced { request_id, placed }) => {
-                if let Some(placement) = self.global_placements.remove(&request_id) {
-                    self.events.push_back(AppLinkEvent::GlobalPlaced { pending: placement.pending, placed });
+            // What it hosts itself isn't lost: a hub may tell late of where it was before.
+            LinkEvent::Message((), Message::Lost { id }) => {
+                if !self.hosted.contains_key(&id) {
+                    self.events.push_back(AppLinkEvent::Lost { id });
                 }
-            }
-            LinkEvent::Message((), Message::GlobalCall { name, data }) => {
-                self.events.push_back(AppLinkEvent::GlobalCall { name, data });
             }
             LinkEvent::Message((), message) => {
                 warn!("Ignored an unexpected message from a hub: {message:?}");
@@ -230,19 +201,18 @@ impl<C, G> AppLinkStream<C, G> {
     }
 
     /// The link with this hub opened: it is told everything the app hosts, knowing
-    /// nothing of it, and its status again.
+    /// nothing of it, that the app drains if it does, and its status again.
     fn linked(&mut self, hub: usize) {
 
         let hub_link = &mut self.hubs[hub];
         hub_link.linked = true;
         hub_link.told_status = None;
 
-        let clients = self.hosted_clients.keys()
-            .map(|&account_id| Message::ClientHere { account_id });
-        let globals = self.hosted_globals.iter()
-            .map(|name| Message::GlobalHere { name: name.clone() });
+        let hosted = self.hosted.keys()
+            .map(|id| Message::Here { id: id.clone() });
+        let bye = self.draining.then_some(Message::Bye);
 
-        for message in clients.chain(globals) {
+        for message in hosted.chain(bye) {
             if let Err(e) = hub_link.link_stream.send(&message) {
                 debug!(hub, "Failed to tell a hub what is here: {e}");
                 return;
@@ -257,15 +227,10 @@ impl<C, G> AppLinkStream<C, G> {
 
         self.hubs[hub].linked = false;
 
-        let clients = self.client_placements
+        let unanswered = self.placements
             .extract_if(|_, placement| placement.hub == hub)
-            .map(|(_, placement)| AppLinkEvent::ClientPlaced { pending: placement.pending, base_app: None });
-        self.events.extend(clients);
-
-        let globals = self.global_placements
-            .extract_if(|_, placement| placement.hub == hub)
-            .map(|(_, placement)| AppLinkEvent::GlobalPlaced { pending: placement.pending, placed: false });
-        self.events.extend(globals);
+            .map(|(_, placement)| AppLinkEvent::Placed { pending: placement.pending, base_app: None });
+        self.events.extend(unanswered);
 
     }
 
@@ -306,92 +271,64 @@ impl<C, G> AppLinkStream<C, G> {
         }
     }
 
-    /// A hub asks it to host a client, as this request: refused while it drains, the app
+    /// A hub asks it to host this, as this request: refused while it drains, the app
     /// answering otherwise.
-    fn host_client(&mut self, request_id: HubRequestId, client: ClientState) {
+    fn host(&mut self, request_id: HubRequestId, state: HostedState) {
 
         if !self.draining {
-            self.events.push_back(AppLinkEvent::HostClient { request_id, client });
+            self.events.push_back(AppLinkEvent::Host { request_id, state });
             return;
         }
 
-        debug!(addr = %client.addr, "Refused to host a client: draining");
-        if let Err(e) = self.client_hosted(request_id, client.account_id, None) {
-            warn!(addr = %client.addr, "Failed to answer a hub: {e}");
+        let id = state.id();
+        debug!(%id, "Refused to host: draining");
+        if let Err(e) = self.hosted(request_id, id, None) {
+            warn!("Failed to answer a hub: {e}");
         }
 
     }
 
-    /// Answer this request to host the client of this account id: it hosts it, the client
-    /// to be told this address, or it doesn't, see [`AppLinkEvent::HostClient`]. It then
-    /// hosts it until [`Self::client_gone`].
-    pub fn client_hosted(
+    /// Answer this request to host what has this id: it hosts it, its clients to be told
+    /// this address, or it doesn't, see [`AppLinkEvent::Host`]. It then hosts it until
+    /// [`Self::gone`].
+    pub fn hosted(
         &mut self,
         request_id: HubRequestId,
-        account_id: u64,
+        id: HostedId,
         base_app: Option<SocketAddrV4>,
     ) -> io::Result<()> {
 
         // A proxy's client has no account, and gets no calls.
-        if base_app.is_some() && account_id != 0 {
-            *self.hosted_clients.entry(account_id).or_default() += 1;
-            self.tell_all(&Message::ClientHere { account_id }, Some(request_id.hub));
+        if base_app.is_some() && id != HostedId::Client(0) {
+            let times = self.hosted.entry(id.clone()).or_default();
+            match id {
+                HostedId::Client(_) => *times += 1,
+                HostedId::Global(_) => *times = 1,
+            }
+            self.tell_all(&Message::Here { id }, Some(request_id.hub));
         }
 
-        self.hubs[request_id.hub].link_stream.send(&Message::ClientHosted { request_id: request_id.id, base_app })
-
-    }
-
-    /// A hub asks it to host a global, as this request: refused while it drains, the app
-    /// answering otherwise.
-    fn host_global(&mut self, request_id: HubRequestId, name: String, state: Vec<u8>) {
-
-        if !self.draining {
-            self.events.push_back(AppLinkEvent::HostGlobal { request_id, name, state });
-            return;
-        }
-
-        debug!(name, "Refused to host a global: draining");
-        if let Err(e) = self.global_hosted(request_id, &name, false) {
-            warn!(name, "Failed to answer a hub: {e}");
-        }
-
-    }
-
-    /// Answer this request to host the global of this name, whether it hosts it, see
-    /// [`AppLinkEvent::HostGlobal`]. It then hosts it until [`Self::global_dropped`].
-    pub fn global_hosted(&mut self, request_id: HubRequestId, name: &str, hosted: bool) -> io::Result<()> {
-
-        if hosted {
-            self.hosted_globals.insert(name.to_string());
-            self.tell_all(&Message::GlobalHere { name: name.to_string() }, Some(request_id.hub));
-        }
-
-        self.hubs[request_id.hub].link_stream.send(&Message::GlobalHosted { request_id: request_id.id, hosted })
+        self.hubs[request_id.hub].link_stream.send(&Message::Hosted { request_id: request_id.id, base_app })
 
     }
 
     // -- Its status --
 
-    /// Tell the hubs its number of players and its load, see [`Message::Status`]. Each hub
-    /// is told if they changed since the last time, or if its link came back since.
-    /// Draining, it no longer tells them, which would register it again.
+    /// Tell the hubs its number of players and its load, see [`Message::Status`]. To be
+    /// called often: each hub is told every [`STATUS_PERIOD`], and at once when the number
+    /// of players changes or its link comes back.
     pub fn tell_status(&mut self, players: u32, load: f32) {
-
-        if self.draining {
-            return;
-        }
 
         for hub_link in self.hubs.iter_mut().filter(|hub_link| hub_link.linked) {
 
             let told = hub_link.told_status.as_ref()
-                .is_some_and(|told| told.players == players && (load - told.load).abs() < NOTICEABLE_LOAD_CHANGE);
+                .is_some_and(|told| told.players == players && told.told_at.elapsed() < STATUS_PERIOD);
             if told {
                 continue;
             }
 
             if hub_link.link_stream.send(&Message::Status { players, load }).is_ok() {
-                hub_link.told_status = Some(ToldStatus { players, load });
+                hub_link.told_status = Some(ToldStatus { players, told_at: Instant::now() });
             }
 
         }
@@ -410,92 +347,56 @@ impl<C, G> AppLinkStream<C, G> {
         self.tell_all(&Message::Bye, None);
     }
 
-    // -- Its clients --
+    // -- Its clients and globals --
 
-    /// Have a base app host this client: the least loaded, this one maybe, or the one
-    /// hosting this global. Its reply comes with what is attached, see
-    /// [`AppLinkEvent::ClientPlaced`], at once if no hub could be asked.
-    pub fn place_client(&mut self, client: ClientState, global: Option<String>, pending: C) {
+    /// Have a base app host this: the least loaded, this one maybe, or the one hosting the
+    /// global of the name it goes beside. Its reply comes with what is attached, see
+    /// [`AppLinkEvent::Placed`], at once if no hub could be asked.
+    pub fn place(&mut self, state: HostedState, beside: Option<String>, pending: P) {
 
-        let addr = client.addr;
-        let request_id = self.new_request_id();
-        match self.send(&Message::ClientPlace { request_id, client, global }) {
+        let id = state.id();
+        let request_id = self.next_request_id;
+        self.next_request_id = self.next_request_id.wrapping_add(1);
+
+        match self.send(&Message::Place { request_id, state, beside }) {
             Ok(hub) => {
-                self.client_placements.insert(request_id, Placement { hub, pending });
+                self.placements.insert(request_id, Placement { hub, pending });
             }
             Err(e) => {
-                warn!(%addr, "Failed to place a client: {e}");
-                self.events.push_back(AppLinkEvent::ClientPlaced { pending, base_app: None });
+                warn!(%id, "Failed to place: {e}");
+                self.events.push_back(AppLinkEvent::Placed { pending, base_app: None });
             }
         }
 
     }
 
-    /// The id of a new request to a hub.
-    fn new_request_id(&mut self) -> u32 {
-        let request_id = self.next_request_id;
-        self.next_request_id = self.next_request_id.wrapping_add(1);
-        request_id
+    /// How many clients and globals it is placing.
+    pub fn placing_count(&self) -> usize {
+        self.placements.len()
     }
 
-    /// How many clients it is placing.
-    pub fn placing_clients_count(&self) -> usize {
-        self.client_placements.len()
+    /// Whether it is placing something whose attachment is as told.
+    pub fn is_placing(&self, mut matches: impl FnMut(&P) -> bool) -> bool {
+        self.placements.values().any(|placement| matches(&placement.pending))
     }
 
-    /// Whether it is placing a client whose attachment is as told.
-    pub fn is_placing_client(&self, mut matches: impl FnMut(&C) -> bool) -> bool {
-        self.client_placements.values().any(|placement| matches(&placement.pending))
+    /// Send a call for the client or the global of this id, wherever it is.
+    pub fn call(&self, id: HostedId, data: Vec<u8>) -> io::Result<()> {
+        self.send(&Message::Call { id, data }).map(|_| ())
     }
 
-    /// Send a call for the client of this account id, wherever it is.
-    pub fn call_client(&self, account_id: u64, data: Vec<u8>) -> io::Result<()> {
-        self.send(&Message::ClientCall { account_id, data }).map(|_| ())
-    }
+    /// It no longer hosts what has this id, once for each time it did, see
+    /// [`Self::hosted`]: the hubs are told once it doesn't at all.
+    pub fn gone(&mut self, id: HostedId) {
 
-    /// It no longer hosts the client of this account id, once for each time it did, see
-    /// [`Self::client_hosted`]: the hubs are told once it doesn't at all.
-    pub fn client_gone(&mut self, account_id: u64) {
-
-        let Some(times) = self.hosted_clients.get_mut(&account_id) else { return };
+        let Some(times) = self.hosted.get_mut(&id) else { return };
         *times -= 1;
 
         if *times == 0 {
-            self.hosted_clients.remove(&account_id);
-            self.tell_all(&Message::ClientGone { account_id }, None);
+            self.hosted.remove(&id);
+            self.tell_all(&Message::Gone { id }, None);
         }
 
-    }
-
-    // -- Its globals --
-
-    /// Have a base app host a global of this name from this state, the least loaded.
-    /// Its reply comes with what is attached, see [`AppLinkEvent::GlobalPlaced`], at
-    /// once if no hub could be asked.
-    pub fn place_global(&mut self, name: String, state: Vec<u8>, pending: G) {
-
-        let request_id = self.new_request_id();
-        match self.send(&Message::GlobalPlace { request_id, name, state }) {
-            Ok(hub) => {
-                self.global_placements.insert(request_id, Placement { hub, pending });
-            }
-            Err(e) => {
-                warn!("Failed to place a global: {e}");
-                self.events.push_back(AppLinkEvent::GlobalPlaced { pending, placed: false });
-            }
-        }
-
-    }
-
-    /// Send a call for the global of this name, wherever it is.
-    pub fn call_global(&self, name: String, data: Vec<u8>) -> io::Result<()> {
-        self.send(&Message::GlobalCall { name, data }).map(|_| ())
-    }
-
-    /// It no longer hosts the global of this name, which the hubs are told.
-    pub fn global_dropped(&mut self, name: String) {
-        self.hosted_globals.remove(&name);
-        self.tell_all(&Message::GlobalDropped { name }, None);
     }
 
 }
@@ -508,7 +409,7 @@ mod tests {
     use std::time::{Duration, Instant};
     use std::net::TcpListener;
 
-    use crate::link::{LinkId, LinkListener};
+    use crate::link::{ClientState, GlobalState, LinkId, LinkListener};
     use crate::link::stream::RELINK_DELAY;
 
     use super::*;
@@ -517,8 +418,8 @@ mod tests {
     const SETTLE: Duration = Duration::from_millis(200);
 
     /// The client of a test.
-    fn client() -> ClientState {
-        ClientState {
+    fn client() -> HostedState {
+        HostedState::Client(ClientState {
             login_key: 1,
             addr: "127.0.0.1:5000".parse().unwrap(),
             blowfish_key: vec![1; 16],
@@ -526,7 +427,12 @@ mod tests {
             real_base_app: None,
             account_id: 1,
             app_state: Vec::new(),
-        }
+        })
+    }
+
+    /// The global of a test.
+    fn global() -> HostedState {
+        HostedState::Global(GlobalState { name: "training".to_string(), app_state: Vec::new() })
     }
 
     /// A base app linked with the hub of a test.
@@ -536,7 +442,7 @@ mod tests {
         /// The base app's link, on the listener's side.
         link: LinkId,
         /// The base app's side.
-        base: AppLinkStream<u8, u8>,
+        base: AppLinkStream<u8>,
     }
 
     /// Where the base apps are bound.
@@ -584,7 +490,7 @@ mod tests {
     }
 
     /// The base app's next event, waited for no longer than [`SETTLE`].
-    fn settle(base: &mut AppLinkStream<u8, u8>) -> Option<AppLinkEvent<u8, u8>> {
+    fn settle(base: &mut AppLinkStream<u8>) -> Option<AppLinkEvent<u8>> {
 
         let deadline = Instant::now() + SETTLE;
         while Instant::now() < deadline {
@@ -603,19 +509,19 @@ mod tests {
     fn placed_client() {
 
         let mut linked = linked();
-        linked.base.place_client(client(), Some("battle:3".to_string()), 7);
+        linked.base.place(client(), Some("battle:3".to_string()), 7);
 
         let request_id = match next_message(&linked.listener) {
-            Some(Message::ClientPlace { request_id, global, .. }) => {
-                assert_eq!(global.as_deref(), Some("battle:3"));
+            Some(Message::Place { request_id, beside, .. }) => {
+                assert_eq!(beside.as_deref(), Some("battle:3"));
                 request_id
             }
             message => panic!("not a placement: {message:?}"),
         };
 
         let base_app = Some("127.0.0.1:20020".parse().unwrap());
-        linked.listener.send(linked.link, &Message::ClientPlaced { request_id, base_app }).unwrap();
-        assert_eq!(settle(&mut linked.base), Some(AppLinkEvent::ClientPlaced { pending: 7, base_app }));
+        linked.listener.send(linked.link, &Message::Placed { request_id, base_app }).unwrap();
+        assert_eq!(settle(&mut linked.base), Some(AppLinkEvent::Placed { pending: 7, base_app }));
 
     }
 
@@ -626,38 +532,38 @@ mod tests {
 
         let first = LinkListener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
         let second = LinkListener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
-        let mut base = AppLinkStream::<u8, u8>::connect(&[first.addr(), second.addr()], Role::Base, bind()).unwrap();
+        let mut base = AppLinkStream::<u8>::connect(&[first.addr(), second.addr()], Role::Base, bind()).unwrap();
         let first_link = accept(&first);
         accept(&second);
         assert_eq!(settle(&mut base), None);
 
         // Hosting for the first is told the second.
         let base_app = Some("127.0.0.1:20017".parse().unwrap());
-        first.send(first_link, &Message::ClientHost { request_id: 4, client: client() }).unwrap();
-        let Some(AppLinkEvent::HostClient { request_id, client: hosted }) = settle(&mut base) else {
+        first.send(first_link, &Message::Host { request_id: 4, state: client() }).unwrap();
+        let Some(AppLinkEvent::Host { request_id, state }) = settle(&mut base) else {
             panic!("not asked to host");
         };
-        base.client_hosted(request_id, hosted.account_id, base_app).unwrap();
-        assert_eq!(next_message(&first), Some(Message::ClientHosted { request_id: 4, base_app }));
-        assert_eq!(next_message(&second), Some(Message::ClientHere { account_id: 1 }));
+        base.hosted(request_id, state.id(), base_app).unwrap();
+        assert_eq!(next_message(&first), Some(Message::Hosted { request_id: 4, base_app }));
+        assert_eq!(next_message(&second), Some(Message::Here { id: HostedId::Client(1) }));
 
         // The first unlinks it: what it was asked is answered, the second asked next.
-        base.place_client(client(), None, 7);
-        assert!(matches!(next_message(&first), Some(Message::ClientPlace { .. })));
+        base.place(client(), None, 7);
+        assert!(matches!(next_message(&first), Some(Message::Place { .. })));
         first.unlink(first_link);
-        assert_eq!(settle(&mut base), Some(AppLinkEvent::ClientPlaced { pending: 7, base_app: None }));
-        base.place_client(client(), None, 8);
-        assert!(matches!(next_message(&second), Some(Message::ClientPlace { .. })));
+        assert_eq!(settle(&mut base), Some(AppLinkEvent::Placed { pending: 7, base_app: None }));
+        base.place(client(), None, 8);
+        assert!(matches!(next_message(&second), Some(Message::Place { .. })));
 
         // The first comes back, told what is here, but the second is still asked.
         std::thread::sleep(RELINK_DELAY);
         assert_eq!(settle(&mut base), None);
         let told = std::iter::from_fn(|| first.event_timeout(SETTLE))
-            .filter(|event| matches!(event, LinkEvent::Message(_, Message::ClientHere { account_id: 1 })))
+            .filter(|event| matches!(event, LinkEvent::Message(_, Message::Here { id: HostedId::Client(1) })))
             .count();
         assert_eq!(told, 1);
-        base.call_global("training".to_string(), Vec::new()).unwrap();
-        assert!(matches!(next_message(&second), Some(Message::GlobalCall { .. })));
+        base.call(global().id(), Vec::new()).unwrap();
+        assert!(matches!(next_message(&second), Some(Message::Call { .. })));
 
     }
 
@@ -668,14 +574,14 @@ mod tests {
         let mut linked = linked();
         let base_app = Some("127.0.0.1:20017".parse().unwrap());
         for id in 0..2 {
-            linked.base.client_hosted(HubRequestId { hub: 0, id }, 1, base_app).unwrap();
-            assert_eq!(next_message(&linked.listener), Some(Message::ClientHosted { request_id: id, base_app }));
+            linked.base.hosted(HubRequestId { hub: 0, id }, HostedId::Client(1), base_app).unwrap();
+            assert_eq!(next_message(&linked.listener), Some(Message::Hosted { request_id: id, base_app }));
         }
 
-        linked.base.client_gone(1);
+        linked.base.gone(HostedId::Client(1));
         assert_eq!(next_message(&linked.listener), None);
-        linked.base.client_gone(1);
-        assert_eq!(next_message(&linked.listener), Some(Message::ClientGone { account_id: 1 }));
+        linked.base.gone(HostedId::Client(1));
+        assert_eq!(next_message(&linked.listener), Some(Message::Gone { id: HostedId::Client(1) }));
 
     }
 
@@ -684,28 +590,32 @@ mod tests {
     fn unsent_placement() {
 
         let nobody = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
-        let mut base = AppLinkStream::<u8, u8>::connect(&[nobody], Role::Base, bind()).unwrap();
+        let mut base = AppLinkStream::<u8>::connect(&[nobody], Role::Base, bind()).unwrap();
 
-        base.place_global("battle:3".to_string(), Vec::new(), 4);
-        assert_eq!(base.poll(), Some(AppLinkEvent::GlobalPlaced { pending: 4, placed: false }));
+        base.place(global(), None, 4);
+        assert_eq!(base.poll(), Some(AppLinkEvent::Placed { pending: 4, base_app: None }));
 
     }
 
-    /// The status is told again only once it changed noticeably.
+    /// The status is told at once when the players change, and otherwise every
+    /// [`STATUS_PERIOD`], even draining.
     #[test]
-    fn status_told_on_change() {
+    fn status_told_regularly() {
 
         let mut linked = linked();
 
         linked.base.tell_status(1, 0.5);
-        linked.base.tell_status(1, 0.50004);
-        linked.base.tell_status(2, 0.50004);
-        linked.base.tell_status(2, 0.5002);
-
+        linked.base.tell_status(1, 0.6);
+        linked.base.tell_status(2, 0.7);
         assert_eq!(next_message(&linked.listener), status(1, 0.5));
-        assert_eq!(next_message(&linked.listener), status(2, 0.50004));
-        assert_eq!(next_message(&linked.listener), status(2, 0.5002));
+        assert_eq!(next_message(&linked.listener), status(2, 0.7));
         assert_eq!(next_message(&linked.listener), None);
+
+        linked.base.drain();
+        linked.base.hubs[0].told_status.as_mut().unwrap().told_at -= STATUS_PERIOD;
+        linked.base.tell_status(2, 0.8);
+        assert_eq!(next_message(&linked.listener), Some(Message::Bye));
+        assert_eq!(next_message(&linked.listener), status(2, 0.8));
 
     }
 
@@ -714,7 +624,7 @@ mod tests {
         Some(Message::Status { players, load })
     }
 
-    /// Draining, it unregisters, tells no status, and refuses what it is asked to host.
+    /// Draining, it unregisters, still tells its status, and refuses what it is asked to host.
     #[test]
     fn draining_refuses() {
 
@@ -723,19 +633,16 @@ mod tests {
         linked.base.drain();
         linked.base.tell_status(1, 0.5);
         assert_eq!(next_message(&linked.listener), Some(Message::Bye));
+        assert_eq!(next_message(&linked.listener), status(1, 0.5));
 
-        let host_client = Message::ClientHost { request_id: 2, client: client() };
-        let host_global = Message::GlobalHost {
-            request_id: 3,
-            name: "training".to_string(),
-            state: Vec::new(),
-        };
+        let host_client = Message::Host { request_id: 2, state: client() };
+        let host_global = Message::Host { request_id: 3, state: global() };
         linked.listener.send(linked.link, &host_client).unwrap();
         linked.listener.send(linked.link, &host_global).unwrap();
 
         assert_eq!(settle(&mut linked.base), None);
-        assert_eq!(next_message(&linked.listener), Some(Message::ClientHosted { request_id: 2, base_app: None }));
-        assert_eq!(next_message(&linked.listener), Some(Message::GlobalHosted { request_id: 3, hosted: false }));
+        assert_eq!(next_message(&linked.listener), Some(Message::Hosted { request_id: 2, base_app: None }));
+        assert_eq!(next_message(&linked.listener), Some(Message::Hosted { request_id: 3, base_app: None }));
 
     }
 

@@ -43,7 +43,7 @@ impl ClientHandover {
         serde_json::from_slice(data).map_err(|e| invalid_data(&format!("Invalid client hand-over: {e}")))
     }
 
-    /// Its bytes, as a `ClientPlace` carries them.
+    /// Its bytes, as a `Place` carries them.
     pub fn to_bytes(&self) -> Vec<u8> {
         serde_json::to_vec(self).expect("a client hand-over is always written")
     }

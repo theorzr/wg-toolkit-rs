@@ -18,7 +18,7 @@ use glam::Vec3;
 use wgtk::net::element::{DebugElementUndefined, DebugElementVariable16, DebugElementVariable32, SimpleElement, REPLY_ID};
 use wgtk::app::dispatch::{ScriptDispatch, MethodCall, MethodDef, PropertyDef};
 use wgtk::app::math::{PackedXyz, PackedXz, calculate_reference_position};
-use wgtk::link::{AppLinkEvent, AppLinkStream, ClientState, Role, LINK_POLL};
+use wgtk::link::{AppLinkEvent, AppLinkStream, ClientState, HostedState, Role, LINK_POLL};
 use wgtk::app::base::element::{CellMethodTables, BaseAppLoginReply};
 use wgtk::net::bundle::{Bundle, NextElementReader, ElementReader};
 use wgtk::app::proxy::capture::CaptureWriter;
@@ -229,7 +229,7 @@ pub struct BaseProxy {
     handler: BaseHandler,
     addr: SocketAddrV4,
     /// Its links with the hubs, which hand it clients. It places none itself.
-    link: AppLinkStream<(), ()>,
+    link: AppLinkStream<()>,
     /// How busy it is, as the hubs are told.
     load_meter: LoadMeter,
 }
@@ -243,7 +243,7 @@ impl BaseProxy {
         real_login_app: SocketAddrV4,
         script: Script,
         capture_path: Option<&Path>,
-        link: AppLinkStream<(), ()>,
+        link: AppLinkStream<()>,
     ) -> CliResult<Self> {
 
         let addr = app_addr(&socket)?;
@@ -305,20 +305,25 @@ impl BaseProxy {
 
         while let Some(event) = self.link.poll() {
             match event {
-                AppLinkEvent::HostClient { request_id, client } => {
-                    let hosted = pending_client(&client)
-                        .map(|pending_client| self.handler.pending_clients.insert(client.addr, pending_client))
-                        .is_some();
-                    let base_app = hosted.then_some(self.addr);
-                    if let Err(e) = self.link.client_hosted(request_id, client.account_id, base_app) {
-                        warn!(addr = %client.addr, "Failed to answer the hub: {e}");
+                AppLinkEvent::Host { request_id, state } => {
+
+                    let id = state.id();
+                    let hosted = match &state {
+                        HostedState::Client(client) => {
+                            pending_client(client)
+                                .map(|pending_client| self.handler.pending_clients.insert(client.addr, pending_client))
+                                .is_some()
+                        }
+                        HostedState::Global(global) => {
+                            debug!(name = global.name, "Refused to host a global: a proxy hosts none");
+                            false
+                        }
+                    };
+
+                    if let Err(e) = self.link.hosted(request_id, id, hosted.then_some(self.addr)) {
+                        warn!("Failed to answer the hub: {e}");
                     }
-                }
-                AppLinkEvent::HostGlobal { request_id, name, .. } => {
-                    debug!(name, "Refused to host a global: a proxy hosts none");
-                    if let Err(e) = self.link.global_hosted(request_id, &name, false) {
-                        warn!(name, "Failed to answer the hub: {e}");
-                    }
+
                 }
                 AppLinkEvent::Bye => {
                     info!("Stopped by a hub, no longer taking clients");

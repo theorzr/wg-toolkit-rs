@@ -569,13 +569,10 @@ impl Prebattle {
 
     }
 
-    /// The player of this account id leaves it, if in it, see [`Self::leave`], told so
-    /// by mail: it closes if it was its creator.
+    /// The player of this account id leaves it, see [`Self::leave`], told so by mail: it
+    /// closes if it was its creator. A player not in it is told so too, only its base app
+    /// believing it is: it was taken out while that one was lost, say.
     fn leave_call(&mut self, courier: &mut AccountCourier<'_>, account_id: u64) -> io::Result<PrebattleCallOutcome> {
-
-        if self.member(account_id).is_none() {
-            return Ok(PrebattleCallOutcome::Done);
-        }
 
         let creator_left = self.leave(courier, account_id)?;
         courier.mail(account_id, &AccountMail::Left(self.global_name()));
@@ -725,6 +722,11 @@ impl Prebattle {
     /// The member of this account id, if in the prebattle on its account.
     fn member(&self, account_id: u64) -> Option<&PrebattleMember> {
         self.members.iter().find(|member| member.account_id() == Some(account_id))
+    }
+
+    /// Whether the player of this account id is in it, on its account or away in its battle.
+    pub fn has_player(&self, account_id: u64) -> bool {
+        self.members.iter().any(|member| member.player_id() == Some(account_id))
     }
 
     /// The member of this account id is ready to fight with this vehicle.
@@ -1162,19 +1164,11 @@ impl Prebattle {
     /// its creator, the prebattle then to be closed, see [`Self::close`].
     pub fn leave(&mut self, courier: &mut AccountCourier<'_>, account_id: u64) -> io::Result<bool> {
 
-        if self.member(account_id).is_none() {
-            return Ok(false);
-        }
-
-        let Some(member) = self.remove_member(courier, account_entity_id(account_id))? else {
-            return Ok(false);
-        };
-
-        let account_id = member.player.id;
+        let creator_left = self.remove(courier, account_id)?;
         courier.call([account_id], |account| account.onPrebattleLeft())?;
         PrebattleChat::deinit(courier, [account_id])?;
 
-        Ok(account_id == self.creator.id)
+        Ok(creator_left)
 
     }
 
@@ -1190,6 +1184,13 @@ impl Prebattle {
         courier.call(self.account_ids(), |account| account.onKickedFromPrebattle(PrebattleKickReason::CreatorLeft as u8))?;
         PrebattleChat::deinit(courier, self.account_ids())
 
+    }
+
+    /// Kick out the player of this account id, on its account, from a prebattle gone with
+    /// its base app, as one closed: the client knows no better reason.
+    pub fn kick_from_lost(courier: &mut AccountCourier<'_>, account_id: u64) -> io::Result<()> {
+        courier.call([account_id], |account| account.onKickedFromPrebattle(PrebattleKickReason::CreatorLeft as u8))?;
+        PrebattleChat::deinit(courier, [account_id])
     }
 
     /// Who fights its battle, its members assigned and ready: its players' account ids,

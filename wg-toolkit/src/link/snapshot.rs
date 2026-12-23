@@ -34,6 +34,12 @@ pub struct HubAppSnapshot {
     state: HubAppState,
     /// Its number of players, as it last told it, 0 if it never did.
     players: u32,
+    /// How many clients are on their way to it: the hub has it host them, or already sends
+    /// it their calls, but it doesn't count them in its players yet.
+    arriving_clients: u32,
+    /// How many of its players are on their way to another base app: the hub has it host
+    /// them, or already sends it their calls, but they haven't left this one yet.
+    leaving_clients: u32,
     /// How busy it is, as it last told it, see [`Message::Status`], 0 if it never did.
     ///
     /// [`Message::Status`]: super::Message::Status
@@ -104,14 +110,16 @@ impl HubSnapshot {
 
 impl HubAppSnapshot {
 
-    /// An app of this role on this link, bound there, in this state, of this many
-    /// players and this load.
+    /// An app of this role on this link, bound there, in this state, of this many players,
+    /// this many clients on their way to it and from it, and this load.
     pub fn new(
         link: LinkId,
         role: Role,
         bind: Option<SocketAddrV4>,
         state: HubAppState,
         players: u32,
+        arriving_clients: u32,
+        leaving_clients: u32,
         load: f32,
     ) -> Self {
         Self {
@@ -120,6 +128,8 @@ impl HubAppSnapshot {
             bind,
             state,
             players,
+            arriving_clients,
+            leaving_clients,
             load,
         }
     }
@@ -147,6 +157,16 @@ impl HubAppSnapshot {
     /// Its number of players, as it last told it, 0 if it never did.
     pub fn players(&self) -> u32 {
         self.players
+    }
+
+    /// How many clients are on their way to it, not among its players yet.
+    pub fn arriving_clients(&self) -> u32 {
+        self.arriving_clients
+    }
+
+    /// How many of its players are on their way to another base app.
+    pub fn leaving_clients(&self) -> u32 {
+        self.leaving_clients
     }
 
     /// How busy it is, as it last told it, 0 if it never did.

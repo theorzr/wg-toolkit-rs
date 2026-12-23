@@ -5,11 +5,11 @@
 //!
 //! ```text
 //!   player's base app           hub                training's base app
-//!   Create, Join, List    ->    GlobalCall   ->    Training
+//!   Create, Join, List    ->    Call         ->    Training
 //!                                 "training"         creates a prebattle by placing
 //!                                                    its global, forwards a join
 //!   prebattle's base app
-//!   Listed, Closed        ->    GlobalCall   ->      its list kept up to date
+//!   Listed, Closed        ->    Call         ->      its list kept up to date
 //! ```
 //!
 //! A draining base app keeps the global until the list is empty, then drops it, and

@@ -94,7 +94,6 @@ impl LinkListener {
     }
 
     /// Close this link.
-    #[cfg(test)]
     pub fn unlink(&self, link: LinkId) {
         if let Some(stream) = self.shared.links.lock().unwrap().get(&link) {
             let _ = stream.shutdown(Shutdown::Both);

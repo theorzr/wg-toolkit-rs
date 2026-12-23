@@ -211,7 +211,7 @@ pub fn hello(stream: &mut TcpStream, own_hello: &Message) -> Option<Message> {
 #[cfg(test)]
 mod tests {
 
-    use crate::link::{ClientState, LinkListener};
+    use crate::link::{ClientState, HostedState, LinkListener};
 
     use super::*;
 
@@ -249,7 +249,7 @@ mod tests {
         stream.send(&status).unwrap();
         assert_eq!(listener.event_timeout(WAIT), Some(LinkEvent::Message(id, status)));
 
-        let host = Message::ClientHost { request_id: 3, client: client(1) };
+        let host = Message::Host { request_id: 3, state: HostedState::Client(client(1)) };
         listener.send(id, &host).unwrap();
         assert_eq!(stream.event_timeout(WAIT), Some(LinkEvent::Message((), host)));
 

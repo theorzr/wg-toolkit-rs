@@ -12,7 +12,7 @@ use crate::base::garage::player::Player;
 use crate::base::invalid_data;
 
 
-/// A call to the `training` global, written as JSON in a `GlobalCall`.
+/// A call to the `training` global, written as JSON in a `Call`.
 #[derive(Debug, Serialize, Deserialize)]
 pub enum TrainingCall {
     /// The player creates a prebattle with these settings, from its base app, which had
@@ -51,12 +51,12 @@ pub enum TrainingCall {
 
 impl TrainingCall {
 
-    /// Read a call from the data of a `GlobalCall`.
+    /// Read a call from the data of a `Call`.
     pub fn from_bytes(data: &[u8]) -> io::Result<Self> {
         serde_json::from_slice(data).map_err(|e| invalid_data(&format!("Invalid call to the training global: {e}")))
     }
 
-    /// Its bytes, as a `GlobalCall` carries them.
+    /// Its bytes, as a `Call` carries them.
     pub fn to_bytes(&self) -> Vec<u8> {
         serde_json::to_vec(self).expect("a training call is always written")
     }

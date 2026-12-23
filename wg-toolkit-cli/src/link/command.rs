@@ -33,7 +33,9 @@ pub struct RunningCommand {
     process: Child,
     /// Whether it registered with the hub.
     registered: bool,
-    /// Whether it was told to stop, or left the hub.
+    /// Whether it registered then left the hub, draining or frozen.
+    left: bool,
+    /// Whether it was told to stop.
     stopping: bool,
 }
 
@@ -56,6 +58,7 @@ impl RunningCommand {
             name,
             process,
             registered: false,
+            left: false,
             stopping: false,
         })
 
@@ -172,7 +175,7 @@ impl StartedCommand {
 
         for command in &mut self.running {
             let registered = hub.is_registered(command.process.id());
-            command.stopping |= command.registered && !registered;
+            command.left = command.registered && !registered;
             command.registered |= registered;
             self.base_app |= registered;
         }
@@ -254,10 +257,10 @@ impl StartedCommand {
 
     }
 
-    /// A client found no base app: if it is one, one is to start if none is left, all
-    /// stopping.
+    /// A client found no base app: if it is one, one is to start if all are stopping or
+    /// left the hub.
     pub fn want_base_app(&mut self) {
-        self.wanted |= self.base_app && self.running.iter().all(|command| command.stopping);
+        self.wanted |= self.base_app && self.running.iter().all(|command| command.stopping || command.left);
     }
 
     /// Tell those running to stop, none being started any more.

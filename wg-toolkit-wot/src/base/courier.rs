@@ -2,16 +2,16 @@
 //! base apps of its cluster alike, by account id. A call is encoded once, see
 //! [`EncodedCall`], for every account it goes to. It is made right away on an account
 //! here, and otherwise sent to the hub, which routes it to the base app hosting
-//! the account's client, see [`AppLinkStream::call_client`]:
+//! the account's client, see [`AppLinkStream::call`]:
 //!
 //! ```text
 //!   base app A                    hub                    base app B
-//!   AccountCourier::call    ->    ClientCall       ->    AccountCourier::deliver
+//!   AccountCourier::call    ->    Call             ->    AccountCourier::deliver
 //!                                   account id             made on the account
 //!                                   mail                   of that id, if there
 //! ```
 //!
-//! What a `ClientCall` carries is an [`AccountMail`]: a call, or what only the base app
+//! What a `Call` carries is an [`AccountMail`]: a call, or what only the base app
 //! of the account can handle, such as a stream for its client. Those always go through
 //! the hub, even to an account here, and come back to the base app as calls do.
 //!
@@ -24,12 +24,12 @@ use std::io;
 use tracing::{debug, warn};
 
 use wgtk::app::entity::{EncodedCall, EntityKey};
-use wgtk::app::base::{self, ClientKey};
-use wgtk::link::AppLinkStream;
+use wgtk::app::base;
+use wgtk::link::{AppLinkStream, HostedId};
 
 use crate::game::schema;
 
-use super::{account_entity_id, invalid_data, PendingGlobal};
+use super::{account_entity_id, invalid_data, PendingPlacement};
 use super::global::GlobalName;
 
 
@@ -51,10 +51,10 @@ pub struct AccountCourier<'a> {
     /// This base app, hosting the accounts here.
     app: &'a mut base::App,
     /// Its link with the hub, which routes the calls to the other base apps.
-    link: &'a AppLinkStream<ClientKey, PendingGlobal>,
+    link: &'a AppLinkStream<PendingPlacement>,
 }
 
-/// What reaches an account of the cluster, as the data of a `ClientCall`: its kind in
+/// What reaches an account of the cluster, as the data of a `Call`: its kind in
 /// its first byte, then what it holds.
 #[derive(Debug)]
 pub enum AccountMail {
@@ -85,7 +85,7 @@ pub enum AccountMail {
 impl<'a> AccountCourier<'a> {
 
     /// The courier of this base app, linked with the hub by this link.
-    pub fn new(app: &'a mut base::App, link: &'a AppLinkStream<ClientKey, PendingGlobal>) -> Self {
+    pub fn new(app: &'a mut base::App, link: &'a AppLinkStream<PendingPlacement>) -> Self {
         Self { app, link }
     }
 
@@ -124,7 +124,7 @@ impl<'a> AccountCourier<'a> {
 
     /// Send this mail's bytes to the account of this account id, through the hub.
     fn send(&self, account_id: u64, data: Vec<u8>) {
-        if let Err(e) = self.link.call_client(account_id, data) {
+        if let Err(e) = self.link.call(HostedId::Client(account_id), data) {
             warn!(account_id, "Failed to send a mail to an account: {e}");
         }
     }
@@ -153,7 +153,7 @@ impl<'a> AccountCourier<'a> {
 
 impl AccountMail {
 
-    /// Read a mail from the data of a `ClientCall`.
+    /// Read a mail from the data of a `Call`.
     pub fn from_bytes(data: &[u8]) -> io::Result<Self> {
 
         let Some((&kind, rest)) = data.split_first() else {
@@ -197,7 +197,7 @@ impl AccountMail {
             .ok_or_else(|| invalid_data("Mail naming no global of ours"))
     }
 
-    /// Its bytes, as a `ClientCall` carries them.
+    /// Its bytes, as a `Call` carries them.
     pub fn to_bytes(&self) -> Vec<u8> {
         match self {
             Self::Call(call) => Self::call_bytes(call),

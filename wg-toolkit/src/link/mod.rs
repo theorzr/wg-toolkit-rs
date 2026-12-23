@@ -23,23 +23,27 @@
 //! time its work took, compared to the time it should have taken at most: above 1, it is
 //! late. A base app must tell them, which registers it.
 //!
-//! An app has a client hosted with `ClientPlace`: the hub asks its least loaded base app
+//! An app that told its status keeps telling it every second, even draining: the hub drops
+//! one silent for too long, as it does one whose link closes. If it was only frozen for a
+//! while, it links again.
+//!
+//! An app has a client hosted with `Place`: the hub asks its least loaded base app
 //! first, and on a refusal, or no answer in time, the next one, and answers once one hosts
 //! it or none is left. A login app places each client logging in, refusing it with
 //! [`LoginError::NoBaseApp`] when none hosts it. The client then logs in to its base app
 //! with the request's login key:
 //!
 //! ```text
-//! ┌────────┐             ┌───────────┐               ┌─────┐               ┌──────────┐
-//! │ Client │             │ Login app │               │ Hub │               │ Base app │
-//! └────┬───┘             └─────┬─────┘               └──┬──┘               └─────┬────┘
+//! ┌──────────┐           ┌───────────┐               ┌─────┐              ┌────────────┐
+//! │ Client X │           │ Login app │               │ Hub │              │ Base app A │
+//! └────┬─────┘           └─────┬─────┘               └──┬──┘              └──────┬─────┘
 //!      │ login (UDP)           │                        │                        │
-//!      ├──────────────────────▶│ ClientPlace {1, …}     │                        │
-//!      │                       ├───────────────────────▶│ ClientHost {7, …}      │
+//!      ├──────────────────────▶│ Place {1, X}           │                        │
+//!      │                       ├───────────────────────▶│ Host {7, X}            │
 //!      │                       │                        ├───────────────────────▶│
-//!      │                       │                        │ ClientHosted {7, addr} │
-//!      │                       │ ClientPlaced {1, addr} │◀───────────────────────┤
-//!      │ login ok (addr, key)  │◀───────────────────────┤                        │
+//!      │                       │                        │ Hosted {7, A}          │
+//!      │                       │ Placed {1, A}          │◀───────────────────────┤
+//!      │ login ok (A, key)     │◀───────────────────────┤                        │
 //!      │◀──────────────────────┤                        │                        │
 //!      │ base app login (key, UDP)                      │                        │
 //!      ├────────────────────────────────────────────────────────────────────────▶│
@@ -47,9 +51,9 @@
 //!
 //! A base app places its own clients the same way, on the least loaded, itself included,
 //! or on the one hosting the global it names, a battle's, whose clients fight there. The
-//! client's state goes with it, the apps' own, which its new base app gets in its
-//! `ClientHost`. The placing base app then switches the client there, where it logs in
-//! with its session key.
+//! client's state goes with it, the apps' own, which its new base app gets in its `Host`.
+//! The placing base app then switches the client there, where it logs in with its session
+//! key.
 //!
 //! # Draining
 //!
@@ -60,64 +64,124 @@
 //!
 //! # Calls
 //!
-//! An app reaches a client of another base app with `ClientCall`, by its account id,
-//! the one its `ClientHost` gives, which follows it from base app to base app. Its data
-//! is the apps' own, which the link doesn't read: a client method call encoded apart
-//! from its entity, an [`EncodedCall`], say. The hub routes it to the base app hosting
-//! that client, as it last had one host it, and drops it if none does. A base app tells
-//! it no longer hosts a client with `ClientGone`, which only forgets the route if it was
-//! the one hosting it, the client gone elsewhere being routed there already. A link
-//! closing forgets its routes:
+//! An app reaches a client of another base app with `Call`, by its account id, the one
+//! its `Host` gives, which follows it from base app to base app. Its data is the apps'
+//! own, which the link doesn't read: a client method call encoded apart from its entity,
+//! an [`EncodedCall`], say. The hub routes it to the base app hosting that client, as it
+//! last had one host it, and drops it if none does. A base app tells it no longer hosts a
+//! client with `Gone`, which only forgets the route if it was the one hosting it, the
+//! client gone elsewhere being routed there already. A link closing forgets its routes:
 //!
 //! ```text
 //! ┌────────────┐               ┌─────┐               ┌────────────┐
 //! │ Base app A │               │ Hub │               │ Base app B │
 //! └──────┬─────┘               └──┬──┘               └──────┬─────┘
-//!        │                        │ ClientHosted {8, B}     │
+//!        │                        │ Hosted {8, B}           │
 //!        │                        │◀────────────────────────┤
-//!        │                        │ (routes account 42 to B)│
-//!        │ ClientCall {42, data}  │                         │
-//!        ├───────────────────────▶│ ClientCall {42, data}   │
+//!        │                        │ (routes account X to B) │
+//!        │ Call {X, data}         │                         │
+//!        ├───────────────────────▶│ Call {X, data}          │
 //!        │                        ├────────────────────────▶│
-//!        │                        │ ClientGone {42}         │
+//!        │                        │ Gone {X}                │
 //!        │                        │◀────────────────────────┤
 //! ```
 //!
 //! # Globals
 //!
 //! A global exists once for the whole cluster, such as the training rooms or a battle.
-//! The hub hosts it on its least loaded base app, and forwards the `GlobalCall`s sent for
-//! it, asking a base app to host it first if none does. A base app starts one with a
-//! state of its own, a battle say, by `GlobalPlace`. A draining base app keeps its
-//! globals until it drops them with `GlobalDropped`:
+//! The hub hosts it on its least loaded base app, and forwards the `Call`s sent for it,
+//! asking a base app to host it first if none does. A base app starts one with a state of
+//! its own, a battle say, by `Place`. A draining base app keeps its globals until it
+//! drops them with `Gone`:
 //!
 //! ```text
 //! ┌────────────┐                 ┌─────┐                 ┌────────────┐
 //! │ Base app A │                 │ Hub │                 │ Base app B │
 //! └──────┬─────┘                 └──┬──┘                 └──────┬─────┘
-//!        │ GlobalCall {"training", data}                        │
-//!        ├─────────────────────────▶│ GlobalHost {3, "training", []}
+//!        │ Call {"training", data}  │                           │
+//!        ├─────────────────────────▶│ Host {3, "training", []}  │
 //!        │                          ├──────────────────────────▶│
-//!        │                          │ GlobalHosted {3, true}    │
+//!        │                          │ Hosted {3, B}             │
 //!        │                          │◀──────────────────────────┤
-//!        │                          │ GlobalCall {"training", data}
+//!        │                          │ Call {"training", data}   │
 //!        │                          ├──────────────────────────▶│
-//!        │ GlobalPlace {4, "battle", state}                     │
-//!        ├─────────────────────────▶│ GlobalHost {5, "battle", state}
+//!        │ Place {4, "battle", state}                           │
+//!        ├─────────────────────────▶│ Host {5, "battle", state} │
 //!        │                          ├──────────────────────────▶│
-//!        │                          │ GlobalHosted {5, true}    │
-//!        │ GlobalPlaced {4, true}   │◀──────────────────────────┤
+//!        │                          │ Hosted {5, B}             │
+//!        │ Placed {4, B}            │◀──────────────────────────┤
 //!        │◀─────────────────────────┤                           │
 //! ```
 //!
+//! # Moving to a global and back
+//!
+//! A client in a global usually stays on its own base app: only calls travel, by the
+//! global's name one way and by the client's account id the other. A training room works
+//! this way. A battle is different, its clients talking to it directly, so they move to
+//! its base app until it is over. Here client X, by its account id in the messages, has its
+//! garage on A, is in the room `prebattle:7` on B, and fights the room's battle,
+//! `battle:3`, on C:
+//!
+//! ```text
+//! ┌──────────┐      ┌────────────┐                     ┌─────┐                  ┌────────────┐    ┌────────────┐
+//! │ Client X │      │ Base app A │                     │ Hub │                  │ Base app B │    │ Base app C │
+//! └────┬─────┘      └──────┬─────┘                     └──┬──┘                  └──────┬─────┘    └──────┬─────┘
+//!      │ in the room       │                              │                            │                 │
+//!      ├─ ready ──────────▶│                              │                            │                 │
+//!      │                   ├─ Call {"prebattle:7", …} ───▶│                            │                 │
+//!      │                   │                              ├─ Call {"prebattle:7", …} ─▶│                 │
+//!      │                   │                              │◀ Call {X, …} ──────────────┤                 │
+//!      │                   │◀ Call {X, …} ────────────────┤                            │                 │
+//!      │◀ room updated ────┤                              │                            │                 │
+//!      │                   │                              │                            │                 │
+//!      │                   │                              │                            │ starts a battle │
+//!      │                   │                              │◀ Place {1, "battle:3"} ────┤                 │
+//!      │                   │                              ├─ Host {5, "battle:3"} ──────────────────────▶│
+//!      │                   │                              │◀ Hosted {5, C} ──────────────────────────────┤
+//!      │                   │                              ├─ Placed {1, C} ───────────▶│                 │
+//!      │                   │                              │◀ Call {X, fight} ──────────┤                 │
+//!      │                   │◀ Call {X, fight} ────────────┤                            │                 │
+//!      │                   │                              │                            │                 │
+//!      │                   ├─ Place {2, X, "battle:3"} ──▶│                            │                 │
+//!      │                   │                              ├─ Host {6, X} ───────────────────────────────▶│
+//!      │                   │                              │◀ Hosted {6, C} ──────────────────────────────┤
+//!      │                   │                              │ routes X to C              │                 │
+//!      │                   │◀ Placed {2, C} ──────────────┤                            │                 │
+//!      │◀ switch to C ─────┤                              │                            │                 │
+//!      │                   ├─ Gone {X} ──────────────────▶│                            │                 │
+//!      ├─ login (session key) ──────────────────────────────────────────────────────────────────────────▶│
+//!      │                   │                              │                            │                 │
+//!      │                   │                              │                            │                 │ battle over
+//!      │                   │                              │◀ Place {3, X} ───────────────────────────────┤
+//!      │                   │◀ Host {7, X} ────────────────┤                            │                 │
+//!      │                   ├─ Hosted {7, A} ─────────────▶│                            │                 │
+//!      │                   │                              │ routes X to A              │                 │
+//!      │                   │                              ├─ Placed {3, A} ─────────────────────────────▶│
+//!      │◀ switch to A ───────────────────────────────────────────────────────────────────────────────────┤
+//!      │                   │                              │◀ Gone {X} ───────────────────────────────────┤
+//!      ├─ login (key) ────▶│                              │                            │                 │
+//! ```
+//!
+//! The room stays on B all along. It keeps calling the client by its account id, and the
+//! hub sends these calls to C during the battle, where the apps may ignore them. Each time,
+//! the base app the client leaves gives the next one the globals the client is in, within
+//! the client's state, so it is still in the room when it comes back. It comes back to the
+//! least loaded base app, A here but maybe another one.
+//!
+//! # Losses
+//!
+//! When a base app's link closes while it still hosts clients or globals, a crash say,
+//! they are gone with it. The hub tells every other base app with a `Lost` for each, for
+//! it to give up on them: a room its clients were in, or a client that was in one of its
+//! rooms.
+//!
 //! # Hubs
 //!
-//! What is where is the base apps' to say, a hub only remembering it. So a cluster may have
-//! several hubs, which don't know each other: every app links with them all, and each
-//! base app tells every hub its status, and what it hosts with `ClientHere` and
-//! `GlobalHere`, to those that didn't ask it to. A hub linking again, started again say, is
-//! told everything the app hosts. An app asks one hub, the first it was given, until it
-//! fails, then the next.
+//! What is where is the base apps' to say, a hub only remembering it. So a cluster may
+//! have several hubs, which don't know each other: every app links with them all, and
+//! each base app tells every hub its status, and what it hosts with `Here`, to those that
+//! didn't ask it to. A hub linking again, started again say, is told everything the app
+//! hosts. An app asks one hub, the first it was given, until it fails, then the next.
 //!
 //! A hub just started doesn't know yet what the base apps host: for a moment it holds the
 //! calls for the globals it doesn't know, before having them hosted.
@@ -128,11 +192,11 @@
 //! # Observing
 //!
 //! An observer, such as `wgtk link gui`, links with the hub but never registers: it sends
-//! `Snapshot`, which the hub answers with `Snapshoted`, what it knows, a
-//! [`HubSnapshot`]: its apps with their players and load, the globals and where they are,
-//! and how many clients it routes calls to. Each app says
-//! what it is and where it is bound as it links, in its `Hello`. The snapshot travels as
-//! JSON, being for humans to look at.
+//! `Snapshot`, which the hub answers with `Snapshoted`, what it knows, a [`HubSnapshot`]:
+//! its apps with their players and load, the globals and where they are, how many clients
+//! it routes calls to, and how many are on their way to each app and from it. Each app says what it
+//! is and where it is bound as it links, in its `Hello`. The snapshot travels as JSON,
+//! being for humans to look at.
 //!
 //! [`LoginError::NoBaseApp`]: crate::app::login::element::LoginError::NoBaseApp
 //! [`EncodedCall`]: crate::app::entity::EncodedCall
@@ -147,7 +211,7 @@ mod hub;
 mod app;
 
 pub use snapshot::{HubAppSnapshot, HubAppState, HubGlobalSnapshot, HubSnapshot};
-pub use protocol::{ClientState, Message, Role, VERSION};
+pub use protocol::{ClientState, GlobalState, HostedId, HostedState, Message, Role, VERSION};
 pub use stream::{LinkEvent, LinkStream, LINK_POLL};
 pub use listener::{LinkId, LinkListener};
 pub use app::{AppLinkEvent, AppLinkStream, HubRequestId};

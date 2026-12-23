@@ -10,7 +10,7 @@ use tracing::{debug, info, instrument, warn};
 use rsa::rand_core::{OsRng, RngCore};
 use rsa::RsaPrivateKey;
 
-use wgtk::link::{AppLinkEvent, ClientState, LINK_POLL};
+use wgtk::link::{AppLinkEvent, ClientState, HostedState, LINK_POLL};
 use wgtk::app::login::element::LoginError;
 use wgtk::net::socket::PacketSocket;
 use wgtk::util::load::LoadMeter;
@@ -86,7 +86,7 @@ impl LoginThread {
 
             while let Some(event) = self.link.poll() {
 
-                let AppLinkEvent::ClientPlaced { pending: client, base_app } = event else { continue };
+                let AppLinkEvent::Placed { pending: client, base_app } = event else { continue };
 
                 let addr = client.addr;
                 match base_app {
@@ -102,7 +102,7 @@ impl LoginThread {
 
             }
 
-            self.link.tell_status(self.link.placing_clients_count() as u32, self.load_meter.load());
+            self.link.tell_status(self.link.placing_count() as u32, self.load_meter.load());
 
             let wait_start = Instant::now();
             let event = self.app.poll_until(wait_start + LINK_POLL);
@@ -166,12 +166,12 @@ impl LoginThread {
     /// their login until answered.
     fn place_client(&mut self, client: ClientState) {
 
-        if self.link.is_placing_client(|placing| placing.addr == client.addr) {
+        if self.link.is_placing(|placing| placing.addr == client.addr) {
             debug!(addr = %client.addr, "Ignored a login: its client is being placed");
             return;
         }
 
-        self.link.place_client(client.clone(), None, client);
+        self.link.place(HostedState::Client(client.clone()), None, client);
 
     }
 

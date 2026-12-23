@@ -15,7 +15,7 @@ pub use proxy::LoginProxy;
 
 /// A login app's links with the hubs, which place each client logging in, attached to its
 /// own placement. It places no global.
-type LoginLink = AppLinkStream<ClientState, ()>;
+type LoginLink = AppLinkStream<ClientState>;
 
 
 pub fn run(args: AppLoginArgs) -> CliResult<()> {

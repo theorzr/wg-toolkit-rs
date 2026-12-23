@@ -11,22 +11,21 @@
 //! | 1  | `Bye`           | to hub    |                            | unregisters a base app              |
 //! | 1  | `Bye`           | to app    |                            | exit                                |
 //! | 2  | `Status`        | to hub    | players, load              | its load, registering a base app    |
-//! | 3  | `ClientHost`    | to app    | request id, client         | host this client                    |
-//! | 4  | `ClientHosted`  | to hub    | request id, base app       | hosted there, or refused            |
-//! | 5  | `ClientPlace`   | to hub    | request id, client, global | have a base app host it             |
-//! | 6  | `ClientPlaced`  | to app    | request id, base app       | placed there, or nowhere            |
-//! | 7  | `ClientCall`    | both      | account id, data           | for the base app hosting the client |
-//! | 8  | `ClientGone`    | to hub    | account id                 | no longer hosts this client         |
-//! | 9  | `GlobalHost`    | to app    | request id, name, state    | host this global                    |
-//! | 10 | `GlobalHosted`  | to hub    | request id, hosted         | hosted it, or refused               |
-//! | 11 | `GlobalCall`    | both      | name, data                 | for the base app hosting the global |
-//! | 12 | `GlobalDropped` | to hub    | name                       | no longer hosts this global         |
-//! | 13 | `GlobalPlace`   | to hub    | request id, name, state    | have a base app host this global    |
-//! | 14 | `GlobalPlaced`  | to app    | request id, placed         | hosted somewhere, or nowhere        |
-//! | 15 | `Snapshot`      | to hub    |                            | asks what the hub knows             |
-//! | 16 | `Snapshoted`    | to app    | snapshot                   | what the hub knows                  |
-//! | 17 | `ClientHere`    | to hub    | account id                 | hosts this client                   |
-//! | 18 | `GlobalHere`    | to hub    | name                       | hosts this global                   |
+//! | 3  | `Host`          | to app    | request id, state          | host this                           |
+//! | 4  | `Hosted`        | to hub    | request id, base app       | hosted there, or refused            |
+//! | 5  | `Place`         | to hub    | request id, state, beside  | have a base app host this           |
+//! | 6  | `Placed`        | to app    | request id, base app       | placed there, or nowhere            |
+//! | 7  | `Call`          | both      | id, data                   | for the base app hosting it         |
+//! | 8  | `Here`          | to hub    | id                         | hosts it                            |
+//! | 9  | `Gone`          | to hub    | id                         | no longer hosts it                  |
+//! | 10 | `Lost`          | to app    | id                         | its base app is gone, with it       |
+//! | 11 | `Snapshot`      | to hub    |                            | asks what the hub knows             |
+//! | 12 | `Snapshoted`    | to app    | snapshot                   | what the hub knows                  |
+//!
+//! What a base app hosts, `Host` to `Lost`, is a client or a global. Its id is a kind
+//! (`u8`), 0 for a client or 1 for a global, then the client's account id or the global's
+//! name, see [`HostedId`]. Its state, which it is hosted from, is the same kind then the
+//! client, or the global's name and state, see [`HostedState`].
 //!
 //! A reply gives its request's id back, ids being local to a link and to the side asking.
 //! A base app's address is the one its clients are told, none for a refusal. A link
@@ -34,6 +33,7 @@
 
 use std::net::{SocketAddr, SocketAddrV4};
 use std::io::{self, Read};
+use std::fmt;
 
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
@@ -46,6 +46,10 @@ use super::snapshot::HubSnapshot;
 pub const VERSION: u8 = 5;
 /// What stands for the role of a hub, which has none, in its `Hello`.
 const NO_ROLE: u8 = 255;
+/// What stands for a client in what is hosted, before its id or its state.
+const CLIENT_KIND: u8 = 0;
+/// What stands for a global in what is hosted, before its id or its state.
+const GLOBAL_KIND: u8 = 1;
 
 /// What an app of a cluster is, as it introduces itself to its hubs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -109,6 +113,54 @@ pub struct ClientState {
     pub app_state: Vec<u8>,
 }
 
+/// A global a base app is to host, with all it needs to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GlobalState {
+    /// Its name, unique in the cluster.
+    pub name: String,
+    /// The state to host it from, the apps' own, empty for a global with none.
+    pub app_state: Vec<u8>,
+}
+
+/// What a base app hosts, by its id.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum HostedId {
+    /// The client of the player of this account id, see [`ClientState::account_id`].
+    Client(u64),
+    /// The global of this name.
+    Global(String),
+}
+
+/// What a base app is to host, with all it needs to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostedState {
+    /// A client.
+    Client(ClientState),
+    /// A global.
+    Global(GlobalState),
+}
+
+impl fmt::Display for HostedId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Client(account_id) => write!(f, "client:{account_id}"),
+            Self::Global(name) => f.write_str(name),
+        }
+    }
+}
+
+impl HostedState {
+
+    /// The id of what is to be hosted.
+    pub fn id(&self) -> HostedId {
+        match self {
+            Self::Client(client) => HostedId::Client(client.account_id),
+            Self::Global(global) => HostedId::Global(global.name.clone()),
+        }
+    }
+
+}
+
 /// A message on a link, see the module's documentation.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Message {
@@ -125,8 +177,8 @@ pub enum Message {
     /// Its sender leaves the link: from a base app, it unregisters, taking no more
     /// clients, its link kept for those it has until it exits; to one, it should exit.
     Bye,
-    /// How busy an app is, which any may tell. A base app must, to be registered with the
-    /// first one, once ready for clients.
+    /// How busy an app is, which any may tell, then regularly, to show it still runs. A base
+    /// app must, to be registered with the first one, once ready for clients.
     Status {
         /// Its number of players, those logging in for a login app.
         players: u32,
@@ -134,105 +186,61 @@ pub enum Message {
         /// taken at most. It is 0 when the app only waits, and above 1 when it is late.
         load: f32,
     },
-    /// A request to a base app to host a client.
-    ClientHost {
+    /// A request of the hub to a base app, to host a client or a global.
+    Host {
         /// The request's id, which its reply gives back.
         request_id: u32,
-        /// The client to host.
-        client: ClientState,
+        /// What to host.
+        state: HostedState,
     },
-    /// The reply to a `ClientHost`.
-    ClientHosted {
+    /// The reply to a `Host`.
+    Hosted {
         /// The id of the request it answers.
         request_id: u32,
-        /// The address of the base app hosting the client, as the client is told it, none
-        /// if it doesn't.
+        /// The address of the base app hosting it, as its clients are told it, none if it
+        /// refuses to.
         base_app: Option<SocketAddrV4>,
     },
-    /// A request of an app to the hub, to have a base app host a
-    /// client: the least loaded, itself included, or the one hosting a global.
-    ClientPlace {
+    /// A request of an app to the hub, to have a base app host a client or a global: the
+    /// least loaded, itself included, or the one hosting another global.
+    Place {
         /// The request's id, which its reply gives back.
         request_id: u32,
-        /// The client to place, logging in with its session key.
-        client: ClientState,
-        /// The name of the global whose base app should host it, a battle's say, none
-        /// for the least loaded.
-        global: Option<String>,
+        /// What to place. No global may have the name of a global placed.
+        state: HostedState,
+        /// The name of the global whose base app should host it, a battle's say, none for
+        /// the least loaded.
+        beside: Option<String>,
     },
-    /// The reply to a `ClientPlace`.
-    ClientPlaced {
+    /// The reply to a `Place`.
+    Placed {
         /// The id of the request it answers.
         request_id: u32,
-        /// The address of the base app hosting the client, as the client is told it, none
-        /// if none does.
+        /// The address of the base app hosting it, as its clients are told it, none if
+        /// none does.
         base_app: Option<SocketAddrV4>,
     },
-    /// A call for the base app hosting a client, routed by the hub.
-    ClientCall {
-        /// The id of the client's account, as its `ClientHost` gives it.
-        account_id: u64,
+    /// A call for a client or a global, which the hub sends to the base app hosting it.
+    Call {
+        /// What it is for.
+        id: HostedId,
         /// What the call says, the apps' own.
         data: Vec<u8>,
     },
-    /// A base app no longer hosting a client, which left it.
-    ClientGone {
-        /// The id of the client's account, as its `ClientHost` gives it.
-        account_id: u64,
+    /// A base app hosting a client or a global, told the hubs that didn't ask it to.
+    Here {
+        /// What it hosts.
+        id: HostedId,
     },
-    /// A request to a base app to host a global.
-    GlobalHost {
-        /// The request's id, which its reply gives back.
-        request_id: u32,
-        /// The global's name.
-        name: String,
-        /// The state to host it from, the apps' own, empty for a new global.
-        state: Vec<u8>,
+    /// A base app no longer hosting a client, which left it, or a global, which it dropped.
+    Gone {
+        /// What it hosted.
+        id: HostedId,
     },
-    /// The reply to a `GlobalHost`.
-    GlobalHosted {
-        /// The id of the request it answers.
-        request_id: u32,
-        /// Whether the base app hosts the global.
-        hosted: bool,
-    },
-    /// A call for the base app hosting a global, routed by the hub.
-    GlobalCall {
-        /// The global's name.
-        name: String,
-        /// What the call says, the apps' own.
-        data: Vec<u8>,
-    },
-    /// A base app hosting a client, told the hubs that didn't ask it to.
-    ClientHere {
-        /// The id of the client's account, as its `ClientHost` gives it.
-        account_id: u64,
-    },
-    /// A base app hosting a global, told the hubs that didn't ask it to.
-    GlobalHere {
-        /// The global's name.
-        name: String,
-    },
-    /// A base app no longer hosting a global, which it dropped.
-    GlobalDropped {
-        /// The global's name.
-        name: String,
-    },
-    /// A request of a base app to the hub, to have a base app host a global.
-    GlobalPlace {
-        /// The request's id, which its reply gives back.
-        request_id: u32,
-        /// The global's name, which no global may have yet.
-        name: String,
-        /// The state to host it from, the apps' own.
-        state: Vec<u8>,
-    },
-    /// The reply to a `GlobalPlace`.
-    GlobalPlaced {
-        /// The id of the request it answers.
-        request_id: u32,
-        /// Whether a base app hosts the global.
-        placed: bool,
+    /// A client or a global gone with the base app hosting it, told every other base app.
+    Lost {
+        /// What is lost.
+        id: HostedId,
     },
     /// An observer's request to the hub, for what it knows, see `Snapshoted`.
     Snapshot,
@@ -278,79 +286,48 @@ impl Message {
                 buf.write_u32(*players)?;
                 buf.write_f32(*load)?;
             }
-            Self::ClientHost { request_id, client } => {
+            Self::Host { request_id, state } => {
                 buf.write_u8(3)?;
                 buf.write_u32(*request_id)?;
-                write_client(buf, client)?;
+                write_state(buf, state)?;
             }
-            Self::ClientHosted { request_id, base_app } => {
+            Self::Hosted { request_id, base_app } => {
                 buf.write_u8(4)?;
                 buf.write_u32(*request_id)?;
                 write_addr(buf, *base_app)?;
             }
-            Self::ClientPlace { request_id, client, global } => {
+            Self::Place { request_id, state, beside } => {
                 buf.write_u8(5)?;
                 buf.write_u32(*request_id)?;
-                write_client(buf, client)?;
-                buf.write_string_variable(global.as_deref().unwrap_or_default())?;
+                write_state(buf, state)?;
+                buf.write_string_variable(beside.as_deref().unwrap_or_default())?;
             }
-            Self::ClientPlaced { request_id, base_app } => {
+            Self::Placed { request_id, base_app } => {
                 buf.write_u8(6)?;
                 buf.write_u32(*request_id)?;
                 write_addr(buf, *base_app)?;
             }
-            Self::ClientCall { account_id, data } => {
+            Self::Call { id, data } => {
                 buf.write_u8(7)?;
-                buf.write_u64(*account_id)?;
+                write_id(buf, id)?;
                 write_data(buf, data)?;
             }
-            Self::ClientGone { account_id } => {
+            Self::Here { id } => {
                 buf.write_u8(8)?;
-                buf.write_u64(*account_id)?;
+                write_id(buf, id)?;
             }
-            Self::GlobalHost { request_id, name, state } => {
+            Self::Gone { id } => {
                 buf.write_u8(9)?;
-                buf.write_u32(*request_id)?;
-                buf.write_string_variable(name)?;
-                write_data(buf, state)?;
+                write_id(buf, id)?;
             }
-            Self::GlobalHosted { request_id, hosted } => {
+            Self::Lost { id } => {
                 buf.write_u8(10)?;
-                buf.write_u32(*request_id)?;
-                buf.write_u8(u8::from(*hosted))?;
+                write_id(buf, id)?;
             }
-            Self::GlobalCall { name, data } => {
-                buf.write_u8(11)?;
-                buf.write_string_variable(name)?;
-                write_data(buf, data)?;
-            }
-            Self::GlobalDropped { name } => {
-                buf.write_u8(12)?;
-                buf.write_string_variable(name)?;
-            }
-            Self::GlobalPlace { request_id, name, state } => {
-                buf.write_u8(13)?;
-                buf.write_u32(*request_id)?;
-                buf.write_string_variable(name)?;
-                write_data(buf, state)?;
-            }
-            Self::GlobalPlaced { request_id, placed } => {
-                buf.write_u8(14)?;
-                buf.write_u32(*request_id)?;
-                buf.write_u8(u8::from(*placed))?;
-            }
-            Self::Snapshot => buf.write_u8(15)?,
+            Self::Snapshot => buf.write_u8(11)?,
             Self::Snapshoted { snapshot } => {
-                buf.write_u8(16)?;
+                buf.write_u8(12)?;
                 write_json(buf, snapshot)?;
-            }
-            Self::ClientHere { account_id } => {
-                buf.write_u8(17)?;
-                buf.write_u64(*account_id)?;
-            }
-            Self::GlobalHere { name } => {
-                buf.write_u8(18)?;
-                buf.write_string_variable(name)?;
             }
         }
         Ok(())
@@ -374,64 +351,33 @@ impl Message {
                 players: buf.read_u32()?,
                 load: buf.read_f32()?,
             },
-            3 => Self::ClientHost {
+            3 => Self::Host {
                 request_id: buf.read_u32()?,
-                client: read_client(&mut buf)?,
+                state: read_state(&mut buf)?,
             },
-            4 => Self::ClientHosted {
-                request_id: buf.read_u32()?,
-                base_app: read_addr(&mut buf)?,
-            },
-            5 => Self::ClientPlace {
-                request_id: buf.read_u32()?,
-                client: read_client(&mut buf)?,
-                global: Some(buf.read_string_variable()?).filter(|global| !global.is_empty()),
-            },
-            6 => Self::ClientPlaced {
+            4 => Self::Hosted {
                 request_id: buf.read_u32()?,
                 base_app: read_addr(&mut buf)?,
             },
-            7 => Self::ClientCall {
-                account_id: buf.read_u64()?,
+            5 => Self::Place {
+                request_id: buf.read_u32()?,
+                state: read_state(&mut buf)?,
+                beside: Some(buf.read_string_variable()?).filter(|name| !name.is_empty()),
+            },
+            6 => Self::Placed {
+                request_id: buf.read_u32()?,
+                base_app: read_addr(&mut buf)?,
+            },
+            7 => Self::Call {
+                id: read_id(&mut buf)?,
                 data: read_data(&mut buf)?,
             },
-            8 => Self::ClientGone {
-                account_id: buf.read_u64()?,
-            },
-            9 => Self::GlobalHost {
-                request_id: buf.read_u32()?,
-                name: buf.read_string_variable()?,
-                state: read_data(&mut buf)?,
-            },
-            10 => Self::GlobalHosted {
-                request_id: buf.read_u32()?,
-                hosted: buf.read_u8()? != 0,
-            },
-            11 => Self::GlobalCall {
-                name: buf.read_string_variable()?,
-                data: read_data(&mut buf)?,
-            },
-            12 => Self::GlobalDropped {
-                name: buf.read_string_variable()?,
-            },
-            13 => Self::GlobalPlace {
-                request_id: buf.read_u32()?,
-                name: buf.read_string_variable()?,
-                state: read_data(&mut buf)?,
-            },
-            14 => Self::GlobalPlaced {
-                request_id: buf.read_u32()?,
-                placed: buf.read_u8()? != 0,
-            },
-            15 => Self::Snapshot,
-            16 => Self::Snapshoted {
+            8 => Self::Here { id: read_id(&mut buf)? },
+            9 => Self::Gone { id: read_id(&mut buf)? },
+            10 => Self::Lost { id: read_id(&mut buf)? },
+            11 => Self::Snapshot,
+            12 => Self::Snapshoted {
                 snapshot: read_json(&mut buf)?,
-            },
-            17 => Self::ClientHere {
-                account_id: buf.read_u64()?,
-            },
-            18 => Self::GlobalHere {
-                name: buf.read_string_variable()?,
             },
             id => return Err(io::Error::new(io::ErrorKind::InvalidData, format!("unknown message {id}"))),
         };
@@ -441,6 +387,56 @@ impl Message {
         Ok(message)
     }
 
+}
+
+/// Write the id of what a base app hosts, its kind then its account id or its name.
+fn write_id(buf: &mut Vec<u8>, id: &HostedId) -> io::Result<()> {
+    match id {
+        HostedId::Client(account_id) => {
+            buf.write_u8(CLIENT_KIND)?;
+            buf.write_u64(*account_id)
+        }
+        HostedId::Global(name) => {
+            buf.write_u8(GLOBAL_KIND)?;
+            buf.write_string_variable(name)
+        }
+    }
+}
+
+/// Read the id of what a base app hosts, see [`write_id`].
+fn read_id(buf: &mut &[u8]) -> io::Result<HostedId> {
+    match buf.read_u8()? {
+        CLIENT_KIND => Ok(HostedId::Client(buf.read_u64()?)),
+        GLOBAL_KIND => Ok(HostedId::Global(buf.read_string_variable()?)),
+        kind => Err(invalid_data(format!("unknown kind {kind} of what is hosted"))),
+    }
+}
+
+/// Write what a base app is to host, its kind then what it is hosted from.
+fn write_state(buf: &mut Vec<u8>, state: &HostedState) -> io::Result<()> {
+    match state {
+        HostedState::Client(client) => {
+            buf.write_u8(CLIENT_KIND)?;
+            write_client(buf, client)
+        }
+        HostedState::Global(global) => {
+            buf.write_u8(GLOBAL_KIND)?;
+            buf.write_string_variable(&global.name)?;
+            write_data(buf, &global.app_state)
+        }
+    }
+}
+
+/// Read what a base app is to host, see [`write_state`].
+fn read_state(buf: &mut &[u8]) -> io::Result<HostedState> {
+    match buf.read_u8()? {
+        CLIENT_KIND => Ok(HostedState::Client(read_client(buf)?)),
+        GLOBAL_KIND => Ok(HostedState::Global(GlobalState {
+            name: buf.read_string_variable()?,
+            app_state: read_data(buf)?,
+        })),
+        kind => Err(invalid_data(format!("unknown kind {kind} of what to host"))),
+    }
 }
 
 /// Write a client: its login key, address, blowfish key, name, real base app, account id
@@ -540,6 +536,11 @@ mod tests {
         }
     }
 
+    /// A global of a test.
+    fn global() -> HostedState {
+        HostedState::Global(GlobalState { name: "training".to_string(), app_state: vec![6] })
+    }
+
     /// Each message reads back as it was written.
     #[test]
     fn message_round_trip() {
@@ -559,48 +560,32 @@ mod tests {
                 load: 0.25,
             },
             Message::Bye,
-            Message::ClientHost {
-                request_id: 7,
-                client: client(0xDEADBEEF),
-            },
-            Message::ClientHosted { request_id: 7, base_app: None },
-            Message::ClientHosted {
+            Message::Host { request_id: 7, state: HostedState::Client(client(0xDEADBEEF)) },
+            Message::Host { request_id: 7, state: global() },
+            Message::Hosted { request_id: 7, base_app: None },
+            Message::Hosted {
                 request_id: 7,
                 base_app: Some("127.0.0.1:20017".parse().unwrap()),
             },
-            Message::ClientPlace {
+            Message::Place {
                 request_id: 8,
-                client: client(0xCAFE),
-                global: None,
+                state: HostedState::Client(client(0xCAFE)),
+                beside: Some("battle:3".to_string()),
             },
-            Message::ClientPlace {
+            Message::Place {
                 request_id: 8,
-                client: client(0xCAFE),
-                global: Some("battle:3".to_string()),
+                state: global(),
+                beside: None,
             },
-            Message::ClientPlaced {
+            Message::Placed {
                 request_id: 8,
                 base_app: Some("127.0.0.1:20018".parse().unwrap()),
             },
-            Message::ClientCall { account_id: 42, data: vec![1, 2, 3] },
-            Message::ClientCall { account_id: 42, data: Vec::new() },
-            Message::ClientGone { account_id: 42 },
-            Message::GlobalHost {
-                request_id: 9,
-                name: "training".to_string(),
-                state: Vec::new(),
-            },
-            Message::GlobalHosted { request_id: 9, hosted: true },
-            Message::GlobalCall { name: "training".to_string(), data: vec![4, 5] },
-            Message::GlobalDropped { name: "training".to_string() },
-            Message::GlobalPlace {
-                request_id: 10,
-                name: "battle".to_string(),
-                state: vec![6],
-            },
-            Message::GlobalPlaced { request_id: 10, placed: false },
-            Message::ClientHere { account_id: 42 },
-            Message::GlobalHere { name: "training".to_string() },
+            Message::Call { id: HostedId::Client(42), data: vec![1, 2, 3] },
+            Message::Call { id: global().id(), data: Vec::new() },
+            Message::Here { id: HostedId::Client(42) },
+            Message::Gone { id: global().id() },
+            Message::Lost { id: HostedId::Client(42) },
             Message::Snapshot,
             Message::Snapshoted { snapshot: snapshot() },
         ] {
@@ -623,7 +608,16 @@ mod tests {
     fn snapshot() -> HubSnapshot {
         HubSnapshot::new(
             "127.0.0.1:20019".parse().unwrap(),
-            vec![HubAppSnapshot::new(LinkId(3), Role::Base, Some("127.0.0.1:20017".parse().unwrap()), HubAppState::Registered, 2, 0.25)],
+            vec![HubAppSnapshot::new(
+                LinkId(3),
+                Role::Base,
+                Some("127.0.0.1:20017".parse().unwrap()),
+                HubAppState::Registered,
+                2,
+                1,
+                1,
+                0.25,
+            )],
             vec![HubGlobalSnapshot::new("training".to_string(), Some(LinkId(3)), 0)],
             1,
         )

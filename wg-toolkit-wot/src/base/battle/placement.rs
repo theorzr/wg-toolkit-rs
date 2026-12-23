@@ -105,12 +105,12 @@ impl BattlePlacement {
 
     }
 
-    /// Read a placement from the state of a `GlobalHost`.
+    /// Read a placement from the state of a `Host`.
     pub fn from_bytes(data: &[u8]) -> io::Result<Self> {
         serde_json::from_slice(data).map_err(|e| invalid_data(&format!("Invalid battle placement: {e}")))
     }
 
-    /// Its bytes, as a `GlobalPlace` carries them.
+    /// Its bytes, as a `Place` carries them.
     pub fn to_bytes(&self) -> Vec<u8> {
         serde_json::to_vec(self).expect("a battle placement is always written")
     }

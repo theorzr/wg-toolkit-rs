@@ -48,8 +48,10 @@ use blowfish::cipher::KeyInit;
 use blowfish::Blowfish;
 use glam::Vec2;
 
+use wgtk::link::{
+    AppLinkEvent, AppLinkStream, ClientState, GlobalState, HostedId, HostedState, HubRequestId, Role,
+};
 use wgtk::app::entity::{AnyComponent, AnyEntity, ComponentKey, EntityId, EntityKey, Pickle};
-use wgtk::link::{AppLinkEvent, AppLinkStream, ClientState, HubRequestId, Role};
 use wgtk::pickle::{self, Value as PickleValue};
 use wgtk::app::dispatch::MethodCall;
 use wgtk::net::socket::PacketSocket;
@@ -185,6 +187,11 @@ const CONSUMABLES: [i64; 3] = [1531, 1019, 507];
 const DRAINING_TEXT: &str = "This server is draining: once your battle is over, you will move \
     to another one, and once you leave your training room, you will have to log in again.";
 
+/// What a player whose training room was on a server that stopped is told, in a
+/// notification in their garage. Our choice.
+const PREBATTLE_LOST_TEXT: &str = "The server hosting your training room stopped: create \
+    another one, or join one from the list.";
+
 /// What a player picking a training room's map that isn't played in training rooms is
 /// told, in a notification in their garage, the map or its mode refused. Our choice.
 const UNPLAYED_MAP_TEXT: &str = "This map or this game mode isn't played in training rooms \
@@ -242,7 +249,7 @@ pub struct BaseServer {
     advertise: Vec<AdvertiseRule>,
     /// Its link with the hub, which hands it clients and globals,
     /// and places its own.
-    link: AppLinkStream<ClientKey, PendingGlobal>,
+    link: AppLinkStream<PendingPlacement>,
     /// When it next forgets the clients that never logged in, see
     /// [`Self::forget_absent_clients`].
     next_forget: Instant,
@@ -292,9 +299,11 @@ pub struct BaseServer {
     training_requests: TrainingRequests,
 }
 
-/// A global it asked the hub to place, with what follows once placed.
+/// What it asked the hub to place, with what follows once placed.
 #[derive(Debug)]
-pub enum PendingGlobal {
+pub enum PendingPlacement {
+    /// A client, switched there once placed.
+    Client(ClientKey),
     /// A prebattle the training global created, whose creator is told if none hosts it.
     Prebattle {
         /// Its creator's account id.
@@ -328,7 +337,7 @@ struct BattleClient {
 }
 
 /// A client the hub handed over, or another base app placed here, see
-/// [`AppLinkEvent::HostClient`].
+/// [`AppLinkEvent::Host`].
 #[derive(Debug)]
 struct LoginClient {
     /// Where it is, whose IP its login must come from.
@@ -361,7 +370,7 @@ impl BaseServer {
         script: Script,
         game_dir: &Path,
         args: &BaseArgs,
-        link: AppLinkStream<ClientKey, PendingGlobal>,
+        link: AppLinkStream<PendingPlacement>,
     ) -> CliResult<Self> {
 
         let addr = app_addr(&socket)?;
@@ -630,33 +639,27 @@ impl BaseServer {
 
         while let Some(event) = self.link.poll() {
             match event {
-                AppLinkEvent::HostClient { request_id, client } => {
-
-                    let hosted = login_client(&client)
-                        .filter(|login_client| self.takes_client(login_client))
-                        .map(|login_client| self.login_clients.insert(client.login_key, login_client))
-                        .is_some();
-
-                    let base_app = advertise::advertised(&self.advertise, self.addr, client.addr);
-                    if let Err(e) = self.link.client_hosted(request_id, client.account_id, hosted.then_some(base_app)) {
-                        warn!(addr = %client.addr, "Failed to answer the hub: {e}");
+                AppLinkEvent::Host { request_id, state } => {
+                    self.host(request_id, state);
+                }
+                AppLinkEvent::Placed { pending, base_app } => {
+                    match pending {
+                        PendingPlacement::Client(client) => self.client_placed(client, base_app),
+                        PendingPlacement::Prebattle { creator_id } => self.prebattle_placed(creator_id, base_app.is_some()),
+                        PendingPlacement::Battle(battle) => self.battle_placed(battle, base_app.is_some()),
                     }
-
                 }
-                AppLinkEvent::ClientPlaced { pending, base_app } => {
-                    self.client_placed(pending, base_app);
+                AppLinkEvent::Call { id, data } => {
+                    match id {
+                        HostedId::Client(account_id) => self.receive_mail(account_id, &data),
+                        HostedId::Global(name) => self.global_call(&name, &data),
+                    }
                 }
-                AppLinkEvent::ClientCall { account_id, data } => {
-                    self.receive_mail(account_id, &data);
-                }
-                AppLinkEvent::HostGlobal { request_id, name, state } => {
-                    self.host_global(request_id, name, &state);
-                }
-                AppLinkEvent::GlobalPlaced { pending, placed } => {
-                    self.global_placed(pending, placed);
-                }
-                AppLinkEvent::GlobalCall { name, data } => {
-                    self.global_call(&name, &data);
+                AppLinkEvent::Lost { id } => {
+                    match id {
+                        HostedId::Client(account_id) => self.client_lost(account_id),
+                        HostedId::Global(name) => self.global_lost(&name),
+                    }
                 }
                 AppLinkEvent::Bye => {
                     return false;
@@ -665,6 +668,33 @@ impl BaseServer {
         }
 
         true
+
+    }
+
+    /// Host a client or a global the hub asks, as its request of this id, see
+    /// [`Self::host_global`], its link refusing those asked while it drains.
+    fn host(&mut self, request_id: HubRequestId, state: HostedState) {
+
+        let id = state.id();
+        let base_app = match state {
+            HostedState::Client(client) => {
+
+                let hosted = login_client(&client)
+                    .filter(|login_client| self.takes_client(login_client))
+                    .map(|login_client| self.login_clients.insert(client.login_key, login_client))
+                    .is_some();
+
+                hosted.then(|| advertise::advertised(&self.advertise, self.addr, client.addr))
+
+            }
+            HostedState::Global(global) => {
+                self.host_global(&global).then_some(self.addr)
+            }
+        };
+
+        if let Err(e) = self.link.hosted(request_id, id, base_app) {
+            warn!("Failed to answer the hub: {e}");
+        }
 
     }
 
@@ -710,25 +740,106 @@ impl BaseServer {
                 }
             }
             AccountMail::Left(name) => {
-
-                if let Some(joined) = self.globals_joined.get_mut(&account_id) {
-                    joined.retain(|joined_name| *joined_name != name);
-                    if joined.is_empty() {
-                        self.globals_joined.remove(&account_id);
-                    }
-                }
-
-                if matches!(name, GlobalName::Prebattle(_)) {
-                    if let Some(call) = self.training_requests.take_after_leave(account_id) {
-                        self.call_global(GlobalName::Training, call.to_bytes());
-                    }
-                }
-
+                self.left_global(account_id, name);
             }
             AccountMail::Fight { battle, vehicle_id } => {
                 self.fight(account_id, battle, vehicle_id);
             }
         }
+
+    }
+
+    /// The player of this account id is no longer in the global of this name: out of its
+    /// prebattle, it makes the call it left it for, if any.
+    fn left_global(&mut self, account_id: u64, name: GlobalName) {
+
+        if let Some(joined) = self.globals_joined.get_mut(&account_id) {
+            joined.retain(|joined_name| *joined_name != name);
+            if joined.is_empty() {
+                self.globals_joined.remove(&account_id);
+            }
+        }
+
+        if matches!(name, GlobalName::Prebattle(_)) {
+            if let Some(call) = self.training_requests.take_after_leave(account_id) {
+                self.call_global(GlobalName::Training, call.to_bytes());
+            }
+        }
+
+    }
+
+    /// The client of the player of this account id is gone with its base app: it is taken
+    /// out of the prebattle it is in here, if any, no one else telling it.
+    fn client_lost(&mut self, account_id: u64) {
+
+        let prebattle = self.prebattles.iter()
+            .find(|(_, prebattle)| prebattle.has_player(account_id))
+            .map(|(&id, _)| id);
+
+        if let Some(id) = prebattle {
+            self.prebattle_call(id, PrebattleCall::Gone { account_id });
+        }
+
+    }
+
+    /// The global of this name is gone with its base app. The training list starts again
+    /// empty on another one, so it is told of the prebattles here.
+    fn global_lost(&mut self, name: &str) {
+        match GlobalName::from_link(name) {
+            Some(GlobalName::Training) => {
+                for &id in self.prebattles.keys() {
+                    self.list_prebattle(id);
+                }
+            }
+            Some(GlobalName::Prebattle(id)) => {
+                self.prebattle_lost(id);
+            }
+            // Its fighters were on its base app, gone too.
+            Some(GlobalName::Battle(_)) |
+            None => {}
+        }
+    }
+
+    /// The prebattle of this id is gone with its base app: it is no longer listed, and its
+    /// players here are out of it, told why.
+    fn prebattle_lost(&mut self, id: EntityId) {
+
+        let name = GlobalName::Prebattle(id);
+        if let Some(training) = &mut self.training {
+            training.closed(id);
+        }
+
+        for login_client in self.login_clients.values_mut() {
+            login_client.globals_joined.retain(|joined_name| *joined_name != name);
+        }
+
+        let account_ids = self.globals_joined.iter()
+            .filter(|(_, joined)| joined.contains(&name))
+            .map(|(&account_id, _)| account_id)
+            .collect::<Vec<_>>();
+
+        for account_id in account_ids {
+            info!(account_id, prebattle = %id, "Took a player out of a lost prebattle");
+            if let Err(e) = self.tell_prebattle_lost(account_id) {
+                warn!(account_id, "Failed to tell a player its prebattle is lost: {e}");
+            }
+            self.left_global(account_id, name);
+        }
+
+    }
+
+    /// Kick the player of this account id out of its prebattle, gone, on its client, if on
+    /// its account, and tell it why, see [`PREBATTLE_LOST_TEXT`].
+    fn tell_prebattle_lost(&mut self, account_id: u64) -> io::Result<()> {
+
+        let Some(client) = self.account_client(account_id) else { return Ok(()) };
+        let Some(&account) = self.accounts.get(&client) else { return Ok(()) };
+
+        let mut courier = AccountCourier::new(&mut self.app, &self.link);
+        Prebattle::kick_from_lost(&mut courier, account_id)?;
+
+        let notification = popup_notification("Training room lost", PREBATTLE_LOST_TEXT);
+        self.app.entity(account)?.receiveNotification(notification)
 
     }
 
@@ -823,7 +934,7 @@ impl BaseServer {
 
     /// Tell the hub it no longer hosts the global of this name.
     fn drop_global(&mut self, name: GlobalName) {
-        self.link.global_dropped(name.to_link());
+        self.link.gone(HostedId::Global(name.to_link()));
     }
 
     /// Whether it has no client left, nor any switching to it, those it switched to
@@ -844,7 +955,7 @@ impl BaseServer {
 
         let Some(host) = self.client_host(client, fighter) else { return };
         let global = fighter.map(|fighter| GlobalName::Battle(fighter.battle()).to_link());
-        self.link.place_client(host, global, client);
+        self.link.place(HostedState::Client(host), global, PendingPlacement::Client(client));
 
     }
 
@@ -908,7 +1019,7 @@ impl BaseServer {
     fn switch_handed_over(&mut self, client: ClientKey, base_app: SocketAddrV4) {
 
         if let Some(player) = self.players.remove(&client) {
-            self.link.client_gone(player.id);
+            self.link.gone(HostedId::Client(player.id));
             self.globals_joined.remove(&player.id);
             self.training_requests.take_after_leave(player.id);
         }
@@ -997,7 +1108,7 @@ impl BaseServer {
 
         for login_client in absent {
             info!(addr = %login_client.addr, name = %login_client.player.name, "Forgot a client: it never logged in");
-            self.link.client_gone(login_client.player.id);
+            self.link.gone(HostedId::Client(login_client.player.id));
             for name in login_client.globals_joined {
                 self.global_gone(name, login_client.player.id);
             }
@@ -1053,7 +1164,7 @@ impl BaseServer {
 
         if let Some(player) = self.players.remove(&client) {
 
-            self.link.client_gone(player.id);
+            self.link.gone(HostedId::Client(player.id));
             self.training_requests.take_after_leave(player.id);
             for name in self.globals_joined.remove(&player.id).unwrap_or_default() {
                 self.global_gone(name, player.id);
@@ -1370,7 +1481,7 @@ impl BaseServer {
 
         info!(battle = id, fighters = fighters.len(), "Launched a battle on {}", self.maps.def(map).name);
         let pending = PendingBattle { id, fighters, prebattle: None };
-        self.place_global(GlobalName::Battle(id), placement.to_bytes(), PendingGlobal::Battle(pending));
+        self.place_global(GlobalName::Battle(id), placement.to_bytes(), PendingPlacement::Battle(pending));
 
     }
 
@@ -1797,7 +1908,7 @@ impl BaseServer {
 
     /// Send a call to the global of this name, wherever it is.
     fn call_global(&self, name: GlobalName, data: Vec<u8>) {
-        if let Err(e) = self.link.call_global(name.to_link(), data) {
+        if let Err(e) = self.link.call(HostedId::Global(name.to_link()), data) {
             warn!(?name, "Failed to call a global: {e}");
         }
     }
@@ -1957,33 +2068,26 @@ impl BaseServer {
         }
     }
 
-    /// Host a global the hub asks, as its request of this id, by its name, from
-    /// this state, its link refusing those asked while it drains. Hosting one again
+    /// Host this global from its state. Whether it hosts it. Hosting one again
     /// keeps it: the hub forgets its globals when their link is lost.
-    fn host_global(&mut self, request_id: HubRequestId, name: String, state: &[u8]) {
-
-        let hosted = match GlobalName::from_link(&name) {
+    fn host_global(&mut self, global: &GlobalState) -> bool {
+        match GlobalName::from_link(&global.name) {
             Some(GlobalName::Training) => {
                 self.training.get_or_insert_with(Training::new);
-                info!(name, "Hosted a global");
+                info!(name = global.name, "Hosted a global");
                 true
             }
             Some(GlobalName::Prebattle(id)) => {
-                self.host_prebattle(id, state)
+                self.host_prebattle(id, &global.app_state)
             }
             Some(GlobalName::Battle(id)) => {
-                self.host_battle(id, state)
+                self.host_battle(id, &global.app_state)
             }
             None => {
-                debug!(name, "Refused to host a global: unknown");
+                debug!(name = global.name, "Refused to host a global: unknown");
                 false
             }
-        };
-
-        if let Err(e) = self.link.global_hosted(request_id, &name, hosted) {
-            warn!(name, "Failed to answer the hub: {e}");
         }
-
     }
 
     /// Host the prebattle of this id, from its setup as this state, see
@@ -2108,7 +2212,7 @@ impl BaseServer {
         match call {
             TrainingCall::Create { player, settings } => {
                 let setup = training.create(player, settings);
-                let pending = PendingGlobal::Prebattle { creator_id: setup.creator().id };
+                let pending = PendingPlacement::Prebattle { creator_id: setup.creator().id };
                 self.place_global(GlobalName::Prebattle(setup.id()), setup.to_bytes(), pending);
             }
             TrainingCall::Join { player, prebattle } => {
@@ -2144,22 +2248,12 @@ impl BaseServer {
 
     }
 
-    /// Ask the hub to place a global of this name, hosted from this state on its
-    /// least loaded base app, see [`Self::host_global`], what follows once placed coming
-    /// with its reply, see [`Self::global_placed`].
-    fn place_global(&mut self, name: GlobalName, state: Vec<u8>, pending: PendingGlobal) {
-
-        self.link.place_global(name.to_link(), state, pending);
-
-    }
-
-    /// The hub answered the placement of a global, placed somewhere or nowhere,
-    /// see [`Self::prebattle_placed`] and [`Self::battle_placed`].
-    fn global_placed(&mut self, pending: PendingGlobal, placed: bool) {
-        match pending {
-            PendingGlobal::Prebattle { creator_id } => self.prebattle_placed(creator_id, placed),
-            PendingGlobal::Battle(battle) => self.battle_placed(battle, placed),
-        }
+    /// Ask the hub to place a global of this name, hosted from this state on its least
+    /// loaded base app, see [`Self::host_global`]. What follows once placed comes with its
+    /// reply, see [`Self::prebattle_placed`] and [`Self::battle_placed`].
+    fn place_global(&mut self, name: GlobalName, app_state: Vec<u8>, pending: PendingPlacement) {
+        let global = GlobalState { name: name.to_link(), app_state };
+        self.link.place(HostedState::Global(global), None, pending);
     }
 
     /// The hub answered the placement of the prebattle of this creator's account
@@ -2261,7 +2355,7 @@ impl BaseServer {
             fighters: players.into_iter().collect(),
             prebattle: Some(id),
         };
-        self.place_global(GlobalName::Battle(battle), placement.to_bytes(), PendingGlobal::Battle(pending));
+        self.place_global(GlobalName::Battle(battle), placement.to_bytes(), PendingPlacement::Battle(pending));
 
     }
 

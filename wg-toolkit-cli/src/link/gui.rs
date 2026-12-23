@@ -281,7 +281,7 @@ impl ObservedHub {
         ui.label(RichText::new(role_name(app.role())).strong());
         ui.monospace(app.bind().map(|bind| bind.to_string()).unwrap_or_default());
         show_state(ui, app);
-        ui.monospace(format!("{:>7}", app.players()));
+        show_clients(ui, app);
         // Each app of the snapshot got its load in its history with it.
         self.load_histories[&app.link()].show(ui, app.load());
 
@@ -367,6 +367,23 @@ fn show_totals(ui: &mut egui::Ui, snapshot: &HubSnapshot) {
         ui.label(format!("{} clients routed", snapshot.routed_clients()));
     });
 
+}
+
+/// Show the clients of an app, then those on their way to it and from it, if any.
+fn show_clients(ui: &mut egui::Ui, app: &HubAppSnapshot) {
+    ui.horizontal(|ui| {
+        ui.monospace(format!("{:>7}", app.players()));
+        if app.arriving_clients() != 0 {
+            let arriving = RichText::new(format!("+{}", app.arriving_clients())).monospace();
+            ui.colored_label(WARNING_COLOR, arriving)
+                .on_hover_text("Arriving: on their way here, not logged in yet");
+        }
+        if app.leaving_clients() != 0 {
+            let leaving = RichText::new(format!("-{}", app.leaving_clients())).monospace();
+            ui.colored_label(WARNING_COLOR, leaving)
+                .on_hover_text("Leaving: on their way to another base app");
+        }
+    });
 }
 
 /// The name of a role, for the user.

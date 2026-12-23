@@ -1,7 +1,7 @@
 //! The globals a base app hosts: what lives once in the cluster, apart from the
-//! players, on the base app the hub picks by load, see `Message::GlobalHost`.
+//! players, on the base app the hub picks by load, see `Message::Host`.
 //! Each has its name, see [`GlobalName`], by which the other base apps call it, see
-//! `Message::GlobalCall`, each kind with calls of its own. Their players stay on their
+//! `Message::Call`, each kind with calls of its own. Their players stay on their
 //! own base app, and are reached by account id, see the `courier` module:
 //!
 //! ```text
@@ -13,7 +13,7 @@
 //! Each kind is a module of the base app, `training`, `prebattle` and `battle`, kept in a
 //! field of its own, a name only meeting the link.
 //! A battle takes no calls: its fighters are switched to its base app, which they then
-//! talk to as avatars, see `Message::ClientPlace`.
+//! talk to as avatars, see `Message::Place`.
 //!
 //! A global tells the base app of each of its players that it joined or left it, see
 //! [`AccountMail::Joined`], so that the base app knows which globals to tell when the

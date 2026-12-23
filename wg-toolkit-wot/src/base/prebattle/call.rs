@@ -113,12 +113,12 @@ impl PrebattleSetup {
 
 impl PrebattleCall {
 
-    /// Read a call from the data of a `GlobalCall`.
+    /// Read a call from the data of a `Call`.
     pub fn from_bytes(data: &[u8]) -> io::Result<Self> {
         serde_json::from_slice(data).map_err(|e| invalid_data(&format!("Invalid call to a prebattle: {e}")))
     }
 
-    /// Its bytes, as a `GlobalCall` carries them.
+    /// Its bytes, as a `Call` carries them.
     pub fn to_bytes(&self) -> Vec<u8> {
         serde_json::to_vec(self).expect("a prebattle call is always written")
     }
