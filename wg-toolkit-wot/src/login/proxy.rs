@@ -69,7 +69,7 @@ impl LoginProxy {
 
             while let Some(event) = self.link.poll() {
 
-                let HubLinkEvent::Placed { pending: client, base_app } = event else { continue };
+                let HubLinkEvent::Placed { pending: client, base_app, .. } = event else { continue };
 
                 let addr = client.addr;
                 match base_app {

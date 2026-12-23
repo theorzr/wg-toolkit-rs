@@ -4,7 +4,7 @@
 //! clients and globals. Draining, it unregisters and refuses what it is still asked to
 //! host, see the [`super`] module's "Draining".
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{SocketAddrV4, ToSocketAddrs};
 use std::time::{Duration, Instant};
 use std::io;
@@ -34,15 +34,26 @@ pub struct HubLink<P> {
     draining: bool,
     /// The id its next request gets, wrapping around.
     next_request_id: u32,
-    /// What the app attached to each placement, by the id of the request waiting for a
-    /// reply.
-    placements: HashMap<u32, P>,
+    /// What it asked the hub to place, by the id of the request waiting for a reply.
+    placements: HashMap<u32, Placement<P>>,
+    /// The names of the globals it is moving to another base app, until the app is told how
+    /// it went, see [`Self::place`].
+    moving_globals: HashSet<String>,
     /// How many times it hosts each client or global: twice for a client while it is
     /// replaced by another of the same account, or switched to where it already is, never
     /// more than once for a global.
     hosted: HashMap<HostedId, u32>,
     /// What happened, for the app to be told, see [`Self::poll`].
     events: VecDeque<HubLinkEvent<P>>,
+}
+
+/// What it asked the hub to place, waiting for a reply.
+#[derive(Debug)]
+struct Placement<P> {
+    /// What it places.
+    id: HostedId,
+    /// What the app attached to it.
+    pending: P,
 }
 
 /// A status told the hub, see [`Message::Status`].
@@ -68,13 +79,15 @@ pub enum HubLinkEvent<P> {
     /// What it asked to place was placed on a base app, or on none, see
     /// [`HubLink::place`].
     Placed {
+        /// What it asked to place.
+        id: HostedId,
         /// What it attached to the placement.
         pending: P,
         /// The address of the base app hosting it, as its clients are told it, none if
         /// none does.
         base_app: Option<SocketAddrV4>,
     },
-    /// A call for a client or a global it hosts.
+    /// A call for a client or a global it hosts, never for one moving.
     Call {
         /// What it is for.
         id: HostedId,
@@ -112,6 +125,7 @@ impl<P> HubLink<P> {
             draining: false,
             next_request_id: 0,
             placements: HashMap::new(),
+            moving_globals: HashSet::new(),
             hosted: HashMap::new(),
             events: VecDeque::new(),
         }
@@ -119,14 +133,33 @@ impl<P> HubLink<P> {
 
     // -- Its link --
 
-    /// The next event, if any, those of the link itself handled meanwhile.
+    /// The next event, if any, those of the link itself handled meanwhile: the calls for a
+    /// global moving are sent back to the hub, which makes them where it then is.
     pub fn poll(&mut self) -> Option<HubLinkEvent<P>> {
 
         while let Some(event) = self.hub_stream.try_event() {
             self.handle(event);
         }
 
-        self.events.pop_front()
+        while let Some(event) = self.events.pop_front() {
+            match event {
+                HubLinkEvent::Call { id: HostedId::Global(name), data } if self.is_moving(&name) => {
+                    if let Err(e) = self.call(HostedId::Global(name), data) {
+                        warn!("Failed to send back a call to a global moving: {e}");
+                    }
+                }
+                HubLinkEvent::Placed { id, pending, base_app } => {
+                    let moved = matches!(&id, HostedId::Global(name) if self.moving_globals.remove(name));
+                    if moved && base_app.is_some() {
+                        self.gone(id.clone());
+                    }
+                    return Some(HubLinkEvent::Placed { id, pending, base_app });
+                }
+                event => return Some(event),
+            }
+        }
+
+        None
 
     }
 
@@ -151,8 +184,8 @@ impl<P> HubLink<P> {
                 self.host(request_id, state);
             }
             HubStreamEvent::Message((), Message::Placed { request_id, base_app }) => {
-                if let Some(pending) = self.placements.remove(&request_id) {
-                    self.events.push_back(HubLinkEvent::Placed { pending, base_app });
+                if let Some(placement) = self.placements.remove(&request_id) {
+                    self.events.push_back(placement.answered(base_app));
                 }
             }
             HubStreamEvent::Message((), Message::Call { id, data }) => {
@@ -194,7 +227,7 @@ impl<P> HubLink<P> {
         self.linked = false;
 
         let unanswered = self.placements.drain()
-            .map(|(_, pending)| HubLinkEvent::Placed { pending, base_app: None });
+            .map(|(_, placement)| placement.answered(None));
         self.events.extend(unanswered);
 
     }
@@ -281,36 +314,47 @@ impl<P> HubLink<P> {
     /// global of the name it goes beside. Its reply comes with what is attached, see
     /// [`HubLinkEvent::Placed`], at once if the hub can't be asked.
     ///
-    /// Placing a global it hosts moves it to another base app: it hosts it until then, and
-    /// for good if none takes it. Once moved, it is to say it [`Self::gone`]. The calls it
-    /// still gets meanwhile came before the hub knew: it sends them again with
-    /// [`Self::call`], for the global's next base app.
+    /// Placing a global it hosts moves it to another base app, from its whole state, which
+    /// must not change until the reply: the app gets no call for it meanwhile. It is then
+    /// gone from here, or stays if no base app takes it.
     pub fn place(&mut self, state: HostedState, beside: Option<String>, pending: P) {
 
         let id = state.id();
+        if let HostedId::Global(name) = &id {
+            if self.hosted.contains_key(&id) {
+                self.moving_globals.insert(name.clone());
+            }
+        }
+
+        let placement = Placement { id: id.clone(), pending };
         let request_id = self.next_request_id;
         self.next_request_id = self.next_request_id.wrapping_add(1);
 
         match self.hub_stream.send(&Message::Place { request_id, state, beside }) {
             Ok(()) => {
-                self.placements.insert(request_id, pending);
+                self.placements.insert(request_id, placement);
             }
             Err(e) => {
                 warn!(%id, "Failed to place: {e}");
-                self.events.push_back(HubLinkEvent::Placed { pending, base_app: None });
+                self.events.push_back(placement.answered(None));
             }
         }
 
     }
 
-    /// How many clients and globals it is placing.
+    /// Whether it is moving the global of this name, see [`Self::place`].
+    pub fn is_moving(&self, name: &str) -> bool {
+        self.moving_globals.contains(name)
+    }
+
+    /// How many clients and globals it is placing, those moving included.
     pub fn placing_count(&self) -> usize {
         self.placements.len()
     }
 
     /// Whether it is placing something whose attachment is as told.
-    pub fn is_placing(&self, matches: impl FnMut(&P) -> bool) -> bool {
-        self.placements.values().any(matches)
+    pub fn is_placing(&self, mut matches: impl FnMut(&P) -> bool) -> bool {
+        self.placements.values().any(|placement| matches(&placement.pending))
     }
 
     /// Send a call for the client or the global of this id, wherever it is.
@@ -330,6 +374,15 @@ impl<P> HubLink<P> {
             self.tell(&Message::Gone { id });
         }
 
+    }
+
+}
+
+impl<P> Placement<P> {
+
+    /// What the app is told once the hub answers it, placed on this base app or on none.
+    fn answered(self, base_app: Option<SocketAddrV4>) -> HubLinkEvent<P> {
+        HubLinkEvent::Placed { id: self.id, pending: self.pending, base_app }
     }
 
 }
@@ -454,7 +507,7 @@ mod tests {
 
         let base_app = Some("127.0.0.1:20020".parse().unwrap());
         linked.listener.send(linked.link, &Message::Placed { request_id, base_app }).unwrap();
-        assert_eq!(settle(&mut linked.base), Some(HubLinkEvent::Placed { pending: 7, base_app }));
+        assert_eq!(settle(&mut linked.base), Some(HubLinkEvent::Placed { id: client().id(), pending: 7, base_app }));
 
     }
 
@@ -476,7 +529,7 @@ mod tests {
         base.place(client(), None, 7);
         assert!(matches!(next_message(&listener), Some(Message::Place { .. })));
         listener.unlink(link);
-        assert_eq!(settle(&mut base), Some(HubLinkEvent::Placed { pending: 7, base_app: None }));
+        assert_eq!(settle(&mut base), Some(HubLinkEvent::Placed { id: client().id(), pending: 7, base_app: None }));
         assert_eq!(listener.event_timeout(SETTLE), Some(HubStreamEvent::Unlinked(link)));
 
         std::thread::sleep(RELINK_DELAY);
@@ -484,6 +537,39 @@ mod tests {
         assert_eq!(settle(&mut base), Some(HubLinkEvent::GivenUp));
         assert_eq!(settle(&mut base), None);
         assert_eq!(next_message(&listener), Some(Message::Here { id: client().id() }));
+
+    }
+
+    /// The calls for a global moving are sent back, even once the hub answered, until the
+    /// app is told. It is then gone from here, or stays and gets its calls if none took it.
+    #[test]
+    fn moved_global() {
+
+        let mut linked = linked();
+        let call = Message::Call { id: global().id(), data: vec![1] };
+        linked.base.hosted(0, global().id(), Some(bind())).unwrap();
+        assert!(matches!(next_message(&linked.listener), Some(Message::Hosted { .. })));
+
+        for base_app in [None, Some("127.0.0.1:20020".parse().unwrap())] {
+
+            linked.base.place(global(), None, 3);
+            assert!(linked.base.is_moving("training"));
+            let Some(Message::Place { request_id, .. }) = next_message(&linked.listener) else { panic!("not placed") };
+
+            linked.listener.send(linked.link, &call).unwrap();
+            linked.listener.send(linked.link, &Message::Placed { request_id, base_app }).unwrap();
+            assert_eq!(settle(&mut linked.base), Some(HubLinkEvent::Placed { id: global().id(), pending: 3, base_app }));
+            assert_eq!(next_message(&linked.listener), Some(call.clone()));
+            assert!(!linked.base.is_moving("training"));
+
+            if base_app.is_none() {
+                linked.listener.send(linked.link, &call).unwrap();
+                assert_eq!(settle(&mut linked.base), Some(HubLinkEvent::Call { id: global().id(), data: vec![1] }));
+            }
+
+        }
+
+        assert_eq!(next_message(&linked.listener), Some(Message::Gone { id: global().id() }));
 
     }
 
@@ -513,7 +599,7 @@ mod tests {
         let mut base = HubLink::<u8>::connect(nobody, Role::Base, bind()).unwrap();
 
         base.place(global(), None, 4);
-        assert_eq!(base.poll(), Some(HubLinkEvent::Placed { pending: 4, base_app: None }));
+        assert_eq!(base.poll(), Some(HubLinkEvent::Placed { id: global().id(), pending: 4, base_app: None }));
 
     }
 
