@@ -314,7 +314,8 @@ impl NavGrid {
         space: &Space,
         keep: &impl Fn(&StaticTriangle) -> bool,
     ) -> bool {
-        let (from, to) = (cell_vec(from), cell_vec(to));
+        let from = cell_vec(from);
+        let to = cell_vec(to);
         let steps = (from.distance(to) * 2.0).ceil().max(1.0) as usize;
         (0..=steps).all(|step| {
             let point = from.lerp(to, step as f32 / steps as f32).round();

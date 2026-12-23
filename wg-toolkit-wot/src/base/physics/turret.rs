@@ -547,17 +547,16 @@ mod tests {
             turret.step(1.0, &hull, &Space::default());
         }
         // The shell's arc goes through the point.
-        let GunAim { position, velocity, .. } = turret.gun_aim(&hull);
-        let to = point - position;
-        let horizontal = Vec3::new(velocity.x, 0.0, velocity.z);
+        let aim = turret.gun_aim(&hull);
+        let to = point - aim.position;
+        let horizontal = Vec3::new(aim.velocity.x, 0.0, aim.velocity.z);
         let time = Vec3::new(to.x, 0.0, to.z).length() / horizontal.length();
-        let at = position + velocity * time - Vec3::Y * 0.5 * turret.shot_gravity * time * time;
+        let at = aim.position + aim.velocity * time - Vec3::Y * 0.5 * turret.shot_gravity * time * time;
         assert!((at - point).length() < 0.05, "lands at {at}, not {point}");
         // Locking sends back the same hull-relative angles, which change nothing.
-        let (yaw, pitch) = (turret.yaw, turret.pitch);
-        turret.hold(yaw, pitch);
+        turret.hold(turret.yaw, turret.pitch);
         turret.step(1.0, &hull, &Space::default());
-        assert_eq!(turret.gun_aim(&hull).velocity, velocity);
+        assert_eq!(turret.gun_aim(&hull).velocity, aim.velocity);
     }
 
     #[test]
@@ -577,12 +576,12 @@ mod tests {
             turret.step(1.0, &hull, &Space::default());
         }
         // It flies the loaded shell's arc onto the point.
-        let GunAim { position, velocity, .. } = turret.gun_aim(&hull);
-        let velocity = velocity.normalize() * shell.speed;
-        let to = point - position;
+        let aim = turret.gun_aim(&hull);
+        let velocity = aim.velocity.normalize() * shell.speed;
+        let to = point - aim.position;
         let horizontal = Vec3::new(velocity.x, 0.0, velocity.z);
         let time = Vec3::new(to.x, 0.0, to.z).length() / horizontal.length();
-        let at = position + velocity * time - Vec3::Y * 0.5 * shell.gravity * time * time;
+        let at = aim.position + velocity * time - Vec3::Y * 0.5 * shell.gravity * time * time;
         assert!((at - point).length() < 0.05, "lands at {at}, not {point}");
     }
 
@@ -601,10 +600,10 @@ mod tests {
         }
         assert!(((turret.dispersion_factor - 1.0) - (moving - 1.0) / std::f32::consts::E).abs() < 1e-3);
         // Aimed straight ahead, the shell leaves at the shot speed.
-        let GunAim { position, velocity, dispersion } = turret.gun_aim(&hull);
-        assert_eq!(position, Vec3::new(0.0, GUN_HEIGHT, 0.0));
-        assert!((velocity - Vec3::new(0.0, 0.0, 716.0)).length() < 1e-3);
-        assert!((dispersion.angle - 0.0035 * turret.dispersion_factor).abs() < 1e-6);
+        let aim = turret.gun_aim(&hull);
+        assert_eq!(aim.position, Vec3::new(0.0, GUN_HEIGHT, 0.0));
+        assert!((aim.velocity - Vec3::new(0.0, 0.0, 716.0)).length() < 1e-3);
+        assert!((aim.dispersion.angle - 0.0035 * turret.dispersion_factor).abs() < 1e-6);
     }
 
     #[test]

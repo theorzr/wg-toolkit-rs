@@ -336,7 +336,8 @@ impl NrlTree {
             }
             Ok(PathOutcome::Slice { path, start, end, values: new }) => {
                 if let Some(Value::Seq(items)) = value_at_path_in(&mut values, path) {
-                    let (start, end) = (*start as usize, *end as usize);
+                    let start = *start as usize;
+                    let end = *end as usize;
                     if start <= end && end <= items.len() {
                         items.splice(start..end, new.iter().cloned());
                     }

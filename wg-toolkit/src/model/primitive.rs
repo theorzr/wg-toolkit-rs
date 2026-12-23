@@ -114,9 +114,9 @@ impl<R: Read + Seek> PrimitiveReader<R> {
 
     /// Read the given section using the given section type.
     pub fn read_section<S: Section>(&mut self, name: &str) -> Option<Result<S, DeError>> {
-        let &SectionMeta { off, len, .. } = self.get_section_meta(name)?;
-        match self.inner.seek(SeekFrom::Start(off as u64)) {
-            Ok(_) => Some(S::read(&mut self.inner, len)),
+        let meta = self.sections.get(name)?;
+        match self.inner.seek(SeekFrom::Start(meta.off as u64)) {
+            Ok(_) => Some(S::read(&mut self.inner, meta.len)),
             Err(e) => Some(Err(e.into()))
         }
     }

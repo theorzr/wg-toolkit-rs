@@ -399,7 +399,6 @@ which `wot tool replay` reproduces.
 Older code that breaks the rules above, to be swept through the whole workspace in a
 refactor of its own, when asked. Code touched meanwhile is fixed as usual.
 
-- Structs and tuples destructured into bindings (see "Destructuring"): `let BattleSetup
-  { … } = setup;` in `Battle::new`, `let LoginClient { … } = client;`, tuple-returning
-  functions such as `Prebattle::lineup`.
+- Tuples destructured into bindings or in arguments (see "Destructuring"), and the
+  functions returning them, such as `Prebattle::lineup`.
 - Plural module names (see "Naming"): `arena_defs`, `item_defs`, `item_prices`…

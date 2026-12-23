@@ -465,7 +465,6 @@ impl Shot {
 
     /// A shell of this id launched, at its start, after ricocheting this many times.
     fn launch(id: i32, def: ShotDef, launch: Launch, ricochets: u32) -> Self {
-        let Launch { start, velocity, flown, range, speed_factor, drag } = launch;
         Self {
             id,
             def,
@@ -479,19 +478,19 @@ impl Shot {
             ricochets,
             ricocheted_off: Vec::new(),
             rewind: 0.0,
-            start,
-            start_velocity: velocity,
-            flown,
-            range,
-            end: start,
-            end_velocity: velocity,
+            start: launch.start,
+            start_velocity: launch.velocity,
+            flown: launch.flown,
+            range: launch.range,
+            end: launch.start,
+            end_velocity: launch.velocity,
             flight_time: 0.0,
             steps: 0,
             through: Vec::new(),
-            speed_factor,
-            drag,
+            speed_factor: launch.speed_factor,
+            drag: launch.drag,
             slowed: 1.0,
-            debug_from: start,
+            debug_from: launch.start,
         }
     }
 
@@ -580,8 +579,7 @@ fn meet_statics(
     crossed: &mut Vec<(f32, ShotPiece)>,
 ) -> Option<(f32, ShotLanding)> {
 
-    let ShotObstacles { space, rubble } = obstacles;
-    let statics = &space.statics;
+    let statics = &obstacles.space.statics;
     let min = from.min(to);
     let max = from.max(to);
     let mut stop: Option<(f32, ShotLanding)> = None;
@@ -604,7 +602,7 @@ fn meet_statics(
 
             // What a piece leaves, its wreck say, only once it broke.
             let leaves = matches!(kind, StaticBodyKind::Remains | StaticBodyKind::Wreck);
-            if triangle.shells_pass || leaves && !rubble.left(statics, triangle) {
+            if triangle.shells_pass || leaves && !obstacles.rubble.left(statics, triangle) {
                 continue;
             }
             let Some((t, normal)) = segment_triangle(from, to - from, &triangle.vertices) else { continue };
@@ -612,14 +610,14 @@ fn meet_statics(
             // A destructible weak enough it flies through, else it stops on it.
             let mut met = None;
             if kind == StaticBodyKind::Destructible {
-                let Some((piece, destructible)) = rubble.standing(statics, triangle) else { continue };
+                let Some((piece, destructible)) = obstacles.rubble.standing(statics, triangle) else { continue };
                 let piece_met = ShotPiece {
                     instance: triangle.instance,
                     piece,
                     time: time + FLIGHT_STEP * t,
                 };
                 let health = destructible.health_of(piece.module).unwrap_or(f32::INFINITY);
-                if !explodes && health <= space.destructibles.shoot_through_health {
+                if !explodes && health <= obstacles.space.destructibles.shoot_through_health {
                     crossed.push((t, piece_met));
                     continue;
                 }

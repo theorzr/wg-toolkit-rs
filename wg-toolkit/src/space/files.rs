@@ -60,12 +60,11 @@ impl<'a> SpaceFiles<'a> {
     /// it is asked for. None for a path the strings don't hold or a file that fails to
     /// read, which is logged once.
     pub fn speed_tree(&mut self, srt_fnv: u32) -> Option<Arc<SpeedTree>> {
-        let Self { fs, dir, strings, models, .. } = self;
-        models.entry(srt_fnv)
+        self.models.entry(srt_fnv)
             .or_insert_with(|| {
-                let path = strings.get_string(srt_fnv)?;
-                SpeedTree::load(fs, path)
-                    .inspect_err(|e| warn!(space = *dir, path, "Failed to read a speed tree: {e}"))
+                let path = self.strings.get_string(srt_fnv)?;
+                SpeedTree::load(&self.fs, path)
+                    .inspect_err(|e| warn!(space = self.dir, path, "Failed to read a speed tree: {e}"))
                     .ok()
                     .map(Arc::new)
             })

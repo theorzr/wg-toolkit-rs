@@ -777,27 +777,26 @@ impl BattleVehicle {
         index: i32,
     ) -> io::Result<Self> {
 
-        let TeamStart { position, direction } = start;
         let ammo = def.shot_defs.iter().cloned().zip(def.default_ammo().into_iter().map(|(_, count)| count)).collect();
         let gun = Gun::new(ammo, def.aiming_def.reload_time)
             .with_magazine(def.magazine_def.clone())
             .with_secondary_gun(def.secondary_gun_def.clone(), def.aiming_def.dispersion_angle)
             .with_shot_ids_from(BOT_FIRST_SHOT_ID * (index + 1));
 
-        let driven = Vehicle::new(position, direction, def.mobility_def.clone(), def.aiming_def.clone());
+        let driven = Vehicle::new(start.position, start.direction, def.mobility_def.clone(), def.aiming_def.clone());
         let gun_angles = driven.turret.gun_angles_packed();
 
         let public = public_info(name, compact_descr, team, def.max_health as u16, def.crew_roles.len());
 
         let vehicle = app.create_entity::<schema::Vehicle>(space, EntityInit {
-            position,
-            direction,
+            position: start.position,
+            direction: start.direction,
             alias: true,
             controlled_by: None,
             visibility: Visibility::Interest,
             ..EntityInit::default()
         })?;
-        info!(entity_id = %vehicle.id(), ?team, "Created a bot: {}, at {position:?}", def.name);
+        info!(entity_id = %vehicle.id(), ?team, "Created a bot: {}, at {:?}", def.name, start.position);
         let info = vehicle_info(vehicle.id(), &public, 0);
         let mut entity = app.entity(vehicle)?;
         init_vehicle(&mut entity, EntityId(0), public, gun_angles)?;
@@ -1196,24 +1195,23 @@ impl BattleVehicle {
     /// its general wheels steer and roll, once they change.
     pub fn show(&mut self, app: &mut base::App, driven: &Vehicle, now: f64) -> io::Result<()> {
 
-        let Vehicle { hull, turret } = driven;
-        app.set_position(self.entity, hull.position, hull.shown_direction())?;
+        app.set_position(self.entity, driven.hull.position, driven.hull.shown_direction())?;
         let mut view = app.entity(self.entity)?;
-        view.set_gunAnglesPacked(turret.gun_angles_packed())?;
+        view.set_gunAnglesPacked(driven.turret.gun_angles_packed())?;
 
-        let mode = hull.engine_mode();
+        let mode = driven.hull.engine_mode();
         if self.engine_mode != Some(mode) {
             self.engine_mode = Some(mode);
             view.set_engineMode(mode)?;
         }
 
-        let strafing = hull.slide.abs() > STRAFING_SLIDE;
+        let strafing = driven.hull.slide.abs() > STRAFING_SLIDE;
         if self.strafing != strafing {
             self.strafing = strafing;
             view.set_isStrafing(strafing)?;
         }
 
-        self.show_wheels(app, hull, now)
+        self.show_wheels(app, &driven.hull, now)
 
     }
 
@@ -3189,8 +3187,9 @@ impl ClientDriver {
     /// aims from, which must turn with the hull, and the engine's RPM, then its gear
     /// when it shifts, and its hull's tilt when it changes.
     fn show(&mut self, app: &mut base::App, driven: &Vehicle, aim: GunAim) -> io::Result<()> {
-        let (client, avatar) = (self.client, self.avatar);
-        let Vehicle { hull, turret } = driven;
+
+        let client = self.client;
+        let avatar = self.avatar;
         if let Some(marker) = self.gun_marker {
             app.component(marker)?.set_gunMarker(Some(schema::GunMarker {
                 gunPosition: aim.position,
@@ -3200,16 +3199,16 @@ impl ClientDriver {
         }
         // Every tick, to compare with what the client simulates.
         debug!(%client, "Stepped the vehicle: at {:?}, direction {:?}, speed {:.2}, turret {:.4} {:.4}",
-            hull.position, hull.direction(), hull.speed, turret.yaw, turret.pitch);
-        app.set_position(avatar, hull.position, Vec3::ZERO)?;
+            driven.hull.position, driven.hull.direction(), driven.hull.speed, driven.turret.yaw, driven.turret.pitch);
+        app.set_position(avatar, driven.hull.position, Vec3::ZERO)?;
         let mut avatar_view = app.entity(avatar)?;
-        avatar_view.set_ownVehicleAuxPhysicsData(hull.aux_physics_data())?;
-        let (gear, _) = hull.engine();
+        avatar_view.set_ownVehicleAuxPhysicsData(driven.hull.aux_physics_data())?;
+        let (gear, _) = driven.hull.engine();
         if self.engine_gear != Some(gear) {
             self.engine_gear = Some(gear);
             avatar_view.set_ownVehicleGear(gear)?;
         }
-        let tilt = hull.hull_aiming_pitch();
+        let tilt = driven.hull.hull_aiming_pitch();
         if self.hull_tilt != Some(tilt) {
             self.hull_tilt = Some(tilt);
             avatar_view.set_ownVehicleHullAimingPitchPacked(tilt)?;

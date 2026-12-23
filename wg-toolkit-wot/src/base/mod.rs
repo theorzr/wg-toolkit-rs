@@ -1679,7 +1679,8 @@ impl BaseServer {
     fn gather(&mut self, client: ClientKey, avatar: EntityKey<schema::Avatar>, player: Player) -> io::Result<()> {
 
         let Some(battle_client) = self.battle_clients.get(&client) else { return Ok(()) };
-        let (id, loadout) = (battle_client.battle, battle_client.loadout.clone());
+        let id = battle_client.battle;
+        let loadout = battle_client.loadout.clone();
         let Some(gathering) = self.gatherings.get_mut(&id) else {
             warn!(%client, battle = id, "Sent a client back: its battle was made without it");
             self.leave_battle(client);
@@ -1699,29 +1700,26 @@ impl BaseServer {
 
     /// A client of a battle is ready, see [`Battle::ready`].
     fn client_ready(&mut self, client: ClientKey) -> io::Result<()> {
-        let Self { app, battle_clients, battles, .. } = self;
-        let Some(battle) = battle_clients.get(&client).and_then(|c| battles.get_mut(&c.battle)) else { return Ok(()) };
-        battle.ready(app, client)
+        let Some(battle) = self.battle_clients.get(&client).and_then(|c| self.battles.get_mut(&c.battle)) else { return Ok(()) };
+        battle.ready(&mut self.app, client)
     }
 
     /// A chat action of the client in its battle, see `Battle::chat`.
     fn battle_chat(&mut self, client: ClientKey, action_id: i16, request_id: u16, args: schema::ChatArgs) -> io::Result<()> {
-        let Self { app, battle_clients, battles, .. } = self;
-        let Some(battle) = battle_clients.get(&client).and_then(|c| battles.get_mut(&c.battle)) else { return Ok(()) };
-        battle.chat(app, client, action_id, request_id, args)
+        let Some(battle) = self.battle_clients.get(&client).and_then(|c| self.battles.get_mut(&c.battle)) else { return Ok(()) };
+        battle.chat(&mut self.app, client, action_id, request_id, args)
     }
 
     /// The client called a cell method.
     fn cell_method(&mut self, client: ClientKey, entity: EntityKey<AnyEntity>, call: &MethodCall) {
-        let Self { app, battle_clients, battles, .. } = self;
-        let Some(battle) = battle_clients.get(&client).and_then(|c| battles.get_mut(&c.battle)) else {
+        let Some(battle) = self.battle_clients.get(&client).and_then(|c| self.battles.get_mut(&c.battle)) else {
             debug!(%client, %entity, "Ignored a cell method call out of a battle: {call:?}");
             return;
         };
-        if let Some((_, call)) = app.decode::<schema::AvatarCell>(entity, call) {
-            battle.avatar_call(app, client, call);
-        } else if let Some((_, call)) = app.decode::<schema::VehicleCell>(entity, call) {
-            battle.vehicle_call(app, client, call);
+        if let Some((_, call)) = self.app.decode::<schema::AvatarCell>(entity, call) {
+            battle.avatar_call(&mut self.app, client, call);
+        } else if let Some((_, call)) = self.app.decode::<schema::VehicleCell>(entity, call) {
+            battle.vehicle_call(&mut self.app, client, call);
         } else {
             debug!(%client, %entity, "Ignored a cell method call: {call:?}");
         }
@@ -1729,44 +1727,42 @@ impl BaseServer {
 
     /// An entity of its battle was created on the client.
     fn entity_entered(&mut self, client: ClientKey, entity: EntityKey<AnyEntity>) {
-        let Self { app, battle_clients, battles, .. } = self;
-        let Some(battle) = battle_clients.get(&client).and_then(|c| battles.get_mut(&c.battle)) else { return };
-        if let Err(e) = battle.entity_entered(app, client, entity) {
+        let Some(battle) = self.battle_clients.get(&client).and_then(|c| self.battles.get_mut(&c.battle)) else { return };
+        if let Err(e) = battle.entity_entered(&mut self.app, client, entity) {
             warn!(%client, "Failed to drive the vehicle: {e}");
         }
     }
 
     /// The client called a cell method of one of its vehicle's components.
     fn component_method(&mut self, client: ClientKey, component: ComponentKey<AnyComponent>, call: &MethodCall) {
-        let Self { app, battle_clients, battles, .. } = self;
-        let Some(battle) = battle_clients.get(&client).and_then(|c| battles.get_mut(&c.battle)) else {
+        let Some(battle) = self.battle_clients.get(&client).and_then(|c| self.battles.get_mut(&c.battle)) else {
             debug!(%client, ?component, "Ignored a component's cell method call out of a battle: {call:?}");
             return;
         };
-        if let Some((_, call)) = app.decode_component::<schema::AutoShootGunControllerCell>(component, call) {
+        if let Some((_, call)) = self.app.decode_component::<schema::AutoShootGunControllerCell>(component, call) {
             battle.auto_shoot_call(client, call);
-        } else if let Some((_, call)) = app.decode_component::<schema::RocketAccelerationControllerCell>(component, call) {
-            battle.rocket_call(app, client, call);
-        } else if let Some((_, call)) = app.decode_component::<schema::StagedJetBoostersControllerCell>(component, call) {
-            battle.staged_rocket_call(app, client, call);
-        } else if let Some((_, call)) = app.decode_component::<schema::RechargeableNitroControllerCell>(component, call) {
-            battle.nitro_call(app, client, call);
-        } else if let Some((_, call)) = app.decode_component::<schema::PillboxSiegeComponentCell>(component, call) {
-            battle.pillbox_siege_call(app, client, call);
-        } else if let Some((_, call)) = app.decode_component::<schema::SightPointerComponentCell>(component, call) {
-            battle.scanner_call(app, client, call);
-        } else if let Some((_, call)) = app.decode_component::<schema::TargetDesignatorControllerCell>(component, call) {
-            battle.designator_call(app, client, call);
-        } else if let Some((_, call)) = app.decode_component::<schema::ChargeShotComponentCell>(component, call) {
-            battle.charge_shot_call(app, client, call);
-        } else if let Some((_, call)) = app.decode_component::<schema::AutoreloaderSurgeControllerCell>(component, call) {
-            battle.auto_reload_surge_call(app, client, call);
-        } else if let Some((_, call)) = app.decode_component::<schema::PropellantGunControllerCell>(component, call) {
+        } else if let Some((_, call)) = self.app.decode_component::<schema::RocketAccelerationControllerCell>(component, call) {
+            battle.rocket_call(&mut self.app, client, call);
+        } else if let Some((_, call)) = self.app.decode_component::<schema::StagedJetBoostersControllerCell>(component, call) {
+            battle.staged_rocket_call(&mut self.app, client, call);
+        } else if let Some((_, call)) = self.app.decode_component::<schema::RechargeableNitroControllerCell>(component, call) {
+            battle.nitro_call(&mut self.app, client, call);
+        } else if let Some((_, call)) = self.app.decode_component::<schema::PillboxSiegeComponentCell>(component, call) {
+            battle.pillbox_siege_call(&mut self.app, client, call);
+        } else if let Some((_, call)) = self.app.decode_component::<schema::SightPointerComponentCell>(component, call) {
+            battle.scanner_call(&mut self.app, client, call);
+        } else if let Some((_, call)) = self.app.decode_component::<schema::TargetDesignatorControllerCell>(component, call) {
+            battle.designator_call(&mut self.app, client, call);
+        } else if let Some((_, call)) = self.app.decode_component::<schema::ChargeShotComponentCell>(component, call) {
+            battle.charge_shot_call(&mut self.app, client, call);
+        } else if let Some((_, call)) = self.app.decode_component::<schema::AutoreloaderSurgeControllerCell>(component, call) {
+            battle.auto_reload_surge_call(&mut self.app, client, call);
+        } else if let Some((_, call)) = self.app.decode_component::<schema::PropellantGunControllerCell>(component, call) {
             battle.propellant_gun_call(client, call);
-        } else if let Some((_, call)) = app.decode_component::<schema::AuxiliaryRocketLauncherComponentCell>(component, call) {
-            battle.rocket_launcher_call(app, client, call);
-        } else if let Some((_, call)) = app.decode_component::<schema::SupportWeaponComponentCell>(component, call) {
-            battle.support_weapon_call(app, client, call);
+        } else if let Some((_, call)) = self.app.decode_component::<schema::AuxiliaryRocketLauncherComponentCell>(component, call) {
+            battle.rocket_launcher_call(&mut self.app, client, call);
+        } else if let Some((_, call)) = self.app.decode_component::<schema::SupportWeaponComponentCell>(component, call) {
+            battle.support_weapon_call(&mut self.app, client, call);
         } else {
             debug!(%client, ?component, "Ignored a component's cell method call: {call:?}");
         }

@@ -576,7 +576,8 @@ impl CrownMesh {
         let mut edges = BinaryHeap::new();
         for triangle in self.triangles.iter().flatten() {
             for index in 0..3 {
-                let (from, to) = (triangle[index], triangle[(index + 1) % 3]);
+                let from = triangle[index];
+                let to = triangle[(index + 1) % 3];
                 if from < to {
                     edges.push(self.edge(from, to));
                 }

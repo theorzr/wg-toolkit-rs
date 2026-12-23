@@ -915,17 +915,16 @@ impl App {
 
         let state = self.entities.get_mut(key.slot)
             .ok_or_else(|| io_invalid_data(format_args!("no such entity: {key}")))?;
-        let EntityState { client, type_id, properties, cell } = state;
 
-        let bound = self.entity_schemas.bound(*type_id)
+        let bound = self.entity_schemas.bound(state.type_id)
             .filter(|bound| bound.is::<T>())
             .ok_or_else(|| io_invalid_data(format_args!("entity {key} is not a registered {}", T::NAME)))?;
-        let dispatch = self.dispatch.entity_from_id(*type_id)
-            .ok_or_else(|| io_invalid_data(format_args!("unknown entity type: {type_id}")))?;
+        let dispatch = self.dispatch.entity_from_id(state.type_id)
+            .ok_or_else(|| io_invalid_data(format_args!("unknown entity type: {}", state.type_id)))?;
 
         // In a space, what it gives goes to the clients knowing it, and it may have
         // components. Otherwise, it goes to its own client.
-        let (sink, components) = match (cell, *client) {
+        let (sink, components) = match (&mut state.cell, state.client) {
             (Some(cell), _) => {
 
                 let space = self.spaces.get_mut(cell.space.slot)
@@ -958,7 +957,7 @@ impl App {
         Ok(Entity::new(RawEntity {
             slot: key.slot,
             id: key.id,
-            properties,
+            properties: &mut state.properties,
             dispatch,
             bound,
             sink,

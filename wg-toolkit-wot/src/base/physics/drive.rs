@@ -465,11 +465,10 @@ impl Hull {
     /// toward its turret's aim, see [`Self::aim_turn`].
     fn steer_goal(&self, controls: &Controls, rotation_speed: f32) -> (f32, f32) {
 
-        let Controls { handbrake, target, .. } = *controls;
         let turn = controls.turn();
         let pivot = controls.pivot(rotation_speed);
 
-        if handbrake {
+        if controls.handbrake {
             // Sliding faster than it pivots swings it round faster than it drives.
             let sliding = (self.speed.hypot(self.slide) - pivot.abs()).max(0.0);
             let (share, rotation, rotation_rise) = if self.mobility_def.general_wheels.is_some() {
@@ -491,7 +490,7 @@ impl Hull {
             let settling = aim.abs() / HULL_AIM_SETTLE;
             (aim.signum() * rotation_speed.min(braking).min(settling), ROTATION_RISE)
         } else {
-            let moving = self.speed.abs() >= ON_SPOT_SPEED || target != 0.0;
+            let moving = self.speed.abs() >= ON_SPOT_SPEED || controls.target != 0.0;
             let goal = turn * rotation_speed * if moving { ROTATION_ON_MOVE } else { 1.0 };
             // On wheels, as their locks have it, unless it turns on the spot as tracks do.
             let Some(wheels) = self.mobility_def.general_wheels.filter(|wheels| !wheels.turns_on_spot) else {

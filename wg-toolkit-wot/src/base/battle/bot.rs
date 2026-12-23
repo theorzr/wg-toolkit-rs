@@ -30,7 +30,7 @@ use std::fmt;
 
 use glam::{Vec3, Vec4};
 
-use crate::base::physics::{wrap_angle, GunAim, GunDispersion, MovementFlags, Vehicle, VehicleId, World};
+use crate::base::physics::{wrap_angle, GunDispersion, MovementFlags, Vehicle, VehicleId, World};
 use crate::base::debug::{self, DebugChannel, DebugPlace};
 use crate::game::collision::VehiclePart;
 use crate::base::TICK;
@@ -220,10 +220,10 @@ impl Bot {
         //     return false;
         // }
 
-        let GunAim { position, dispersion, .. } = vehicle.turret.gun_aim(&vehicle.hull);
+        let gun_aim = vehicle.turret.gun_aim(&vehicle.hull);
         let aim = fire.aimed_at();
-        Self::aimed(vehicle, dispersion, aim.distance(position))
-            && !allies.iter().any(|ally| ally.in_the_way(position, aim))
+        Self::aimed(vehicle, gun_aim.dispersion, aim.distance(gun_aim.position))
+            && !allies.iter().any(|ally| ally.in_the_way(gun_aim.position, aim))
 
     }
 
@@ -555,7 +555,8 @@ impl BotMotor {
     pub fn controls(&mut self, world: &mut World, id: VehicleId, order: &DriveOrder, allies: &[BotAlly]) -> MovementFlags {
 
         let hull = &world.vehicle(id).hull;
-        let (position, yaw) = (hull.position, hull.yaw());
+        let position = hull.position;
+        let yaw = hull.yaw();
         let fast = order.speed.is_some_and(|speed| hull.speed.abs() >= speed);
         let goal = order.goal;
 

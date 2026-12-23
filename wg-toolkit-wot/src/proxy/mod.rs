@@ -916,7 +916,8 @@ impl BaseHandler {
         let Some(properties) = self.entity_properties.get_mut(&entity_id) else { return };
         let Some(Value::Seq(items)) = resolve_path(properties, path) else { return };
 
-        let (start, end) = (start as usize, end as usize);
+        let start = start as usize;
+        let end = end as usize;
         if start > end || end > items.len() {
             // The decode disagrees with the length we hold, so one of them is wrong. Drop the
             // tracked value rather than splice at a bogus offset -- guessing again is

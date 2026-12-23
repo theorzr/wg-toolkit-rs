@@ -1202,22 +1202,20 @@ impl Hull {
     /// own mass.
     fn spin_tracks(&mut self, touches: &[Touch], traction: &Traction, pushed: &Pushed, step: f32) {
 
-        let Traction { drive, gripping, heading, track_mass, .. } = *traction;
-
         for side in TrackSide::BOTH {
             let index = side.index();
-            let ground = self.ground_speed(touches, side, heading).filter(|_| gripping);
-            if drive.blocked[index] {
+            let ground = self.ground_speed(touches, side, traction.heading).filter(|_| traction.gripping);
+            if traction.drive.blocked[index] {
                 self.tracks[index] = 0.0;
             } else if let Some(ground) = ground.filter(|_| !pushed.slipping) {
                 self.tracks[index] = ground;
             } else {
                 // Spinning, from the ground's speed if it touches it.
                 let from = ground.unwrap_or(self.tracks[index]);
-                let goal = drive.track_goal(side);
+                let goal = traction.drive.track_goal(side);
                 let speeding = goal.abs() > from.abs() && goal * from >= 0.0;
-                let force = if speeding { drive.torque } else { drive.braking } / 2.0;
-                self.tracks[index] = approach(from, goal, force / track_mass * step);
+                let force = if speeding { traction.drive.torque } else { traction.drive.braking } / 2.0;
+                self.tracks[index] = approach(from, goal, force / traction.track_mass * step);
             }
         }
 
@@ -1272,45 +1270,31 @@ impl Hull {
     /// ```
     pub fn solve_pass(&mut self, tick: &HullTick, step: &mut HullStep, pass: usize) {
 
-        let HullStep {
-            body,
-            touches,
-            traction,
-            axes,
-            driving,
-            in_contact,
-            push,
-            pushed,
-            push_velocity,
-            push_spin,
-            ..
-        } = step;
-        let body = *body;
-        let Traction { drive, gripping, heading, normal, .. } = *traction;
+        let body = step.body;
         let length = tick.step;
         let wheeled = self.mobility_def.general_wheels.is_some();
 
         // Its tracks push it along and turn it, as its drive says, first: what it
         // touches holds it after, so that nothing pushes it into a wall last.
-        if *driving {
+        if step.driving {
             self.drive_tracks(
-                touches,
-                *push,
-                &drive,
-                *axes,
-                normal,
+                &step.touches,
+                step.push,
+                &step.traction.drive,
+                step.axes,
+                step.traction.normal,
                 &body,
                 length,
-                *in_contact,
-                pushed,
+                step.in_contact,
+                &mut step.pushed,
             );
         }
 
         // Back and forth, so that neither of its sides is held first every time: what
         // is held last takes the rest, and it would lean that way.
-        for index in 0..touches.len() {
-            let index = if pass % 2 == 0 { index } else { touches.len() - 1 - index };
-            let mut touch = touches[index];
+        for index in 0..step.touches.len() {
+            let index = if pass % 2 == 0 { index } else { step.touches.len() - 1 - index };
+            let mut touch = step.touches[index];
 
             let arm = touch.arm;
             let out = touch.hold.way(touch.normal);
@@ -1355,24 +1339,24 @@ impl Hull {
             // 2. Along the ground, in its plane: its tracks hold it from sliding
             //    across, its wheels as much as their spring presses them and their push
             //    the way they roll leaves them, braking taking none, else it scrapes.
-            if touch.side.is_some() && gripping {
-                let shared = wheeled && !drive.handbrake();
-                let rolling = self.linear_velocity.dot(heading) / WHEEL_ROLLING_SPEED;
-                let used = if shared { pushed.used_along(rolling.clamp(-1.0, 1.0)) } else { 0.0 };
+            if touch.side.is_some() && step.traction.gripping {
+                let shared = wheeled && !step.traction.drive.handbrake();
+                let rolling = self.linear_velocity.dot(step.traction.heading) / WHEEL_ROLLING_SPEED;
+                let used = if shared { step.pushed.used_along(rolling.clamp(-1.0, 1.0)) } else { 0.0 };
                 let left = gripped * (1.0 - used * used).max(0.0).sqrt();
                 self.hold_across(
                     &mut touch,
-                    drive.handbrake(),
-                    *axes,
+                    step.traction.drive.handbrake(),
+                    step.axes,
                     &body,
                     left,
-                    normal * drive.steer,
+                    step.traction.normal * step.traction.drive.steer,
                 );
                 if let Hold::Out { .. } = touch.hold {
-                    self.climb(&mut touch, heading, &body, normal);
+                    self.climb(&mut touch, step.traction.heading, &body, step.traction.normal);
                 }
             } else {
-                let (along, across) = ground_axes(heading, touch.normal);
+                let (along, across) = ground_axes(step.traction.heading, touch.normal);
                 let velocity = self.velocity_at(arm);
                 let mut impulse = Vec3::ZERO;
                 for axis in [along, across] {
@@ -1396,16 +1380,16 @@ impl Hull {
                 let push_out = touch.hold.push_way(touch.normal);
                 let push_lever = arm.cross(push_out);
                 let push_effective = body.per_impulse(arm, push_out);
-                let moved = (*push_velocity + push_spin.cross(arm)).dot(push_out);
+                let moved = (step.push_velocity + step.push_spin.cross(arm)).dot(push_out);
                 let short = (STOP_RECOVERY * past / length).min(STOP_SPEED) - moved;
                 if short > 0.0 {
                     let impulse = short / push_effective;
-                    *push_velocity += push_out * (impulse / body.mass);
-                    *push_spin += body.inverse_inertia * push_lever * impulse;
+                    step.push_velocity += push_out * (impulse / body.mass);
+                    step.push_spin += body.inverse_inertia * push_lever * impulse;
                 }
             }
 
-            touches[index] = touch;
+            step.touches[index] = touch;
 
         }
 

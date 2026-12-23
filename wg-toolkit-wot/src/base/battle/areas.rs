@@ -121,37 +121,36 @@ impl DestructibleAreas {
     /// changed, by its chunk's id and its kind.
     fn record(&mut self, battle: u32, breakage: DestructibleBreakage, world: &World) -> Option<(u16, DestructibleKind)> {
 
-        let DestructibleBreakage { piece, kind, yaw, speed, shot } = breakage;
-        let Some(area) = self.areas.get_mut(&piece.chunk_id) else {
-            warn!(battle, chunk_id = piece.chunk_id, index = piece.index, "Failed to tell of a destructible broken out of the areas");
+        let Some(area) = self.areas.get_mut(&breakage.piece.chunk_id) else {
+            warn!(battle, chunk_id = breakage.piece.chunk_id, index = breakage.piece.index, "Failed to tell of a destructible broken out of the areas");
             return None;
         };
 
-        let [high, low] = piece.index.to_be_bytes();
-        match kind {
+        let [high, low] = breakage.piece.index.to_be_bytes();
+        match breakage.kind {
             DestructibleKind::Fragile => {
-                area.fragiles.push([high, low, u8::from(shot)]);
+                area.fragiles.push([high, low, u8::from(breakage.shot)]);
             }
             DestructibleKind::FallingAtom => {
-                let fall = ((speed / FALL_SPEED_STEP) as u8).min(3);
-                area.columns.push([high, low, (pack_angle(yaw, 6) as u8) << 2 | fall]);
+                let fall = ((breakage.speed / FALL_SPEED_STEP) as u8).min(3);
+                area.columns.push([high, low, (pack_angle(breakage.yaw, 6) as u8) << 2 | fall]);
             }
             DestructibleKind::Tree => {
-                let Some(fall) = world.tree_fall(piece) else {
-                    warn!(battle, chunk_id = piece.chunk_id, index = piece.index, "Failed to tell of a tree broken without its fall");
+                let Some(fall) = world.tree_fall(breakage.piece) else {
+                    warn!(battle, chunk_id = breakage.piece.chunk_id, index = breakage.piece.index, "Failed to tell of a tree broken without its fall");
                     return None;
                 };
                 let [limit_high, limit_low] = pack_angle(fall.limit, 16).to_be_bytes();
                 area.trees.push([high, low, limit_high, limit_low, (pack_angle(fall.yaw, 6) as u8) << 2 | fall.speed]);
             }
             DestructibleKind::Structure => {
-                let module = piece.module.unwrap_or_default();
-                area.modules.push([high, low, (module & 0x7f) << 1 | u8::from(shot)]);
+                let module = breakage.piece.module.unwrap_or_default();
+                area.modules.push([high, low, (module & 0x7f) << 1 | u8::from(breakage.shot)]);
             }
         }
 
-        info!(battle, chunk_id = piece.chunk_id, index = piece.index, ?kind, module = ?piece.module, shot, "Broke a destructible");
-        Some((piece.chunk_id, kind))
+        info!(battle, chunk_id = breakage.piece.chunk_id, index = breakage.piece.index, kind = ?breakage.kind, module = ?breakage.piece.module, shot = breakage.shot, "Broke a destructible");
+        Some((breakage.piece.chunk_id, breakage.kind))
 
     }
 

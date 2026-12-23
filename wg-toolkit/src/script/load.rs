@@ -252,9 +252,8 @@ pub fn load(fs: &ResFilesystem) -> io::Result<Script> {
 
     // Only now that *every* entity exists can parents be folded in: a `<Parent>` may name
     // an entity declared later in the list, or one contributed by another extension.
-    let Script { tys, entities, .. } = &mut model;
-    flatten_parents(entities, |name, ext_name| {
-        read_external_parent(fs, tys, ext_name, name, &mut HashSet::new())
+    flatten_parents(&mut model.entities, |name, ext_name| {
+        read_external_parent(fs, &mut model.tys, ext_name, name, &mut HashSet::new())
     })?;
 
     debug!("loaded {} types", model.tys.count());

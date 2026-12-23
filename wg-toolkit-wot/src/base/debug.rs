@@ -308,11 +308,10 @@ impl DebugFrame {
 
         self.groups.retain(|group| group.used);
         for group in &mut self.groups {
-            let schema::DebugDrawObject { lines, boxes, spheres, texts, .. } = &mut group.object;
-            lines.clear();
-            boxes.clear();
-            spheres.clear();
-            texts.clear();
+            group.object.lines.clear();
+            group.object.boxes.clear();
+            group.object.spheres.clear();
+            group.object.texts.clear();
             group.used = false;
         }
 

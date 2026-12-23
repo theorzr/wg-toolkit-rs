@@ -621,8 +621,7 @@ fn look_at(world: &World, from: SpottingEye, target: &Viewed, camouflage: f32, r
 /// it only hides more.
 fn look(world: &World, from: SpottingEye, point: Point, at: Vec3, camouflage: f32, revealed: Option<Vec3>) -> Look {
 
-    let SpottingEye { port: eye, view_range, .. } = from;
-    let distance = (at - eye).with_y(0.0).length();
+    let distance = (at - from.port).with_y(0.0).length();
     let mut look = Look {
         point: Some(point),
         distance,
@@ -630,14 +629,14 @@ fn look(world: &World, from: SpottingEye, point: Point, at: Vec3, camouflage: f3
         camouflage,
         hidden: camouflage,
         plants: 0,
-        range: range(view_range, camouflage),
-        eye,
+        range: range(from.view_range, camouflage),
+        eye: from.port,
         at,
     };
     if distance > look.range {
         return look;
     }
-    if !world.sees(eye, at) {
+    if !world.sees(from.port, at) {
         look.sight = Sight::Blocked;
         return look;
     }
@@ -646,7 +645,7 @@ fn look(world: &World, from: SpottingEye, point: Point, at: Vec3, camouflage: f3
     look.sight = Sight::Clear;
     look.hidden = (camouflage + foliage).min(1.0);
     look.plants = plants;
-    look.range = range(view_range, look.hidden);
+    look.range = range(from.view_range, look.hidden);
     look
 
 }

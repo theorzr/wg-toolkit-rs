@@ -730,7 +730,8 @@ impl GeneralWheels {
     /// How far ahead the centre they turn about is level with, in metres: between its
     /// axles that don't steer, else its middle.
     fn level(&self) -> f32 {
-        let (mut sum, mut count) = (0.0, 0);
+        let mut sum = 0.0;
+        let mut count = 0;
         for wheel in self.all().iter().filter(|wheel| wheel.lock == 0.0 && wheel.on_move == 0.0) {
             sum += wheel.center.z;
             count += 1;
@@ -2264,9 +2265,10 @@ impl PitchCurve {
         self.0.windows(2)
             .find(|pair| yaw <= pair[1].0)
             .map(|pair| {
-                let ((from_yaw, from), (to_yaw, to)) = (pair[0], pair[1]);
+                let from_yaw = pair[0].0;
+                let to_yaw = pair[1].0;
                 let t = if to_yaw > from_yaw { (yaw - from_yaw) / (to_yaw - from_yaw) } else { 0.0 };
-                from + (to - from) * t
+                pair[0].1 + (pair[1].1 - pair[0].1) * t
             })
             .unwrap_or(self.0[0].1)
     }

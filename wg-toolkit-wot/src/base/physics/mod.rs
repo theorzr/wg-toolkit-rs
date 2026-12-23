@@ -477,9 +477,9 @@ impl<S: Deref<Target = Space>> World<S> {
         // 2. Each on its own: where its turret has its hull turn and tilt, if it does, its
         //    drive model, on the ground under it, then it rests or sets off.
         for (_, placed) in self.vehicles.iter_mut() {
-            let Vehicle { hull, turret } = &mut placed.vehicle;
-            hull.aim = turret.hull_aim(hull);
-            hull.aim_tilt(turret.hull_tilt(hull));
+            let hull = &mut placed.vehicle.hull;
+            hull.aim = placed.vehicle.turret.hull_aim(hull);
+            hull.aim_tilt(placed.vehicle.turret.hull_tilt(hull));
             if hull.noclip {
                 placed.moving = false;
                 continue;
@@ -580,7 +580,10 @@ impl<S: Deref<Target = Space>> World<S> {
     /// Wake the vehicles at rest that one moving may reach in a tick of `dt` seconds:
     /// they move with it, pushed.
     fn wake(&mut self, dt: f32) {
-        let (space, rubble) = (&*self.space, &mut self.rubble);
+
+        let space = &*self.space;
+        let rubble = &mut self.rubble;
+
         self.vehicles.for_each_pair_mut(|placed, other| {
             if placed.moving == other.moving || placed.vehicle.hull.noclip || other.vehicle.hull.noclip {
                 return;
@@ -595,6 +598,7 @@ impl<S: Deref<Target = Space>> World<S> {
                 resting.vehicle.hull.set_off(dt, space, rubble);
             }
         });
+
     }
 
     /// A step of the moving vehicles' bodies, `step` seconds long, see the `body` and
@@ -635,9 +639,8 @@ impl<S: Deref<Target = Space>> World<S> {
         //    of the wrecks it broke around.
         for (index, solid) in self.solids.iter().enumerate() {
             let placed = self.vehicles.get_mut(solid.key).expect("a vehicle of the world");
-            let Placed { vehicle, tick, step, stepping, .. } = placed;
-            let tick = tick.as_ref().expect("a tick under way");
-            let hull = &mut vehicle.hull;
+            let tick = placed.tick.as_ref().expect("a tick under way");
+            let hull = &mut placed.vehicle.hull;
             hull.find_wrecks(space, &self.rubble);
             let wrecks = hull.wrecks.clone();
             let place = DebugPlace::on(VehicleId(solid.key), hull.position, hull.orientation);
@@ -650,9 +653,9 @@ impl<S: Deref<Target = Space>> World<S> {
                 },
                 &self.solids,
                 Some(index),
-                step,
+                &mut placed.step,
             ));
-            *stepping = true;
+            placed.stepping = true;
         }
         // Touching each other, their tracks hold their turning harder.
         for touching in &self.touching {
@@ -680,8 +683,11 @@ impl<S: Deref<Target = Space>> World<S> {
         // 5. Held off the space, and apart.
         for pass in 0..CONTACT_PASSES {
             for (_, placed) in self.vehicles.iter_mut() {
-                let Placed { vehicle, tick, step, stepping: true, .. } = placed else { continue };
-                vehicle.hull.solve_pass(tick.as_ref().expect("a tick under way"), step, pass);
+                if !placed.stepping {
+                    continue;
+                }
+                let tick = placed.tick.as_ref().expect("a tick under way");
+                placed.vehicle.hull.solve_pass(tick, &mut placed.step, pass);
             }
             for touching in &mut self.touching {
                 let Some((placed, other)) = self.vehicles.get_pair_mut(touching.first, touching.second) else { continue };

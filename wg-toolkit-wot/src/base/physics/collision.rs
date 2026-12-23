@@ -247,7 +247,8 @@ pub fn hold_apart(
     let normal = touching.normal;
     let arm = touching.point - first_step.mass_center;
     let other_arm = touching.point - second_step.mass_center;
-    let (body, other_body) = (first_step.body, second_step.body);
+    let body = first_step.body;
+    let other_body = second_step.body;
     let effective = body.per_impulse(arm, normal) + other_body.per_impulse(other_arm, normal);
 
     // 1. Held apart: closing no more than their gap.
@@ -400,8 +401,10 @@ impl HullObb {
             .unwrap_or(0);
         let face_normal = incident.axis(facing) * -incident.axis(facing).dot(out).signum();
         let middle = incident.center + face_normal * incident.half[facing];
-        let (u, v) = ((facing + 1) % 3, (facing + 2) % 3);
-        let (u_reach, v_reach) = (incident.axis(u) * incident.half[u], incident.axis(v) * incident.half[v]);
+        let u = (facing + 1) % 3;
+        let v = (facing + 2) % 3;
+        let u_reach = incident.axis(u) * incident.half[u];
+        let v_reach = incident.axis(v) * incident.half[v];
         let mut face: SmallVec<[Vec3; 8]> = SmallVec::from_slice(&[
             middle + u_reach + v_reach,
             middle + u_reach - v_reach,
@@ -452,7 +455,8 @@ impl HullObb {
                 0..3 => (self.axis(index), 0.0, Axis::First(index)),
                 3..6 => (other.axis(index - 3), 0.0, Axis::Second(index - 3)),
                 _ => {
-                    let (own, others) = ((index - 6) / 3, (index - 6) % 3);
+                    let own = (index - 6) / 3;
+                    let others = (index - 6) % 3;
                     (self.axis(own).cross(other.axis(others)), EDGE_AXIS_BIAS, Axis::Edges(own, others))
                 }
             };
@@ -529,11 +533,14 @@ impl HullObb {
 
 /// The points of two edges, each its middle and its half, where they come nearest.
 fn nearest_on_edges((middle, half): (Vec3, Vec3), (other_middle, other_half): (Vec3, Vec3)) -> (Vec3, Vec3) {
-    let (length, other_length) = (half.length().max(1e-6), other_half.length().max(1e-6));
-    let (way, other_way) = (half / length, other_half / other_length);
+    let length = half.length().max(1e-6);
+    let other_length = other_half.length().max(1e-6);
+    let way = half / length;
+    let other_way = other_half / other_length;
     let offset = middle - other_middle;
     let along = way.dot(other_way);
-    let (e, f) = (way.dot(offset), other_way.dot(offset));
+    let e = way.dot(offset);
+    let f = other_way.dot(offset);
     let denominator = 1.0 - along * along;
     let s = if denominator > 1e-6 { ((along * f - e) / denominator).clamp(-length, length) } else { 0.0 };
     let t = (f + along * s).clamp(-other_length, other_length);
@@ -692,7 +699,8 @@ mod tests {
             let overlap = depth(&world.vehicle(pusher).hull, &world.vehicle(parked).hull);
             assert!(overlap.is_none_or(|depth| depth < 0.1), "got into it: {overlap:?}");
         }
-        let (pusher, parked) = (&world.vehicle(pusher).hull, &world.vehicle(parked).hull);
+        let pusher = &world.vehicle(pusher).hull;
+        let parked = &world.vehicle(parked).hull;
         assert!(pusher.position.z > -5.0 && parked.position.z > 0.0, "{} {}", pusher.position, parked.position);
     }
 
@@ -711,7 +719,8 @@ mod tests {
             let overlap = depth(&world.vehicle(top).hull, &world.vehicle(under).hull);
             assert!(overlap.is_none_or(|depth| depth < 0.1), "got into it: {overlap:?}");
         }
-        let (top, under) = (&world.vehicle(top).hull, &world.vehicle(under).hull);
+        let top = &world.vehicle(top).hull;
+        let under = &world.vehicle(under).hull;
         assert!(top.position.y > max.y - 0.3 && top.linear_velocity.length() < 0.05, "{} {}", top.position, top.linear_velocity);
         assert!(under.position.y < -0.05, "{}", under.position);
         assert!(!top.airborne, "its tracks on the other's top");
@@ -731,14 +740,16 @@ mod tests {
         let second = world.add(second);
         for _ in 0..60 {
             world.step(0.1);
-            let (first, second) = (&world.vehicle(first).hull, &world.vehicle(second).hull);
+            let first = &world.vehicle(first).hull;
+            let second = &world.vehicle(second).hull;
             let overlap = depth(first, second);
             assert!(overlap.is_none_or(|depth| depth < 0.05), "got into it: {overlap:?}");
             for hull in [first, second] {
                 assert!(hull.direction().y.abs() < 5f32.to_radians() && hull.position.y.abs() < 0.1, "{} {}", hull.position, hull.direction());
             }
         }
-        let (first, second) = (&world.vehicle(first).hull, &world.vehicle(second).hull);
+        let first = &world.vehicle(first).hull;
+        let second = &world.vehicle(second).hull;
         assert!(first.speed.abs() < 0.1 && second.speed.abs() < 0.1, "{} {}", first.speed, second.speed);
     }
 

@@ -95,16 +95,16 @@ use bot::{Bot, BotAlly, BotFire, BotFireMode, BotRoute, BotSpot, BotTravel};
 use vehicle::{hold_gun, BattleVehicle, Driver, MobilityFactors};
 use hit::{ShellHit, ShellHitResult, VehicleHitFlags};
 use areas::{explosion_obstacle, DestructibleAreas};
-use shells::{show_shot, show_tracer, Shells};
-use spotting::{ScannerReveal, Spotting};
-use period::ArenaPeriod;
 pub use arena::{ArenaBonusType, ArenaGuiType};
+use shells::{show_shot, show_tracer, Shells};
 pub use lineup::{Lineup, LineupBot};
 pub use placement::BattlePlacement;
-pub use team::Team;
+use spawn::{TeamSpawn, TeamStart};
 use participant::Participant;
 use team_info::TeamInfos;
-use spawn::{TeamSpawn, TeamStart};
+use period::ArenaPeriod;
+use spotting::Spotting;
+pub use team::Team;
 
 
 
@@ -331,30 +331,28 @@ impl Battle {
     /// allies and the enemies its team spots, see [`Participant::spot`].
     pub fn new(app: &mut base::App, setup: BattleSetup, space: SpaceKey, id: u32, arrivals: Vec<Arrival>) -> io::Result<Self> {
 
-        let BattleSetup { map, space: map_space, options, own_def, lineup, bonus_type } = setup;
-        let terrain = &map_space.terrain;
-        let mut world = World::new(map_space.clone(), Some(map.def().bounds));
+        let terrain = &setup.space.terrain;
+        let mut world = World::new(setup.space.clone(), Some(setup.map.def().bounds));
 
         // The clients' vehicles, on their team by the lineup, on their team's spawn slots
         // by class: the first team's in rows where the options
         // spawn it, from where its first vehicle stands then, the second's in rows in
         // front of the first team's first vehicle if the options say so, which comes
         // first.
-        let first_spawn = match options.spawn {
+        let first_spawn = match setup.options.spawn {
             Some((at, yaw)) => TeamSpawn::rows(TeamStart::at(at, yaw, terrain)),
-            None => TeamSpawn::team(map, terrain, Team::One),
+            None => TeamSpawn::team(setup.map, terrain, Team::One),
         };
-        let mut spawns = [first_spawn, TeamSpawn::team(map, terrain, Team::Two)];
+        let mut spawns = [first_spawn, TeamSpawn::team(setup.map, terrain, Team::Two)];
         let mut team_sizes = [0; 2];
         let mut vehicles = Vec::new();
         for (index, arrival) in arrivals.iter().enumerate() {
 
-            let Arrival { client, avatar, player, loadout } = arrival;
-            let team = lineup.team(index, player.id, &options);
+            let team = setup.lineup.team(index, arrival.player.id, &setup.options);
             let side = team.index();
-            let at = spawns[side].next_start(loadout.class, terrain);
+            let at = spawns[side].next_start(arrival.loadout.class, terrain);
             let info_index = vehicles.len() as u32;
-            let vehicle = BattleVehicle::player(app, &mut world, *client, *avatar, space, loadout, player.clone(), team, at, info_index)?;
+            let vehicle = BattleVehicle::player(app, &mut world, arrival.client, arrival.avatar, space, &arrival.loadout, arrival.player.clone(), team, at, info_index)?;
 
             if team_sizes[side] == 0 {
                 let hull = &world.vehicle(vehicle.id).hull;
@@ -363,7 +361,7 @@ impl Battle {
                     direction: hull.direction(),
                 };
                 spawns[side].first_settled(settled);
-                if let Some(distance) = options.enemy_distance.filter(|_| side == 0) {
+                if let Some(distance) = setup.options.enemy_distance.filter(|_| side == 0) {
                     spawns[1] = TeamSpawn::rows(settled.facing(distance, terrain));
                 }
             }
@@ -387,26 +385,26 @@ impl Battle {
         }
 
         // The lineup's bots, on their team's next spawn slots after its clients.
-        let own = own_def.as_ref()
+        let own = setup.own_def.as_ref()
             .zip(arrivals.first())
             .map(|(own_def, first)| (own_def, first.loadout.descr.as_slice()));
-        let bots = lineup.into_bots(team_sizes, &options, own);
-        for (index, LineupBot { team, name, vehicle_def, vehicle_descr }) in bots.into_iter().enumerate() {
-            let at = spawns[team.index()].next_start(vehicle_def.class, terrain);
+        let bots = setup.lineup.into_bots(team_sizes, &setup.options, own);
+        for (index, lineup_bot) in bots.into_iter().enumerate() {
+            let at = spawns[lineup_bot.team.index()].next_start(lineup_bot.vehicle_def.class, terrain);
             let info_index = vehicles.len() as u32;
             let bot = BattleVehicle::bot(
                 app,
                 &mut world,
                 space,
-                &vehicle_def,
-                &vehicle_descr,
-                team,
-                name,
+                &lineup_bot.vehicle_def,
+                &lineup_bot.vehicle_descr,
+                lineup_bot.team,
+                lineup_bot.name,
                 at,
                 info_index,
                 index as i32,
             )?;
-            info!(battle = id, entity_id = %bot.entity.id(), ?team, "Added a bot to the arena: {}, {}", bot.info.name, vehicle_def.name);
+            info!(battle = id, entity_id = %bot.entity.id(), team = ?lineup_bot.team, "Added a bot to the arena: {}, {}", bot.info.name, lineup_bot.vehicle_def.name);
             vehicles.push(bot);
         }
 
@@ -420,35 +418,35 @@ impl Battle {
         // Each client's arena info entity, its own only, created right away as entities
         // without an alias are, with the vehicles, and its team's.
         let mut participants = Vec::with_capacity(arrivals.len());
-        for (index, Arrival { client, avatar, player, loadout }) in arrivals.into_iter().enumerate() {
+        for (index, arrival) in arrivals.into_iter().enumerate() {
             let info = app.create_entity::<schema::AvatarInfo>(space, EntityInit {
-                controlled_by: Some(avatar.any()),
+                controlled_by: Some(arrival.avatar.any()),
                 visibility: Visibility::Interest,
                 ..EntityInit::default()
             })?;
             let mut entity = app.entity(info)?;
-            entity.set_avatarID(avatar.id())?;
+            entity.set_avatarID(arrival.avatar.id())?;
             let mut vehicles_info = entity.add_component::<schema::AvatarVehiclesInfo>(Audience::AllClients)?;
             vehicles_info.set_vehiclesInfo(vehicles.iter().map(|vehicle| vehicle.info.clone()).collect())?;
             let vehicles_info = vehicles_info.key();
-            info!(battle = id, %client, entity_id = %info.id(), "Created the arena info");
-            team_infos.show(app, client, vehicles[index].team)?;
+            info!(battle = id, client = %arrival.client, entity_id = %info.id(), "Created the arena info");
+            team_infos.show(app, arrival.client, vehicles[index].team)?;
             participants.push(Participant::new(
-                client,
-                avatar,
-                loadout,
+                arrival.client,
+                arrival.avatar,
+                arrival.loadout,
                 index,
                 vehicles_info,
                 vehicles.len(),
-                player.dev,
+                arrival.player.dev,
             ));
         }
 
         let areas = DestructibleAreas::new(app, space, &world.space().statics)?;
         info!(battle = id, chunks = areas.len(), "Created the destructibles' areas");
         
-        let center = (map.def().bounds.0 + map.def().bounds.1) / 2.0;
-        let debug = DebugFrame::new(app, space, Vec3::new(center.x, 0.0, center.y), options.debug_draw)?;
+        let center = (setup.map.def().bounds.0 + setup.map.def().bounds.1) / 2.0;
+        let debug = DebugFrame::new(app, space, Vec3::new(center.x, 0.0, center.y), setup.options.debug_draw)?;
 
         Ok(Self {
             id,
@@ -467,8 +465,8 @@ impl Battle {
             debug: Some(debug),
             history: ShotTargetHistory::default(),
             running: false,
-            start_loaded: options.start_loaded,
-            bonus_type,
+            start_loaded: setup.options.start_loaded,
+            bonus_type: setup.bonus_type,
         })
 
     }
@@ -677,9 +675,8 @@ impl Battle {
         }
         let Some(own) = self.own(client).filter(|&own| self.vehicles[own].alive()) else { return Ok(()) };
         let avatars = self.avatars();
-        let Self { id, vehicles, world, shells, .. } = self;
-        let own = &mut vehicles[own];
-        let driven = world.vehicle(own.id);
+        let own = &mut self.vehicles[own];
+        let driven = self.world.vehicle(own.id);
         if !driven.turret.fires() {
             debug!(%client, "Refused a shot: its gun is locked or under water");
             return Ok(());
@@ -690,10 +687,10 @@ impl Battle {
         };
 
         let mut shots = [shot];
-        own.fired(app, *id, world.vehicle_mut(own.id), &mut shots, now, true)?;
+        own.fired(app, self.id, self.world.vehicle_mut(own.id), &mut shots, now, true)?;
         for shot in shots {
             show_shot(app, &avatars, own.entity, &shot)?;
-            shells.fly(now, own.entity.id(), shot);
+            self.shells.fly(now, own.entity.id(), shot);
         }
         Ok(())
 
@@ -784,9 +781,8 @@ impl Battle {
         let now = self.game_time();
         let fighting = self.period.fighting();
         let Some(own) = self.own(client) else { return };
-        let Self { vehicles, world, .. } = self;
-        let vehicle = &mut vehicles[own];
-        let driven = world.vehicle_mut(vehicle.id);
+        let vehicle = &mut self.vehicles[own];
+        let driven = self.world.vehicle_mut(vehicle.id);
 
         if let Err(e) = vehicle.light_boosters(app, driven, client, now, fighting) {
             warn!(%client, "Failed to light the rocket boosters: {e}");
@@ -823,9 +819,8 @@ impl Battle {
         let now = self.game_time();
         let fighting = self.period.fighting();
         let Some(own) = self.own(client) else { return };
-        let Self { vehicles, world, .. } = self;
-        let vehicle = &mut vehicles[own];
-        let driven = world.vehicle_mut(vehicle.id);
+        let vehicle = &mut self.vehicles[own];
+        let driven = self.world.vehicle_mut(vehicle.id);
 
         debug!(%client, "Received a liquid fuel boosters' call: {call:?}");
         let lit = match call {
@@ -846,9 +841,8 @@ impl Battle {
         let now = self.game_time();
         let fighting = self.period.fighting();
         let Some(own) = self.own(client) else { return };
-        let Self { vehicles, world, .. } = self;
-        let vehicle = &mut vehicles[own];
-        let driven = world.vehicle_mut(vehicle.id);
+        let vehicle = &mut self.vehicles[own];
+        let driven = self.world.vehicle_mut(vehicle.id);
 
         debug!(%client, "Received an infrared scanner's call: {call:?}");
         let on = match call {
@@ -966,11 +960,10 @@ impl Battle {
         }
 
         let avatars = self.avatars();
-        let Self { id, vehicles, world, shells, .. } = self;
-        let vehicle = &mut vehicles[own];
-        for shot in vehicle.fire_secondary_due(app, *id, world.vehicle(vehicle.id), now)? {
+        let vehicle = &mut self.vehicles[own];
+        for shot in vehicle.fire_secondary_due(app, self.id, self.world.vehicle(vehicle.id), now)? {
             show_tracer(app, &avatars, vehicle.entity.id(), &shot, false)?;
-            shells.fly(now, vehicle.entity.id(), shot);
+            self.shells.fly(now, vehicle.entity.id(), shot);
         }
         Ok(())
 
@@ -1080,10 +1073,10 @@ impl Battle {
             schema::VehicleCell::TrackRelativePointWithGun { point } => {
                 let delay = view_delay(app, client);
                 let seen = self.history.position_at(entity_id, VehiclePart::Chassis, now - f64::from(delay));
-                let Vehicle { hull, turret } = self.world.vehicle_mut(id);
-                let seen = seen.unwrap_or(hull.position);
-                debug!(%client, delay, "Tracked a point with the gun: {point:?}, from {seen:?}, now at {:?}", hull.position);
-                turret.track(seen + point);
+                let driven = self.world.vehicle_mut(id);
+                let seen = seen.unwrap_or(driven.hull.position);
+                debug!(%client, delay, "Tracked a point with the gun: {point:?}, from {seen:?}, now at {:?}", driven.hull.position);
+                driven.turret.track(seen + point);
             }
             schema::VehicleCell::StopTrackingWithGun { yaw, pitch } => hold_gun(client, self.world.vehicle_mut(id), yaw, pitch),
         }
@@ -1658,8 +1651,7 @@ impl Battle {
             return Err("Only devs may use /boost".to_string());
         }
 
-        let Self { participants, vehicles, world, .. } = self;
-        let vehicle = &mut vehicles[participants[from].vehicle];
+        let vehicle = &mut self.vehicles[self.participants[from].vehicle];
         let words = words.collect::<Vec<_>>();
         let factors = match words.as_slice() {
             [] => return Ok(boost_text(vehicle.mobility_factors())),
@@ -1671,7 +1663,7 @@ impl Battle {
             _ => return Err("Usage: /boost <power> <speed> <traverse>, 1 1 1 as it comes".to_string()),
         };
 
-        vehicle.set_mobility_factors(app, world.vehicle_mut(vehicle.id), factors)
+        vehicle.set_mobility_factors(app, self.world.vehicle_mut(vehicle.id), factors)
             .map_err(|e| format!("Failed to boost the vehicle: {e}"))?;
         info!(battle = self.id, entity_id = %vehicle.entity.id(), ?factors, "Boosted a vehicle");
         Ok(boost_text(factors))
@@ -1766,12 +1758,11 @@ impl Battle {
         let now = self.game_time();
         loop {
 
-            let Self { shells, world, history, .. } = self;
             let obstacles = ShotObstacles {
-                space: world.space(),
-                rubble: world.rubble(),
+                space: self.world.space(),
+                rubble: self.world.rubble(),
             };
-            let (through, landed) = shells.step(now, obstacles, history);
+            let (through, landed) = self.shells.step(now, obstacles, &self.history);
 
             for (piece, yaw) in through {
                 self.world.break_shot(piece.instance, piece.piece, yaw);
@@ -1845,11 +1836,9 @@ impl Battle {
         let now = self.game_time();
         let fighting = self.period.fighting();
         let avatars = self.avatars();
-        let Self { participants, vehicles, world, spotting, route, shells, history, team_infos, .. } = self;
+        for vehicle in self.vehicles.iter_mut() {
 
-        for vehicle in vehicles.iter_mut() {
-
-            let driven = world.vehicle_mut(vehicle.id);
+            let driven = self.world.vehicle_mut(vehicle.id);
             vehicle.step_siege(app, driven, now)?;
             vehicle.step_boosters(app, driven, now, fighting)?;
             vehicle.step_liquid_boosters(app, driven, now, fighting)?;
@@ -1862,72 +1851,72 @@ impl Battle {
             
         }
 
-        for index in 0..vehicles.len() {
+        for index in 0..self.vehicles.len() {
 
-            if !vehicles[index].alive() {
-                world.vehicle_mut(vehicles[index].id).hull.flags = MovementFlags::empty();
+            if !self.vehicles[index].alive() {
+                self.world.vehicle_mut(self.vehicles[index].id).hull.flags = MovementFlags::empty();
                 continue;
             }
-            if !matches!(vehicles[index].driver, Driver::Bot(_)) {
+            if !matches!(self.vehicles[index].driver, Driver::Bot(_)) {
                 continue;
             }
 
-            let allies = allies_of(vehicles, world, index);
-            let lost = vehicles[index].as_bot()
+            let allies = allies_of(&self.vehicles, &self.world, index);
+            let lost = self.vehicles[index].as_bot()
                 .and_then(|bot| bot.target())
                 .is_some_and(|target| {
-                    !vehicles.iter().any(|vehicle| vehicle.id == target && vehicle.alive())
+                    !self.vehicles.iter().any(|vehicle| vehicle.id == target && vehicle.alive())
                 });
-            let vehicle_id = vehicles[index].id;
-            if let Some(bot) = vehicles[index].as_bot_mut() {
+            let vehicle_id = self.vehicles[index].id;
+            if let Some(bot) = self.vehicles[index].as_bot_mut() {
                 if lost {
                     bot.set_fire(None);
                 }
-                bot.drive(world, vehicle_id, &allies, fighting);
+                bot.drive(&mut self.world, vehicle_id, &allies, fighting);
             }
 
         }
-        team_infos.step(app, now)?;
-        world.step(TICK.as_secs_f32());
-        history.record(now, vehicles.iter().map(|vehicle| vehicle.shot_target(world)));
+        self.team_infos.step(app, now)?;
+        self.world.step(TICK.as_secs_f32());
+        self.history.record(now, self.vehicles.iter().map(|vehicle| vehicle.shot_target(&self.world)));
 
-        if let Some(recorder) = route.recorder {
-            let recording = &vehicles[participants[recorder].vehicle];
-            route.record(world.vehicle(recording.id).hull.position);
+        if let Some(recorder) = self.route.recorder {
+            let recording = &self.vehicles[self.participants[recorder].vehicle];
+            self.route.record(self.world.vehicle(recording.id).hull.position);
         }
         if debug::draws(DebugChannel::Bots) {
-            route.debug_draw();
+            self.route.debug_draw();
         }
-        world.debug_draw_water();
-        world.debug_draw_foliage(participants.iter()
-            .map(|participant| world.vehicle(vehicles[participant.vehicle].id).hull.position));
+        self.world.debug_draw_water();
+        self.world.debug_draw_foliage(self.participants.iter()
+            .map(|participant| self.world.vehicle(self.vehicles[participant.vehicle].id).hull.position));
 
-        spotting.update(now, vehicles, world, history);
-        for participant in participants.iter_mut() {
-            participant.spot(app, vehicles, world, spotting, now)?;
-            participant.keep_lock(app, vehicles)?;
-            participant.follow(app, vehicles, world)?;
+        self.spotting.update(now, &self.vehicles, &self.world, &self.history);
+        for participant in self.participants.iter_mut() {
+            participant.spot(app, &self.vehicles, &self.world, &self.spotting, now)?;
+            participant.keep_lock(app, &self.vehicles)?;
+            participant.follow(app, &self.vehicles, &self.world)?;
         }
-        for (index, vehicle) in vehicles.iter_mut().enumerate() {
-            vehicle.sense(app, spotting.observed(index, now), now)?;
-            vehicle.show_scan(app, spotting.under_scan(index), spotting.scanned(index))?;
+        for (index, vehicle) in self.vehicles.iter_mut().enumerate() {
+            vehicle.sense(app, self.spotting.observed(index, now), now)?;
+            vehicle.show_scan(app, self.spotting.under_scan(index), self.spotting.scanned(index))?;
         }
-        for &ScannerReveal { scanner, target } in spotting.scanner_reveals() {
-            let enemy = vehicles[target].entity.id();
-            info!(battle = id, scanner = %vehicles[scanner].entity.id(), target = %enemy, "Revealed an enemy by an infrared scanner");
-            vehicles[scanner].scanner_spotted(app, enemy)?;
-            vehicles[target].spotted_by_scanner(app)?;
+        for reveal in self.spotting.scanner_reveals() {
+            let enemy = self.vehicles[reveal.target].entity.id();
+            info!(battle = id, reveal.scanner = %self.vehicles[reveal.scanner].entity.id(), reveal.target = %enemy, "Revealed an enemy by an infrared scanner");
+            self.vehicles[reveal.scanner].scanner_spotted(app, enemy)?;
+            self.vehicles[reveal.target].spotted_by_scanner(app)?;
         }
         
-        spotting.debug_draw(vehicles, world);
+        self.spotting.debug_draw(&self.vehicles, &self.world);
 
-        for index in 0..vehicles.len() {
+        for index in 0..self.vehicles.len() {
 
-            let shoved = &world.vehicle(vehicles[index].id).hull;
-            if matches!(vehicles[index].driver, Driver::Bot(_)) && (shoved.speed != 0.0 || shoved.slide != 0.0) {
+            let shoved = &self.world.vehicle(self.vehicles[index].id).hull;
+            if matches!(self.vehicles[index].driver, Driver::Bot(_)) && (shoved.speed != 0.0 || shoved.slide != 0.0) {
                 debug!(
                     battle = id,
-                    entity_id = %vehicles[index].entity.id(),
+                    entity_id = %self.vehicles[index].entity.id(),
                     position = ?shoved.position,
                     yaw = shoved.yaw(),
                     speed = shoved.speed,
@@ -1936,19 +1925,19 @@ impl Battle {
                 );
             }
 
-            if !vehicles[index].alive() {
-                let wreck = &mut vehicles[index];
-                wreck.show_wreck(app, world.vehicle(wreck.id), now)?;
+            if !self.vehicles[index].alive() {
+                let wreck = &mut self.vehicles[index];
+                wreck.show_wreck(app, self.world.vehicle(wreck.id), now)?;
                 continue;
             }
 
-            let allies = allies_of(vehicles, world, index);
-            let vehicle = &mut vehicles[index];
-            vehicle.end_stun(app, id, world.vehicle_mut(vehicle.id), now)?;
-            let driven = world.vehicle(vehicle.id);
+            let allies = allies_of(&self.vehicles, &self.world, index);
+            let vehicle = &mut self.vehicles[index];
+            vehicle.end_stun(app, id, self.world.vehicle_mut(vehicle.id), now)?;
+            let driven = self.world.vehicle(vehicle.id);
 
             if vehicle.drowns(app, id, driven, now)? {
-                let vehicles_infos = participants.iter().map(|participant| participant.vehicles_info);
+                let vehicles_infos = self.participants.iter().map(|participant| participant.vehicles_info);
                 vehicle.drown(app, id, vehicles_infos, now)?;
                 continue;
             }
@@ -1972,19 +1961,19 @@ impl Battle {
                 }
             }
 
-            vehicle.fired(app, id, world.vehicle_mut(vehicle.id), &mut shots, now, pulled)?;
+            vehicle.fired(app, id, self.world.vehicle_mut(vehicle.id), &mut shots, now, pulled)?;
             for shot in shots {
                 show_shot(app, &avatars, vehicle.entity, &shot)?;
-                shells.fly(now, vehicle.entity.id(), shot);
+                self.shells.fly(now, vehicle.entity.id(), shot);
             }
-            for shot in vehicle.fire_secondary_due(app, id, world.vehicle(vehicle.id), now)? {
+            for shot in vehicle.fire_secondary_due(app, id, self.world.vehicle(vehicle.id), now)? {
                 show_tracer(app, &avatars, vehicle.entity.id(), &shot, false)?;
-                shells.fly(now, vehicle.entity.id(), shot);
+                self.shells.fly(now, vehicle.entity.id(), shot);
             }
-            vehicle.step_gun(app, world.vehicle_mut(vehicle.id), now)?;
+            vehicle.step_gun(app, self.world.vehicle_mut(vehicle.id), now)?;
 
             // As it is after its shot, its dispersion widened.
-            let driven = world.vehicle(vehicle.id);
+            let driven = self.world.vehicle(vehicle.id);
             vehicle.show(app, driven, now)?;
             vehicle.show_own(app, driven, driven.turret.gun_aim(&driven.hull))?;
 

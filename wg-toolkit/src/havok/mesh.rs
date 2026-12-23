@@ -61,7 +61,9 @@ pub fn compressed_mesh_triangles(shape: Node) -> Option<Vec<[Vec3; 3]>> {
                 }
             });
 
-            let (a, b, c) = (a?, b?, c?);
+            let a = a?;
+            let b = b?;
+            let c = c?;
             triangles.push([a, b, c]);
             if index[2] != index[3] {
                 triangles.push([a, c, d?]);
