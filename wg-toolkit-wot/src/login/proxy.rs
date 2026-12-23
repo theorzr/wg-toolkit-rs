@@ -98,6 +98,7 @@ impl LoginProxy {
                         name: String::new(),
                         real_base_app: Some(success.base_app),
                         account_id: 0,
+                        state: Vec::new(),
                     });
                 }
                 Event::LoginError(error) => {

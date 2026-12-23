@@ -49,7 +49,7 @@ use crate::game::item_defs::VehicleDef;
 use crate::game::items::VehicleDescr;
 use crate::base::account_entity_id;
 
-use super::GlobalName;
+use super::global::GlobalName;
 
 use chat::PrebattleChat;
 

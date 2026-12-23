@@ -1,0 +1,110 @@
+//! What a base app hands over of a client it places on another, or on itself, as the
+//! state of its `ClientHost`, see [`ClientHandover`]: its player, the globals it is in,
+//! and the battle it goes to fight, if any. A client logging in has none.
+
+use std::io;
+
+use serde::{Deserialize, Serialize};
+
+use super::garage::player::Player;
+use super::global::GlobalName;
+use super::invalid_data;
+
+
+/// A client handed over by its base app, as JSON in its `ClientHost`'s state.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ClientHandover {
+    /// Its player.
+    player: Player,
+    /// The globals it is in, as its base app knew them.
+    globals_joined: Vec<GlobalName>,
+    /// The battle it fights, none for one going to its account.
+    fighter: Option<BattleFighter>,
+}
+
+/// A client fighting a battle, on the base app hosting it.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct BattleFighter {
+    /// The battle's id, see [`GlobalName::Battle`].
+    battle: u32,
+    /// The inventory id of the vehicle it fights in, on every base app the same.
+    vehicle_id: i64,
+}
+
+impl ClientHandover {
+
+    /// A client of this player, in these globals, fighting this battle if any.
+    pub fn new(player: Player, globals_joined: Vec<GlobalName>, fighter: Option<BattleFighter>) -> Self {
+        Self { player, globals_joined, fighter }
+    }
+
+    /// Read a hand-over from the state of a `ClientHost`.
+    pub fn from_bytes(data: &[u8]) -> io::Result<Self> {
+        serde_json::from_slice(data).map_err(|e| invalid_data(&format!("Invalid client hand-over: {e}")))
+    }
+
+    /// Its bytes, as a `ClientPlace` carries them.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        serde_json::to_vec(self).expect("a client hand-over is always written")
+    }
+
+    /// Its player.
+    pub fn player(&self) -> &Player {
+        &self.player
+    }
+
+    /// The globals it is in.
+    pub fn globals_joined(&self) -> &[GlobalName] {
+        &self.globals_joined
+    }
+
+    /// The battle it fights, if any.
+    pub fn fighter(&self) -> Option<BattleFighter> {
+        self.fighter
+    }
+
+}
+
+impl BattleFighter {
+
+    /// A fighter of the battle of this id, in its vehicle of this inventory id.
+    pub fn new(battle: u32, vehicle_id: i64) -> Self {
+        Self { battle, vehicle_id }
+    }
+
+    /// The battle's id.
+    pub fn battle(&self) -> u32 {
+        self.battle
+    }
+
+    /// The inventory id of its vehicle.
+    pub fn vehicle_id(&self) -> i64 {
+        self.vehicle_id
+    }
+
+}
+
+
+#[cfg(test)]
+mod tests {
+
+    use super::*;
+
+    /// A hand-over reads back as it was written.
+    #[test]
+    fn handovers_round_trip() {
+
+        let handover = ClientHandover::new(
+            Player::new(7, "Player"),
+            vec![GlobalName::Battle(3)],
+            Some(BattleFighter::new(3, 12)),
+        );
+
+        let read = ClientHandover::from_bytes(&handover.to_bytes()).unwrap();
+        assert_eq!(read.player().id, 7);
+        assert_eq!(read.globals_joined(), [GlobalName::Battle(3)]);
+        assert_eq!(read.fighter().map(|fighter| fighter.vehicle_id()), Some(12));
+
+    }
+
+}

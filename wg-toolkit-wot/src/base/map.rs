@@ -196,6 +196,13 @@ impl MapRegistry {
             .map(MapId)
     }
 
+    /// The map of this arena type id, in whatever mode, if it has it.
+    pub fn of_type(&self, type_id: i32) -> Option<MapId> {
+        self.maps.iter()
+            .position(|map| map.def.type_id == type_id)
+            .map(MapId)
+    }
+
     /// This map.
     pub fn map(&self, map: MapId) -> &Map {
         &self.maps[map.0]

@@ -49,10 +49,12 @@ use super::client;
 use element::{LoginKey, SessionKey};
 
 
-/// How long a reliable packet waits for its acknowledgment before being sent again, and
-/// for how long it is sent again before its client is assumed gone. A poll timeout (see
-/// [`App::poll_until`]) lets resends go out while no packet comes in.
+/// How long a reliable packet waits for its acknowledgment before being sent again. A
+/// poll timeout (see [`App::poll_until`]) lets resends go out while no packet comes in.
+/// Our choice.
 const RESEND_TIMEOUT: Duration = Duration::from_millis(400);
+/// How long a reliable packet is sent again before its client is assumed gone. Our
+/// choice.
 const RESEND_GIVE_UP: Duration = Duration::from_secs(20);
 
 /// How long a client may go unheard before it is assumed gone, see
@@ -64,6 +66,10 @@ const CLIENT_TIMEOUT: Duration = Duration::from_secs(60);
 /// lower one, or the client takes it for one of its own and never sends its base
 /// method calls. BigWorld's `FIRST_LOCAL_ENTITY_ID`.
 const FIRST_LOCAL_ENTITY_ID: u32 = 0x7F00_0000;
+
+/// The most bytes of a resource each of its fragments carries, see
+/// [`App::push_resource`]. Like the captured server's, whose fragments go up to 9.8 KB.
+const RESOURCE_FRAGMENT_SIZE: usize = 8192;
 
 // ========= //
 //    APP    //
@@ -85,9 +91,9 @@ pub struct App {
     /// The scripting model for this app, and its per entity-type dispatch tables
     /// computed from it at construction time.
     dispatch: ScriptDispatch,
-    /// The registered entity and component schemas, see [`Self::register`] and
-    /// [`Self::register_component`].
+    /// The registered entity schemas, see [`Self::register`].
     entity_schemas: Registry,
+    /// The registered component schemas, see [`Self::register_component`].
     component_schemas: Registry,
     /// Internal socket for this application.
     socket: PacketSocket,
@@ -102,11 +108,16 @@ pub struct App {
     bundle: Bundle,
     /// Clients that have made an initial client connection, associated to the request id.
     pending_clients: HashMap<SocketAddr, u32>,
-    /// The logged in clients, and the key of each by its address.
+    /// The logged in clients.
     clients: Slots<ClientState>,
+    /// The key of each logged in client, by its address.
     client_keys: HashMap<SocketAddr, ClientKey>,
-    /// Every entity this app has created, and the key of each by its id.
+    /// The addresses of the clients it switched to another base app, until they
+    /// acknowledged all it sent them, or it gave up, see [`Self::switch_base_app`].
+    switched_clients: HashSet<SocketAddr>,
+    /// Every entity this app has created.
     entities: Slots<EntityState>,
+    /// The key of each entity, by its id.
     entity_keys: HashMap<u32, EntityKey<AnyEntity>>,
     /// The next id for entities, wrapping around, never giving an id in use. Ids stay
     /// below [`Self::entity_ids_end`].
@@ -115,8 +126,9 @@ pub struct App {
     /// above being the client's own entities, unless the caller keeps some below it, see
     /// [`Self::reserve_entity_ids`].
     entity_ids_end: u32,
-    /// The spaces, and the key of each by its id.
+    /// The spaces.
     spaces: Slots<SpaceState>,
+    /// The key of each space, by its id.
     space_keys: HashMap<u32, SpaceKey>,
     /// The next id for spaces, never 0, wrapping around as for entities.
     spaces_next_id: Wrapping<u32>,
@@ -127,6 +139,7 @@ pub struct App {
 
 impl App {
 
+    /// An app bound to this address, its entities following this script model.
     pub fn new(addr: SocketAddr, script: Script) -> io::Result<Self> {
         Ok(Self {
             dispatch: ScriptDispatch::new(script),
@@ -140,6 +153,7 @@ impl App {
             pending_clients: HashMap::new(),
             clients: Slots::default(),
             client_keys: HashMap::new(),
+            switched_clients: HashSet::new(),
             entities: Slots::default(),
             entity_keys: HashMap::new(),
             entities_next_id: Wrapping(OsRng.next_u32()),
@@ -202,6 +216,8 @@ impl App {
         self.poll_inner(Some(deadline))
     }
 
+    /// Poll for the next event, blocking until the deadline if any, see [`Self::poll`]
+    /// and [`Self::poll_until`].
     fn poll_inner(&mut self, deadline: Option<Instant>) -> Event {
 
         for (addr, error) in self.outbox.flush_all(&mut self.protocol, &self.socket) {
@@ -226,6 +242,7 @@ impl App {
                     return Event::IoError(IoErrorEvent { error, addr: Some(addr) });
                 }
             }
+            self.switched_clients.retain(|addr| self.protocol.awaits_acknowledgment(*addr));
 
             let timeout = deadline.map(|deadline| deadline
                 .saturating_duration_since(Instant::now())
@@ -347,6 +364,9 @@ impl App {
 
     }
 
+    /// A client sends the login key the login app gave it: the caller is told with an
+    /// [`Event::Login`], and the reply waits for its answer, see
+    /// [`Self::answer_login_success`].
     fn handle_client_auth(&mut self, addr: SocketAddr, reader: ElementReader<'_, '_>) -> io::Result<()> {
 
         let auth = reader.read_simple::<LoginKey>()?;
@@ -365,6 +385,8 @@ impl App {
 
     }
 
+    /// A logged in client sends back its session key, which is only checked against the
+    /// one it was given.
     fn handle_client_session_key(&mut self, client: Option<ClientKey>, reader: ElementReader<'_, '_>) -> io::Result<()> {
 
         let session = reader.read_simple::<SessionKey>()?;
@@ -512,8 +534,11 @@ impl App {
 /// Resolves a client-to-cell call's method table from the entity it names, for
 /// [`element::CellEntityMethod`].
 struct CellTables<'a> {
+    /// The app's entities.
     entities: &'a Slots<EntityState>,
+    /// The key of each entity, by its id.
     entity_keys: &'a HashMap<u32, EntityKey<AnyEntity>>,
+    /// The app's dispatch tables.
     dispatch: &'a ScriptDispatch,
     /// Substituted for a wire entity id of 0, exactly as the real base app does.
     cell_entity: EntityKey<AnyEntity>,
@@ -642,7 +667,8 @@ impl App {
 
     /// Tell the client to disconnect and reconnect to a (possibly different) base app
     /// address, then forget it, see [`Self::disconnect`]: it comes back, if to this app,
-    /// as another client, from another address.
+    /// as another client, from another address. The switch is sent again until the
+    /// client acknowledges it, see [`Self::switches_unacknowledged`].
     pub fn switch_base_app(&mut self, client: ClientKey, base_addr: SocketAddrV4, reset_entities: bool) -> io::Result<()> {
 
         self.send_simple(client, client::element::SwitchBaseApp {
@@ -650,8 +676,15 @@ impl App {
             reset_entities,
         })?;
 
+        self.switched_clients.insert(client.addr);
         self.disconnect(client)
 
+    }
+
+    /// Whether a client it switched to another base app may not have its switch yet:
+    /// some of what it sent the client waits for its acknowledgment, not given up yet.
+    pub fn switches_unacknowledged(&self) -> bool {
+        self.switched_clients.iter().any(|addr| self.protocol.awaits_acknowledgment(*addr))
     }
 
     /// Push a resource to the client (`ResourceHeader` followed by one or more
@@ -670,12 +703,10 @@ impl App {
     /// in.
     pub fn push_resource(&mut self, client: ClientKey, res_id: u16, description: Vec<u8>, data: &[u8]) -> io::Result<()> {
 
-        const CHUNK_SIZE: usize = 8192;
-
         self.client(client)?;
         let addr = client.addr;
 
-        if data.len() > CHUNK_SIZE * 256 {
+        if data.len() > RESOURCE_FRAGMENT_SIZE * 256 {
             return Err(io_invalid_data(format_args!("resource of {} bytes, more than 256 fragments", data.len())));
         }
 
@@ -689,7 +720,7 @@ impl App {
         let chunks: Vec<&[u8]> = if data.is_empty() {
             vec![&[]]
         } else {
-            data.chunks(CHUNK_SIZE).collect()
+            data.chunks(RESOURCE_FRAGMENT_SIZE).collect()
         };
 
         let last_seq = (chunks.len() - 1) as u8;
@@ -806,7 +837,9 @@ impl App {
 /// clients, which no later client at the same address takes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ClientKey {
+    /// Its place among the app's clients.
     slot: SlotKey,
+    /// The address the client is at.
     addr: SocketAddr,
 }
 
@@ -1264,21 +1297,25 @@ impl App {
 
 }
 
-/// One entity this app has created: the client that owns it, if a base entity, its wire
-/// type id, its client-visible property values, by exposed id, when known, and its cell
-/// part, once in a space.
+/// One entity this app has created.
 #[derive(Debug)]
 struct EntityState {
+    /// The client that owns it, if a base entity.
     client: Option<ClientKey>,
+    /// Its wire type id.
     type_id: u16,
+    /// Its client-visible property values, by exposed id, when known.
     properties: Vec<Option<Value>>,
+    /// Its cell part, once in a space.
     cell: Option<EntityCell>,
 }
 
 /// The cell part of an entity, in a space.
 #[derive(Debug)]
 struct EntityCell {
+    /// The space it is in.
     space: SpaceKey,
+    /// Where it is.
     position: Vec3,
     /// Roll, pitch and yaw.
     direction: Vec3,
@@ -1286,20 +1323,24 @@ struct EntityCell {
     moved: bool,
     /// The entity it rides, a client's player only, see [`App::teleport`].
     vehicle: Option<EntityId>,
-    /// See [`EntityInit::alias`], [`EntityInit::controlled_by`] and
-    /// [`EntityInit::visibility`].
+    /// Whether it enters areas of interest with an id alias, see [`EntityInit::alias`].
     alias: bool,
+    /// The entity whose client is its own, see [`EntityInit::controlled_by`].
     controlled_by: Option<EntityKey<AnyEntity>>,
+    /// Which clients of its space know it, see [`EntityInit::visibility`].
     visibility: Visibility,
-    /// Its dynamic components, those removed during the tick, and its NRL node once it
-    /// has any.
+    /// Its dynamic components.
     components: Slots<ComponentState>,
+    /// Its dynamic components removed during the tick.
     removed_components: Vec<RemovedComponent>,
+    /// Its NRL node, once it has any.
     nrl_node: Option<u16>,
 }
 
 impl EntityCell {
 
+    /// The cell part of an entity just in its space: it hasn't moved yet, and has no
+    /// component.
     fn new(space: SpaceKey, position: Vec3, direction: Vec3, alias: bool, controlled_by: Option<EntityKey<AnyEntity>>, visibility: Visibility) -> Self {
         Self { 
             space, 
@@ -1604,7 +1645,9 @@ impl App {
 /// A space of the app: its id and its place among the app's spaces.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SpaceKey {
+    /// Its place among the app's spaces.
     slot: SlotKey,
+    /// The space's id, as the protocol carries it.
     id: u32,
 }
 
@@ -1642,11 +1685,17 @@ enum SpaceData {
     /// See [`client::element::SpaceProperty`].
     Property(Vec<u8>),
     /// A geometry mapped at the identity transform.
-    GeometryMapping { entry_id: SocketAddrV4, path: String },
+    GeometryMapping {
+        /// The id of its mapping, see [`client::element::AddSpaceGeometryMapping`].
+        entry_id: SocketAddrV4,
+        /// The geometry's path in the game's resources.
+        path: String,
+    },
 }
 
 impl SpaceData {
 
+    /// Give it to a client in this space.
     fn write(&self, out: &mut ClientOutbox, space: SpaceKey) -> io::Result<()> {
         match self {
             Self::Property(data) => out.write_simple(client::element::SpaceProperty { data: data.clone() }),
@@ -1677,6 +1726,7 @@ impl SpaceData {
 pub struct EntityInit {
     /// Its id, a new one when none: one from a capture, say.
     pub id: Option<EntityId>,
+    /// Where it is.
     pub position: Vec3,
     /// Roll, pitch and yaw.
     pub direction: Vec3,
@@ -1687,6 +1737,7 @@ pub struct EntityInit {
     /// The entity whose client is its own, for those of its properties that only its own
     /// client gets: the avatar driving a vehicle, say. Its own client always knows it.
     pub controlled_by: Option<EntityKey<AnyEntity>>,
+    /// Which clients of its space know it.
     pub visibility: Visibility,
     /// Its first property values, given in its type's property table.
     pub properties: ChangedProperties,
@@ -1697,9 +1748,12 @@ pub struct EntityInit {
 pub struct CellPlayerInit<D, C> {
     /// The entity the player is on, see [`client::element::CreateCellPlayer`].
     pub vehicle_id: EntityId,
+    /// Where the player is.
     pub position: Vec3,
     /// Roll, pitch and yaw.
     pub direction: Vec3,
+    /// How its space's packed positions scale `x` and `z`, see
+    /// [`client::element::CreateCellPlayer`].
     pub packed_xz_scale: f32,
     /// The player's cell-hosted, client-visible properties, as a dict.
     pub data: D,
@@ -1818,6 +1872,9 @@ impl App {
 
     }
 
+    /// Write a client's tick through its witness, taken out of it, see
+    /// [`Witness::write_tick`]: the caller is told of the entities created on it, each
+    /// with an [`Event::Entered`].
     fn write_tick(&mut self, client: ClientKey, witness: &mut Witness) -> io::Result<()> {
 
         let Some(player) = self.entities.get(witness.entity.slot).and_then(|state| state.cell.as_ref()) else { return Ok(()) };
@@ -1860,9 +1917,14 @@ pub enum Interest {
     /// Every entity of its space.
     #[default]
     WholeSpace,
-    /// The entities within `enter` metres of its player entity on the ground plane, until
-    /// farther than `leave`, so that one on the edge doesn't come and go.
-    Radius { enter: f32, leave: f32 },
+    /// The entities near its player entity on the ground plane, entering closer than they
+    /// leave, so that one on the edge doesn't come and go.
+    Radius {
+        /// How near an entity enters its area of interest, in metres.
+        enter: f32,
+        /// How far an entity leaves it, in metres.
+        leave: f32,
+    },
     /// The entities shown to it, see [`App::show`]: those an enemy spotted, say.
     Manual,
 }
@@ -1890,8 +1952,9 @@ struct Witness {
     known: Vec<WitnessEntity>,
     /// Which id aliases are taken.
     aliases: Vec<bool>,
-    /// What of its space it knows, and the entities shown to it, see [`App::show`].
+    /// What of its space it knows.
     interest: Interest,
+    /// The entities shown to it, see [`App::show`].
     shown: HashSet<EntityKey<AnyEntity>>,
     /// The entities whose NRL node it has, with their components it has.
     nrl: HashMap<EntityKey<AnyEntity>, Vec<SlotKey>>,
@@ -1903,7 +1966,9 @@ struct Witness {
 /// An entity in the area of interest of a witness.
 #[derive(Debug)]
 struct WitnessEntity {
+    /// The entity.
     entity: EntityKey<AnyEntity>,
+    /// Its id alias on the client, if it has one, see [`EntityInit::alias`].
     alias: Option<u8>,
     /// Whether it was created on its client, see [`Witness::write_created`].
     created: bool,
@@ -1912,8 +1977,11 @@ struct WitnessEntity {
 /// What a witness's tick reads: the space its player entity is in, with the entities
 /// and the tables.
 struct TickView<'a> {
+    /// The app's entities.
     entities: &'a Slots<EntityState>,
+    /// The space its player entity is in.
     space: &'a SpaceState,
+    /// The app's dispatch tables.
     dispatch: &'a ScriptDispatch,
     /// The cell of its player entity.
     player: &'a EntityCell,
@@ -1937,6 +2005,8 @@ impl<'a> TickView<'a> {
 
 impl Witness {
 
+    /// What the client of this player entity knows of the space it just got in: its
+    /// interest is the whole space, and it knows no entity yet.
     fn new(entity: EntityKey<AnyEntity>, packed_xz_scale: f32) -> Self {
         Self {
             entity,
@@ -2283,22 +2353,29 @@ const RESOURCE_NAME: &str = "bw.default";
 /// An event that happened in the base app.
 #[derive(Debug)]
 pub enum Event {
+    /// An IO error happened, maybe of a client.
     IoError(IoErrorEvent),
+    /// A client logs in with the key the login app gave it.
     Login(LoginEvent),
+    /// A logged in client is ready for entities.
     EnableEntities(EnableEntitiesEvent),
     /// No event came before the deadline, or a signal interrupted the wait, see
     /// [`App::poll_until`].
     Timeout,
+    /// A client called a method of its base player entity.
     BaseMethod(BaseMethodEvent),
+    /// A client called a cell method.
     CellMethod(CellMethodEvent),
     /// A client reports where its player entity is.
     AvatarUpdate(AvatarUpdateEvent),
+    /// An entity was created on a client.
     Entered(EnteredEvent),
     /// A client called a cell method of one of its own components.
     ComponentMethod(ComponentMethodEvent),
     /// A client sent its NRL tree something besides its clock that the app doesn't
     /// decode, see [`NrlToCellEvent`].
     NrlToCell(NrlToCellEvent),
+    /// A logged in client is gone.
     Disconnected(DisconnectedEvent),
 }
 
@@ -2314,18 +2391,20 @@ pub struct IoErrorEvent {
 /// A client is trying to connect.
 #[derive(Debug)]
 pub struct LoginEvent {
-    /// The address of the client that pinged the login app.
+    /// The address the client logs in from.
     pub addr: SocketAddr,
-    /// The given client from the given address
+    /// The key the login app gave the client, with this app's address.
     pub login_key: u32,
-    /// The attempt number.
+    /// Which attempt of the client's this is.
     pub attempt_num: u8,
 }
 
 /// A logged in client is gone, forgotten with its entities: its key is stale.
 #[derive(Debug)]
 pub struct DisconnectedEvent {
+    /// The client gone, its key stale.
     pub client: ClientKey,
+    /// Why it is gone.
     pub reason: Disconnection,
 }
 
@@ -2343,13 +2422,16 @@ pub enum Disconnection {
 /// handled as it would be: a player created earlier is never read.
 #[derive(Debug)]
 pub struct EnableEntitiesEvent {
+    /// The client ready.
     pub client: ClientKey,
 }
 
 /// A client called a method on its current base-player entity.
 #[derive(Debug)]
 pub struct BaseMethodEvent {
+    /// The client calling.
     pub client: ClientKey,
+    /// Its base player entity, which the call is for.
     pub entity: EntityKey<AnyEntity>,
     /// The decoded call, resolved dynamically against the entity's own base-method
     /// table, see [`App::decode`] to decode it further.
@@ -2359,6 +2441,7 @@ pub struct BaseMethodEvent {
 /// A client called a cell method, on its own cell entity or on another one it targets.
 #[derive(Debug)]
 pub struct CellMethodEvent {
+    /// The client calling.
     pub client: ClientKey,
     /// The target entity, with the wire's `0` already resolved to the client's own.
     pub entity: EntityKey<AnyEntity>,
@@ -2371,9 +2454,11 @@ pub struct CellMethodEvent {
 /// [`element::AvatarUpdateImplicit`] and [`element::AvatarUpdateExplicit`].
 #[derive(Debug)]
 pub struct AvatarUpdateEvent {
+    /// The client reporting.
     pub client: ClientKey,
     /// The vehicle it says it is on, when explicit.
     pub vehicle_id: Option<EntityId>,
+    /// Where it says its player entity is.
     pub position: Vec3,
     /// Roll, pitch and yaw.
     pub direction: Vec3,
@@ -2383,7 +2468,9 @@ pub struct AvatarUpdateEvent {
 /// its properties set after its creation, say.
 #[derive(Debug)]
 pub struct EnteredEvent {
+    /// The client the entity was created on.
     pub client: ClientKey,
+    /// The entity created.
     pub entity: EntityKey<AnyEntity>,
 }
 
@@ -2391,7 +2478,9 @@ pub struct EnteredEvent {
 /// entity and of the entities it controls, over NRL.
 #[derive(Debug)]
 pub struct ComponentMethodEvent {
+    /// The client calling.
     pub client: ClientKey,
+    /// The component called, of its player entity or of an entity it controls.
     pub component: ComponentKey<AnyComponent>,
     /// The decoded call, resolved dynamically against the component's own cell-method
     /// table, see [`App::decode_component`] to decode it further.
@@ -2403,7 +2492,9 @@ pub struct ComponentMethodEvent {
 /// [`element::NrlMsgToCell`].
 #[derive(Debug)]
 pub struct NrlToCellEvent {
+    /// The client sending.
     pub client: ClientKey,
+    /// The messages it sent, framed only.
     pub stream: NrlStream,
 }
 

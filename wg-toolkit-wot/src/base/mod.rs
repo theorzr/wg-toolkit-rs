@@ -9,7 +9,10 @@
 //!   map         the maps battles are on, in which modes, their spaces loaded as needed
 //!   messenger   the chat protocol of battles and prebattles
 //!   courier     how calls reach players' accounts, here or on other base apps
-//!   global      what lives once in the cluster: the training list, each prebattle
+//!   handover    what a base app hands over of a client it places on another
+//!   global      the names of what lives once in the cluster, its globals
+//!   training    the training prebattles' list, and their ids, a global
+//!   prebattle   a prebattle, its players and chat, a global
 //!   battle      its battles, each with its vehicles and bots
 //!   physics     how vehicles move in a battle's world
 //!   ballistics  what shells do: guns, flights, armour
@@ -21,14 +24,17 @@ mod garage;
 mod map;
 mod messenger;
 mod courier;
+mod handover;
 mod global;
+mod training;
+mod prebattle;
 mod battle;
 pub mod physics;
 mod ballistics;
 mod debug;
 
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use std::net::{IpAddr, SocketAddr, SocketAddrV4};
+use std::net::{SocketAddr, SocketAddrV4};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::collections::HashMap;
 use std::path::Path;
@@ -71,17 +77,19 @@ use crate::game::arena_defs::ArenaGameplay;
 use crate::game::item_prices::ItemPrices;
 use crate::game::schema;
 
-use global::prebattle::{
+use prebattle::{
     Prebattle, PrebattleArenaVoip, PrebattleCall, PrebattleCallOutcome, PrebattleCommand, PrebattleJoinFailure,
     PrebattleRoster, PrebattleSettingChange, PrebattleSettings, PrebattleSetup,
 };
 use battle::{
-    ArenaBonusType, ArenaGuiType, Arrival, Battle, BattleOptions, BattleSetup, Gathering, Lineup, Team,
+    ArenaBonusType, ArenaGuiType, Arrival, Battle, BattleOptions, BattlePlacement, BattleSetup, Gathering, Lineup,
+    Team,
 };
 use messenger::{BattleChannel, ChatAction, BROADCAST_UNIT_MESSAGE};
 use garage::contacts::{self, REQUEST_USERS_ROSTER_COMMAND};
-use global::training::{Training, TrainingCall, TrainingRequests};
+use training::{Training, TrainingCall, TrainingRequests};
 use courier::{AccountCourier, AccountMail};
+use handover::{BattleFighter, ClientHandover};
 use map::{MapId, MapModes, MapRegistry};
 use garage::account::{self, Garage};
 use garage::player::Player;
@@ -175,15 +183,10 @@ const DRAINING_TEXT: &str = "This server is draining: once your battle is over, 
 const UNPLAYED_MAP_TEXT: &str = "This map or this game mode isn't played in training rooms \
     on this server: pick another map, in standard battle.";
 
-/// What a prebattle's players are told when its battle can't start, some of its players
-/// on another base app than the prebattle's. Our choice.
-const REMOTE_FIGHTERS_TEXT: &str = "Some players of this room are on another server: \
-    their battles can't start yet.";
-
-/// How long a drained base app keeps running after it last switched a client to another
-/// base app: its switch is sent at its next poll, and sent again until acknowledged.
-/// Our choice.
-const SWITCH_LINGER: Duration = Duration::from_secs(2);
+/// What a prebattle's players are told when its battle can't start, no base app hosting
+/// it. Our choice.
+const UNPLACED_BATTLE_TEXT: &str = "No server could host the battle: get ready again to \
+    try once more.";
 
 /// How long each measure of the load lasts. Our choice: the login app is told it at most
 /// once a second.
@@ -213,6 +216,21 @@ pub fn run(args: AppBaseArgs, game_dir: &Path) -> CliResult<()> {
 /// battles, and its link with the login app, see the module's documentation.
 #[derive(Debug)]
 pub struct BaseServer {
+    /// The game's resources, whose vehicle definitions complete what the account says,
+    /// and give the vehicles named in chats.
+    fs: ResFilesystem,
+    /// The client version required, the client's own.
+    required_version: String,
+    /// The shop, what the clients may buy and its prices, the same for every player.
+    shop: Shop,
+    /// The maps battles are on, a random battle's drawn among those played in random
+    /// battles, see [`Self::tick_queue`].
+    maps: MapRegistry,
+    /// Who the battles have besides the player.
+    battle_options: BattleOptions,
+    /// Every player's garage, until accounts are stored.
+    garage: Garage,
+
     /// The app talking with the clients, holding their entities.
     app: base::App,
     /// Where it is bound.
@@ -222,6 +240,14 @@ pub struct BaseServer {
     advertise: Vec<AdvertiseRule>,
     /// Its link with the login app, or a manager, which hands it clients and globals.
     link: LinkStream,
+    /// The number of players and the load last told to the login app, none when they
+    /// should be told again.
+    last_link_status: Option<(u32, f32)>,
+    /// The requests it sent the login app, by the id of each waiting for a reply.
+    requests: HashMap<u32, LinkRequest>,
+    /// The id of its next request.
+    next_request: u32,
+
     /// How busy it is, as the login app is told: the time its ticks take to run over the
     /// time they last at their rate, see [`Self::tick_load`]. Above 1, it falls behind.
     /// It is 0 before the first measure.
@@ -232,59 +258,39 @@ pub struct BaseServer {
     load_ticking: Duration,
     /// How many ticks the current measure counts.
     load_ticks: u32,
-    /// The number of players and the load last told to the login app, none when they
-    /// should be told again.
-    last_link_status: Option<(u32, f32)>,
+
     /// Set on SIGTERM, which has it drain, see [`Self::drain`].
     drain_requested: Arc<AtomicBool>,
     /// Whether it drains: it told the login app it takes no more clients, and stops once
     /// it has none left, see [`Self::drained`].
     draining: bool,
+
     /// Clients the login app handed over, by the login key they will log in with.
     login_clients: HashMap<u32, LoginClient>,
-    /// Every player's garage, until accounts are stored.
-    garage: Garage,
-    /// The shop, what the clients may buy and its prices, the same for every player.
-    shop: Shop,
-    /// The client version required, the client's own.
-    required_version: String,
-    /// The game's resources, whose vehicle definitions complete what the account says,
-    /// and give the vehicles named in chats.
-    fs: ResFilesystem,
-    /// The maps battles are on, a random battle's drawn among those played in random
-    /// battles, see [`Self::tick_queue`].
-    maps: MapRegistry,
-    /// Who the battles have besides the player.
-    battle_options: BattleOptions,
     /// Each logged in client's player.
     players: HashMap<ClientKey, Player>,
     /// Each client's account, outside of battles.
     accounts: HashMap<ClientKey, EntityKey<schema::Account>>,
+    /// Clients connected for a battle, which get a `schema::Avatar` rather than a
+    /// `schema::Account`.
+    battle_clients: HashMap<ClientKey, BattleClient>,
+
+    /// How long the queue waits for more clients after the first, as `--queue-wait`
+    /// says.
+    queue_wait: Duration,
     /// Clients waiting in the battle queue, with the inventory id of their vehicle: they
     /// all go into a battle [`Self::queue_wait`] after the first, see
     /// [`Self::tick_queue`].
     enqueued: HashMap<ClientKey, i64>,
     /// Since when the first client in the queue waits, none while it is empty.
     queued_since: Option<Instant>,
-    /// How long the queue waits for more clients after the first, as `--queue-wait`
-    /// says.
-    queue_wait: Duration,
-    /// Clients told to switch base app for their battle, by the session key they will
-    /// log in again with, with the IP they will come from, their blowfish key, their
-    /// player and vehicle, and their battle's id.
-    pending_switches: HashMap<u32, (IpAddr, Arc<[u8]>, Player, VehicleLoadout, u32)>,
-    /// Clients told to switch base app back to their account, leaving their battle, by
-    /// the session key they will log in with, likewise.
-    pending_returns: HashMap<u32, (IpAddr, Arc<[u8]>, Player)>,
-    /// Clients connected for a battle, which get a `schema::Avatar` rather than a
-    /// `schema::Account`.
-    battle_clients: HashMap<ClientKey, BattleClient>,
-    /// The battles waiting for their clients, by id.
+
+    /// The battles' globals it hosts waiting for their fighters, by id, see
+    /// [`Self::host_battle`].
     gatherings: HashMap<u32, Gathering>,
     /// The battles made from their gatherings, see [`Self::make_battles`], by id.
     battles: HashMap<u32, Battle>,
-    /// The id of the next battle.
-    next_battle: u32,
+
     /// The training global, if it hosts it, see the `global` module.
     training: Option<Training>,
     /// The prebattles' globals it hosts, by id.
@@ -296,13 +302,39 @@ pub struct BaseServer {
     /// once out of their prebattle, see [`Self::leave_then_call_training`], and the
     /// lists sent, see [`Self::list_prebattles`].
     training_requests: TrainingRequests,
-    /// The clients it asked the login app to place on another base app, draining, by the
-    /// id of the request waiting for a reply, see [`Self::place`].
-    placements: HashMap<u32, ClientKey>,
-    /// The id of its next placement request.
-    next_placement: u32,
-    /// When it last switched a client to another base app, see [`SWITCH_LINGER`].
-    last_switch: Option<Instant>,
+}
+
+/// A request it sent the login app, waiting for a reply.
+#[derive(Debug)]
+enum LinkRequest {
+    /// A client placed, see [`BaseServer::place_client`].
+    Client(ClientKey),
+    /// A global placed, see [`BaseServer::place_global`].
+    Global(PendingGlobal),
+}
+
+/// A global it asked the login app to place, with what follows once placed.
+#[derive(Debug)]
+enum PendingGlobal {
+    /// A prebattle the training global created, whose creator is told if none hosts it.
+    Prebattle {
+        /// Its creator's account id.
+        creator_id: u64,
+    },
+    /// A battle, whose fighters are switched there once placed.
+    Battle(PendingBattle),
+}
+
+/// A battle it asked the login app to place.
+#[derive(Debug)]
+struct PendingBattle {
+    /// Its id.
+    id: u32,
+    /// The inventory id of the vehicle each of its fighters fights in, by its account
+    /// id.
+    fighters: HashMap<u64, i64>,
+    /// The prebattle starting it, none for the queue.
+    prebattle: Option<EntityId>,
 }
 
 /// A client connected for a battle.
@@ -326,6 +358,10 @@ struct LoginClient {
     blowfish_key: Arc<[u8]>,
     /// Its player.
     player: Player,
+    /// The globals it is in, as the base app placing it knew them.
+    globals_joined: Vec<GlobalName>,
+    /// The battle it fights here, if placed for one.
+    fighter: Option<BattleFighter>,
 }
 
 /// Why a client could not join the battle queue, numbered as the client's `JOIN_FAILURE`.
@@ -413,42 +449,38 @@ impl BaseServer {
         }
 
         Ok(Self {
+            fs,
+            required_version,
+            shop,
+            maps,
+            battle_options,
+            garage,
             app,
             addr,
             advertise: args.advertise.clone(),
             link,
+            last_link_status: None,
+            requests: HashMap::new(),
+            next_request: 0,
             load: 0.0,
             load_since: Instant::now(),
             load_ticking: Duration::ZERO,
             load_ticks: 0,
-            last_link_status: None,
             drain_requested,
             draining: false,
             login_clients: HashMap::new(),
-            garage,
-            shop,
-            required_version,
-            fs,
-            maps,
-            battle_options,
             players: HashMap::new(),
             accounts: HashMap::new(),
+            battle_clients: HashMap::new(),
+            queue_wait: Duration::from_secs(args.queue_wait),
             enqueued: HashMap::new(),
             queued_since: None,
-            queue_wait: Duration::from_secs(args.queue_wait),
-            pending_switches: HashMap::new(),
-            pending_returns: HashMap::new(),
-            battle_clients: HashMap::new(),
             gatherings: HashMap::new(),
             battles: HashMap::new(),
-            next_battle: 1,
             training: None,
             prebattles: HashMap::new(),
             globals_joined: HashMap::new(),
             training_requests: TrainingRequests::new(),
-            placements: HashMap::new(),
-            next_placement: 0,
-            last_switch: None,
         })
 
     }
@@ -508,35 +540,6 @@ impl BaseServer {
                 }
                 base::Event::Login(login) => {
 
-                    // A client coming back from its battle, see `leave_battle`: it gets its
-                    // account again once it enables its entities.
-                    if let Some((ip, blowfish_key, player)) = self.pending_returns.remove(&login.login_key) {
-                        if ip != login.addr.ip() {
-                            warn!(addr = %login.addr, attempt = login.attempt_num, "Refused a login: invalid address after the switch");
-                            continue;
-                        }
-                        info!(addr = %login.addr, attempt = login.attempt_num, "Logged in, back from the battle");
-                        self.accept_login(login.addr, blowfish_key, player);
-                        continue;
-                    }
-
-                    // A client coming back for its battle, see `start_battle`.
-                    if let Some((ip, blowfish_key, player, loadout, battle)) = self.pending_switches.remove(&login.login_key) {
-                        if ip != login.addr.ip() {
-                            warn!(addr = %login.addr, attempt = login.attempt_num, "Refused a login: invalid address after the switch");
-                            continue;
-                        }
-                        info!(addr = %login.addr, attempt = login.attempt_num, "Logged in for the battle");
-                        if let Some(client) = self.accept_login(login.addr, blowfish_key, player) {
-                            self.battle_clients.insert(client, BattleClient {
-                                battle,
-                                loadout,
-                                avatar: None,
-                            });
-                        }
-                        continue;
-                    }
-
                     let Some(client) = self.login_client(login.login_key) else {
                         warn!(addr = %login.addr, attempt = login.attempt_num, "Refused a login: invalid key");
                         continue;
@@ -549,9 +552,16 @@ impl BaseServer {
                         continue;
                     }
 
-                    info!(addr = %login.addr, attempt = login.attempt_num, name = %client.player.name, "Logged in");
-                    self.kick(&client.player.name);
-                    self.accept_login(login.addr, client.blowfish_key, client.player);
+                    // A client placed for its battle, see `fight`, gets its avatar once it
+                    // enables its entities, others their account.
+                    if let Some(fighter) = client.fighter {
+                        info!(addr = %login.addr, attempt = login.attempt_num, name = %client.player.name, battle = fighter.battle(), "Logged in for the battle");
+                        self.accept_fighter(login.addr, client, fighter);
+                    } else {
+                        info!(addr = %login.addr, attempt = login.attempt_num, name = %client.player.name, "Logged in");
+                        self.kick(&client.player.name);
+                        self.accept_login(login.addr, client);
+                    }
 
                 }
                 base::Event::EnableEntities(event) => {
@@ -577,9 +587,7 @@ impl BaseServer {
                             }
                         }
                         Some((_, schema::AvatarBase::LeaveArena {})) => {
-                            if let Err(e) = self.leave_battle(event.client) {
-                                warn!(client = %event.client, "Failed to leave the battle: {e}");
-                            }
+                            self.leave_battle(event.client);
                         }
                         Some((_, schema::AvatarBase::MessengerOnActionByClientChat2 { action_id, request_id, args })) => {
                             if let Err(e) = self.battle_chat(event.client, action_id, request_id, args) {
@@ -640,6 +648,7 @@ impl BaseServer {
                 LinkEvent::Message((), Message::ClientHost { request_id, client }) => {
                     
                     let hosted = !self.draining && login_client(&client)
+                        .filter(|login_client| self.takes_client(login_client))
                         .map(|login_client| self.login_clients.insert(client.login_key, login_client))
                         .is_some();
 
@@ -655,8 +664,8 @@ impl BaseServer {
 
                 }
                 LinkEvent::Message((), Message::ClientPlaced { request_id, base_app }) => {
-                    if let Some(client) = self.placements.remove(&request_id) {
-                        self.placed(client, base_app);
+                    if let Some(LinkRequest::Client(client)) = self.requests.remove(&request_id) {
+                        self.client_placed(client, base_app);
                     }
                 }
                 LinkEvent::Message((), Message::Bye) => return false,
@@ -667,7 +676,9 @@ impl BaseServer {
                     self.host_global(request_id, name, &state);
                 }
                 LinkEvent::Message((), Message::GlobalPlaced { request_id, placed }) => {
-                    self.prebattle_placed(request_id, placed);
+                    if let Some(LinkRequest::Global(pending)) = self.requests.remove(&request_id) {
+                        self.global_placed(pending, placed);
+                    }
                 }
                 LinkEvent::Message((), Message::GlobalCall { name, data }) => {
                     self.global_call(&name, &data);
@@ -736,6 +747,9 @@ impl BaseServer {
                     }
                 }
 
+            }
+            AccountMail::Fight { battle, vehicle_id } => {
+                self.fight(account_id, battle, vehicle_id);
             }
         }
 
@@ -880,70 +894,95 @@ impl BaseServer {
         }
     }
 
-    /// Whether it has no client left, nor any switching to it, the last it switched to
-    /// another base app given time to receive it, see [`SWITCH_LINGER`], and no longer
-    /// hosts any global, see [`Self::drop_empty_training`].
+    /// Whether it has no client left, nor any switching to it, those it switched to
+    /// another base app have their switch, and it no longer hosts any global, see
+    /// [`Self::drop_empty_training`].
     fn drained(&self) -> bool {
-        let switches_sent = self.last_switch.is_none_or(|last_switch| last_switch.elapsed() >= SWITCH_LINGER);
         self.players.is_empty()
-            && self.pending_switches.is_empty()
-            && self.pending_returns.is_empty()
+            && self.gatherings.is_empty()
             && self.training.is_none()
             && self.prebattles.is_empty()
-            && switches_sent
+            && !self.app.switches_unacknowledged()
     }
 
-    /// Ask the login app to place a client leaving its battle on another base app, giving
-    /// its session key as its login key, see [`Self::placed`]: kicked if it can't ask.
-    fn place(&mut self, client: ClientKey) {
+    /// Ask the login app to place a client, handing it over, see [`Self::client_placed`]:
+    /// a fighter on the base app of its battle, one leaving its battle on the least loaded
+    /// base app, this one maybe.
+    fn place_client(&mut self, client: ClientKey, fighter: Option<BattleFighter>) {
 
-        let Some(session_key) = self.app.session_key(client) else { return };
-        let Some(blowfish_key) = self.app.blowfish_key(client) else { return };
-        let Some(player) = self.players.get(&client) else { return };
+        let Some(host) = self.client_host(client, fighter) else { return };
 
-        let request_id = self.next_placement;
-        self.next_placement = self.next_placement.wrapping_add(1);
+        let request_id = self.new_request_id();
         let message = Message::ClientPlace {
             request_id,
-            client: ClientHost {
-                login_key: session_key,
-                addr: client.addr(),
-                blowfish_key: blowfish_key.to_vec(),
-                name: player.name.clone(),
-                real_base_app: None,
-                account_id: player.id,
-            },
+            client: host,
+            global: fighter.map(|fighter| GlobalName::Battle(fighter.battle()).to_link()),
         };
 
         if let Err(e) = self.link.send(&message) {
             warn!(%client, "Failed to ask the login app to place a client: {e}");
-            self.kick_client(client, KICKED_UNPLACED);
-            info!(%client, "Kicked a client: no other base app took it");
+            self.client_placed(client, None);
             return;
         }
 
-        self.placements.insert(request_id, client);
+        self.requests.insert(request_id, LinkRequest::Client(client));
 
     }
 
-    /// A client leaving its battle placed on the base app at this address, or on none:
-    /// switched to it, resetting its entities, and forgotten, else kicked.
-    fn placed(&mut self, client: ClientKey, base_app: Option<SocketAddrV4>) {
+    /// The client as the login app is asked to place it, logging in with its session
+    /// key, handed over with its player, its globals, and the battle it fights if any,
+    /// see [`ClientHandover`].
+    fn client_host(&self, client: ClientKey, fighter: Option<BattleFighter>) -> Option<ClientHost> {
 
-        if !self.players.contains_key(&client) {
-            return;
-        }
+        let session_key = self.app.session_key(client)?;
+        let blowfish_key = self.app.blowfish_key(client)?;
+        let player = self.players.get(&client)?;
 
-        // The client logs off when switched without resetting its entities.
+        let globals_joined = self.globals_joined.get(&player.id).cloned().unwrap_or_default();
+        let handover = ClientHandover::new(player.clone(), globals_joined, fighter);
+
+        Some(ClientHost {
+            login_key: session_key,
+            addr: client.addr(),
+            blowfish_key: blowfish_key.to_vec(),
+            name: player.name.clone(),
+            real_base_app: None,
+            account_id: player.id,
+            state: handover.to_bytes(),
+        })
+
+    }
+
+    /// The id of a new request to the login app.
+    fn new_request_id(&mut self) -> u32 {
+        let request_id = self.next_request;
+        self.next_request = self.next_request.wrapping_add(1);
+        request_id
+    }
+
+    /// A client placed on the base app at this address, or on none: handed over and
+    /// switched to it, see [`Self::switch_handed_over`], its account first told its
+    /// arena is created if it goes to fight, as the captured server did. Placed nowhere,
+    /// a fighter stays, back from the battle for its globals, and one leaving its battle
+    /// is kicked.
+    fn client_placed(&mut self, client: ClientKey, base_app: Option<SocketAddrV4>) {
+
+        let Some(player_id) = self.players.get(&client).map(|player| player.id) else { return };
+        let account = self.accounts.get(&client).copied();
+
         if let Some(base_app) = base_app {
-            self.forget(client);
-            match self.app.switch_base_app(client, base_app, true) {
-                Ok(()) => {
-                    info!(%client, %base_app, "Switched a client to another base app, draining");
-                    self.last_switch = Some(Instant::now());
+
+            if let Some(account) = account {
+                if let Err(e) = self.app.entity(account).and_then(|mut account| account.onArenaCreated()) {
+                    warn!(%client, "Failed to tell a client its arena is created: {e}");
                 }
-                Err(e) => warn!(%client, "Failed to switch a client to another base app: {e}"),
             }
+
+            self.switch_handed_over(client, base_app);
+
+        } else if account.is_some() {
+            info!(%client, "Refused a client's battle: no base app hosts it");
+            self.back_to_globals(player_id);
         } else {
             self.kick_client(client, KICKED_UNPLACED);
             info!(%client, "Kicked a client: no other base app took it");
@@ -951,13 +990,31 @@ impl BaseServer {
 
     }
 
+    /// Switch a client to the base app at this address, which took it over, resetting
+    /// its entities, the client logging off when switched without: forgotten, without
+    /// telling the login app nor its globals, its new base app keeping them.
+    fn switch_handed_over(&mut self, client: ClientKey, base_app: SocketAddrV4) {
+
+        if let Some(player) = self.players.remove(&client) {
+            self.globals_joined.remove(&player.id);
+            self.training_requests.take_after_leave(player.id);
+        }
+        self.forget(client);
+
+        match self.app.switch_base_app(client, base_app, true) {
+            Ok(()) => info!(%client, %base_app, "Switched a client to the base app taking it"),
+            Err(e) => warn!(%client, "Failed to switch a client to the base app taking it: {e}"),
+        }
+
+    }
+
     // -- Its clients --
 
-    /// Accept a client's login, its channel encrypted with this key: it gets the update
-    /// frequency, and plays as this player.
-    fn accept_login(&mut self, addr: SocketAddr, blowfish_key: Arc<[u8]>, player: Player) -> Option<ClientKey> {
+    /// Accept the login of a client the login app handed over: it gets the update
+    /// frequency, plays as its player, and is in the globals it was.
+    fn accept_login(&mut self, addr: SocketAddr, login_client: LoginClient) -> Option<ClientKey> {
 
-        let client = match self.app.answer_login_success(addr, blowfish_key) {
+        let client = match self.app.answer_login_success(addr, login_client.blowfish_key) {
             Ok(client) => client?,
             Err(e) => {
                 warn!(%addr, "Failed to accept a login: {e}");
@@ -966,8 +1023,33 @@ impl BaseServer {
         };
 
         self.send_update_frequency(client);
-        self.players.insert(client, player);
+        if !login_client.globals_joined.is_empty() {
+            self.globals_joined.insert(login_client.player.id, login_client.globals_joined);
+        }
+        self.players.insert(client, login_client.player);
         Some(client)
+
+    }
+
+    /// Accept the login of a client placed here to fight this battle, in its vehicle,
+    /// see [`Self::accept_login`]: it gets its avatar once it enables its entities.
+    fn accept_fighter(&mut self, addr: SocketAddr, login_client: LoginClient, fighter: BattleFighter) {
+
+        let loadout = match self.vehicle_loadout(fighter.vehicle_id()) {
+            Ok(loadout) => loadout,
+            Err(e) => {
+                warn!(%addr, vehicle_id = fighter.vehicle_id(), "Failed to read the vehicle: {e}");
+                return;
+            }
+        };
+
+        if let Some(client) = self.accept_login(addr, login_client) {
+            self.battle_clients.insert(client, BattleClient {
+                battle: fighter.battle(),
+                loadout,
+                avatar: None,
+            });
+        }
 
     }
 
@@ -978,6 +1060,12 @@ impl BaseServer {
         if let Err(e) = self.app.update_frequency(client, frequency, UPDATE_FREQUENCY_UNKNOWN) {
             warn!(%client, "Failed to send the update frequency: {e}");
         }
+    }
+
+    /// Whether it takes this client the login app hands over: any going to its account,
+    /// a fighter only for a battle it hosts.
+    fn takes_client(&self, login_client: &LoginClient) -> bool {
+        login_client.fighter.is_none_or(|fighter| self.gatherings.contains_key(&fighter.battle()))
     }
 
     /// The client the login app handed over with this login key.
@@ -1322,9 +1410,8 @@ impl BaseServer {
     // -- The queue --
 
     /// Launch a battle for the clients in the queue once due: [`Self::queue_wait`] after
-    /// the first enqueued, everyone queued then goes into one battle, switched into it,
-    /// see [`Self::start_battle`], which gathers them as they enter it, see
-    /// [`Self::gather`].
+    /// the first enqueued, everyone queued then goes into one battle, placed on the least
+    /// loaded base app, see [`Self::place_global`].
     fn tick_queue(&mut self) {
 
         // A draining base app starts no battle, its queued clients placed on another.
@@ -1333,32 +1420,28 @@ impl BaseServer {
         }
 
         self.queued_since = None;
-        let id = self.next_battle;
-        self.next_battle += 1;
-        let map = self.maps.draw(MapModes::RANDOM);
+        let fighters = self.enqueued.drain()
+            .filter_map(|(client, vehicle_id)| Some((self.players.get(&client)?.id, vehicle_id)))
+            .collect::<HashMap<_, _>>();
+        if fighters.is_empty() {
+            return;
+        }
 
-        let queued: Vec<_> = self.enqueued.drain().collect();
-        let mut switched = 0;
-        for (client, vehicle_id) in queued {
-            match self.start_battle(client, vehicle_id, id) {
-                Ok(true) => switched += 1,
-                Ok(false) => {}
-                Err(e) => warn!(%client, battle = id, "Failed to start the battle: {e}"),
-            }
-        }
-        if switched > 0 {
-            let gathering = Gathering::new(
-                switched,
-                map,
-                ArenaGameplay::Ctf,
-                Lineup::Queue,
-                ArenaBonusType::Regular,
-                ArenaGuiType::Random,
-            );
-            self.gatherings.insert(id, gathering);
-            self.maps.load_space(map, ArenaGameplay::Ctf);
-            info!(battle = id, clients = switched, "Launched a battle on {}", self.maps.def(map).name);
-        }
+        let id = OsRng.next_u32();
+        let map = self.maps.draw(MapModes::RANDOM);
+        let placement = BattlePlacement::new(
+            id,
+            self.maps.def(map).type_id,
+            ArenaGameplay::Ctf,
+            &Lineup::Queue,
+            ArenaBonusType::Regular,
+            ArenaGuiType::Random,
+            fighters.len(),
+        );
+
+        info!(battle = id, fighters = fighters.len(), "Launched a battle on {}", self.maps.def(map).name);
+        let pending = PendingBattle { id, fighters, prebattle: None };
+        self.place_global(GlobalName::Battle(id), placement.to_bytes(), PendingGlobal::Battle(pending));
 
     }
 
@@ -1387,9 +1470,7 @@ impl BaseServer {
             .flat_map(Battle::clients)
             .collect::<Vec<_>>();
         for client in done {
-            if let Err(e) = self.leave_battle(client) {
-                warn!(%client, "Failed to send a client back from its battle: {e}");
-            }
+            self.leave_battle(client);
         }
 
         self.app.end_tick();
@@ -1412,6 +1493,7 @@ impl BaseServer {
             let Some(gathering) = self.gatherings.remove(&id) else { continue };
             if gathering.arrivals.is_empty() {
                 warn!(battle = id, expected = gathering.expected, "Dropped a battle: none of its clients entered it");
+                self.drop_global(GlobalName::Battle(id));
                 continue;
             }
             
@@ -1425,6 +1507,7 @@ impl BaseServer {
             );
             if let Err(e) = made {
                 warn!(battle = id, "Failed to make a battle: {e}");
+                self.drop_global(GlobalName::Battle(id));
             }
 
         }
@@ -1490,28 +1573,10 @@ impl BaseServer {
     }
 
     /// Leave the client's battle, as the captured server does: switch it to a base app
-    /// again, where it logs in back to its account. Draining, another, which the login
-    /// app places it on, see [`Self::place`], else this one.
-    fn leave_battle(&mut self, client: ClientKey) -> io::Result<()> {
-        if self.draining {
-            self.place(client);
-            Ok(())
-        } else {
-            self.return_from_battle(client)
-        }
-    }
-
-    /// Switch a client leaving its battle back to this base app.
-    fn return_from_battle(&mut self, client: ClientKey) -> io::Result<()> {
-        let Some(session_key) = self.app.session_key(client) else { return Ok(()) };
-        let Some(blowfish_key) = self.app.blowfish_key(client) else { return Ok(()) };
-        let Some(player) = self.players.remove(&client) else { return Ok(()) };
-        let base_app = advertise::advertised(&self.advertise, self.addr, client.addr());
-        self.pending_returns.insert(session_key, (client.addr().ip(), blowfish_key, player));
-        self.forget(client);
-        self.app.switch_base_app(client, base_app, true)?;
-        info!(%client, %base_app, "Left the battle, switching base app");
-        Ok(())
+    /// again, where it logs in back to its account, the least loaded one, which the login
+    /// app places it on, see [`Self::place_client`].
+    fn leave_battle(&mut self, client: ClientKey) {
+        self.place_client(client, None);
     }
 
     /// Bring a client that reconnected for its battle to its avatar.
@@ -1547,7 +1612,8 @@ impl BaseServer {
         let (id, loadout) = (battle_client.battle, battle_client.loadout.clone());
         let Some(gathering) = self.gatherings.get_mut(&id) else {
             warn!(%client, battle = id, "Sent a client back: its battle was made without it");
-            return self.leave_battle(client);
+            self.leave_battle(client);
+            return Ok(());
         };
         gathering.arrivals.push(Arrival {
             client,
@@ -1636,35 +1702,60 @@ impl BaseServer {
         }
     }
 
-    /// The client's arena is ready, that of the battle of this id: tell its account, then
-    /// switch it to the base app holding its avatar, this one, as the captured server
-    /// did. Whether it was switched.
-    fn start_battle(&mut self, client: ClientKey, vehicle_id: i64, battle: u32) -> io::Result<bool> {
+    /// The login app answered the placement of this battle: each fighter's base app is
+    /// told to switch it there, see [`AccountMail::Fight`], its prebattle that they are
+    /// away in it. Placed nowhere, the queue's fighters are queued again, a prebattle's
+    /// teams not ready.
+    fn battle_placed(&mut self, pending: PendingBattle, placed: bool) {
 
-        let Some(&account) = self.accounts.get(&client) else { return Ok(false) };
-        let Some(player) = self.players.get(&client).cloned() else { return Ok(false) };
-        let Some(session_key) = self.app.session_key(client) else { return Ok(false) };
-        let Some(blowfish_key) = self.app.blowfish_key(client) else { return Ok(false) };
-        let loadout = match self.vehicle_loadout(vehicle_id) {
-            Ok(loadout) => loadout,
-            Err(e) => {
-                warn!(%client, vehicle_id, "Failed to read the vehicle: {e}");
-                return Ok(false);
+        if placed {
+
+            info!(battle = pending.id, fighters = pending.fighters.len(), "Placed a battle");
+            let courier = AccountCourier::new(&mut self.app, &self.link);
+            for (&account_id, &vehicle_id) in &pending.fighters {
+                courier.mail(account_id, &AccountMail::Fight { battle: pending.id, vehicle_id });
             }
-        };
 
-        self.app.entity(account)?.onArenaCreated()?;
+            let fighters = pending.fighters.keys().copied().collect::<Vec<_>>();
+            if let Some(prebattle) = pending.prebattle.and_then(|id| self.prebattles.get_mut(&id)) {
+                let mut courier = AccountCourier::new(&mut self.app, &self.link);
+                if let Err(e) = prebattle.battle_started(&mut courier, &fighters) {
+                    warn!(battle = pending.id, "Failed to tell a prebattle its battle started: {e}");
+                }
+            }
 
-        let base_app = advertise::advertised(&self.advertise, self.addr, client.addr());
-        self.pending_switches.insert(session_key, (client.addr().ip(), blowfish_key, player, loadout, battle));
-        self.app.switch_base_app(client, base_app, true)?;
-        self.accounts.remove(&client);
-        self.players.remove(&client);
-        self.forget(client);
-        info!(%client, %base_app, battle, "Created the arena, switching base app");
+        } else {
 
-        Ok(true)
+            info!(battle = pending.id, "Refused a battle: no base app hosts it");
+            if let Some(prebattle) = pending.prebattle.and_then(|id| self.prebattles.get_mut(&id)) {
+                let mut courier = AccountCourier::new(&mut self.app, &self.link);
+                let refused = prebattle.tell_server_message(&mut courier, UNPLACED_BATTLE_TEXT, true)
+                    .and_then(|()| prebattle.battle_refused(&mut courier));
+                if let Err(e) = refused {
+                    warn!(battle = pending.id, "Failed to tell a prebattle its battle was refused: {e}");
+                }
+            } else {
+                for (&account_id, &vehicle_id) in &pending.fighters {
+                    if let Some(client) = self.account_client(account_id) {
+                        self.enqueued.insert(client, vehicle_id);
+                        self.queued_since.get_or_insert_with(Instant::now);
+                    }
+                }
+            }
 
+        }
+
+    }
+
+    /// The player of this account id fights the battle of this id in its vehicle of this
+    /// inventory id, if on its account here: placed on the battle's base app, see
+    /// [`Self::place_client`].
+    fn fight(&mut self, account_id: u64, battle: u32, vehicle_id: i64) {
+        if let Some(client) = self.account_client(account_id) {
+            self.place_client(client, Some(BattleFighter::new(battle, vehicle_id)));
+        } else {
+            debug!(account_id, battle, "Ignored a fight: its player isn't on its account here");
+        }
     }
 
     /// The configuration of the vehicle of the given inventory id: its descriptor, crew
@@ -1719,6 +1810,7 @@ impl BaseServer {
             let space = battle.space();
             self.battles.remove(&id);
             self.app.destroy_space(space);
+            self.drop_global(GlobalName::Battle(id));
             info!(battle = id, "Ended a battle: its last client left");
 
             self.maps.unload_unused_spaces(|map, gameplay| {
@@ -1805,7 +1897,8 @@ impl BaseServer {
             .iter()
             .find_map(|name| match name {
                 GlobalName::Prebattle(id) => Some(*id),
-                GlobalName::Training => None,
+                GlobalName::Training |
+                GlobalName::Battle(_) => None,
             })
     }
 
@@ -1916,7 +2009,8 @@ impl BaseServer {
     /// a battle, on its account, for the kinds that care.
     fn global_back(&self, name: GlobalName, account_id: u64) {
         match name {
-            GlobalName::Training => {}
+            GlobalName::Training |
+            GlobalName::Battle(_) => {}
             GlobalName::Prebattle(_) => {
                 self.call_global(name, PrebattleCall::Back { account_id }.to_bytes());
             }
@@ -1927,7 +2021,8 @@ impl BaseServer {
     /// gone, for the kinds that care.
     fn global_gone(&self, name: GlobalName, account_id: u64) {
         match name {
-            GlobalName::Training => {}
+            GlobalName::Training |
+            GlobalName::Battle(_) => {}
             GlobalName::Prebattle(_) => {
                 self.call_global(name, PrebattleCall::Gone { account_id }.to_bytes());
             }
@@ -1952,6 +2047,9 @@ impl BaseServer {
                     }
                     Some(GlobalName::Prebattle(id)) => {
                         self.host_prebattle(id, state)
+                    }
+                    Some(GlobalName::Battle(id)) => {
+                        self.host_battle(id, state)
                     }
                     None => {
                         debug!(name, "Refused to host a global: unknown");
@@ -1999,6 +2097,50 @@ impl BaseServer {
 
     }
 
+    /// Host the battle of this id, from its placement as this state, see
+    /// [`BattlePlacement`], if not hosting it already: it gathers its fighters as their
+    /// base apps switch them here, see [`Self::fight`]. Whether it hosts it.
+    fn host_battle(&mut self, id: u32, state: &[u8]) -> bool {
+
+        if self.gatherings.contains_key(&id) || self.battles.contains_key(&id) {
+            return true;
+        }
+
+        let placement = match BattlePlacement::from_bytes(state) {
+            Ok(placement) if placement.id() == id => placement,
+            Ok(_) |
+            Err(_) => {
+                debug!(battle = id, "Refused to host a battle: no placement of its id");
+                return false;
+            }
+        };
+        let Some(map) = self.maps.of_type(placement.arena_type_id()) else {
+            debug!(battle = id, arena_type_id = placement.arena_type_id(), "Refused to host a battle: its map isn't here");
+            return false;
+        };
+        let lineup = match placement.lineup(&self.fs) {
+            Ok(lineup) => lineup,
+            Err(e) => {
+                warn!(battle = id, "Failed to read a battle's lineup: {e}");
+                return false;
+            }
+        };
+
+        let gathering = Gathering::new(
+            placement.fighters(),
+            map,
+            placement.gameplay(),
+            lineup,
+            placement.bonus_type(),
+            placement.gui_type(),
+        );
+        self.gatherings.insert(id, gathering);
+        self.maps.load_space(map, placement.gameplay());
+        info!(battle = id, fighters = placement.fighters(), "Hosted a battle on {}", self.maps.def(map).name);
+        true
+
+    }
+
     /// Tell the training global what its list shows of the prebattle of this id, see
     /// [`Prebattle::listing`].
     fn list_prebattle(&self, id: EntityId) {
@@ -2022,6 +2164,9 @@ impl BaseServer {
                     Err(e) => warn!(prebattle = %id, "Failed to read a call to a prebattle: {e}"),
                 }
             }
+            Some(GlobalName::Battle(id)) => {
+                debug!(battle = id, "Ignored a call to a battle: battles take none");
+            }
             None => {
                 debug!(name, "Ignored a call to a global: unknown");
             }
@@ -2029,7 +2174,7 @@ impl BaseServer {
     }
 
     /// A call to the training global, if it hosts it, see [`Training`]: a prebattle
-    /// created is placed by the login app, see [`Self::place_prebattle`], and a join
+    /// created is placed by the login app, see [`Self::place_global`], and a join
     /// forwarded to its prebattle, if listed.
     fn training_call(&mut self, call: TrainingCall) {
 
@@ -2041,7 +2186,8 @@ impl BaseServer {
         match call {
             TrainingCall::Create { player, settings } => {
                 let setup = training.create(player, settings);
-                self.place_prebattle(&setup);
+                let pending = PendingGlobal::Prebattle { creator_id: setup.creator().id };
+                self.place_global(GlobalName::Prebattle(setup.id()), setup.to_bytes(), pending);
             }
             TrainingCall::Join { player, prebattle } => {
                 if training.is_listed(prebattle) {
@@ -2076,35 +2222,41 @@ impl BaseServer {
 
     }
 
-    /// Ask the login app to place the global of the prebattle of this setup, on its
-    /// least loaded base app, see [`Self::host_prebattle`]: its creator is told if none
-    /// hosts it, see [`Self::prebattle_placed`].
-    fn place_prebattle(&mut self, setup: &PrebattleSetup) {
+    /// Ask the login app to place a global of this name, hosted from this state on its
+    /// least loaded base app, see [`Self::host_global`], what follows once placed coming
+    /// with its reply, see [`Self::global_placed`].
+    fn place_global(&mut self, name: GlobalName, state: Vec<u8>, pending: PendingGlobal) {
 
-        let request_id = self.next_placement;
-        self.next_placement = self.next_placement.wrapping_add(1);
+        let request_id = self.new_request_id();
         let message = Message::GlobalPlace {
             request_id,
-            name: GlobalName::Prebattle(setup.id()).to_link(),
-            state: setup.to_bytes(),
+            name: name.to_link(),
+            state,
         };
 
-        if let Some(training) = &mut self.training {
-            training.add_placement(request_id, setup.creator().id);
-        }
+        self.requests.insert(request_id, LinkRequest::Global(pending));
         if let Err(e) = self.link.send(&message) {
-            warn!(prebattle = %setup.id(), "Failed to place a prebattle: {e}");
-            self.prebattle_placed(request_id, false);
+            warn!(?name, "Failed to place a global: {e}");
+            if let Some(LinkRequest::Global(pending)) = self.requests.remove(&request_id) {
+                self.global_placed(pending, false);
+            }
         }
 
     }
 
-    /// The login app answered the placement of a prebattle, as the request of this id:
-    /// its creator is told if none hosts it.
-    fn prebattle_placed(&mut self, request_id: u32, placed: bool) {
+    /// The login app answered the placement of a global, placed somewhere or nowhere,
+    /// see [`Self::prebattle_placed`] and [`Self::battle_placed`].
+    fn global_placed(&mut self, pending: PendingGlobal, placed: bool) {
+        match pending {
+            PendingGlobal::Prebattle { creator_id } => self.prebattle_placed(creator_id, placed),
+            PendingGlobal::Battle(battle) => self.battle_placed(battle, placed),
+        }
+    }
 
-        let creator_id = self.training.as_mut().and_then(|training| training.take_placement(request_id));
-        let Some(creator_id) = creator_id else { return };
+    /// The login app answered the placement of the prebattle of this creator's account
+    /// id: its creator is told if none hosts it.
+    fn prebattle_placed(&mut self, creator_id: u64, placed: bool) {
+
         if placed {
             return;
         }
@@ -2148,12 +2300,11 @@ impl BaseServer {
 
     }
 
-    /// Start the battle of the prebattle of this id, both its teams ready: its members
-    /// assigned and ready go into it, see [`Prebattle::lineup`], on its map, or on one
+    /// Launch the battle of the prebattle of this id, placed on the least loaded base app,
+    /// see [`Self::place_global`], with its players ready and its bots, on its map,
     /// drawn at random if that map or its gameplay isn't played in training rooms, which
-    /// its players are told. Its players must all be on their accounts here, else it is
-    /// refused, see [`REMOTE_FIGHTERS_TEXT`]. The prebattle stays, its players in the
-    /// battle away from it, see [`Prebattle::battle_started`].
+    /// its players are told. The prebattle stays, its players in the battle away from it,
+    /// see [`Prebattle::battle_started`].
     fn start_prebattle_battle(&mut self, id: EntityId) {
 
         let Some(prebattle) = self.prebattles.get(&id) else { return };
@@ -2161,14 +2312,11 @@ impl BaseServer {
         let arena_type_id = prebattle.settings.arena_type_id;
         let (players, lineup) = prebattle.lineup();
 
-        let all_here = players.iter().all(|player| self.account_client(player.0).is_some());
-        if !all_here {
-            info!(prebattle = %id, "Refused a prebattle's battle: players on another base app");
-            let mut courier = AccountCourier::new(&mut self.app, &self.link);
+        if players.is_empty() {
+            info!(prebattle = %id, "Refused a prebattle's battle: no player ready");
             if let Some(prebattle) = self.prebattles.get_mut(&id) {
-                let refused = prebattle.tell_server_message(&mut courier, REMOTE_FIGHTERS_TEXT, true)
-                    .and_then(|()| prebattle.battle_refused(&mut courier));
-                if let Err(e) = refused {
+                let mut courier = AccountCourier::new(&mut self.app, &self.link);
+                if let Err(e) = prebattle.battle_refused(&mut courier) {
                     warn!(prebattle = %id, "Failed to tell a prebattle its battle was refused: {e}");
                 }
             }
@@ -2187,41 +2335,24 @@ impl BaseServer {
             }
         }
 
-        let battle = self.next_battle;
-        self.next_battle += 1;
-        let mut fighters = Vec::new();
-        for (account_id, vehicle_id) in players {
-            let Some(client) = self.account_client(account_id) else { continue };
-            match self.start_battle(client, vehicle_id, battle) {
-                Ok(true) => fighters.push(account_id),
-                Ok(false) => {}
-                Err(e) => warn!(%client, battle, "Failed to start the battle: {e}"),
-            }
-        }
-
-        let mut courier = AccountCourier::new(&mut self.app, &self.link);
-        if let Some(prebattle) = self.prebattles.get_mut(&id) {
-            if let Err(e) = prebattle.battle_started(&mut courier, &fighters) {
-                warn!(prebattle = %id, "Failed to tell a prebattle its battle started: {e}");
-            }
-        }
-
-        if fighters.is_empty() {
-            warn!(prebattle = %id, battle, "Dropped a battle: none of its players went into it");
-            return;
-        }
-        let clients = fighters.len();
-        let gathering = Gathering::new(
-            clients,
-            map,
+        let battle = OsRng.next_u32();
+        let placement = BattlePlacement::new(
+            battle,
+            self.maps.def(map).type_id,
             ArenaGameplay::Ctf,
-            lineup,
+            &lineup,
             prebattle_type.arena_bonus_type(),
             prebattle_type.arena_gui_type(),
+            players.len(),
         );
-        self.gatherings.insert(battle, gathering);
-        self.maps.load_space(map, ArenaGameplay::Ctf);
-        info!(prebattle = %id, battle, clients, "Launched a battle on {}", self.maps.def(map).name);
+
+        info!(prebattle = %id, battle, fighters = players.len(), "Launched a battle on {}", self.maps.def(map).name);
+        let pending = PendingBattle {
+            id: battle,
+            fighters: players.into_iter().collect(),
+            prebattle: Some(id),
+        };
+        self.place_global(GlobalName::Battle(battle), placement.to_bytes(), PendingGlobal::Battle(pending));
 
     }
 
@@ -2356,10 +2487,31 @@ fn login_client(client: &ClientHost) -> Option<LoginClient> {
         return None;
     }
 
+    let blowfish_key = Arc::from(client.blowfish_key.as_slice());
+    if client.state.is_empty() {
+        return Some(LoginClient {
+            addr: client.addr,
+            blowfish_key,
+            player: Player::new(client.account_id, &client.name),
+            globals_joined: Vec::new(),
+            fighter: None,
+        });
+    }
+
+    let handover = match ClientHandover::from_bytes(&client.state) {
+        Ok(handover) => handover,
+        Err(e) => {
+            warn!(addr = %client.addr, "Refused a client handed over: {e}");
+            return None;
+        }
+    };
+
     Some(LoginClient {
         addr: client.addr,
-        blowfish_key: Arc::from(client.blowfish_key.as_slice()),
-        player: Player::new(client.account_id, &client.name),
+        blowfish_key,
+        player: handover.player().clone(),
+        globals_joined: handover.globals_joined().to_vec(),
+        fighter: handover.fighter(),
     })
 
 }

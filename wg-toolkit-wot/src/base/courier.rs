@@ -41,6 +41,8 @@ const MAIL_STREAM: u8 = 1;
 const MAIL_JOINED: u8 = 2;
 /// The first byte of an [`AccountMail::Left`]. Our choice.
 const MAIL_LEFT: u8 = 3;
+/// The first byte of an [`AccountMail::Fight`]. Our choice.
+const MAIL_FIGHT: u8 = 4;
 
 
 /// What calls players' accounts, here and on the other base apps of the cluster, see
@@ -70,6 +72,14 @@ pub enum AccountMail {
     Joined(GlobalName),
     /// Its player left the global of this name.
     Left(GlobalName),
+    /// Its player fights the battle of this id, placed on a base app, in its vehicle of
+    /// this inventory id: the base app of the account switches it there.
+    Fight {
+        /// The battle's id, see [`GlobalName::Battle`].
+        battle: u32,
+        /// The inventory id of the vehicle it fights in.
+        vehicle_id: i64,
+    },
 }
 
 impl<'a> AccountCourier<'a> {
@@ -163,6 +173,18 @@ impl AccountMail {
             }
             MAIL_JOINED => Ok(Self::Joined(Self::global_name(rest)?)),
             MAIL_LEFT => Ok(Self::Left(Self::global_name(rest)?)),
+            MAIL_FIGHT => {
+                let Some((battle, vehicle_id)) = rest.split_first_chunk::<4>() else {
+                    return Err(invalid_data("Fight mail without its battle"));
+                };
+                let Ok(vehicle_id) = <[u8; 8]>::try_from(vehicle_id) else {
+                    return Err(invalid_data("Fight mail without its vehicle"));
+                };
+                Ok(Self::Fight {
+                    battle: u32::from_le_bytes(*battle),
+                    vehicle_id: i64::from_le_bytes(vehicle_id),
+                })
+            }
             _ => Err(invalid_data("Mail of an unknown kind to an account")),
         }
 
@@ -193,6 +215,12 @@ impl AccountMail {
             Self::Left(name) => {
                 let mut bytes = vec![MAIL_LEFT];
                 bytes.extend_from_slice(name.to_link().as_bytes());
+                bytes
+            }
+            Self::Fight { battle, vehicle_id } => {
+                let mut bytes = vec![MAIL_FIGHT];
+                bytes.extend_from_slice(&battle.to_le_bytes());
+                bytes.extend_from_slice(&vehicle_id.to_le_bytes());
                 bytes
             }
         }
@@ -229,6 +257,11 @@ mod tests {
 
         let left = AccountMail::from_bytes(&AccountMail::Left(GlobalName::Training).to_bytes()).unwrap();
         assert!(matches!(left, AccountMail::Left(GlobalName::Training)));
+
+        let fight = AccountMail::Fight { battle: 3, vehicle_id: -2 };
+        let read = AccountMail::from_bytes(&fight.to_bytes()).unwrap();
+        assert!(matches!(read, AccountMail::Fight { battle: 3, vehicle_id: -2 }));
+        assert!(AccountMail::from_bytes(&[MAIL_FIGHT, 3, 0, 0, 0]).is_err());
 
         assert!(AccountMail::from_bytes(&[]).is_err());
         assert!(AccountMail::from_bytes(&[9]).is_err());

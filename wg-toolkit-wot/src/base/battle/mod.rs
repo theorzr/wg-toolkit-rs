@@ -2,7 +2,8 @@
 //! vehicles and bots, see [`BattleOptions`]: every vehicle the same, but who drives it,
 //! see [`Driver`].
 //!
-//! A battle gathers the clients the queue or a prebattle switched into it, waiting for
+//! A battle is a global, placed on the least loaded base app, see [`BattlePlacement`].
+//! It gathers the clients the queue or a prebattle switched into it, waiting for
 //! them to enter, see [`Gathering`], then is made with them all at once: their vehicles,
 //! each one's own arena info, and the bots, on the teams its lineup says, see
 //! [`Lineup`]. It counts down once they are all ready, done loading, and
@@ -18,6 +19,7 @@
 //! ```text
 //!   (here)       a battle: made, its tick, its shells landing, its clients' calls
 //!   lineup       who fights it, on which team
+//!   placement    what it is hosted from, as a global placed on a base app
 //!   arena        its kind as the client knows it: random or training
 //!   participant  a client in it: its avatar, its vehicle, what it sees
 //!   spotting     what each team spots of the other's vehicles
@@ -38,6 +40,7 @@
 
 mod participant;
 mod lineup;
+mod placement;
 mod arena;
 mod spotting;
 mod period;
@@ -97,6 +100,7 @@ use spotting::{ScannerReveal, Spotting};
 use period::ArenaPeriod;
 pub use arena::{ArenaBonusType, ArenaGuiType};
 pub use lineup::{Lineup, LineupBot};
+pub use placement::BattlePlacement;
 pub use team::Team;
 use participant::Participant;
 use team_info::TeamInfos;

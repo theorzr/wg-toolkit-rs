@@ -1,11 +1,13 @@
 //! How the client knows a battle's kind: its bonus type, what it rewards and allows,
 //! and its GUI type, how it shows it, see [`ArenaBonusType`] and [`ArenaGuiType`].
 
+use serde::{Deserialize, Serialize};
+
 
 /// The bonus type of a battle, numbered as the client's `ARENA_BONUS_TYPE`: what it
 /// rewards and allows, by its caps in the client's `bonus_caps_config.xml`. A training
 /// battle has all-chat (`COMMON_CHAT`), a random one doesn't.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ArenaBonusType {
     /// A random battle, of the queue.
     Regular = 1,
@@ -23,7 +25,7 @@ impl ArenaBonusType {
 }
 
 /// How the client shows a battle, numbered as its `ARENA_GUI_TYPE`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ArenaGuiType {
     /// As a random battle.
     Random = 1,

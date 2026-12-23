@@ -100,6 +100,21 @@ impl Protocol {
         self.channels.get(&(addr, index))?.off.round_trip
     }
 
+    /// Whether a reliable packet sent to this address, on any of its channels, still
+    /// waits for its acknowledgment, until given up, see [`Self::take_resends`].
+    pub fn awaits_acknowledgment(&self, addr: SocketAddr) -> bool {
+
+        let off = self.off_channels.get(&addr).map(|channel| &channel.off);
+        let ons = self.channels.iter()
+            .filter(|((channel_addr, _), _)| *channel_addr == addr)
+            .map(|(_, channel)| &channel.off);
+
+        off.into_iter()
+            .chain(ons)
+            .any(|off| off.out_reliable_packets.iter().any(|packet| packet.packet.is_some()))
+
+    }
+
     /// Return a handle to a channel associated with the given address, optionally 
     /// indexed if desired, the channel is created if not already existing with initial
     /// version of 1.
@@ -1115,6 +1130,36 @@ mod tests {
         let mut proxy = Protocol::new_forwarding();
         accept_ten(&mut proxy, addr);
         assert_eq!(next_reliable(&mut proxy, addr), first + 10);
+    }
+
+    /// A reliable packet waits for its acknowledgment until the other end's next packet
+    /// carries it.
+    #[test]
+    fn acknowledgment_awaited() {
+
+        let server_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 1));
+        let client_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 2));
+        let mut server = Protocol::new();
+        let mut client = Protocol::new();
+        assert!(!server.awaits_acknowledgment(client_addr));
+
+        let mut bundle = Bundle::new();
+        bundle.element_writer().write_simple(DebugElementFixed::<0x10, 1> { data: [0] }).unwrap();
+        server.channel(client_addr, None).prepare(&mut bundle, true);
+        assert!(server.awaits_acknowledgment(client_addr));
+        assert!(!server.awaits_acknowledgment(server_addr));
+
+        for packet in bundle.iter() {
+            assert!(client.accept(packet.clone(), server_addr).is_ok());
+        }
+        let mut reply = Bundle::new();
+        reply.element_writer().write_simple(DebugElementFixed::<0x10, 1> { data: [0] }).unwrap();
+        client.channel(server_addr, None).prepare(&mut reply, false);
+        for packet in reply.iter() {
+            assert!(server.accept(packet.clone(), client_addr).is_ok());
+        }
+        assert!(!server.awaits_acknowledgment(client_addr));
+
     }
 
 }

@@ -17,24 +17,24 @@
 //! the message's fields. Both sides open a link with `Hello`, closing it if of another
 //! [`VERSION`], and leave it with `Bye`.
 //!
-//! | Id | Message         | Direction | Fields                  | Meaning                             |
-//! |----|-----------------|-----------|-------------------------|-------------------------------------|
-//! | 0  | `Hello`         | both      | version                 | opens a link                        |
-//! | 1  | `Bye`           | to login  |                         | unregisters a base app              |
-//! | 1  | `Bye`           | to base   |                         | exit                                |
-//! | 2  | `Status`        | to login  | players, load, bind     | registers a base app, its load      |
-//! | 3  | `ClientHost`    | to base   | request id, client      | host this client                    |
-//! | 4  | `ClientHosted`  | to login  | request id, base app    | hosted there, or refused            |
-//! | 5  | `ClientPlace`   | to login  | request id, client      | have another base app host it       |
-//! | 6  | `ClientPlaced`  | to base   | request id, base app    | placed there, or nowhere            |
-//! | 7  | `ClientCall`    | both      | account id, data        | for the base app hosting the client |
-//! | 8  | `ClientGone`    | to login  | account id              | no longer hosts this client         |
-//! | 9  | `GlobalHost`    | to base   | request id, name, state | host this global                    |
-//! | 10 | `GlobalHosted`  | to login  | request id, hosted      | hosted it, or refused               |
-//! | 11 | `GlobalCall`    | both      | name, data              | for the base app hosting the global |
-//! | 12 | `GlobalDropped` | to login  | name                    | no longer hosts this global         |
-//! | 13 | `GlobalPlace`   | to login  | request id, name, state | have a base app host this global    |
-//! | 14 | `GlobalPlaced`  | to base   | request id, placed      | hosted somewhere, or nowhere        |
+//! | Id | Message         | Direction | Fields                     | Meaning                             |
+//! |----|-----------------|-----------|----------------------------|-------------------------------------|
+//! | 0  | `Hello`         | both      | version                    | opens a link                        |
+//! | 1  | `Bye`           | to login  |                            | unregisters a base app              |
+//! | 1  | `Bye`           | to base   |                            | exit                                |
+//! | 2  | `Status`        | to login  | players, load, bind        | registers a base app, its load      |
+//! | 3  | `ClientHost`    | to base   | request id, client         | host this client                    |
+//! | 4  | `ClientHosted`  | to login  | request id, base app       | hosted there, or refused            |
+//! | 5  | `ClientPlace`   | to login  | request id, client, global | have a base app host it             |
+//! | 6  | `ClientPlaced`  | to base   | request id, base app       | placed there, or nowhere            |
+//! | 7  | `ClientCall`    | both      | account id, data           | for the base app hosting the client |
+//! | 8  | `ClientGone`    | to login  | account id                 | no longer hosts this client         |
+//! | 9  | `GlobalHost`    | to base   | request id, name, state    | host this global                    |
+//! | 10 | `GlobalHosted`  | to login  | request id, hosted         | hosted it, or refused               |
+//! | 11 | `GlobalCall`    | both      | name, data                 | for the base app hosting the global |
+//! | 12 | `GlobalDropped` | to login  | name                       | no longer hosts this global         |
+//! | 13 | `GlobalPlace`   | to login  | request id, name, state    | have a base app host this global    |
+//! | 14 | `GlobalPlaced`  | to base   | request id, placed         | hosted somewhere, or nowhere        |
 //!
 //! A reply gives its request's id back, ids being local to a link: a manager forwarding a
 //! request gives it a new one. A base app's address is the one its clients are told, none
@@ -69,6 +69,14 @@
 //!      │ base app login (key, UDP)                     ┆                       │
 //!      ├──────────────────────────────────────────────────────────────────────▶│
 //! ```
+//!
+//! # Placing
+//!
+//! A base app has a base app host one of its clients with `ClientPlace`: the least
+//! loaded, itself included, or the one hosting the global it names, a battle's, whose
+//! clients fight there. The client's state goes with it, the apps' own, which its new
+//! base app gets in its `ClientHost`. The placing base app then switches the client
+//! there, where it logs in with its session key.
 //!
 //! # Draining
 //!
@@ -204,6 +212,9 @@ pub struct ClientHost {
     pub account_id: u64,
     /// The real base app a base proxy should forward the client to.
     pub real_base_app: Option<SocketAddrV4>,
+    /// What its base app hands over of it to the next, the apps' own, empty for a client
+    /// logging in.
+    pub state: Vec<u8>,
 }
 
 /// A message on a link, see the module's documentation.
@@ -237,13 +248,16 @@ pub enum Message {
         /// if it doesn't.
         base_app: Option<SocketAddrV4>,
     },
-    /// A request of a base app to the login app, to have another base app host one of its
-    /// clients.
+    /// A request of a base app to the login app, to have a base app host one of its
+    /// clients: the least loaded, itself included, or the one hosting a global.
     ClientPlace {
         /// The request's id, which its reply gives back.
         request_id: u32,
         /// The client to place, logging in with its session key.
         client: ClientHost,
+        /// The name of the global whose base app should host it, a battle's say, none
+        /// for the least loaded.
+        global: Option<String>,
     },
     /// The reply to a `ClientPlace`.
     ClientPlaced {
@@ -662,10 +676,11 @@ impl Message {
                 buf.write_u32(*request_id)?;
                 write_addr(buf, *base_app)?;
             }
-            Self::ClientPlace { request_id, client } => {
+            Self::ClientPlace { request_id, client, global } => {
                 buf.write_u8(5)?;
                 buf.write_u32(*request_id)?;
                 write_client(buf, client)?;
+                buf.write_string_variable(global.as_deref().unwrap_or_default())?;
             }
             Self::ClientPlaced { request_id, base_app } => {
                 buf.write_u8(6)?;
@@ -737,6 +752,7 @@ impl Message {
             5 => Self::ClientPlace {
                 request_id: buf.read_u32()?,
                 client: read_client(&mut buf)?,
+                global: Some(buf.read_string_variable()?).filter(|global| !global.is_empty()),
             },
             6 => Self::ClientPlaced {
                 request_id: buf.read_u32()?,
@@ -784,15 +800,16 @@ impl Message {
 
 }
 
-/// Write a client: its login key, address, blowfish key, name, real base app and account
-/// id.
+/// Write a client: its login key, address, blowfish key, name, real base app, account id
+/// and state.
 fn write_client(buf: &mut Vec<u8>, client: &ClientHost) -> io::Result<()> {
     buf.write_u32(client.login_key)?;
     buf.write_string_variable(&client.addr.to_string())?;
     buf.write_blob_variable(&client.blowfish_key)?;
     buf.write_string_variable(&client.name)?;
     write_addr(buf, client.real_base_app)?;
-    buf.write_u64(client.account_id)
+    buf.write_u64(client.account_id)?;
+    write_data(buf, &client.state)
 }
 
 /// Read a client, see [`write_client`].
@@ -804,16 +821,17 @@ fn read_client(buf: &mut &[u8]) -> io::Result<ClientHost> {
         name: buf.read_string_variable()?,
         real_base_app: read_addr(buf)?,
         account_id: buf.read_u64()?,
+        state: read_data(buf)?,
     })
 }
 
-/// Write a call's data or a global's state, its length (`u32`) then its bytes.
+/// Write a call's data or a state, its length (`u32`) then its bytes.
 fn write_data(buf: &mut Vec<u8>, data: &[u8]) -> io::Result<()> {
     buf.write_u32(data.len() as u32)?;
     buf.write_blob(data)
 }
 
-/// Read a call's data or a global's state, see [`write_data`].
+/// Read a call's data or a state, see [`write_data`].
 fn read_data(buf: &mut &[u8]) -> io::Result<Vec<u8>> {
     let len = buf.read_u32()?;
     buf.read_blob(len as usize)
@@ -849,6 +867,7 @@ mod tests {
             name: "Player".to_string(),
             real_base_app: Some("92.223.1.1:20017".parse().unwrap()),
             account_id: u64::from(login_key),
+            state: vec![7, 8],
         }
     }
 
@@ -873,6 +892,12 @@ mod tests {
             Message::ClientPlace {
                 request_id: 8,
                 client: client(0xCAFE),
+                global: None,
+            },
+            Message::ClientPlace {
+                request_id: 8,
+                client: client(0xCAFE),
+                global: Some("battle:3".to_string()),
             },
             Message::ClientPlaced {
                 request_id: 8,

@@ -87,18 +87,6 @@ enum ClientHostingOrigin {
     },
 }
 
-impl ClientHostingOrigin {
-
-    /// The base app placing the client, if any.
-    fn placing(&self) -> Option<LinkId> {
-        match *self {
-            Self::Login => None,
-            Self::Placement { link, .. } => Some(link),
-        }
-    }
-
-}
-
 /// Where a global is.
 #[derive(Debug)]
 enum GlobalRoute {
@@ -280,9 +268,8 @@ impl ManagerLinkListener {
                     }
                 }
             }
-            // Any base app but the asking one, which drains, and so is unregistered.
-            LinkEvent::Message(link, Message::ClientPlace { request_id, client }) => {
-                self.start_client_hosting(client, ClientHostingOrigin::Placement { link, request_id });
+            LinkEvent::Message(link, Message::ClientPlace { request_id, client, global }) => {
+                self.place_client(link, request_id, client, global);
             }
             LinkEvent::Message(_, Message::GlobalCall { name, data }) => {
                 self.call_global(name, data);
@@ -369,15 +356,11 @@ impl ManagerLinkListener {
 
     }
 
-    /// Have one of the registered base apps host this client, but the one placing it,
-    /// asking each in a random order, see [`Self::ask_next_client_host`].
+    /// Have one of the registered base apps host this client, the least loaded first,
+    /// see [`Self::ask_next_client_host`].
     fn start_client_hosting(&mut self, client: ClientHost, origin: ClientHostingOrigin) {
-
-        let mut links = self.links_by_load();
-        links.retain(|&link| Some(link) != origin.placing());
-
+        let links = self.links_by_load();
         self.ask_next_client_host(client, origin, links);
-
     }
 
     /// Ask the next of these base apps to host the client, or once none is left, tell who
@@ -442,6 +425,31 @@ impl ManagerLinkListener {
                 self.events.push_back(ManagerLinkEvent::ClientPlaced { base_app });
             }
         }
+    }
+
+    /// A base app places one of its clients, as its request of this id: on the base app
+    /// hosting the global of this name, else on any registered base app, see
+    /// [`Self::start_client_hosting`], a draining one, unregistered, never on itself.
+    fn place_client(&mut self, link: LinkId, request_id: u32, client: ClientHost, global: Option<String>) {
+
+        let origin = ClientHostingOrigin::Placement { link, request_id };
+        let Some(global) = global else {
+            self.start_client_hosting(client, origin);
+            return;
+        };
+
+        match self.global_routes.get(&global) {
+            Some(GlobalRoute::Hosted(host)) => {
+                let host = *host;
+                self.ask_next_client_host(client, origin, vec![host]);
+            }
+            Some(GlobalRoute::BeingHosted(_)) |
+            None => {
+                debug!(?link, global, "Refused to place a client: its global isn't hosted");
+                self.client_hosted(client, origin, None);
+            }
+        }
+
     }
 
     /// Send a call to the base app hosting this client, dropping it if none does: a call
@@ -657,6 +665,7 @@ mod tests {
             name: "Player".to_string(),
             real_base_app: None,
             account_id: 1,
+            state: Vec::new(),
         }
     }
 
@@ -759,7 +768,7 @@ mod tests {
 
         draining.send(&status(1, 0.0)).unwrap();
         draining.send(&Message::Bye).unwrap();
-        draining.send(&Message::ClientPlace { request_id: 7, client: client(2) }).unwrap();
+        draining.send(&Message::ClientPlace { request_id: 7, client: client(2), global: None }).unwrap();
 
         // No other base app registered: told at once, the draining one too.
         assert_eq!(settle(&mut manager), Some(ManagerLinkEvent::ClientPlaced { base_app: None }));
@@ -959,7 +968,7 @@ mod tests {
         assert_eq!(settle(&mut login), None);
 
         draining.send(&Message::Bye).unwrap();
-        draining.send(&Message::ClientPlace { request_id: 5, client: client(4) }).unwrap();
+        draining.send(&Message::ClientPlace { request_id: 5, client: client(4), global: None }).unwrap();
         assert_eq!(settle(&mut login), None);
 
         // The other base app hosts it, the draining one gets the reply.
@@ -968,6 +977,61 @@ mod tests {
         assert_eq!(settle(&mut login), Some(ManagerLinkEvent::ClientPlaced { base_app }));
         let reply = Message::ClientPlaced { request_id: 5, base_app };
         assert_eq!(placed(&draining), Some(reply));
+
+    }
+
+
+    /// A client placed by a global goes to the base app hosting it, with its state, and
+    /// one placed by a global none hosts is placed nowhere.
+    #[test]
+    fn client_placed_by_global() {
+
+        let listener = listener();
+        let placing = base_app(&listener);
+        let host = base_app(&listener);
+        let mut login = ManagerLinkListener::new(listener);
+
+        placing.send(&status(1, 0.5)).unwrap();
+        host.send(&status(0, 0.0)).unwrap();
+        assert_eq!(settle(&mut login), None);
+
+        let place = Message::GlobalPlace {
+            request_id: 1,
+            name: "battle:7".to_string(),
+            state: Vec::new(),
+        };
+        placing.send(&place).unwrap();
+        assert_eq!(settle(&mut login), None);
+        let Some(Message::GlobalHost { request_id, .. }) = next_message(&host) else { panic!("not asked") };
+        host.send(&Message::GlobalHosted { request_id, hosted: true }).unwrap();
+        assert_eq!(settle(&mut login), None);
+        assert_eq!(next_message(&placing), Some(Message::GlobalPlaced { request_id: 1, placed: true }));
+
+        let mut fighter = client(5);
+        fighter.state = vec![3];
+        let place = Message::ClientPlace {
+            request_id: 2,
+            client: fighter,
+            global: Some("battle:7".to_string()),
+        };
+        placing.send(&place).unwrap();
+        assert_eq!(settle(&mut login), None);
+        let Some(Message::ClientHost { request_id, client: hosted }) = next_message(&host) else { panic!("not asked") };
+        assert_eq!(hosted.state, [3]);
+
+        let base_app = Some("127.0.0.1:20018".parse().unwrap());
+        host.send(&Message::ClientHosted { request_id, base_app }).unwrap();
+        assert_eq!(settle(&mut login), Some(ManagerLinkEvent::ClientPlaced { base_app }));
+        assert_eq!(placed(&placing), Some(Message::ClientPlaced { request_id: 2, base_app }));
+
+        let place = Message::ClientPlace {
+            request_id: 3,
+            client: client(6),
+            global: Some("battle:8".to_string()),
+        };
+        placing.send(&place).unwrap();
+        assert_eq!(settle(&mut login), Some(ManagerLinkEvent::ClientPlaced { base_app: None }));
+        assert_eq!(placed(&placing), Some(Message::ClientPlaced { request_id: 3, base_app: None }));
 
     }
 

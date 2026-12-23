@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use wgtk::app::entity::EntityId;
 
-use crate::base::global::prebattle::{PrebattleListing, PrebattleSettings};
+use crate::base::prebattle::{PrebattleListing, PrebattleSettings};
 use crate::base::garage::player::Player;
 use crate::base::invalid_data;
 

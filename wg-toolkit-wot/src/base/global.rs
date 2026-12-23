@@ -7,22 +7,24 @@
 //! ```text
 //!   training         the training prebattles' list, and their ids
 //!   prebattle:<id>   a prebattle, placed by `training` as it is created
+//!   battle:<id>      a battle, placed by the base app starting it, see `battle`
 //! ```
 //!
-//! Each global is a module of its own directory, with its calls in its `call` module.
-//! The base app keeps each kind in a field of its own, a name only meeting the link.
+//! Each kind is a module of the base app, `training`, `prebattle` and `battle`, kept in a
+//! field of its own, a name only meeting the link.
+//! A battle takes no calls: its fighters are switched to its base app, which they then
+//! talk to as avatars, see `Message::ClientPlace`.
 //!
 //! A global tells the base app of each of its players that it joined or left it, see
 //! [`AccountMail::Joined`], so that the base app knows which globals to tell when the
 //! player goes, and whom to keep while draining.
 
-pub mod prebattle;
-pub mod training;
+use serde::{Deserialize, Serialize};
 
 use wgtk::app::entity::EntityId;
 
 #[cfg(doc)]
-use super::courier::AccountMail;
+use super::{courier::AccountMail, prebattle::Prebattle, training::Training};
 
 
 /// What separates the kind of a global from its id in its name, as the login app knows
@@ -32,15 +34,19 @@ const ID_SEPARATOR: char = ':';
 const TRAINING_KIND: &str = "training";
 /// The kind of the [`GlobalName::Prebattle`] globals, before their id.
 const PREBATTLE_KIND: &str = "prebattle";
+/// The kind of the [`GlobalName::Battle`] globals, before their id.
+const BATTLE_KIND: &str = "battle";
 
 
 /// The name of a global, see the module's documentation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum GlobalName {
-    /// The training prebattles' list, and their ids, see [`training::Training`].
+    /// The training prebattles' list, and their ids, see [`Training`].
     Training,
-    /// The prebattle of this id, see [`prebattle::Prebattle`].
+    /// The prebattle of this id, see [`Prebattle`].
     Prebattle(EntityId),
+    /// The battle of this id.
+    Battle(u32),
 }
 
 impl GlobalName {
@@ -59,6 +65,7 @@ impl GlobalName {
         match kind {
             TRAINING_KIND => id.is_none().then_some(Self::Training),
             PREBATTLE_KIND => id.map(|id| Self::Prebattle(EntityId(id))),
+            BATTLE_KIND => id.map(Self::Battle),
             _ => None,
         }
 
@@ -77,6 +84,7 @@ impl GlobalName {
         match self {
             Self::Training => TRAINING_KIND,
             Self::Prebattle(_) => PREBATTLE_KIND,
+            Self::Battle(_) => BATTLE_KIND,
         }
     }
 
@@ -85,6 +93,7 @@ impl GlobalName {
         match self {
             Self::Training => None,
             Self::Prebattle(id) => Some(id.0),
+            Self::Battle(id) => Some(id),
         }
     }
 
@@ -101,14 +110,15 @@ mod tests {
     #[test]
     fn names_round_trip() {
 
-        for name in [GlobalName::Training, GlobalName::Prebattle(EntityId(12))] {
+        for name in [GlobalName::Training, GlobalName::Prebattle(EntityId(12)), GlobalName::Battle(3)] {
             assert_eq!(GlobalName::from_link(&name.to_link()), Some(name));
         }
 
         assert_eq!(GlobalName::from_link("prebattle:"), None);
         assert_eq!(GlobalName::from_link("prebattle"), None);
         assert_eq!(GlobalName::from_link("training:1"), None);
-        assert_eq!(GlobalName::from_link("battle:3"), None);
+        assert_eq!(GlobalName::from_link("battle"), None);
+        assert_eq!(GlobalName::from_link("queue:3"), None);
 
     }
 

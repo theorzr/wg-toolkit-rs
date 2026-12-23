@@ -41,9 +41,6 @@ pub struct Training {
     listings: HashMap<EntityId, PrebattleListing>,
     /// The id of the next prebattle.
     next_prebattle: u32,
-    /// The account ids of the creators of the prebattles it asked the login app to
-    /// place, by the id of the request waiting for a reply.
-    placements: HashMap<u32, u64>,
 }
 
 impl Training {
@@ -53,13 +50,12 @@ impl Training {
         Self {
             listings: HashMap::new(),
             next_prebattle: 1,
-            placements: HashMap::new(),
         }
     }
 
-    /// Whether it lists no prebattle and places none.
+    /// Whether its list is empty.
     pub fn is_empty(&self) -> bool {
-        self.listings.is_empty() && self.placements.is_empty()
+        self.listings.is_empty()
     }
 
     /// The setup of the training prebattle the player creates with these settings, of
@@ -68,18 +64,6 @@ impl Training {
         let id = EntityId(self.next_prebattle);
         self.next_prebattle += 1;
         PrebattleSetup::new(id, PrebattleType::Training, settings, player)
-    }
-
-    /// It asked the login app to place the prebattle of this creator, as the request of
-    /// this id.
-    pub fn add_placement(&mut self, request_id: u32, creator_id: u64) {
-        self.placements.insert(request_id, creator_id);
-    }
-
-    /// Take out the account id of the creator of the prebattle placed as the request of
-    /// this id, if any.
-    pub fn take_placement(&mut self, request_id: u32) -> Option<u64> {
-        self.placements.remove(&request_id)
     }
 
     /// Whether the prebattle of this id is listed.
