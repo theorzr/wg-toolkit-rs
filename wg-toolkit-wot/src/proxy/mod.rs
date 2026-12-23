@@ -16,9 +16,9 @@ use blowfish::Blowfish;
 use glam::Vec3;
 
 use wgtk::net::element::{DebugElementUndefined, DebugElementVariable16, DebugElementVariable32, SimpleElement, REPLY_ID};
+use wgtk::hub::{ClientState, HostedState, HubLink, HubLinkEvent, Role, HUB_POLL};
 use wgtk::app::dispatch::{ScriptDispatch, MethodCall, MethodDef, PropertyDef};
 use wgtk::app::math::{PackedXyz, PackedXz, calculate_reference_position};
-use wgtk::link::{AppLinkEvent, AppLinkStream, ClientState, HostedState, Role, LINK_POLL};
 use wgtk::app::base::element::{CellMethodTables, BaseAppLoginReply};
 use wgtk::net::bundle::{Bundle, NextElementReader, ElementReader};
 use wgtk::app::proxy::capture::CaptureWriter;
@@ -44,7 +44,7 @@ pub fn run(args: AppProxyArgs, game_dir: &Path) -> CliResult<()> {
     init_tracing("proxy-trace.jsonl", Some(&app_addr(&socket)?.port().to_string()))?;
 
     let script = load_script(game_dir)?;
-    let link = AppLinkStream::connect(&[args.hub], Role::BaseProxy, app_addr(&socket)?)
+    let link = HubLink::connect(args.hub, Role::BaseProxy, app_addr(&socket)?)
         .map_err(|e| format!("Failed to link with the hub: {e}"))?;
     BaseProxy::new(socket, args.real_login_app, script, args.capture.capture.as_deref(), link)?.run();
 
@@ -229,7 +229,7 @@ pub struct BaseProxy {
     handler: BaseHandler,
     addr: SocketAddrV4,
     /// Its links with the hubs, which hand it clients. It places none itself.
-    link: AppLinkStream<()>,
+    link: HubLink<()>,
     /// How busy it is, as the hubs are told.
     load_meter: LoadMeter,
 }
@@ -243,7 +243,7 @@ impl BaseProxy {
         real_login_app: SocketAddrV4,
         script: Script,
         capture_path: Option<&Path>,
-        link: AppLinkStream<()>,
+        link: HubLink<()>,
     ) -> CliResult<Self> {
 
         let addr = app_addr(&socket)?;
@@ -282,14 +282,14 @@ impl BaseProxy {
 
         loop {
 
-            self.link_events();
+            self.hub_events();
             self.link.tell_status(0, self.load_meter.load());
 
             let wait_start = Instant::now();
-            let event = self.app.poll_until(wait_start + LINK_POLL);
+            let event = self.app.poll_until(wait_start + HUB_POLL);
             // The time it has to work ends when it should next look at its links.
             let wait_end = Instant::now();
-            let available = (wait_end - work_start).min(LINK_POLL);
+            let available = (wait_end - work_start).min(HUB_POLL);
             self.load_meter.update(wait_start - work_start, available);
             work_start = wait_end;
 
@@ -301,11 +301,11 @@ impl BaseProxy {
 
     /// Handle the events of its links with the hubs, keeping the clients they hand over
     /// until they connect.
-    fn link_events(&mut self) {
+    fn hub_events(&mut self) {
 
         while let Some(event) = self.link.poll() {
             match event {
-                AppLinkEvent::Host { request_id, state } => {
+                HubLinkEvent::Host { request_id, state } => {
 
                     let id = state.id();
                     let hosted = match &state {
@@ -325,7 +325,7 @@ impl BaseProxy {
                     }
 
                 }
-                AppLinkEvent::Bye => {
+                HubLinkEvent::Bye => {
                     info!("Stopped by a hub, no longer taking clients");
                     self.link.drain();
                 }

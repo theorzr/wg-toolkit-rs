@@ -519,7 +519,7 @@ fn parse<T: std::str::FromStr>(addr: &str) -> io::Result<T> {
 #[cfg(test)]
 mod tests {
 
-    use crate::link::{HubAppSnapshot, HubAppState, HubGlobalSnapshot, LinkId};
+    use crate::hub::{HubAppId, HubAppSnapshot, HubAppState, HubGlobalSnapshot};
 
     use super::*;
 
@@ -609,7 +609,7 @@ mod tests {
         HubSnapshot::new(
             "127.0.0.1:20019".parse().unwrap(),
             vec![HubAppSnapshot::new(
-                LinkId(3),
+                HubAppId(3),
                 Role::Base,
                 Some("127.0.0.1:20017".parse().unwrap()),
                 HubAppState::Registered,
@@ -618,7 +618,7 @@ mod tests {
                 1,
                 Some(0.25),
             )],
-            vec![HubGlobalSnapshot::new("training".to_string(), Some(LinkId(3)), 0)],
+            vec![HubGlobalSnapshot::new("training".to_string(), Some(HubAppId(3)), 0)],
             1,
         )
     }

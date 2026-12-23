@@ -1,4 +1,4 @@
-//! The commands a hub runs beside it, `link hub`'s `--start`. Each is started again
+//! The commands a hub runs beside it, `hub run`'s `--start`. Each is started again
 //! whenever its program's file is replaced, by a new build say. A base app is replaced
 //! without a cut: the new one runs beside the old one, and once it registered with the
 //! hub, the old one is told to stop, then draining. Any other command is stopped, then
@@ -7,15 +7,15 @@
 //! A command may run as several replicas, all replaced by the next build. One that exits by
 //! itself isn't started again before that.
 
+use std::time::{Duration, Instant, SystemTime};
 use std::process::{Child, Command};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, SystemTime};
 use std::net::SocketAddr;
 use std::{env, fs, mem};
 
 use tracing::{info, warn};
 
-use wgtk::link::LinkHub;
+use wgtk::hub::Hub;
 
 use crate::CliResult;
 
@@ -182,7 +182,7 @@ impl StartedCommand {
 
     /// Forget those that exited, start those that are to, and stop as many replaced ones as
     /// registered with the hub since.
-    pub fn poll(&mut self, hub: &LinkHub, hub_bind: SocketAddr) {
+    pub fn poll(&mut self, hub: &Hub, hub_bind: SocketAddr) {
 
         self.forget_exited();
         for command in &mut self.running {

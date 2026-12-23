@@ -308,8 +308,8 @@ Write degree constants as `25.0f32.to_radians()`, and convert for display with
 - Module names are singular: `map`, not `maps`, as are the names of the types their
   files own (`Map`, `MapRegistry`).
 - Addresses are named after what they point to, without an `_addr` suffix: `--bind`,
-  `base_app`, `real_login_app`. Where an app links to takes `_link`: `login_link`.
-  Names from APIs we don't own (`peer_addr`, `local_addr`) stay.
+  `base_app`, `real_login_app`. Names from APIs we don't own (`peer_addr`,
+  `local_addr`) stay.
 - A field or argument holding a definition (a `…Def`) ends in `_def`, `_defs` for a
   collection of them: `magazine_def: MagazineDef`, `shot_defs: Vec<ShotDef>`. The same
   goes for descriptors (a `…Descr`, or their bytes) with `_descr` and `_descrs`:

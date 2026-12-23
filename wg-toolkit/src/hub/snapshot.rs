@@ -5,7 +5,7 @@ use std::net::{SocketAddr, SocketAddrV4};
 
 use serde::{Deserialize, Serialize};
 
-use super::{LinkId, Role};
+use super::{HubAppId, Role};
 
 
 /// What a hub knows of its cluster, as it answers an observer.
@@ -13,7 +13,7 @@ use super::{LinkId, Role};
 pub struct HubSnapshot {
     /// Where it listens for the apps.
     listen: SocketAddr,
-    /// The apps linked with it, by their link's id.
+    /// The apps linked with it, by id.
     apps: Vec<HubAppSnapshot>,
     /// The globals it routes calls to, by name.
     globals: Vec<HubGlobalSnapshot>,
@@ -24,8 +24,8 @@ pub struct HubSnapshot {
 /// An app, as the hub it links with sees it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HubAppSnapshot {
-    /// The id of its link.
-    link: LinkId,
+    /// Its id, given by the hub as it linked.
+    id: HubAppId,
     /// What it is.
     role: Role,
     /// Where it is bound, if it is.
@@ -63,8 +63,8 @@ pub enum HubAppState {
 pub struct HubGlobalSnapshot {
     /// Its name.
     name: String,
-    /// The link of the app hosting it, none while one is being asked to.
-    host: Option<LinkId>,
+    /// The app hosting it, none while one is being asked to.
+    host: Option<HubAppId>,
     /// How many calls for it are held until it is hosted.
     held_calls: u32,
 }
@@ -92,7 +92,7 @@ impl HubSnapshot {
         self.listen
     }
 
-    /// The apps linked with it, by their link's id.
+    /// The apps linked with it, by id.
     pub fn apps(&self) -> &[HubAppSnapshot] {
         &self.apps
     }
@@ -111,10 +111,10 @@ impl HubSnapshot {
 
 impl HubAppSnapshot {
 
-    /// An app of this role on this link, bound there, in this state, of this many players,
+    /// An app of this id and role, bound there, in this state, of this many players,
     /// this many clients on their way to it and from it, and this load.
     pub fn new(
-        link: LinkId,
+        id: HubAppId,
         role: Role,
         bind: Option<SocketAddrV4>,
         state: HubAppState,
@@ -124,7 +124,7 @@ impl HubAppSnapshot {
         load: Option<f32>,
     ) -> Self {
         Self {
-            link,
+            id,
             role,
             bind,
             state,
@@ -135,9 +135,9 @@ impl HubAppSnapshot {
         }
     }
 
-    /// The id of its link.
-    pub fn link(&self) -> LinkId {
-        self.link
+    /// Its id, given by the hub as it linked.
+    pub fn id(&self) -> HubAppId {
+        self.id
     }
 
     /// What it is.
@@ -179,8 +179,8 @@ impl HubAppSnapshot {
 
 impl HubGlobalSnapshot {
 
-    /// A global of this name, hosted on this link, with this many calls held for it.
-    pub fn new(name: String, host: Option<LinkId>, held_calls: u32) -> Self {
+    /// A global of this name, hosted by this app, with this many calls held for it.
+    pub fn new(name: String, host: Option<HubAppId>, held_calls: u32) -> Self {
         Self { name, host, held_calls }
     }
 
@@ -189,8 +189,8 @@ impl HubGlobalSnapshot {
         &self.name
     }
 
-    /// The link of the app hosting it, none while one is being asked to.
-    pub fn host(&self) -> Option<LinkId> {
+    /// The app hosting it, none while one is being asked to.
+    pub fn host(&self) -> Option<HubAppId> {
         self.host
     }
 

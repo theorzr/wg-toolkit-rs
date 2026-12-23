@@ -12,8 +12,8 @@ use tracing::{debug, info, warn};
 use rand::seq::SliceRandom;
 
 use super::{
-    GlobalState, HostedId, HostedState, HubAppSnapshot, HubAppState, HubGlobalSnapshot, HubSnapshot,
-    LinkEvent, LinkId, LinkListener, Message, Role, LINK_POLL,
+    GlobalState, HostedId, HostedState, HubAppId, HubAppSnapshot, HubAppState, HubGlobalSnapshot,
+    HubListener, HubSnapshot, HubStreamEvent, Message, Role, HUB_POLL,
 };
 
 
@@ -34,16 +34,16 @@ const SILENCE_WAIT: Duration = Duration::from_secs(10);
 /// The hub of a cluster, see the module's documentation. An app of its own runs it with
 /// [`Self::run`]; one doing more besides, starting base apps say, calls [`Self::poll`].
 #[derive(Debug)]
-pub struct LinkHub {
+pub struct Hub {
     /// The links with the apps.
-    link_listener: LinkListener,
-    /// The app of each link.
-    apps: HashMap<LinkId, LinkedApp>,
+    hub_listener: HubListener,
+    /// The apps linked with it.
+    apps: HashMap<HubAppId, LinkedApp>,
     /// The registered base apps.
-    base_apps: HashMap<LinkId, AppStatus>,
+    base_apps: HashMap<HubAppId, AppStatus>,
     /// The base apps that unregistered but keep their link while they drain, as they
     /// last told their status.
-    draining: HashMap<LinkId, AppStatus>,
+    draining: HashMap<HubAppId, AppStatus>,
     /// The id the next request to a base app gets, wrapping around.
     next_request_id: u32,
     /// What is being hosted, by the id of the request waiting for a reply.
@@ -52,13 +52,13 @@ pub struct LinkHub {
     routes: HashMap<HostedId, Route>,
     /// The clients now hosted by another base app that each one hasn't said gone yet, by
     /// account id.
-    leaving: HashMap<LinkId, HashSet<u64>>,
+    leaving: HashMap<HubAppId, HashSet<u64>>,
     /// Until when it learns what the base apps host already, see [`SETTLE_WAIT`].
     settling_until: Instant,
     /// The calls held meanwhile for the globals it doesn't know, oldest first.
     settling_calls: Vec<SettlingCall>,
     /// What happened to the clients, see [`Self::poll`].
-    events: VecDeque<LinkHubEvent>,
+    events: VecDeque<HubEvent>,
 }
 
 /// An app linked with the hub, as it introduced itself.
@@ -94,9 +94,9 @@ struct Hosting {
     /// Who wants it hosted.
     origin: HostingOrigin,
     /// The base app asked.
-    link: LinkId,
+    app_id: HubAppId,
     /// The base apps left to ask if this one does not host it, the least loaded last.
-    links: Vec<LinkId>,
+    app_ids: Vec<HubAppId>,
     /// When to ask the next if this one hasn't answered.
     deadline: Instant,
 }
@@ -108,8 +108,8 @@ enum HostingOrigin {
     Call,
     /// An app placing it, waiting for the reply to its request.
     Placement {
-        /// The app's link.
-        link: LinkId,
+        /// The app.
+        app_id: HubAppId,
         /// The id of its request.
         request_id: u32,
     },
@@ -118,10 +118,10 @@ enum HostingOrigin {
 /// Where a client or a global is.
 #[derive(Debug)]
 enum Route {
-    /// On the base app of this link. A client hosted by another keeps this route until it
+    /// On this base app. A client hosted by another keeps this route until it
     /// is.
-    Hosted(LinkId),
-    /// Nowhere yet, a global being hosted, see [`LinkHub::hostings`], with the calls for it
+    Hosted(HubAppId),
+    /// Nowhere yet, a global being hosted, see [`Hub::hostings`], with the calls for it
     /// held until it is, oldest first.
     BeingHosted(Vec<Vec<u8>>),
 }
@@ -136,9 +136,9 @@ struct SettlingCall {
 }
 
 /// What happened to a client the hub placed, for the app running it, see
-/// [`LinkHub::poll`].
+/// [`Hub::poll`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum LinkHubEvent {
+pub enum HubEvent {
     /// A client was placed on a base app, or on none, the app placing it told so.
     ClientPlaced {
         /// The address of the base app hosting it, as it is told it, none if none does.
@@ -146,12 +146,12 @@ pub enum LinkHubEvent {
     },
 }
 
-impl LinkHub {
+impl Hub {
 
     /// The hub of the apps linking with this listener, none yet.
-    pub fn new(link_listener: LinkListener) -> Self {
+    pub fn new(hub_listener: HubListener) -> Self {
         Self {
-            link_listener,
+            hub_listener,
             base_apps: HashMap::new(),
             draining: HashMap::new(),
             apps: HashMap::new(),
@@ -168,7 +168,7 @@ impl LinkHub {
     /// Run the hub alone, forever.
     pub fn run(mut self) {
         loop {
-            self.wait(LINK_POLL);
+            self.wait(HUB_POLL);
             while let Some(event) = self.poll() {
                 debug!("Placed a client: {event:?}");
             }
@@ -178,7 +178,7 @@ impl LinkHub {
     /// Wait for something to come on its links, no longer than this, for [`Self::poll`]
     /// to be called then.
     pub fn wait(&mut self, timeout: Duration) {
-        if let Some(event) = self.link_listener.event_timeout(timeout) {
+        if let Some(event) = self.hub_listener.event_timeout(timeout) {
             self.handle(event);
         }
     }
@@ -188,14 +188,14 @@ impl LinkHub {
     /// Whether the base app of this process is registered: it runs, and doesn't drain.
     pub fn is_registered(&self, process_id: u32) -> bool {
         self.base_apps.keys()
-            .filter_map(|link| self.apps.get(link))
+            .filter_map(|app_id| self.apps.get(app_id))
             .any(|app| app.process_id == process_id)
     }
 
     /// The next event, if any.
-    pub fn poll(&mut self) -> Option<LinkHubEvent> {
+    pub fn poll(&mut self) -> Option<HubEvent> {
 
-        while let Some(event) = self.link_listener.try_event() {
+        while let Some(event) = self.hub_listener.try_event() {
             self.handle(event);
         }
 
@@ -213,8 +213,8 @@ impl LinkHub {
 
         for request_id in expired {
             let hosting = self.hostings.remove(&request_id).unwrap();
-            debug!(link = ?hosting.link, id = %hosting.state.id(), "Failed to host: no answer in time");
-            self.ask_next_host(hosting.state, hosting.origin, hosting.links);
+            debug!(app_id = ?hosting.app_id, id = %hosting.state.id(), "Failed to host: no answer in time");
+            self.ask_next_host(hosting.state, hosting.origin, hosting.app_ids);
         }
 
         self.drop_silent_apps(now);
@@ -225,106 +225,106 @@ impl LinkHub {
 
     /// Handle an event of its links: registering, unregistering, and the replies and
     /// requests of the base apps.
-    fn handle(&mut self, event: LinkEvent<LinkId>) {
+    fn handle(&mut self, event: HubStreamEvent<HubAppId>) {
         match event {
-            LinkEvent::Linked(_) => {}
-            LinkEvent::Message(link, Message::Hello { role: Some(role), bind, process_id }) => {
-                self.apps.insert(link, LinkedApp {
+            HubStreamEvent::Linked(_) => {}
+            HubStreamEvent::Message(app_id, Message::Hello { role: Some(role), bind, process_id }) => {
+                self.apps.insert(app_id, LinkedApp {
                     role,
                     bind,
                     process_id,
                     status: None,
                 });
             }
-            LinkEvent::Message(link, Message::Status { players, load }) => {
-                self.learn_status(link, AppStatus { players, load, told_at: Instant::now() });
+            HubStreamEvent::Message(app_id, Message::Status { players, load }) => {
+                self.learn_status(app_id, AppStatus { players, load, told_at: Instant::now() });
             }
             // A base app stopping may keep its link while it drains, but is no longer
             // picked, keeping its clients.
-            LinkEvent::Message(link, Message::Bye) => {
-                self.unregister(link);
-                self.start_draining(link);
+            HubStreamEvent::Message(app_id, Message::Bye) => {
+                self.unregister(app_id);
+                self.start_draining(app_id);
             }
-            LinkEvent::Unlinked(link) => {
-                self.unlinked(link);
+            HubStreamEvent::Unlinked(app_id) => {
+                self.unlinked(app_id);
             }
-            LinkEvent::Message(link, Message::Place { request_id, state, beside }) => {
-                self.place(link, request_id, state, beside);
+            HubStreamEvent::Message(app_id, Message::Place { request_id, state, beside }) => {
+                self.place(app_id, request_id, state, beside);
             }
-            LinkEvent::Message(_, Message::Hosted { request_id, base_app }) => {
+            HubStreamEvent::Message(_, Message::Hosted { request_id, base_app }) => {
                 if let Some(hosting) = self.hostings.remove(&request_id) {
                     match base_app {
                         Some(base_app) => self.hosted(&hosting, base_app),
-                        None => self.ask_next_host(hosting.state, hosting.origin, hosting.links),
+                        None => self.ask_next_host(hosting.state, hosting.origin, hosting.app_ids),
                     }
                 }
             }
-            LinkEvent::Message(_, Message::Call { id, data }) => {
+            HubStreamEvent::Message(_, Message::Call { id, data }) => {
                 self.call(id, data);
             }
-            LinkEvent::Message(link, Message::Here { id }) => {
-                self.here(link, id);
+            HubStreamEvent::Message(app_id, Message::Here { id }) => {
+                self.here(app_id, id);
             }
-            LinkEvent::Message(link, Message::Gone { id }) => {
-                self.gone(link, id);
+            HubStreamEvent::Message(app_id, Message::Gone { id }) => {
+                self.gone(app_id, id);
             }
-            LinkEvent::Message(link, Message::Snapshot) => {
-                self.answer_observer(link);
+            HubStreamEvent::Message(app_id, Message::Snapshot) => {
+                self.answer_observer(app_id);
             }
-            LinkEvent::Message(link, message) => {
-                warn!(?link, "Received an unexpected message from an app: {message:?}");
+            HubStreamEvent::Message(app_id, message) => {
+                warn!(?app_id, "Received an unexpected message from an app: {message:?}");
             }
         }
     }
 
     /// Keep the status of this app, registering it if it is a base app that wasn't, unless
     /// it drains.
-    fn learn_status(&mut self, link: LinkId, status: AppStatus) {
+    fn learn_status(&mut self, app_id: HubAppId, status: AppStatus) {
 
-        let Some(app) = self.apps.get_mut(&link) else { return };
+        let Some(app) = self.apps.get_mut(&app_id) else { return };
         if !app.role.hosts_clients() {
             app.status = Some(status);
             return;
         }
 
-        if let Some(draining) = self.draining.get_mut(&link) {
+        if let Some(draining) = self.draining.get_mut(&app_id) {
             *draining = status;
             return;
         }
 
-        if !self.base_apps.contains_key(&link) {
-            info!(?link, players = status.players, load = status.load, "Registered a base app");
+        if !self.base_apps.contains_key(&app_id) {
+            info!(?app_id, players = status.players, load = status.load, "Registered a base app");
         }
 
-        self.base_apps.insert(link, status);
+        self.base_apps.insert(app_id, status);
 
     }
 
     /// Unregister this base app, draining while it keeps its link, asking the next base
     /// app for what it was asked to host.
-    fn unregister(&mut self, link: LinkId) {
+    fn unregister(&mut self, app_id: HubAppId) {
 
-        if let Some(base_app) = self.base_apps.remove(&link) {
-            info!(?link, "Unregistered a base app");
-            self.draining.insert(link, base_app);
+        if let Some(base_app) = self.base_apps.remove(&app_id) {
+            info!(?app_id, "Unregistered a base app");
+            self.draining.insert(app_id, base_app);
         }
 
         let request_ids = self.hostings.iter()
-            .filter(|(_, hosting)| hosting.link == link)
+            .filter(|(_, hosting)| hosting.app_id == app_id)
             .map(|(&request_id, _)| request_id)
             .collect::<Vec<_>>();
 
         for request_id in request_ids {
             let hosting = self.hostings.remove(&request_id).unwrap();
-            self.ask_next_host(hosting.state, hosting.origin, hosting.links);
+            self.ask_next_host(hosting.state, hosting.origin, hosting.app_ids);
         }
 
     }
 
     /// This base app drains, even if it never registered with this hub, started since say.
-    fn start_draining(&mut self, link: LinkId) {
-        if self.apps.get(&link).is_some_and(|app| app.role.hosts_clients()) {
-            self.draining.entry(link).or_insert_with(|| AppStatus {
+    fn start_draining(&mut self, app_id: HubAppId) {
+        if self.apps.get(&app_id).is_some_and(|app| app.role.hosts_clients()) {
+            self.draining.entry(app_id).or_insert_with(|| AppStatus {
                 players: 0,
                 load: 0.0,
                 told_at: Instant::now(),
@@ -334,15 +334,15 @@ impl LinkHub {
 
     /// The link of this app closed: it is forgotten, with all it hosted, which every other
     /// base app is told is lost, draining ones too.
-    fn unlinked(&mut self, link: LinkId) {
+    fn unlinked(&mut self, app_id: HubAppId) {
 
-        self.unregister(link);
-        self.apps.remove(&link);
-        self.draining.remove(&link);
-        self.leaving.remove(&link);
+        self.unregister(app_id);
+        self.apps.remove(&app_id);
+        self.draining.remove(&app_id);
+        self.leaving.remove(&app_id);
 
         let mut lost = self.routes
-            .extract_if(|_, route| matches!(route, Route::Hosted(host) if *host == link))
+            .extract_if(|_, route| matches!(route, Route::Hosted(host) if *host == app_id))
             .map(|(id, _)| id)
             .collect::<Vec<_>>();
         lost.sort();
@@ -350,13 +350,13 @@ impl LinkHub {
         for id in lost {
 
             if let HostedId::Global(name) = &id {
-                warn!(?link, name, "Lost a global: its base app unlinked");
+                warn!(?app_id, name, "Lost a global: its base app unlinked");
             }
 
             let message = Message::Lost { id };
             for &other in self.base_apps.keys().chain(self.draining.keys()) {
-                if let Err(e) = self.link_listener.send(other, &message) {
-                    debug!(link = ?other, "Failed to tell a base app what is lost: {e}");
+                if let Err(e) = self.hub_listener.send(other, &message) {
+                    debug!(app_id = ?other, "Failed to tell a base app what is lost: {e}");
                 }
             }
 
@@ -370,39 +370,39 @@ impl LinkHub {
     fn drop_silent_apps(&mut self, now: Instant) {
 
         let silent = self.apps.iter()
-            .filter(|(link, app)| self.status(**link, app)
+            .filter(|(app_id, app)| self.status(**app_id, app)
                 .is_some_and(|status| now.saturating_duration_since(status.told_at) >= SILENCE_WAIT))
-            .map(|(&link, _)| link)
+            .map(|(&app_id, _)| app_id)
             .collect::<Vec<_>>();
 
-        for link in silent {
-            warn!(?link, "Dropped an app: silent for too long");
-            self.link_listener.unlink(link);
-            self.unlinked(link);
+        for app_id in silent {
+            warn!(?app_id, "Dropped an app: silent for too long");
+            self.hub_listener.unlink(app_id);
+            self.unlinked(app_id);
         }
 
     }
 
     /// The status this app last told, if any.
-    fn status<'a>(&'a self, link: LinkId, app: &'a LinkedApp) -> Option<&'a AppStatus> {
-        self.base_apps.get(&link)
-            .or_else(|| self.draining.get(&link))
+    fn status<'a>(&'a self, app_id: HubAppId, app: &'a LinkedApp) -> Option<&'a AppStatus> {
+        self.base_apps.get(&app_id)
+            .or_else(|| self.draining.get(&app_id))
             .or(app.status.as_ref())
     }
 
-    /// The links of its registered base apps, the most loaded first, to be asked from the
+    /// Its registered base apps, the most loaded first, to be asked from the
     /// last: by load, then by players, those alike in a random order.
-    fn links_by_load(&self) -> Vec<LinkId> {
+    fn base_apps_by_load(&self) -> Vec<HubAppId> {
 
-        let mut links = self.base_apps.keys().copied().collect::<Vec<_>>();
-        links.shuffle(&mut rand::thread_rng());
-        links.sort_by(|a, b| {
+        let mut app_ids = self.base_apps.keys().copied().collect::<Vec<_>>();
+        app_ids.shuffle(&mut rand::thread_rng());
+        app_ids.sort_by(|a, b| {
             let a = &self.base_apps[a];
             let b = &self.base_apps[b];
             b.load.total_cmp(&a.load).then(b.players.cmp(&a.players))
         });
 
-        links
+        app_ids
 
     }
 
@@ -412,50 +412,50 @@ impl LinkHub {
     /// hosting the global of the name it goes beside, else on the least loaded registered
     /// base app, a draining one, unregistered, never on itself. A global whose name is
     /// taken is placed nowhere.
-    fn place(&mut self, link: LinkId, request_id: u32, state: HostedState, beside: Option<String>) {
+    fn place(&mut self, app_id: HubAppId, request_id: u32, state: HostedState, beside: Option<String>) {
 
-        let origin = HostingOrigin::Placement { link, request_id };
+        let origin = HostingOrigin::Placement { app_id, request_id };
         let id = state.id();
 
         if matches!(id, HostedId::Global(_)) {
             if self.routes.contains_key(&id) {
-                debug!(?link, %id, "Refused to place a global: one has its name");
+                debug!(?app_id, %id, "Refused to place a global: one has its name");
                 self.answer_placement(origin, None);
                 return;
             }
             self.routes.insert(id, Route::BeingHosted(Vec::new()));
         }
 
-        let links = match beside {
-            Some(name) => self.host_link(&HostedId::Global(name)).into_iter().collect(),
-            None => self.links_by_load(),
+        let app_ids = match beside {
+            Some(name) => self.host_app(&HostedId::Global(name)).into_iter().collect(),
+            None => self.base_apps_by_load(),
         };
-        self.ask_next_host(state, origin, links);
+        self.ask_next_host(state, origin, app_ids);
 
     }
 
-    /// The link of the base app hosting this, if one does.
-    fn host_link(&self, id: &HostedId) -> Option<LinkId> {
+    /// The base app hosting this, if one does.
+    fn host_app(&self, id: &HostedId) -> Option<HubAppId> {
         match self.routes.get(id)? {
-            Route::Hosted(link) => Some(*link),
+            Route::Hosted(app_id) => Some(*app_id),
             Route::BeingHosted(_) => None,
         }
     }
 
     /// Ask the next of these base apps to host this, or once none is left, give up, see
     /// [`Self::unhosted`]. A base app it fails to send to is unregistered, its link closed.
-    fn ask_next_host(&mut self, state: HostedState, origin: HostingOrigin, mut links: Vec<LinkId>) {
+    fn ask_next_host(&mut self, state: HostedState, origin: HostingOrigin, mut app_ids: Vec<HubAppId>) {
 
-        while let Some(link) = links.pop() {
+        while let Some(app_id) = app_ids.pop() {
 
             let request_id = self.next_request_id;
             self.next_request_id = self.next_request_id.wrapping_add(1);
 
             let message = Message::Host { request_id, state: state.clone() };
-            if let Err(e) = self.link_listener.send(link, &message) {
-                debug!(?link, id = %state.id(), "Failed to ask a base app to host: {e}");
-                if self.base_apps.remove(&link).is_some() {
-                    info!(?link, "Unregistered a base app: unlinked");
+            if let Err(e) = self.hub_listener.send(app_id, &message) {
+                debug!(?app_id, id = %state.id(), "Failed to ask a base app to host: {e}");
+                if self.base_apps.remove(&app_id).is_some() {
+                    info!(?app_id, "Unregistered a base app: unlinked");
                 }
                 continue;
             }
@@ -464,8 +464,8 @@ impl LinkHub {
             self.hostings.insert(request_id, Hosting {
                 state,
                 origin,
-                link,
-                links,
+                app_id,
+                app_ids,
                 deadline,
             });
             return;
@@ -480,7 +480,7 @@ impl LinkHub {
     /// those held first, and who placed it is told.
     fn hosted(&mut self, hosting: &Hosting, base_app: SocketAddrV4) {
 
-        let link = hosting.link;
+        let app_id = hosting.app_id;
         let id = hosting.state.id();
 
         // A proxy's client has no account, and gets no calls.
@@ -488,19 +488,19 @@ impl LinkHub {
             if id == HostedId::Client(0) {
                 None
             } else {
-                self.route(link, id.clone())
+                self.route(app_id, id.clone())
             };
 
         if let Some(Route::BeingHosted(calls)) = route {
-            info!(?link, %id, "Hosted a global");
+            info!(?app_id, %id, "Hosted a global");
             for data in calls {
-                self.send_call(link, id.clone(), data);
+                self.send_call(app_id, id.clone(), data);
             }
         }
 
         if let HostedState::Client(client) = &hosting.state {
-            debug!(?link, addr = %client.addr, %base_app, "Placed a client");
-            self.events.push_back(LinkHubEvent::ClientPlaced { base_app: Some(base_app) });
+            debug!(?app_id, addr = %client.addr, %base_app, "Placed a client");
+            self.events.push_back(HubEvent::ClientPlaced { base_app: Some(base_app) });
         }
 
         self.answer_placement(hosting.origin, Some(base_app));
@@ -509,15 +509,15 @@ impl LinkHub {
 
     /// This is on this base app from now on: a client that was on another is leaving it.
     /// Where it was, if anywhere.
-    fn route(&mut self, link: LinkId, id: HostedId) -> Option<Route> {
+    fn route(&mut self, app_id: HubAppId, id: HostedId) -> Option<Route> {
 
-        let before = self.routes.insert(id.clone(), Route::Hosted(link));
+        let before = self.routes.insert(id.clone(), Route::Hosted(app_id));
 
         if let HostedId::Client(account_id) = id {
             if let Some(Route::Hosted(host)) = before {
                 self.leaving.entry(host).or_default().insert(account_id);
             }
-            if let Some(leaving) = self.leaving.get_mut(&link) {
+            if let Some(leaving) = self.leaving.get_mut(&app_id) {
                 leaving.remove(&account_id);
             }
         }
@@ -533,7 +533,7 @@ impl LinkHub {
         match &id {
             HostedId::Client(_) => {
                 debug!(%id, "Failed to place a client: no base app hosts it");
-                self.events.push_back(LinkHubEvent::ClientPlaced { base_app: None });
+                self.events.push_back(HubEvent::ClientPlaced { base_app: None });
             }
             HostedId::Global(name) => {
                 let calls = match self.routes.remove(&id) {
@@ -552,9 +552,9 @@ impl LinkHub {
     /// Answer the app that placed something, if one did: hosted by the base app at this
     /// address, or by none.
     fn answer_placement(&self, origin: HostingOrigin, base_app: Option<SocketAddrV4>) {
-        if let HostingOrigin::Placement { link, request_id } = origin {
-            if let Err(e) = self.link_listener.send(link, &Message::Placed { request_id, base_app }) {
-                debug!(?link, "Failed to answer an app placing something: {e}");
+        if let HostingOrigin::Placement { app_id, request_id } = origin {
+            if let Err(e) = self.hub_listener.send(app_id, &Message::Placed { request_id, base_app }) {
+                debug!(?app_id, "Failed to answer an app placing something: {e}");
             }
         }
     }
@@ -565,9 +565,9 @@ impl LinkHub {
     fn call(&mut self, id: HostedId, data: Vec<u8>) {
 
         match self.routes.get_mut(&id) {
-            Some(Route::Hosted(link)) => {
-                let link = *link;
-                self.send_call(link, id, data);
+            Some(Route::Hosted(app_id)) => {
+                let app_id = *app_id;
+                self.send_call(app_id, id, data);
                 return;
             }
             Some(Route::BeingHosted(calls)) => {
@@ -586,52 +586,52 @@ impl LinkHub {
             }
             HostedId::Global(name) => {
                 let state = HostedState::Global(GlobalState { name: name.clone(), app_state: Vec::new() });
-                let links = self.links_by_load();
+                let app_ids = self.base_apps_by_load();
                 self.routes.insert(id, Route::BeingHosted(vec![data]));
-                self.ask_next_host(state, HostingOrigin::Call, links);
+                self.ask_next_host(state, HostingOrigin::Call, app_ids);
             }
         }
 
     }
 
     /// Send a call to this base app, hosting what it is for.
-    fn send_call(&self, link: LinkId, id: HostedId, data: Vec<u8>) {
-        if let Err(e) = self.link_listener.send(link, &Message::Call { id, data }) {
-            debug!(?link, "Failed to send a call to a base app: {e}");
+    fn send_call(&self, app_id: HubAppId, id: HostedId, data: Vec<u8>) {
+        if let Err(e) = self.hub_listener.send(app_id, &Message::Call { id, data }) {
+            debug!(?app_id, "Failed to send a call to a base app: {e}");
         }
     }
 
     /// This base app hosts this, for another hub or since before it linked. A client is
     /// where it was hosted last, but a global stays where it is known, or being hosted.
-    fn here(&mut self, link: LinkId, id: HostedId) {
+    fn here(&mut self, app_id: HubAppId, id: HostedId) {
 
         if let HostedId::Global(name) = &id {
             if let Some(route) = self.routes.get(&id) {
-                if !matches!(route, Route::Hosted(host) if *host == link) {
-                    warn!(?link, name, "Ignored a global: another base app hosts it");
+                if !matches!(route, Route::Hosted(host) if *host == app_id) {
+                    warn!(?app_id, name, "Ignored a global: another base app hosts it");
                 }
                 return;
             }
-            info!(?link, name, "Learned of a global");
+            info!(?app_id, name, "Learned of a global");
         }
 
-        self.route(link, id);
+        self.route(app_id, id);
 
     }
 
     /// This base app no longer hosts this: forgotten if it was there, a client maybe gone
     /// elsewhere already. The next call for a global hosts it again.
-    fn gone(&mut self, link: LinkId, id: HostedId) {
+    fn gone(&mut self, app_id: HubAppId, id: HostedId) {
 
-        if self.host_link(&id) == Some(link) {
+        if self.host_app(&id) == Some(app_id) {
             self.routes.remove(&id);
             if let HostedId::Global(name) = &id {
-                info!(?link, name, "Dropped a global");
+                info!(?app_id, name, "Dropped a global");
             }
         }
 
         if let HostedId::Client(account_id) = id {
-            if let Some(leaving) = self.leaving.get_mut(&link) {
+            if let Some(leaving) = self.leaving.get_mut(&app_id) {
                 leaving.remove(&account_id);
             }
         }
@@ -640,28 +640,28 @@ impl LinkHub {
 
     // -- Observing --
 
-    /// Answer the observer of this link with what it knows.
-    fn answer_observer(&self, link: LinkId) {
-        if let Err(e) = self.link_listener.send(link, &Message::Snapshoted { snapshot: self.snapshot() }) {
-            debug!(?link, "Failed to answer an observer: {e}");
+    /// Answer this observer with what it knows.
+    fn answer_observer(&self, app_id: HubAppId) {
+        if let Err(e) = self.hub_listener.send(app_id, &Message::Snapshoted { snapshot: self.snapshot() }) {
+            debug!(?app_id, "Failed to answer an observer: {e}");
         }
     }
 
-    /// What it knows: its apps by link, but the observers, its globals by name, and how
+    /// What it knows: its apps by id, but the observers, its globals by name, and how
     /// many clients it routes calls to.
     pub fn snapshot(&self) -> HubSnapshot {
 
         let mut apps = self.apps.iter()
             .filter(|(_, app)| app.role != Role::Observer)
-            .map(|(&link, app)| self.app_snapshot(link, app))
+            .map(|(&app_id, app)| self.app_snapshot(app_id, app))
             .collect::<Vec<_>>();
 
-        apps.sort_by_key(HubAppSnapshot::link);
+        apps.sort_by_key(HubAppSnapshot::id);
 
         let mut globals = self.routes.iter()
             .filter_map(|(id, route)| match (id, route) {
-                (HostedId::Global(name), Route::Hosted(link)) => {
-                    Some(HubGlobalSnapshot::new(name.clone(), Some(*link), 0))
+                (HostedId::Global(name), Route::Hosted(app_id)) => {
+                    Some(HubGlobalSnapshot::new(name.clone(), Some(*app_id), 0))
                 }
                 (HostedId::Global(name), Route::BeingHosted(calls)) => {
                     Some(HubGlobalSnapshot::new(name.clone(), None, calls.len() as u32))
@@ -673,18 +673,18 @@ impl LinkHub {
         globals.sort_by(|a, b| a.name().cmp(b.name()));
 
         let routed_clients = self.routes.len() - globals.len();
-        HubSnapshot::new(self.link_listener.addr(), apps, globals, routed_clients as u32)
+        HubSnapshot::new(self.hub_listener.addr(), apps, globals, routed_clients as u32)
 
     }
 
-    /// This app on this link, with the status it last told, if any.
-    fn app_snapshot(&self, link: LinkId, app: &LinkedApp) -> HubAppSnapshot {
+    /// This app, of this id, with the status it last told, if any.
+    fn app_snapshot(&self, app_id: HubAppId, app: &LinkedApp) -> HubAppSnapshot {
 
-        let status = self.status(link, app);
+        let status = self.status(app_id, app);
         let state =
-            if self.base_apps.contains_key(&link) {
+            if self.base_apps.contains_key(&app_id) {
                 HubAppState::Registered
-            } else if self.draining.contains_key(&link) {
+            } else if self.draining.contains_key(&app_id) {
                 HubAppState::Draining
             } else {
                 HubAppState::Linked
@@ -693,18 +693,18 @@ impl LinkHub {
         let players = status.map_or(0, |status| status.players);
         let routed_clients = self.routes.iter()
             .filter(|(id, _)| matches!(id, HostedId::Client(_)))
-            .filter(|(_, route)| matches!(route, Route::Hosted(host) if *host == link))
+            .filter(|(_, route)| matches!(route, Route::Hosted(host) if *host == app_id))
             .count() as u32;
-        let left_clients = self.leaving.get(&link).map_or(0, HashSet::len) as u32;
+        let left_clients = self.leaving.get(&app_id).map_or(0, HashSet::len) as u32;
 
         // The clients asked to be hosted, by this base app, and by another than this one,
         // where they still are.
         let asked_here = self.hostings.values()
-            .filter(|hosting| hosting.link == link && matches!(hosting.state, HostedState::Client(_)))
+            .filter(|hosting| hosting.app_id == app_id && matches!(hosting.state, HostedState::Client(_)))
             .count() as u32;
         let asked_elsewhere = self.hostings.values()
-            .filter(|hosting| hosting.link != link && matches!(hosting.state, HostedState::Client(_)))
-            .filter(|hosting| self.host_link(&hosting.state.id()) == Some(link))
+            .filter(|hosting| hosting.app_id != app_id && matches!(hosting.state, HostedState::Client(_)))
+            .filter(|hosting| self.host_app(&hosting.state.id()) == Some(app_id))
             .count() as u32;
 
         // Its players are those routed to it that logged in, and those routed elsewhere
@@ -712,7 +712,7 @@ impl LinkHub {
         let logged_in_clients = players.saturating_sub(left_clients);
 
         HubAppSnapshot::new(
-            link,
+            app_id,
             app.role,
             app.bind,
             state,
@@ -730,7 +730,7 @@ impl LinkHub {
 #[cfg(test)]
 mod tests {
 
-    use crate::link::{ClientState, LinkStream};
+    use crate::hub::{ClientState, HubStream};
 
     use super::*;
 
@@ -754,11 +754,11 @@ mod tests {
         HostedId::Global("training".to_string())
     }
 
-    /// How many clients the app of this link has, arriving and leaving, in the hub's
+    /// How many clients the app of this id has, arriving and leaving, in the hub's
     /// snapshot.
-    fn moving(hub: &LinkHub, link: u64) -> (u32, u32, u32) {
+    fn moving(hub: &Hub, app_id: u64) -> (u32, u32, u32) {
         let snapshot = hub.snapshot();
-        let app = snapshot.apps().iter().find(|app| app.link() == LinkId(link)).unwrap();
+        let app = snapshot.apps().iter().find(|app| app.id() == HubAppId(app_id)).unwrap();
         (app.players(), app.arriving_clients(), app.leaving_clients())
     }
 
@@ -784,7 +784,7 @@ mod tests {
 
         let base_app = Some(bind());
         answer(&to, base_app);
-        assert_eq!(settle(&mut hub), Some(LinkHubEvent::ClientPlaced { base_app }));
+        assert_eq!(settle(&mut hub), Some(HubEvent::ClientPlaced { base_app }));
         assert_eq!((moving(&hub, 0), moving(&hub, 1)), ((1, 0, 1), (0, 1, 0)));
 
         from.send(&Message::Gone { id: HostedId::Client(1) }).unwrap();
@@ -798,20 +798,20 @@ mod tests {
 
     }
 
-    /// A link listener on the loopback, on any free port.
-    fn listener() -> LinkListener {
-        LinkListener::bind("127.0.0.1:0".parse().unwrap()).unwrap()
+    /// A hub listener on the loopback, on any free port.
+    fn listener() -> HubListener {
+        HubListener::bind("127.0.0.1:0".parse().unwrap()).unwrap()
     }
 
-    /// The hub of this link listener, settled already.
-    fn settled_hub(listener: LinkListener) -> LinkHub {
-        let mut hub = LinkHub::new(listener);
+    /// The hub of this hub listener, settled already.
+    fn settled_hub(listener: HubListener) -> Hub {
+        let mut hub = Hub::new(listener);
         hub.settling_until = Instant::now();
         hub
     }
 
-    /// A base app linked with this link listener.
-    fn base_app(listener: &LinkListener) -> LinkStream {
+    /// A base app linked with this hub listener.
+    fn base_app(listener: &HubListener) -> HubStream {
         app(listener, Role::Base)
     }
 
@@ -820,16 +820,16 @@ mod tests {
         "127.0.0.1:20016".parse().unwrap()
     }
 
-    /// An app of this role linked with this link listener.
-    fn app(listener: &LinkListener, role: Role) -> LinkStream {
-        let stream = LinkStream::connect(listener.addr(), role, Some(bind())).unwrap();
-        assert_eq!(stream.event_timeout(SETTLE * 10), Some(LinkEvent::Linked(())));
+    /// An app of this role linked with this hub listener.
+    fn app(listener: &HubListener, role: Role) -> HubStream {
+        let stream = HubStream::connect(listener.addr(), role, Some(bind())).unwrap();
+        assert_eq!(stream.event_timeout(SETTLE * 10), Some(HubStreamEvent::Linked(())));
         assert!(matches!(next_message(&stream), Some(Message::Hello { .. })));
         stream
     }
 
     /// The hub's next event, waited for no longer than [`SETTLE`].
-    fn settle(hub: &mut LinkHub) -> Option<LinkHubEvent> {
+    fn settle(hub: &mut Hub) -> Option<HubEvent> {
 
         let deadline = Instant::now() + SETTLE;
         while Instant::now() < deadline {
@@ -844,16 +844,16 @@ mod tests {
     }
 
     /// The next message this base app receives, waited for no longer than [`SETTLE`].
-    fn next_message(stream: &LinkStream) -> Option<Message> {
+    fn next_message(stream: &HubStream) -> Option<Message> {
         match stream.event_timeout(SETTLE)? {
-            LinkEvent::Message((), message) => Some(message),
+            HubStreamEvent::Message((), message) => Some(message),
             _ => None,
         }
     }
 
     /// Answer every `Host` of this base app, hosting the client if it's the given
     /// answer.
-    fn answer(stream: &LinkStream, base_app: Option<SocketAddrV4>) {
+    fn answer(stream: &HubStream, base_app: Option<SocketAddrV4>) {
         while let Some(message) = next_message(stream) {
             if let Message::Host { request_id, .. } = message {
                 stream.send(&Message::Hosted { request_id, base_app }).unwrap();
@@ -862,7 +862,7 @@ mod tests {
     }
 
     /// The reply this base app gets to its `Place`.
-    fn placed(stream: &LinkStream) -> Option<Message> {
+    fn placed(stream: &HubStream) -> Option<Message> {
         std::iter::from_fn(|| next_message(stream))
             .find(|message| matches!(message, Message::Placed { .. }))
     }
@@ -890,7 +890,7 @@ mod tests {
         status.told_at -= SILENCE_WAIT;
         assert_eq!(settle(&mut hub), None);
         assert_eq!((hub.apps.len(), hub.routes.len()), (1, 0));
-        assert_eq!(base.event_timeout(SETTLE), Some(LinkEvent::Unlinked(())));
+        assert_eq!(base.event_timeout(SETTLE), Some(HubStreamEvent::Unlinked(())));
         assert_eq!(starting.event_timeout(SETTLE), None);
 
     }
@@ -937,7 +937,7 @@ mod tests {
         let mut hub = settled_hub(listener);
 
         login.send(&place(1, client(1))).unwrap();
-        assert_eq!(settle(&mut hub), Some(LinkHubEvent::ClientPlaced { base_app: None }));
+        assert_eq!(settle(&mut hub), Some(HubEvent::ClientPlaced { base_app: None }));
         assert_eq!(placed(&login), Some(Message::Placed { request_id: 1, base_app: None }));
 
         full.send(&status(0, 0.0)).unwrap();
@@ -954,7 +954,7 @@ mod tests {
                 event = settle(&mut hub);
             }
         }
-        assert_eq!(event, Some(LinkHubEvent::ClientPlaced { base_app }));
+        assert_eq!(event, Some(HubEvent::ClientPlaced { base_app }));
         assert_eq!(placed(&login), Some(Message::Placed { request_id: 2, base_app }));
 
     }
@@ -985,7 +985,7 @@ mod tests {
         caller.send(&place(1, client(5))).unwrap();
         assert_eq!(settle(&mut hub), None);
         answer(&host, base_app);
-        assert_eq!(settle(&mut hub), Some(LinkHubEvent::ClientPlaced { base_app }));
+        assert_eq!(settle(&mut hub), Some(HubEvent::ClientPlaced { base_app }));
 
         let call = Message::Call { id: HostedId::Client(1), data: vec![7, 8] };
         caller.send(&Message::Gone { id: HostedId::Client(1) }).unwrap();
@@ -1001,7 +1001,7 @@ mod tests {
 
     }
 
-    /// An observer gets the apps by link, a login app that never registered and a base
+    /// An observer gets the apps by id, a login app that never registered and a base
     /// app kept as it drains, and the globals with their hosts, but not itself.
     #[test]
     fn observed() {
@@ -1029,7 +1029,7 @@ mod tests {
         observer.send(&Message::Snapshot).unwrap();
         assert_eq!(settle(&mut hub), None);
         let Some(Message::Snapshoted { snapshot }) = next_message(&observer) else { panic!("not answered") };
-        assert_eq!(snapshot.listen(), hub.link_listener.addr());
+        assert_eq!(snapshot.listen(), hub.hub_listener.addr());
 
         let apps = snapshot.apps();
         assert_eq!(apps.len(), 2);
@@ -1041,7 +1041,7 @@ mod tests {
         assert_eq!((draining_snapshot.players(), draining_snapshot.load()), (1, Some(0.25)));
         assert_eq!((draining_snapshot.arriving_clients(), snapshot.routed_clients()), (2, 3));
 
-        let global = HubGlobalSnapshot::new("training".to_string(), Some(draining_snapshot.link()), 0);
+        let global = HubGlobalSnapshot::new("training".to_string(), Some(draining_snapshot.id()), 0);
         assert_eq!(snapshot.globals(), [global]);
 
         // Once unlinked, the draining one is gone, its global with it.
@@ -1064,7 +1064,7 @@ mod tests {
         draining.send(&place(7, client(2))).unwrap();
 
         // No other base app registered: told at once, the draining one too.
-        assert_eq!(settle(&mut hub), Some(LinkHubEvent::ClientPlaced { base_app: None }));
+        assert_eq!(settle(&mut hub), Some(HubEvent::ClientPlaced { base_app: None }));
         let reply = Message::Placed { request_id: 7, base_app: None };
         assert_eq!(placed(&draining), Some(reply));
 
@@ -1112,7 +1112,7 @@ mod tests {
         let listener = listener();
         let caller = base_app(&listener);
         let host = base_app(&listener);
-        let mut hub = LinkHub::new(listener);
+        let mut hub = Hub::new(listener);
 
         caller.send(&status(0, 0.0)).unwrap();
         caller.send(&global_call(1)).unwrap();
@@ -1226,7 +1226,7 @@ mod tests {
         // The other base app hosts it, the draining one gets the reply.
         let base_app = Some("127.0.0.1:20018".parse().unwrap());
         answer(&free, base_app);
-        assert_eq!(settle(&mut hub), Some(LinkHubEvent::ClientPlaced { base_app }));
+        assert_eq!(settle(&mut hub), Some(HubEvent::ClientPlaced { base_app }));
         let reply = Message::Placed { request_id: 5, base_app };
         assert_eq!(placed(&draining), Some(reply));
 
@@ -1275,7 +1275,7 @@ mod tests {
 
         let base_app = Some("127.0.0.1:20018".parse().unwrap());
         host.send(&Message::Hosted { request_id, base_app }).unwrap();
-        assert_eq!(settle(&mut hub), Some(LinkHubEvent::ClientPlaced { base_app }));
+        assert_eq!(settle(&mut hub), Some(HubEvent::ClientPlaced { base_app }));
         assert_eq!(placed(&placing), Some(Message::Placed { request_id: 2, base_app }));
 
         let place = Message::Place {
@@ -1284,7 +1284,7 @@ mod tests {
             beside: Some("battle:8".to_string()),
         };
         placing.send(&place).unwrap();
-        assert_eq!(settle(&mut hub), Some(LinkHubEvent::ClientPlaced { base_app: None }));
+        assert_eq!(settle(&mut hub), Some(HubEvent::ClientPlaced { base_app: None }));
         assert_eq!(placed(&placing), Some(Message::Placed { request_id: 3, base_app: None }));
 
     }

@@ -5,7 +5,7 @@ mod account;
 mod server;
 mod proxy;
 
-use wgtk::link::{AppLinkStream, ClientState, Role};
+use wgtk::hub::{ClientState, HubLink, Role};
 
 use crate::{app_addr, bind_app, init_tracing, AppLoginArgs, CliResult};
 
@@ -15,7 +15,7 @@ pub use proxy::LoginProxy;
 
 /// A login app's links with the hubs, which place each client logging in, attached to its
 /// own placement. It places no global.
-type LoginLink = AppLinkStream<ClientState>;
+type LoginLink = HubLink<ClientState>;
 
 
 pub fn run(args: AppLoginArgs) -> CliResult<()> {
@@ -25,7 +25,7 @@ pub fn run(args: AppLoginArgs) -> CliResult<()> {
     init_tracing("login-trace.jsonl", Some(&addr.port().to_string()))?;
 
     let encryption_key = args.login.encryption_key()?;
-    let link = AppLinkStream::connect(&[args.hub], Role::Login, addr)
+    let link = HubLink::connect(args.hub, Role::Login, addr)
         .map_err(|e| format!("Failed to link with the hub: {e}"))?;
 
     if let Some(real_login_app) = args.real_login_app {

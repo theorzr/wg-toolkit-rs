@@ -1,5 +1,5 @@
-//! The window showing a cluster, `link gui`: it links with its hubs as an observer, see
-//! [`wgtk::link`]'s "Observing", asks each what it knows every second, and draws the
+//! The window showing a cluster, `hub gui`: it links with its hubs as an observer, see
+//! [`wgtk::hub`]'s "Observing", asks each what it knows every second, and draws the
 //! cluster as the one selected knows it.
 
 use std::collections::{HashMap, VecDeque};
@@ -9,11 +9,12 @@ use std::net::SocketAddr;
 use eframe::egui::epaint::{PathShape, PathStroke};
 use eframe::egui::{self, Color32, RichText};
 
-use wgtk::link::{
-    HubAppSnapshot, HubAppState, HubGlobalSnapshot, HubSnapshot, LinkEvent, LinkId, LinkStream, Message, Role,
+use wgtk::hub::{
+    HubAppId, HubAppSnapshot, HubAppState, HubGlobalSnapshot, HubSnapshot, HubStream, HubStreamEvent,
+    Message, Role,
 };
 
-use crate::{CliResult, LinkGuiArgs};
+use crate::{CliResult, HubGuiArgs};
 
 
 /// How often each hub is asked what it knows. Our choice.
@@ -58,7 +59,7 @@ const LOAD_COLORS: [(f32, Color32); 4] = [
 ];
 
 
-pub fn cmd_link_gui(args: LinkGuiArgs) -> CliResult<()> {
+pub fn cmd_hub_gui(args: HubGuiArgs) -> CliResult<()> {
 
     let hubs = args.hub.iter()
         .map(|&addr| ObservedHub::connect(addr))
@@ -89,7 +90,7 @@ struct ObservedHub {
     /// Where it listens.
     addr: SocketAddr,
     /// The link with it.
-    link: LinkStream,
+    link: HubStream,
     /// Whether it is linked now.
     linked: bool,
     /// When it is next asked what it knows.
@@ -99,7 +100,7 @@ struct ObservedHub {
     /// When that snapshot came.
     snapshot_at: Instant,
     /// The last loads of each of its apps.
-    load_histories: HashMap<LinkId, LoadHistory>,
+    load_histories: HashMap<HubAppId, LoadHistory>,
 }
 
 /// The last loads of an app, oldest first, at most [`HISTORY_LEN`].
@@ -152,7 +153,7 @@ impl ObservedHub {
 
     /// Link with the hub listening there, in the background.
     fn connect(addr: SocketAddr) -> CliResult<Self> {
-        let link = LinkStream::connect(addr, Role::Observer, None)
+        let link = HubStream::connect(addr, Role::Observer, None)
             .map_err(|e| format!("Failed to link with the hub at {addr}: {e}"))?;
         Ok(Self {
             addr,
@@ -170,20 +171,20 @@ impl ObservedHub {
 
         while let Some(event) = self.link.try_event() {
             match event {
-                LinkEvent::Linked(()) => {
+                HubStreamEvent::Linked(()) => {
                     self.linked = true;
                     self.next_observe = Instant::now();
-                    // A hub started again gives its links' ids anew.
+                    // A hub started again gives its apps' ids anew.
                     self.load_histories.clear();
                     self.snapshot = None;
                 }
-                LinkEvent::Unlinked(()) => {
+                HubStreamEvent::Unlinked(()) => {
                     self.linked = false;
                 }
-                LinkEvent::Message((), Message::Snapshoted { snapshot }) => {
+                HubStreamEvent::Message((), Message::Snapshoted { snapshot }) => {
                     self.learn(snapshot);
                 }
-                LinkEvent::Message((), _) => {}
+                HubStreamEvent::Message((), _) => {}
             }
         }
 
@@ -198,11 +199,11 @@ impl ObservedHub {
     /// Keep a snapshot it answered, with the loads it tells, those of apps gone forgotten.
     fn learn(&mut self, snapshot: HubSnapshot) {
 
-        self.load_histories.retain(|link, _| snapshot.apps().iter().any(|app| app.link() == *link));
+        self.load_histories.retain(|id, _| snapshot.apps().iter().any(|app| app.id() == *id));
 
         for app in snapshot.apps() {
             if let Some(load) = app.load() {
-                self.load_histories.entry(app.link())
+                self.load_histories.entry(app.id())
                     .or_default()
                     .push(load);
             }
@@ -259,7 +260,7 @@ impl ObservedHub {
     fn show_apps(&self, ui: &mut egui::Ui, snapshot: &HubSnapshot) {
 
         let mut apps = snapshot.apps().iter().collect::<Vec<_>>();
-        apps.sort_by_key(|app| (app.state() == HubAppState::Draining, app.role() as u8, app.link()));
+        apps.sort_by_key(|app| (app.state() == HubAppState::Draining, app.role() as u8, app.id()));
 
         egui::Grid::new("apps").striped(true).spacing(CELL_SPACING).show(ui, |ui| {
 
@@ -287,13 +288,13 @@ impl ObservedHub {
 
         // One that starts has none yet, its row already as tall as with one.
         if let Some(load) = app.load() {
-            self.load_histories[&app.link()].show(ui, load);
+            self.load_histories[&app.id()].show(ui, load);
         } else {
             ui.allocate_space(egui::vec2(0.0, GRAPH_SIZE.y));
         }
 
         let globals = globals.iter()
-            .filter(|global| global.host() == Some(app.link()))
+            .filter(|global| global.host() == Some(app.id()))
             .map(HubGlobalSnapshot::name)
             .collect::<Vec<_>>();
         ui.monospace(globals.join("\n"));

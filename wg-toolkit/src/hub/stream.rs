@@ -1,13 +1,13 @@
-//! An app's side of its link with a hub, over TCP: a [`LinkStream`], linking again whenever
+//! An app's side of its link with a hub, over TCP: a [`HubStream`], linking again whenever
 //! unlinked. What both sides of a link share is here too: its opening, and receiving its
 //! messages.
 
-use std::net::{SocketAddr, SocketAddrV4, TcpStream, Shutdown};
+use std::net::{Shutdown, SocketAddr, SocketAddrV4, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::io::{self, Write};
-use std::time::Duration;
 use std::{process, thread};
+use std::time::Duration;
 
 use crossbeam_channel::{Receiver, Sender};
 use tracing::{debug, info, warn};
@@ -16,15 +16,15 @@ use super::protocol::{read_frame, Message, Role};
 
 
 /// How often an app looks at its links when its socket doesn't wake it up.
-pub const LINK_POLL: Duration = Duration::from_millis(20);
+pub const HUB_POLL: Duration = Duration::from_millis(20);
 
-/// How long a link stream waits before linking again after failing to, or after
+/// How long a hub stream waits before linking again after failing to, or after
 /// being unlinked.
 pub const RELINK_DELAY: Duration = Duration::from_secs(1);
 
 /// An event of a link, of this id on the listener's side, of none on the stream's.
 #[derive(Debug, Clone, PartialEq)]
-pub enum LinkEvent<L = ()> {
+pub enum HubStreamEvent<L = ()> {
     /// The link opened, or opened again.
     Linked(L),
     /// A message came on the link, the first being the other side's `Hello`.
@@ -33,37 +33,43 @@ pub enum LinkEvent<L = ()> {
     Unlinked(L),
 }
 
-/// Where a link stream sends, shared with its thread, which sets it once linked.
+/// Where a hub stream sends, shared with its thread, which sets it once linked.
 type SharedStream = Arc<Mutex<Option<TcpStream>>>;
 
 /// The link to the hub, linking again whenever unlinked, until dropped.
 #[derive(Debug)]
-pub struct LinkStream {
+pub struct HubStream {
     /// Whether it no longer links again, dropped.
     stopped: Arc<AtomicBool>,
-    /// Where to send to the link listener, while linked.
+    /// Where to send to the hub listener, while linked.
     stream: SharedStream,
     /// Its link's events.
-    events: Receiver<LinkEvent>,
+    events: Receiver<HubStreamEvent>,
 }
 
-impl LinkStream {
+impl HubStream {
 
     /// Link an app of this role, bound there if it is, with the hub listening at this
-    /// address, in the background.
-    pub fn connect(up_link: SocketAddr, role: Role, bind: Option<SocketAddrV4>) -> io::Result<Self> {
+    /// address, in the background. If it stands for several, a host name's say, each is
+    /// tried in turn, as [`TcpStream::connect`] does. A name is only looked up now.
+    pub fn connect(hub: impl ToSocketAddrs, role: Role, bind: Option<SocketAddrV4>) -> io::Result<Self> {
+
+        let hub_addrs = hub.to_socket_addrs()?.collect::<Vec<_>>();
+        let Some(&hub) = hub_addrs.first() else {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "no address for the hub"));
+        };
 
         let app_hello = Message::Hello { role: Some(role), bind, process_id: process::id() };
         let stopped = Arc::new(AtomicBool::new(false));
         let stream = Arc::new(Mutex::new(None));
         let (sender, events) = crossbeam_channel::unbounded();
-        info!("Linking to the hub: {up_link}");
+        info!("Linking to the hub: {hub}");
 
         let thread_stopped = Arc::clone(&stopped);
         let thread_stream = Arc::clone(&stream);
         thread::Builder::new()
-            .name(format!("link-to-{}", up_link.port()))
-            .spawn(move || link_thread(up_link, app_hello, thread_stopped, thread_stream, sender))?;
+            .name(format!("link-to-{}", hub.port()))
+            .spawn(move || link_thread(hub_addrs, app_hello, thread_stopped, thread_stream, sender))?;
 
         Ok(Self { stopped, stream, events })
 
@@ -78,19 +84,19 @@ impl LinkStream {
     }
 
     /// The next event, if any.
-    pub fn try_event(&self) -> Option<LinkEvent> {
+    pub fn try_event(&self) -> Option<HubStreamEvent> {
         self.events.try_recv().ok()
     }
 
     /// The next event, waiting for it no longer than this.
     #[cfg(test)]
-    pub fn event_timeout(&self, timeout: Duration) -> Option<LinkEvent> {
+    pub fn event_timeout(&self, timeout: Duration) -> Option<HubStreamEvent> {
         self.events.recv_timeout(timeout).ok()
     }
 
 }
 
-impl Drop for LinkStream {
+impl Drop for HubStream {
     fn drop(&mut self) {
         self.stopped.store(true, Ordering::Relaxed);
         if let Some(stream) = self.stream.lock().unwrap().take() {
@@ -99,43 +105,44 @@ impl Drop for LinkStream {
     }
 }
 
-/// The thread of a link stream, linking with the hub and again whenever
+/// The thread of a hub stream, linking with the hub and again whenever
 /// unlinked, until stopped.
 fn link_thread(
-    up_link: SocketAddr,
+    hub_addrs: Vec<SocketAddr>,
     app_hello: Message,
     stopped: Arc<AtomicBool>,
     shared: SharedStream,
-    sender: Sender<LinkEvent>,
+    sender: Sender<HubStreamEvent>,
 ) {
     while !stopped.load(Ordering::Relaxed) {
 
         'link: {
 
-            let mut stream = match TcpStream::connect(up_link) {
+            let mut stream = match TcpStream::connect(&hub_addrs[..]) {
                 Ok(stream) => stream,
                 Err(e) => {
-                    debug!(%up_link, "Failed to link with the hub: {e}");
+                    debug!(?hub_addrs, "Failed to link with the hub: {e}");
                     break 'link;
                 }
             };
 
+            let Ok(hub) = stream.peer_addr() else { break 'link };
             let Some(hub_hello) = hello(&mut stream, &app_hello) else { break 'link };
             let Ok(write_stream) = stream.try_clone() else { break 'link };
 
             *shared.lock().unwrap() = Some(write_stream);
-            info!(%up_link, "Linked with the hub");
+            info!(%hub, "Linked with the hub");
 
-            // Events fail to send once the link stream is dropped, then stopped.
-            let _ = sender.send(LinkEvent::Linked(()));
-            let _ = sender.send(LinkEvent::Message((), hub_hello));
-            receive(&mut stream, up_link, |message| {
-                sender.send(LinkEvent::Message((), message)).is_ok()
+            // Events fail to send once the hub stream is dropped, then stopped.
+            let _ = sender.send(HubStreamEvent::Linked(()));
+            let _ = sender.send(HubStreamEvent::Message((), hub_hello));
+            receive(&mut stream, hub, |message| {
+                sender.send(HubStreamEvent::Message((), message)).is_ok()
             });
-            let _ = sender.send(LinkEvent::Unlinked(()));
+            let _ = sender.send(HubStreamEvent::Unlinked(()));
 
             shared.lock().unwrap().take();
-            info!(%up_link, "Unlinked from the hub");
+            info!(%hub, "Unlinked from the hub");
 
         }
 
@@ -211,7 +218,7 @@ pub fn hello(stream: &mut TcpStream, own_hello: &Message) -> Option<Message> {
 #[cfg(test)]
 mod tests {
 
-    use crate::link::{ClientState, HostedState, LinkListener};
+    use crate::hub::{ClientState, HostedState, HubListener};
 
     use super::*;
 
@@ -229,34 +236,34 @@ mod tests {
     }
 
     #[test]
-    fn link_events() {
-        let listener = LinkListener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
-        let stream = LinkStream::connect(listener.addr(), Role::Base, None).unwrap();
+    fn hub_events() {
+        let listener = HubListener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let stream = HubStream::connect(listener.addr(), Role::Base, None).unwrap();
         events(listener, stream);
     }
 
     /// Both sides get the events of the link and the messages of the other.
-    fn events(listener: LinkListener, stream: LinkStream) {
+    fn events(listener: HubListener, stream: HubStream) {
 
         const WAIT: Duration = Duration::from_secs(5);
 
-        let Some(LinkEvent::Linked(id)) = listener.event_timeout(WAIT) else { panic!("not linked") };
+        let Some(HubStreamEvent::Linked(id)) = listener.event_timeout(WAIT) else { panic!("not linked") };
         let hello = Message::Hello { role: Some(Role::Base), bind: None, process_id: process::id() };
-        assert_eq!(listener.event_timeout(WAIT), Some(LinkEvent::Message(id, hello)));
-        assert_eq!(stream.event_timeout(WAIT), Some(LinkEvent::Linked(())));
+        assert_eq!(listener.event_timeout(WAIT), Some(HubStreamEvent::Message(id, hello)));
+        assert_eq!(stream.event_timeout(WAIT), Some(HubStreamEvent::Linked(())));
         let hello = Message::Hello { role: None, bind: None, process_id: process::id() };
-        assert_eq!(stream.event_timeout(WAIT), Some(LinkEvent::Message((), hello)));
+        assert_eq!(stream.event_timeout(WAIT), Some(HubStreamEvent::Message((), hello)));
 
         let status = Message::Status { players: 1, load: 0.5 };
         stream.send(&status).unwrap();
-        assert_eq!(listener.event_timeout(WAIT), Some(LinkEvent::Message(id, status)));
+        assert_eq!(listener.event_timeout(WAIT), Some(HubStreamEvent::Message(id, status)));
 
         let host = Message::Host { request_id: 3, state: HostedState::Client(client(1)) };
         listener.send(id, &host).unwrap();
-        assert_eq!(stream.event_timeout(WAIT), Some(LinkEvent::Message((), host)));
+        assert_eq!(stream.event_timeout(WAIT), Some(HubStreamEvent::Message((), host)));
 
         drop(stream);
-        assert_eq!(listener.event_timeout(WAIT), Some(LinkEvent::Unlinked(id)));
+        assert_eq!(listener.event_timeout(WAIT), Some(HubStreamEvent::Unlinked(id)));
         assert!(listener.send(id, &Message::Bye).is_err());
 
     }

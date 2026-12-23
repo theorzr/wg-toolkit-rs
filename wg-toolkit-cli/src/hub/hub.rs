@@ -1,4 +1,4 @@
-//! The hub of a cluster, `link hub`, and the commands it runs beside it, see the `command`
+//! The hub of a cluster, `hub run`, and the commands it runs beside it, see the `command`
 //! module.
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -8,14 +8,14 @@ use std::io;
 
 use tracing::info;
 
-use wgtk::link::{LinkHub, LinkListener, LINK_POLL};
+use wgtk::hub::{Hub, HubListener, HUB_POLL};
 
-use crate::{CliResult, LinkHubArgs};
+use crate::{CliResult, HubRunArgs};
 
 use super::command::StartedCommand;
 
 
-pub fn cmd_link_hub(args: LinkHubArgs) -> CliResult<()> {
+pub fn cmd_hub_run(args: HubRunArgs) -> CliResult<()> {
 
     let commands = args.start.iter()
         .map(|command| StartedCommand::new(command))
@@ -28,12 +28,12 @@ pub fn cmd_link_hub(args: LinkHubArgs) -> CliResult<()> {
         .with_writer(io::stderr)
         .init();
 
-    let link_listener = LinkListener::bind(args.bind)
+    let hub_listener = HubListener::bind(args.bind)
         .map_err(|e| format!("Failed to bind the hub at {}: {e}", args.bind))?;
 
     // Without commands, SIGTERM stops it at once.
     if commands.is_empty() {
-        LinkHub::new(link_listener).run();
+        Hub::new(hub_listener).run();
         return Ok(());
     }
 
@@ -43,8 +43,8 @@ pub fn cmd_link_hub(args: LinkHubArgs) -> CliResult<()> {
         .map_err(|e| format!("Failed to handle SIGTERM: {e}"))?;
 
     CommandHub {
-        hub_bind: local_addr(link_listener.addr()),
-        hub: LinkHub::new(link_listener),
+        hub_bind: local_addr(hub_listener.addr()),
+        hub: Hub::new(hub_listener),
         commands,
     }.run(&stop_requested);
 
@@ -68,7 +68,7 @@ struct CommandHub {
     /// Where the commands reach the hub.
     hub_bind: SocketAddr,
     /// The hub.
-    hub: LinkHub,
+    hub: Hub,
     /// The commands.
     commands: Vec<StartedCommand>,
 }
@@ -97,7 +97,7 @@ impl CommandHub {
                 return;
             }
 
-            self.hub.wait(LINK_POLL);
+            self.hub.wait(HUB_POLL);
             while self.hub.poll().is_some() {}
 
         }

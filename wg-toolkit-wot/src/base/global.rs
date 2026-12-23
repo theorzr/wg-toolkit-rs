@@ -56,7 +56,7 @@ impl GlobalName {
 
     /// The global of this name, as the hub knows it, if one of ours: its kind,
     /// then its id after [`ID_SEPARATOR`] for the kinds that have one.
-    pub fn from_link(name: &str) -> Option<Self> {
+    pub fn from_hub_name(name: &str) -> Option<Self> {
 
         let id_start = name.find(ID_SEPARATOR);
         let kind = &name[..id_start.unwrap_or(name.len())];
@@ -74,8 +74,8 @@ impl GlobalName {
 
     }
 
-    /// Its name as the hub knows it, see [`Self::from_link`].
-    pub fn to_link(self) -> String {
+    /// Its name as the hub knows it, see [`Self::from_hub_name`].
+    pub fn hub_name(self) -> String {
         match self.id() {
             Some(id) => format!("{}{ID_SEPARATOR}{id}", self.kind()),
             None => self.kind().to_string(),
@@ -114,14 +114,14 @@ mod tests {
     fn names_round_trip() {
 
         for name in [GlobalName::Training, GlobalName::Prebattle(EntityId(12)), GlobalName::Battle(3)] {
-            assert_eq!(GlobalName::from_link(&name.to_link()), Some(name));
+            assert_eq!(GlobalName::from_hub_name(&name.hub_name()), Some(name));
         }
 
-        assert_eq!(GlobalName::from_link("prebattle:"), None);
-        assert_eq!(GlobalName::from_link("prebattle"), None);
-        assert_eq!(GlobalName::from_link("training:1"), None);
-        assert_eq!(GlobalName::from_link("battle"), None);
-        assert_eq!(GlobalName::from_link("queue:3"), None);
+        assert_eq!(GlobalName::from_hub_name("prebattle:"), None);
+        assert_eq!(GlobalName::from_hub_name("prebattle"), None);
+        assert_eq!(GlobalName::from_hub_name("training:1"), None);
+        assert_eq!(GlobalName::from_hub_name("battle"), None);
+        assert_eq!(GlobalName::from_hub_name("queue:3"), None);
 
     }
 

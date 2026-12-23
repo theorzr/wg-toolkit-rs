@@ -4,7 +4,7 @@ mod pxml;
 mod res;
 mod space;
 mod havok;
-mod link;
+mod hub;
 
 use std::io::{self, IsTerminal, Read};
 use std::path::{Path, PathBuf};
@@ -48,7 +48,7 @@ pub enum Command {
     Res(ResArgs),
     Space(SpaceArgs),
     Havok(HavokArgs),
-    Link(LinkArgs),
+    Hub(HubArgs),
 }
 
 /// Packed XML read and write utilities.
@@ -261,16 +261,16 @@ pub struct HavokTreeArgs {
 
 /// Run the hub that links the apps of a cluster, or look at it.
 #[derive(Debug, Args)]
-pub struct LinkArgs {
+pub struct HubArgs {
     #[command(subcommand)]
-    pub cmd: LinkCommand,
+    pub cmd: HubCommand,
 }
 
 #[derive(Debug, Subcommand)]
-pub enum LinkCommand {
-    Hub(LinkHubArgs),
+pub enum HubCommand {
+    Run(HubRunArgs),
     #[cfg(feature = "gui")]
-    Gui(LinkGuiArgs),
+    Gui(HubGuiArgs),
 }
 
 /// Run a hub, which every app of a cluster links with.
@@ -284,20 +284,20 @@ pub enum LinkCommand {
 /// ports, as both run meanwhile. Any other command is stopped, then started again. On
 /// SIGTERM, it tells them all to stop, and runs until they did:
 ///
-///   $ wgtk link hub -s 'wot app login' -s 'wot app base --bind 127.0.0.1:20017-20020'
+///   $ wgtk hub run -s 'wot app login' -s 'wot app base --bind 127.0.0.1:20017-20020'
 ///
 /// Start a command with a number, such as 2*, to run that many of it, each with a port of
 /// its own from the range. It needs twice as many ports to replace them all at once:
 /// those finding none wait for one to be free. One that exits by itself is only started
 /// again from the next build.
 ///
-///   $ wgtk link hub -s 'wot app login' -s '2* wot app base --bind 127.0.0.1:20017-20020'
+///   $ wgtk hub run -s 'wot app login' -s '2* wot app base --bind 127.0.0.1:20017-20020'
 ///
 /// Their environment's WGTK_HUB is the hub's address, which the apps' --hub
 /// defaults to.
 #[derive(Debug, Args)]
 #[command(verbatim_doc_comment)]
-pub struct LinkHubArgs {
+pub struct HubRunArgs {
     /// The address where the apps should link with the hub.
     #[arg(long, default_value = "127.0.0.1:20019")]
     pub bind: SocketAddr,
@@ -310,7 +310,7 @@ pub struct LinkHubArgs {
 /// Show a running cluster in a window: its apps, their loads and globals.
 #[cfg(feature = "gui")]
 #[derive(Debug, Args)]
-pub struct LinkGuiArgs {
+pub struct HubGuiArgs {
     /// The hub to look at, its `--bind`. Can be repeated, or a list, to see what each knows.
     #[arg(long, default_value = "127.0.0.1:20019", value_delimiter = ',', env = "WGTK_HUB")]
     pub hub: Vec<SocketAddr>,
@@ -346,7 +346,7 @@ fn main() -> ExitCode {
         Command::Res(args) => res::cmd_res(opts, args),
         Command::Space(args) => space::cmd_space(opts, args),
         Command::Havok(args) => havok::cmd_havok(opts, args),
-        Command::Link(args) => link::cmd_link(args),
+        Command::Hub(args) => hub::cmd_hub(args),
     };
 
     if let Err(message) = res {

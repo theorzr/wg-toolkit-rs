@@ -7,7 +7,7 @@ use std::sync::Arc;
 use rsa::{RsaPrivateKey, RsaPublicKey};
 use tracing::{info, instrument, warn};
 
-use wgtk::link::{AppLinkEvent, ClientState, HostedState, LINK_POLL};
+use wgtk::hub::{ClientState, HostedState, HubLinkEvent, HUB_POLL};
 use wgtk::app::login_proxy::element::LoginError;
 use wgtk::net::socket::PacketSocket;
 use wgtk::util::load::LoadMeter;
@@ -69,7 +69,7 @@ impl LoginProxy {
 
             while let Some(event) = self.link.poll() {
 
-                let AppLinkEvent::Placed { pending: client, base_app } = event else { continue };
+                let HubLinkEvent::Placed { pending: client, base_app } = event else { continue };
 
                 let addr = client.addr;
                 match base_app {
@@ -89,10 +89,10 @@ impl LoginProxy {
             self.link.tell_status(self.link.placing_count() as u32, self.load_meter.load());
 
             let wait_start = Instant::now();
-            let event = self.app.poll_until(wait_start + LINK_POLL);
+            let event = self.app.poll_until(wait_start + HUB_POLL);
             // The time it has to work ends when it should next look at its links.
             let wait_end = Instant::now();
-            let available = (wait_end - work_start).min(LINK_POLL);
+            let available = (wait_end - work_start).min(HUB_POLL);
             self.load_meter.update(wait_start - work_start, available);
             work_start = wait_end;
 

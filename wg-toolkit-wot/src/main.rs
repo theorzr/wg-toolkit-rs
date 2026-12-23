@@ -37,10 +37,10 @@ use crate::base::{AdvertiseRule, DebugChannel};
 /// World of Tanks server tools.
 ///
 /// `app` runs an app of a server, or of a proxy of the real one, which links with a hub:
-/// `wgtk link hub` runs one, and the apps with it. `tool` works on files offline, without
+/// `wgtk hub run` runs one, and the apps with it. `tool` works on files offline, without
 /// running any app. A server:
 ///
-///   $ wgtk link hub -s 'wot app login' -s 'wot app base --bind 127.0.0.1:20017-20020'
+///   $ wgtk hub run -s 'wot app login' -s 'wot app base --bind 127.0.0.1:20017-20020'
 ///
 /// The client should be modified to register the login app into
 /// `res/scripts_config.xml`, with the login app's public key when given its private
@@ -92,7 +92,7 @@ pub struct AppLoginArgs {
     pub bind: RangeSocketAddr,
     #[command(flatten)]
     pub login: LoginArgs,
-    /// The hub to link with, `wgtk link hub`'s `--bind`.
+    /// The hub to link with, `wgtk hub run`'s `--bind`.
     #[arg(long, default_value = "127.0.0.1:20019", env = "WGTK_HUB")]
     pub hub: SocketAddr,
     /// Forward login requests to this real login app, instead of logging clients in.
@@ -116,7 +116,7 @@ pub struct AppBaseArgs {
     /// ports, as 127.0.0.1:20017-20020, it takes a free one at random.
     #[arg(long, default_value = "127.0.0.1:20017")]
     pub bind: RangeSocketAddr,
-    /// The hub to link with, `wgtk link hub`'s `--bind`.
+    /// The hub to link with, `wgtk hub run`'s `--bind`.
     #[arg(long, default_value = "127.0.0.1:20019", env = "WGTK_HUB")]
     pub hub: SocketAddr,
     #[command(flatten)]
@@ -134,7 +134,7 @@ pub struct AppProxyArgs {
     /// ports, as 127.0.0.1:20017-20020, it takes a free one at random.
     #[arg(long, default_value = "127.0.0.1:20017")]
     pub bind: RangeSocketAddr,
-    /// The hub to link with, `wgtk link hub`'s `--bind`.
+    /// The hub to link with, `wgtk hub run`'s `--bind`.
     #[arg(long, default_value = "127.0.0.1:20019", env = "WGTK_HUB")]
     pub hub: SocketAddr,
     /// The real login app the login proxies forward to, only to check the base apps

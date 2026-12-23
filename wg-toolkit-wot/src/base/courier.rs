@@ -2,7 +2,7 @@
 //! base apps of its cluster alike, by account id. A call is encoded once, see
 //! [`EncodedCall`], for every account it goes to. It is made right away on an account
 //! here, and otherwise sent to the hub, which routes it to the base app hosting
-//! the account's client, see [`AppLinkStream::call`]:
+//! the account's client, see [`HubLink::call`]:
 //!
 //! ```text
 //!   base app A                    hub                    base app B
@@ -24,8 +24,8 @@ use std::io;
 use tracing::{debug, warn};
 
 use wgtk::app::entity::{EncodedCall, EntityKey};
+use wgtk::hub::{HostedId, HubLink};
 use wgtk::app::base;
-use wgtk::link::{AppLinkStream, HostedId};
 
 use crate::game::schema;
 
@@ -51,7 +51,7 @@ pub struct AccountCourier<'a> {
     /// This base app, hosting the accounts here.
     app: &'a mut base::App,
     /// Its link with the hub, which routes the calls to the other base apps.
-    link: &'a AppLinkStream<PendingPlacement>,
+    link: &'a HubLink<PendingPlacement>,
 }
 
 /// What reaches an account of the cluster, as the data of a `Call`: its kind in
@@ -85,7 +85,7 @@ pub enum AccountMail {
 impl<'a> AccountCourier<'a> {
 
     /// The courier of this base app, linked with the hub by this link.
-    pub fn new(app: &'a mut base::App, link: &'a AppLinkStream<PendingPlacement>) -> Self {
+    pub fn new(app: &'a mut base::App, link: &'a HubLink<PendingPlacement>) -> Self {
         Self { app, link }
     }
 
@@ -193,7 +193,7 @@ impl AccountMail {
     /// The global named by a mail, as the hub knows it.
     fn global_name(data: &[u8]) -> io::Result<GlobalName> {
         str::from_utf8(data).ok()
-            .and_then(GlobalName::from_link)
+            .and_then(GlobalName::from_hub_name)
             .ok_or_else(|| invalid_data("Mail naming no global of ours"))
     }
 
@@ -209,12 +209,12 @@ impl AccountMail {
             }
             Self::Joined(name) => {
                 let mut bytes = vec![MAIL_JOINED];
-                bytes.extend_from_slice(name.to_link().as_bytes());
+                bytes.extend_from_slice(name.hub_name().as_bytes());
                 bytes
             }
             Self::Left(name) => {
                 let mut bytes = vec![MAIL_LEFT];
-                bytes.extend_from_slice(name.to_link().as_bytes());
+                bytes.extend_from_slice(name.hub_name().as_bytes());
                 bytes
             }
             Self::Fight { battle, vehicle_id } => {

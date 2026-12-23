@@ -8,14 +8,14 @@
 //! is and what it hosts, see the [`super`] module's "Hubs".
 
 use std::collections::{HashMap, VecDeque};
-use std::net::{SocketAddr, SocketAddrV4};
+use std::net::{SocketAddrV4, ToSocketAddrs};
 use std::time::{Duration, Instant};
 use std::cell::Cell;
 use std::io;
 
 use tracing::{debug, info, warn};
 
-use super::{HostedId, HostedState, LinkEvent, LinkStream, Message, Role};
+use super::{HostedId, HostedState, HubStream, HubStreamEvent, Message, Role};
 
 
 /// How often the hubs are told the app's status, which also tells them it still runs. Our
@@ -25,9 +25,9 @@ const STATUS_PERIOD: Duration = Duration::from_secs(1);
 /// The links of an app with the hubs. Each placement it asks carries what the app attached
 /// to it, a `P`, which comes back with its reply.
 #[derive(Debug)]
-pub struct AppLinkStream<P> {
+pub struct HubLink<P> {
     /// Its links, one with each hub.
-    hubs: Vec<HubLink>,
+    hubs: Vec<LinkedHub>,
     /// The index of the hub it asks, kept until it fails, which only sending tells.
     hub: Cell<usize>,
     /// Whether it drains, unregistered, see [`Self::drain`].
@@ -41,14 +41,14 @@ pub struct AppLinkStream<P> {
     /// more than once for a global.
     hosted: HashMap<HostedId, u32>,
     /// What happened, for the app to be told, see [`Self::poll`].
-    events: VecDeque<AppLinkEvent<P>>,
+    events: VecDeque<HubLinkEvent<P>>,
 }
 
 /// The link of an app with a hub.
 #[derive(Debug)]
-struct HubLink {
+struct LinkedHub {
     /// The link.
-    link_stream: LinkStream,
+    hub_stream: HubStream,
     /// Whether it is linked now.
     linked: bool,
     /// The hub's process id, none until first linked: another one is a hub started again.
@@ -84,11 +84,11 @@ struct ToldStatus {
     told_at: Instant,
 }
 
-/// What the hub asks or answers a base app, see [`AppLinkStream::poll`].
+/// What the hub asks or answers a base app, see [`HubLink::poll`].
 #[derive(Debug, Clone, PartialEq)]
-pub enum AppLinkEvent<P> {
+pub enum HubLinkEvent<P> {
     /// The hub asks it to host a client or a global, never while it drains: it answers with
-    /// [`AppLinkStream::hosted`].
+    /// [`HubLink::hosted`].
     Host {
         /// The request's id, which the answer gives back.
         request_id: HubRequestId,
@@ -96,7 +96,7 @@ pub enum AppLinkEvent<P> {
         state: HostedState,
     },
     /// What it asked to place was placed on a base app, or on none, see
-    /// [`AppLinkStream::place`].
+    /// [`HubLink::place`].
     Placed {
         /// What it attached to the placement.
         pending: P,
@@ -124,14 +124,14 @@ pub enum AppLinkEvent<P> {
     Bye,
 }
 
-impl<P> AppLinkStream<P> {
+impl<P> HubLink<P> {
 
     /// The app's side of these links, one with each hub, the first asked first, nothing
     /// told yet.
-    pub fn new(link_streams: Vec<LinkStream>) -> Self {
-        let hubs = link_streams.into_iter()
-            .map(|link_stream| HubLink {
-                link_stream,
+    pub fn new(hub_streams: Vec<HubStream>) -> Self {
+        let hubs = hub_streams.into_iter()
+            .map(|hub_stream| LinkedHub {
+                hub_stream,
                 linked: false,
                 process_id: None,
                 told_status: None,
@@ -148,22 +148,19 @@ impl<P> AppLinkStream<P> {
         }
     }
 
-    /// Link an app of this role, bound there, with the hubs listening at these addresses,
-    /// in the background.
-    pub fn connect(hub_links: &[SocketAddr], role: Role, bind: SocketAddrV4) -> io::Result<Self> {
-        let link_streams = hub_links.iter()
-            .map(|&hub_link| LinkStream::connect(hub_link, role, Some(bind)))
-            .collect::<io::Result<Vec<_>>>()?;
-        Ok(Self::new(link_streams))
+    /// Link an app of this role, bound there, with the hub listening at this address, in the
+    /// background, see [`HubStream::connect`].
+    pub fn connect(hub: impl ToSocketAddrs, role: Role, bind: SocketAddrV4) -> io::Result<Self> {
+        Ok(Self::new(vec![HubStream::connect(hub, role, Some(bind))?]))
     }
 
     // -- Its links --
 
     /// The next event, if any, those of the links themselves handled meanwhile.
-    pub fn poll(&mut self) -> Option<AppLinkEvent<P>> {
+    pub fn poll(&mut self) -> Option<HubLinkEvent<P>> {
 
         for hub in 0..self.hubs.len() {
-            while let Some(event) = self.hubs[hub].link_stream.try_event() {
+            while let Some(event) = self.hubs[hub].hub_stream.try_event() {
                 self.handle(hub, event);
             }
         }
@@ -173,40 +170,40 @@ impl<P> AppLinkStream<P> {
     }
 
     /// Handle an event of the link with this hub, queuing what the app is to be told.
-    fn handle(&mut self, hub: usize, event: LinkEvent) {
+    fn handle(&mut self, hub: usize, event: HubStreamEvent) {
         match event {
-            LinkEvent::Linked(()) => {
+            HubStreamEvent::Linked(()) => {
                 self.linked(hub);
             }
-            LinkEvent::Unlinked(()) => {
+            HubStreamEvent::Unlinked(()) => {
                 self.unlinked(hub);
             }
-            LinkEvent::Message((), Message::Hello { process_id, .. }) => {
+            HubStreamEvent::Message((), Message::Hello { process_id, .. }) => {
                 if self.hubs[hub].process_id.replace(process_id) == Some(process_id) {
-                    self.events.push_back(AppLinkEvent::GivenUp);
+                    self.events.push_back(HubLinkEvent::GivenUp);
                 }
             }
-            LinkEvent::Message((), Message::Bye) => {
-                self.events.push_back(AppLinkEvent::Bye);
+            HubStreamEvent::Message((), Message::Bye) => {
+                self.events.push_back(HubLinkEvent::Bye);
             }
-            LinkEvent::Message((), Message::Host { request_id, state }) => {
+            HubStreamEvent::Message((), Message::Host { request_id, state }) => {
                 self.host(HubRequestId { hub, id: request_id }, state);
             }
-            LinkEvent::Message((), Message::Placed { request_id, base_app }) => {
+            HubStreamEvent::Message((), Message::Placed { request_id, base_app }) => {
                 if let Some(placement) = self.placements.remove(&request_id) {
-                    self.events.push_back(AppLinkEvent::Placed { pending: placement.pending, base_app });
+                    self.events.push_back(HubLinkEvent::Placed { pending: placement.pending, base_app });
                 }
             }
-            LinkEvent::Message((), Message::Call { id, data }) => {
-                self.events.push_back(AppLinkEvent::Call { id, data });
+            HubStreamEvent::Message((), Message::Call { id, data }) => {
+                self.events.push_back(HubLinkEvent::Call { id, data });
             }
             // What it hosts itself isn't lost: a hub may tell late of where it was before.
-            LinkEvent::Message((), Message::Lost { id }) => {
+            HubStreamEvent::Message((), Message::Lost { id }) => {
                 if !self.hosted.contains_key(&id) {
-                    self.events.push_back(AppLinkEvent::Lost { id });
+                    self.events.push_back(HubLinkEvent::Lost { id });
                 }
             }
-            LinkEvent::Message((), message) => {
+            HubStreamEvent::Message((), message) => {
                 warn!("Ignored an unexpected message from a hub: {message:?}");
             }
         }
@@ -216,16 +213,16 @@ impl<P> AppLinkStream<P> {
     /// nothing of it, that the app drains if it does, and its status again.
     fn linked(&mut self, hub: usize) {
 
-        let hub_link = &mut self.hubs[hub];
-        hub_link.linked = true;
-        hub_link.told_status = None;
+        let linked_hub = &mut self.hubs[hub];
+        linked_hub.linked = true;
+        linked_hub.told_status = None;
 
         let hosted = self.hosted.keys()
             .map(|id| Message::Here { id: id.clone() });
         let bye = self.draining.then_some(Message::Bye);
 
         for message in hosted.chain(bye) {
-            if let Err(e) = hub_link.link_stream.send(&message) {
+            if let Err(e) = linked_hub.hub_stream.send(&message) {
                 debug!(hub, "Failed to tell a hub what is here: {e}");
                 return;
             }
@@ -241,7 +238,7 @@ impl<P> AppLinkStream<P> {
 
         let unanswered = self.placements
             .extract_if(|_, placement| placement.hub == hub)
-            .map(|(_, placement)| AppLinkEvent::Placed { pending: placement.pending, base_app: None });
+            .map(|(_, placement)| HubLinkEvent::Placed { pending: placement.pending, base_app: None });
         self.events.extend(unanswered);
 
     }
@@ -254,7 +251,7 @@ impl<P> AppLinkStream<P> {
         for offset in 0..self.hubs.len() {
 
             let hub = (self.hub.get() + offset) % self.hubs.len();
-            match self.hubs[hub].link_stream.send(message) {
+            match self.hubs[hub].hub_stream.send(message) {
                 Ok(()) => {
                     if hub != self.hub.get() {
                         info!(hub, "Asking another hub");
@@ -274,9 +271,9 @@ impl<P> AppLinkStream<P> {
     /// Tell every hub this, but one, if any. One it fails to tell is unlinked, and told
     /// what is here once it links again.
     fn tell_all(&self, message: &Message, except: Option<usize>) {
-        for (hub, hub_link) in self.hubs.iter().enumerate() {
-            if hub_link.linked && Some(hub) != except {
-                if let Err(e) = hub_link.link_stream.send(message) {
+        for (hub, linked_hub) in self.hubs.iter().enumerate() {
+            if linked_hub.linked && Some(hub) != except {
+                if let Err(e) = linked_hub.hub_stream.send(message) {
                     debug!(hub, "Failed to tell a hub: {e}");
                 }
             }
@@ -288,7 +285,7 @@ impl<P> AppLinkStream<P> {
     fn host(&mut self, request_id: HubRequestId, state: HostedState) {
 
         if !self.draining {
-            self.events.push_back(AppLinkEvent::Host { request_id, state });
+            self.events.push_back(HubLinkEvent::Host { request_id, state });
             return;
         }
 
@@ -301,7 +298,7 @@ impl<P> AppLinkStream<P> {
     }
 
     /// Answer this request to host what has this id: it hosts it, its clients to be told
-    /// this address, or it doesn't, see [`AppLinkEvent::Host`]. It then hosts it until
+    /// this address, or it doesn't, see [`HubLinkEvent::Host`]. It then hosts it until
     /// [`Self::gone`].
     pub fn hosted(
         &mut self,
@@ -320,7 +317,7 @@ impl<P> AppLinkStream<P> {
             self.tell_all(&Message::Here { id }, Some(request_id.hub));
         }
 
-        self.hubs[request_id.hub].link_stream.send(&Message::Hosted { request_id: request_id.id, base_app })
+        self.hubs[request_id.hub].hub_stream.send(&Message::Hosted { request_id: request_id.id, base_app })
 
     }
 
@@ -331,16 +328,16 @@ impl<P> AppLinkStream<P> {
     /// of players changes or its link comes back.
     pub fn tell_status(&mut self, players: u32, load: f32) {
 
-        for hub_link in self.hubs.iter_mut().filter(|hub_link| hub_link.linked) {
+        for linked_hub in self.hubs.iter_mut().filter(|linked_hub| linked_hub.linked) {
 
-            let told = hub_link.told_status.as_ref()
+            let told = linked_hub.told_status.as_ref()
                 .is_some_and(|told| told.players == players && told.told_at.elapsed() < STATUS_PERIOD);
             if told {
                 continue;
             }
 
-            if hub_link.link_stream.send(&Message::Status { players, load }).is_ok() {
-                hub_link.told_status = Some(ToldStatus { players, told_at: Instant::now() });
+            if linked_hub.hub_stream.send(&Message::Status { players, load }).is_ok() {
+                linked_hub.told_status = Some(ToldStatus { players, told_at: Instant::now() });
             }
 
         }
@@ -363,7 +360,7 @@ impl<P> AppLinkStream<P> {
 
     /// Have a base app host this: the least loaded, this one maybe, or the one hosting the
     /// global of the name it goes beside. Its reply comes with what is attached, see
-    /// [`AppLinkEvent::Placed`], at once if no hub could be asked.
+    /// [`HubLinkEvent::Placed`], at once if no hub could be asked.
     pub fn place(&mut self, state: HostedState, beside: Option<String>, pending: P) {
 
         let id = state.id();
@@ -376,7 +373,7 @@ impl<P> AppLinkStream<P> {
             }
             Err(e) => {
                 warn!(%id, "Failed to place: {e}");
-                self.events.push_back(AppLinkEvent::Placed { pending, base_app: None });
+                self.events.push_back(HubLinkEvent::Placed { pending, base_app: None });
             }
         }
 
@@ -421,8 +418,8 @@ mod tests {
     use std::time::{Duration, Instant};
     use std::net::TcpListener;
 
-    use crate::link::{ClientState, GlobalState, LinkId, LinkListener};
-    use crate::link::stream::RELINK_DELAY;
+    use crate::hub::{ClientState, GlobalState, HubAppId, HubListener};
+    use crate::hub::stream::RELINK_DELAY;
 
     use super::*;
 
@@ -450,11 +447,11 @@ mod tests {
     /// A base app linked with the hub of a test.
     struct TestLink {
         /// The hub's listener, on the loopback.
-        listener: LinkListener,
+        listener: HubListener,
         /// The base app's link, on the listener's side.
-        link: LinkId,
+        link: HubAppId,
         /// The base app's side.
-        base: AppLinkStream<u8>,
+        base: HubLink<u8>,
     }
 
     /// Where the base apps are bound.
@@ -462,16 +459,16 @@ mod tests {
         "127.0.0.1:20017".parse().unwrap()
     }
 
-    /// A link listener on the loopback, and a base app linked with it.
+    /// A hub listener on the loopback, and a base app linked with it.
     fn linked() -> TestLink {
 
-        let listener = LinkListener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
-        let stream = LinkStream::connect(listener.addr(), Role::Base, Some(bind())).unwrap();
-        assert_eq!(stream.event_timeout(SETTLE * 10), Some(LinkEvent::Linked(())));
+        let listener = HubListener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let stream = HubStream::connect(listener.addr(), Role::Base, Some(bind())).unwrap();
+        assert_eq!(stream.event_timeout(SETTLE * 10), Some(HubStreamEvent::Linked(())));
 
         let link = accept(&listener);
 
-        let mut base = AppLinkStream::new(vec![stream]);
+        let mut base = HubLink::new(vec![stream]);
         base.linked(0);
 
         TestLink { listener, link, base }
@@ -479,9 +476,9 @@ mod tests {
     }
 
     /// The link this listener gets, of a base app introducing itself.
-    fn accept(listener: &LinkListener) -> LinkId {
+    fn accept(listener: &HubListener) -> HubAppId {
 
-        let Some(LinkEvent::Linked(link)) = listener.event_timeout(SETTLE) else { panic!("not linked") };
+        let Some(HubStreamEvent::Linked(link)) = listener.event_timeout(SETTLE) else { panic!("not linked") };
         let hello = Message::Hello {
             role: Some(Role::Base),
             bind: Some(bind()),
@@ -494,15 +491,15 @@ mod tests {
     }
 
     /// The next message the listener receives, waited for no longer than [`SETTLE`].
-    fn next_message(listener: &LinkListener) -> Option<Message> {
+    fn next_message(listener: &HubListener) -> Option<Message> {
         match listener.event_timeout(SETTLE)? {
-            LinkEvent::Message(_, message) => Some(message),
+            HubStreamEvent::Message(_, message) => Some(message),
             _ => None,
         }
     }
 
     /// The base app's next event, waited for no longer than [`SETTLE`].
-    fn settle(base: &mut AppLinkStream<u8>) -> Option<AppLinkEvent<u8>> {
+    fn settle(base: &mut HubLink<u8>) -> Option<HubLinkEvent<u8>> {
 
         let deadline = Instant::now() + SETTLE;
         while Instant::now() < deadline {
@@ -533,7 +530,7 @@ mod tests {
 
         let base_app = Some("127.0.0.1:20020".parse().unwrap());
         linked.listener.send(linked.link, &Message::Placed { request_id, base_app }).unwrap();
-        assert_eq!(settle(&mut linked.base), Some(AppLinkEvent::Placed { pending: 7, base_app }));
+        assert_eq!(settle(&mut linked.base), Some(HubLinkEvent::Placed { pending: 7, base_app }));
 
     }
 
@@ -542,9 +539,11 @@ mod tests {
     #[test]
     fn failing_hub() {
 
-        let first = LinkListener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
-        let second = LinkListener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
-        let mut base = AppLinkStream::<u8>::connect(&[first.addr(), second.addr()], Role::Base, bind()).unwrap();
+        let first = HubListener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let second = HubListener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let hub_streams = [first.addr(), second.addr()]
+            .map(|addr| HubStream::connect(addr, Role::Base, Some(bind())).unwrap());
+        let mut base = HubLink::<u8>::new(hub_streams.into());
         let first_link = accept(&first);
         accept(&second);
         assert_eq!(settle(&mut base), None);
@@ -552,7 +551,7 @@ mod tests {
         // Hosting for the first is told the second.
         let base_app = Some("127.0.0.1:20017".parse().unwrap());
         first.send(first_link, &Message::Host { request_id: 4, state: client() }).unwrap();
-        let Some(AppLinkEvent::Host { request_id, state }) = settle(&mut base) else {
+        let Some(HubLinkEvent::Host { request_id, state }) = settle(&mut base) else {
             panic!("not asked to host");
         };
         base.hosted(request_id, state.id(), base_app).unwrap();
@@ -563,17 +562,17 @@ mod tests {
         base.place(client(), None, 7);
         assert!(matches!(next_message(&first), Some(Message::Place { .. })));
         first.unlink(first_link);
-        assert_eq!(settle(&mut base), Some(AppLinkEvent::Placed { pending: 7, base_app: None }));
+        assert_eq!(settle(&mut base), Some(HubLinkEvent::Placed { pending: 7, base_app: None }));
         base.place(client(), None, 8);
         assert!(matches!(next_message(&second), Some(Message::Place { .. })));
 
         // The first comes back, told what is here, but the second is still asked. It is the
         // same one, which had told the others that all here is lost.
         std::thread::sleep(RELINK_DELAY);
-        assert_eq!(settle(&mut base), Some(AppLinkEvent::GivenUp));
+        assert_eq!(settle(&mut base), Some(HubLinkEvent::GivenUp));
         assert_eq!(settle(&mut base), None);
         let told = std::iter::from_fn(|| first.event_timeout(SETTLE))
-            .filter(|event| matches!(event, LinkEvent::Message(_, Message::Here { id: HostedId::Client(1) })))
+            .filter(|event| matches!(event, HubStreamEvent::Message(_, Message::Here { id: HostedId::Client(1) })))
             .count();
         assert_eq!(told, 1);
         base.call(global().id(), Vec::new()).unwrap();
@@ -604,10 +603,10 @@ mod tests {
     fn unsent_placement() {
 
         let nobody = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
-        let mut base = AppLinkStream::<u8>::connect(&[nobody], Role::Base, bind()).unwrap();
+        let mut base = HubLink::<u8>::connect(nobody, Role::Base, bind()).unwrap();
 
         base.place(global(), None, 4);
-        assert_eq!(base.poll(), Some(AppLinkEvent::Placed { pending: 4, base_app: None }));
+        assert_eq!(base.poll(), Some(HubLinkEvent::Placed { pending: 4, base_app: None }));
 
     }
 

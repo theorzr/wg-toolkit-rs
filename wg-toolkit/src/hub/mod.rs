@@ -1,7 +1,7 @@
 //! The links between the apps of a cluster and its hub, which has the base apps host
 //! clients and globals, speaking the protocol of the `protocol` module.
 //!
-//! A hub, a [`LinkHub`], listens, and every other app links with it, knowing no other:
+//! A hub, a [`Hub`], listens, and every other app links with it, knowing no other:
 //! login apps, to have the clients logging in hosted, base apps, to host them and to have
 //! others host theirs, and observers, to look at it all. The hub alone decides where
 //! everything goes, and knows where it is. A cluster may have several, see "Hubs":
@@ -12,10 +12,10 @@
 //!  observer ──┘          └── base app
 //! ```
 //!
-//! Once open, a link is two-way. Both sides are event-based, a [`LinkListener`] of the
-//! hub and a [`LinkStream`] of each app, which links again whenever unlinked, over TCP,
-//! apps of one machine through its loopback. On top of them are the [`LinkHub`] and an
-//! app's side, an [`AppLinkStream`].
+//! Once open, a link is two-way. Both sides are event-based, a [`HubListener`] of the
+//! hub and a [`HubStream`] of each app, which links again whenever unlinked, over TCP,
+//! apps of one machine through its loopback. On top of them are the [`Hub`] and an
+//! app's side, an [`HubLink`].
 //!
 //! # Placing
 //!
@@ -196,7 +196,7 @@
 //!
 //! # Observing
 //!
-//! An observer, such as `wgtk link gui`, links with the hub but never registers: it sends
+//! An observer, such as `wgtk hub gui`, links with the hub but never registers: it sends
 //! `Snapshot`, which the hub answers with `Snapshoted`, what it knows, a [`HubSnapshot`]:
 //! its apps with their players and load, the globals and where they are, how many clients
 //! it routes calls to, and how many are on their way to each app and from it. Each app says what it
@@ -217,7 +217,7 @@ mod app;
 
 pub use snapshot::{HubAppSnapshot, HubAppState, HubGlobalSnapshot, HubSnapshot};
 pub use protocol::{ClientState, GlobalState, HostedId, HostedState, Message, Role, VERSION};
-pub use stream::{LinkEvent, LinkStream, LINK_POLL};
-pub use listener::{LinkId, LinkListener};
-pub use app::{AppLinkEvent, AppLinkStream, HubRequestId};
-pub use hub::{LinkHub, LinkHubEvent};
+pub use stream::{HubStream, HubStreamEvent, HUB_POLL};
+pub use listener::{HubAppId, HubListener};
+pub use app::{HubLink, HubLinkEvent, HubRequestId};
+pub use hub::{Hub, HubEvent};
