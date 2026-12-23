@@ -113,7 +113,7 @@ bitflags! {
     /// The modes of battle a map is played in, see [`MapRegistry::draw`].
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub struct MapModes: u8 {
-        /// The random battles of the battle queue.
+        /// The random battles of the random queue.
         const RANDOM = 1;
         /// The battles of training rooms.
         const TRAINING = 2;

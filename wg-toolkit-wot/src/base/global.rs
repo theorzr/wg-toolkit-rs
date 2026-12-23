@@ -5,15 +5,16 @@
 //! own base app, and are reached by account id, see the `courier` module:
 //!
 //! ```text
+//!   random_queue     the players waiting for a random battle
 //!   training         the training prebattles' list, and their ids
 //!   prebattle:<id>   a prebattle, placed by `training` as it is created
-//!   battle:<id>      a battle, placed by the base app starting it, see `battle`
+//!   battle:<id>      a battle, placed by its queue or its prebattle, see `battle`
 //! ```
 //!
-//! Each kind is a module of the base app, `training`, `prebattle` and `battle`, kept in a
-//! field of its own, a name only meeting the link.
-//! A draining base app moves its `training` and its prebattles to other ones, their state
-//! whole, see `BaseServer::move_globals`: found by name, they are called the same.
+//! Each kind is a module of the base app, `random_queue`, `training`, `prebattle` and
+//! `battle`, kept in a field of its own, a name only meeting the link.
+//! A draining base app moves its `random_queue`, its `training` and its prebattles to
+//! other ones, their state whole, see `BaseServer::move_globals`: found by name, they are called the same.
 //! A battle takes no calls: its fighters are switched to its base app, which they then
 //! talk to as avatars, see `Message::Place`. It ends where it was placed.
 //!
@@ -31,6 +32,8 @@ use wgtk::app::entity::EntityId;
 /// What separates the kind of a global from its id in its name, as the hub knows
 /// it: `prebattle:12`. Our choice.
 const ID_SEPARATOR: char = ':';
+/// The kind of the [`GlobalName::RandomQueue`] global, its whole name.
+const RANDOM_QUEUE_KIND: &str = "random_queue";
 /// The kind of the [`GlobalName::Training`] global, its whole name.
 const TRAINING_KIND: &str = "training";
 /// The kind of the [`GlobalName::Prebattle`] globals, before their id.
@@ -42,6 +45,10 @@ const BATTLE_KIND: &str = "battle";
 /// The name of a global, see the module's documentation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum GlobalName {
+    /// The players waiting for a random battle, see [`RandomQueue`].
+    ///
+    /// [`RandomQueue`]: super::random_queue::RandomQueue
+    RandomQueue,
     /// The training prebattles' list, and their ids, see [`Training`].
     ///
     /// [`Training`]: super::training::Training
@@ -68,6 +75,7 @@ impl GlobalName {
         };
 
         match kind {
+            RANDOM_QUEUE_KIND => id.is_none().then_some(Self::RandomQueue),
             TRAINING_KIND => id.is_none().then_some(Self::Training),
             PREBATTLE_KIND => id.map(|id| Self::Prebattle(EntityId(id))),
             BATTLE_KIND => id.map(Self::Battle),
@@ -87,6 +95,7 @@ impl GlobalName {
     /// Its kind, the start of its name.
     fn kind(self) -> &'static str {
         match self {
+            Self::RandomQueue => RANDOM_QUEUE_KIND,
             Self::Training => TRAINING_KIND,
             Self::Prebattle(_) => PREBATTLE_KIND,
             Self::Battle(_) => BATTLE_KIND,
@@ -96,6 +105,7 @@ impl GlobalName {
     /// Its id, the end of its name, for the kinds that have one.
     fn id(self) -> Option<u32> {
         match self {
+            Self::RandomQueue |
             Self::Training => None,
             Self::Prebattle(id) => Some(id.0),
             Self::Battle(id) => Some(id),
@@ -115,7 +125,13 @@ mod tests {
     #[test]
     fn names_round_trip() {
 
-        for name in [GlobalName::Training, GlobalName::Prebattle(EntityId(12)), GlobalName::Battle(3)] {
+        let names = [
+            GlobalName::RandomQueue,
+            GlobalName::Training,
+            GlobalName::Prebattle(EntityId(12)),
+            GlobalName::Battle(3),
+        ];
+        for name in names {
             assert_eq!(GlobalName::from_hub_name(&name.hub_name()), Some(name));
         }
 
@@ -123,7 +139,7 @@ mod tests {
         assert_eq!(GlobalName::from_hub_name("prebattle"), None);
         assert_eq!(GlobalName::from_hub_name("training:1"), None);
         assert_eq!(GlobalName::from_hub_name("battle"), None);
-        assert_eq!(GlobalName::from_hub_name("queue:3"), None);
+        assert_eq!(GlobalName::from_hub_name("random_queue:3"), None);
 
     }
 

@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::io;
 
+use serde::{Deserialize, Serialize};
 use glam::{Affine3A, Vec2, Vec3};
 
 use tracing::warn;
@@ -140,7 +141,7 @@ pub struct VehicleDef {
 
 /// A vehicle's class, its first tag in its nation's list, numbered as the clients'
 /// `VEHICLE_CLASSES` order them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum VehicleClass {
     /// A light tank, `lightTank`.
     LightTank = 0,

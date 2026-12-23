@@ -71,6 +71,8 @@ entity_schema! {
             /// A notification of the notification center (WGNC), as its XML document.
             fn receiveNotification(notification: String);
             fn onDequeued(queue_type: u8);
+            /// It is no longer in the queue of this type, which its player is told.
+            fn onKickedFromQueue(queue_type: u8);
             fn onTokenReceived(request_id: u16, token_type: u8, data: Pickle);
             fn onKickedFromServer(reason: String, kick_reason_type: u8, expiry_time: u32);
             fn onPrebattleJoined(prebattle_id: EntityId);

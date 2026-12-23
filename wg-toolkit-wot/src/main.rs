@@ -435,10 +435,11 @@ pub struct BaseArgs {
     /// address: the one its traffic comes in on, bound to `0.0.0.0`. Can be repeated.
     #[arg(long, value_name = "NETWORK/PREFIX=HOST[:PORT]")]
     pub advertise: Vec<AdvertiseRule>,
-    /// How long the first client in the battle queue waits, in seconds, before everyone
-    /// then queued goes into one battle.
+    /// How long the first client in the random queue waits, in seconds, before everyone
+    /// then queued goes into one battle. The queue is the cluster's: that of the base app
+    /// hosting it counts.
     #[arg(long, default_value_t = 10)]
-    pub queue_wait: u64,
+    pub random_queue_wait: u64,
 }
 
 /// Parse a `--spawn` value, `<x>,<z>,<yaw>`.

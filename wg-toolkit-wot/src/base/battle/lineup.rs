@@ -10,7 +10,7 @@ use super::{BattleOptions, Team};
 /// Who fights a battle besides its clients, and which team each of them is on.
 #[derive(Debug)]
 pub enum Lineup {
-    /// A battle of the queue: its clients on either team in turn, or on the first until
+    /// A battle of a queue: its clients on either team in turn, or on the first until
     /// it is full, as the options say, and bots filling both teams to the options' size.
     Queue,
     /// A battle of a prebattle: its clients each on their player's team, and its bots
@@ -50,7 +50,7 @@ impl Lineup {
         }
     }
 
-    /// Its bots, once its clients are on their teams, this many on each. The queue's
+    /// Its bots, once its clients are on their teams, this many on each. A queue's
     /// fill each team to the options' size, team one's first, driving the options'
     /// vehicles in turn, or else this one: the first client's, with its descriptor.
     pub fn into_bots(

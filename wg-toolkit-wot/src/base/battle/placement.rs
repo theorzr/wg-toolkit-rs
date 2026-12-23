@@ -1,5 +1,5 @@
 //! What a battle is hosted from, as the state of its global `battle:<id>`, see
-//! [`BattlePlacement`]: the base app starting it, the queue's or a prebattle's, places it
+//! [`BattlePlacement`]: the base app starting it, a queue's or a prebattle's, places it
 //! on the least loaded base app, which gathers its fighters as their own base apps
 //! switch them there, see [`Gathering`].
 //!
@@ -43,7 +43,7 @@ pub struct BattlePlacement {
 /// descriptor, their definitions read again by the base app hosting it.
 #[derive(Debug, Serialize, Deserialize)]
 pub enum PlacedLineup {
-    /// A battle of the queue, see [`Lineup::Queue`].
+    /// A battle of a queue, see [`Lineup::Queue`].
     Queue,
     /// A battle of a prebattle, see [`Lineup::Prebattle`].
     Prebattle {

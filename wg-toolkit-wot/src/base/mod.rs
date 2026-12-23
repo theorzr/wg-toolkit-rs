@@ -3,20 +3,21 @@
 //! battle for. Its parts:
 //!
 //! ```text
-//!   (here)      its clients, in their garage or in a battle, and the queue
-//!   advertise   the address each client is told to reach it at
-//!   garage      who a player is, their account and its vehicles, the shop
-//!   map         the maps battles are on, in which modes, their spaces loaded as needed
-//!   messenger   the chat protocol of battles and prebattles
-//!   courier     how calls reach players' accounts, here or on other base apps
-//!   handover    what a base app hands over of a client it places on another
-//!   global      the names of what lives once in the cluster, its globals
-//!   training    the training prebattles' list, and their ids, a global
-//!   prebattle   a prebattle, its players and chat, a global
-//!   battle      its battles, each with its vehicles and bots
-//!   physics     how vehicles move in a battle's world
-//!   ballistics  what shells do: guns, flights, armour
-//!   debug       what a battle draws in its clients' world to be debugged, as it computes
+//!   (here)        its clients, in their garage or in a battle
+//!   advertise     the address each client is told to reach it at
+//!   garage        who a player is, their account and its vehicles, the shop
+//!   map           the maps battles are on, in which modes, their spaces loaded as needed
+//!   messenger     the chat protocol of battles and prebattles
+//!   courier       how calls reach players' accounts, here or on other base apps
+//!   handover      what a base app hands over of a client it places on another
+//!   global        the names of what lives once in the cluster, its globals
+//!   random_queue  the players waiting for a random battle, a global
+//!   training      the training prebattles' list, and their ids, a global
+//!   prebattle     a prebattle, its players and chat, a global
+//!   battle        its battles, each with its vehicles and bots
+//!   physics       how vehicles move in a battle's world
+//!   ballistics    what shells do: guns, flights, armour
+//!   debug         what a battle draws in its clients' world to be debugged, as it computes
 //! ```
 
 mod advertise;
@@ -26,6 +27,7 @@ mod messenger;
 mod courier;
 mod handover;
 mod global;
+mod random_queue;
 mod training;
 mod prebattle;
 mod battle;
@@ -87,6 +89,7 @@ use battle::{
     ArenaBonusType, ArenaGuiType, Arrival, Battle, BattleOptions, BattlePlacement, BattleSetup, Gathering,
     Lineup, PlacedLineup, Team,
 };
+use random_queue::{RandomQueue, RandomQueueCall, RANDOM_QUEUE_TYPE};
 use messenger::{BattleChannel, ChatAction, BROADCAST_UNIT_MESSAGE};
 use garage::contact::{self, REQUEST_USERS_ROSTER_COMMAND};
 use training::{Training, TrainingCall, TrainingRequests};
@@ -228,15 +231,15 @@ pub fn run(args: AppBaseArgs, game_dir: &Path) -> CliResult<()> {
 /// battles, and its link with the hub, see the module's documentation.
 #[derive(Debug)]
 pub struct BaseServer {
+    /// The client version required, the client's own.
+    required_version: String,
     /// The game's resources, whose vehicle definitions complete what the account says,
     /// and give the vehicles named in chats.
     fs: ResFilesystem,
-    /// The client version required, the client's own.
-    required_version: String,
     /// The shop, what the clients may buy and its prices, the same for every player.
     shop: Shop,
     /// The maps battles are on, a random battle's drawn among those played in random
-    /// battles, see [`Self::tick_queue`].
+    /// battles, see [`Self::tick_random_queue`].
     maps: MapRegistry,
     /// Who the battles have besides the player.
     battle_options: BattleOptions,
@@ -273,23 +276,18 @@ pub struct BaseServer {
     /// `schema::Account`.
     battle_clients: HashMap<ClientKey, BattleClient>,
 
-    /// How long the queue waits for more clients after the first, as `--queue-wait`
-    /// says.
-    queue_wait: Duration,
-    /// Clients waiting in the battle queue, with the inventory id of their vehicle: they
-    /// all go into a battle [`Self::queue_wait`] after the first, see
-    /// [`Self::tick_queue`].
-    enqueued: HashMap<ClientKey, i64>,
-    /// Since when the first client in the queue waits, none while it is empty.
-    queued_since: Option<Instant>,
-
     /// The battles' globals it hosts waiting for their fighters, by id, see
     /// [`Self::host_battle`].
     gatherings: HashMap<u32, Gathering>,
     /// The battles made from their gatherings, see [`Self::make_battles`], by id.
     battles: HashMap<u32, Battle>,
 
-    /// The training global, if it hosts it, see the `global` module.
+    /// The random queue global, if it hosts it, see the `global` module.
+    random_queue: Option<RandomQueue>,
+    /// How long that queue waits for more players after the first, as
+    /// `--random-queue-wait` says.
+    random_queue_wait: Duration,
+    /// The training global, if it hosts it.
     training: Option<Training>,
     /// The prebattles' globals it hosts, by id.
     prebattles: HashMap<EntityId, Prebattle>,
@@ -325,11 +323,24 @@ pub enum PendingPlacement {
 pub struct PendingBattle {
     /// Its id.
     id: u32,
-    /// The inventory id of the vehicle each of its fighters fights in, by its account
-    /// id.
-    fighters: HashMap<u64, i64>,
-    /// The prebattle starting it, none for the queue.
-    prebattle: Option<EntityId>,
+    /// What starts it.
+    starter: BattleStarter,
+}
+
+/// What starts a battle.
+#[derive(Debug)]
+enum BattleStarter {
+    /// The random queue here, which knows its fighters, see
+    /// [`RandomQueue::take_fighters`].
+    RandomQueue,
+    /// A prebattle here.
+    Prebattle {
+        /// The prebattle's id.
+        id: EntityId,
+        /// The inventory id of the vehicle each of its fighters fights in, by its account
+        /// id.
+        fighters: HashMap<u64, i64>,
+    },
 }
 
 /// A client connected for a battle.
@@ -361,11 +372,25 @@ struct LoginClient {
     handed_at: Instant,
 }
 
-/// Why a client could not join the battle queue, numbered as the client's `JOIN_FAILURE`.
+/// Why a client could not join a battle queue, numbered as the client's `JOIN_FAILURE`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum QueueJoinFailure {
-    /// The queue takes nobody, its base app draining.
+    /// The queue takes nobody: its base app drains, or it doesn't exist.
     QueueFailure = 18,
+}
+
+impl PendingBattle {
+
+    /// Whether the random queue starts it.
+    fn is_of_random_queue(&self) -> bool {
+        matches!(self.starter, BattleStarter::RandomQueue)
+    }
+
+    /// Whether the prebattle of this id starts it.
+    fn is_of_prebattle(&self, prebattle: EntityId) -> bool {
+        matches!(self.starter, BattleStarter::Prebattle { id, .. } if id == prebattle)
+    }
+
 }
 
 impl BaseServer {
@@ -447,8 +472,8 @@ impl BaseServer {
         }
 
         Ok(Self {
-            fs,
             required_version,
+            fs,
             shop,
             maps,
             battle_options,
@@ -464,11 +489,10 @@ impl BaseServer {
             players: HashMap::new(),
             accounts: HashMap::new(),
             battle_clients: HashMap::new(),
-            queue_wait: Duration::from_secs(args.queue_wait),
-            enqueued: HashMap::new(),
-            queued_since: None,
             gatherings: HashMap::new(),
             battles: HashMap::new(),
+            random_queue: None,
+            random_queue_wait: Duration::from_secs(args.random_queue_wait),
             training: None,
             prebattles: HashMap::new(),
             next_move: Instant::now(),
@@ -495,7 +519,7 @@ impl BaseServer {
             while next_tick <= now {
                 next_tick += TICK;
                 ticks_time += TICK;
-                self.tick_queue();
+                self.tick_random_queue();
                 self.tick_battles();
                 self.tick_prebattle_lists();
             }
@@ -518,7 +542,7 @@ impl BaseServer {
 
             if self.link.draining() {
                 self.kick_garage();
-                self.drop_empty_training();
+                self.drop_empty_globals();
             }
 
             if self.link.draining() && self.next_move <= now {
@@ -786,8 +810,12 @@ impl BaseServer {
     }
 
     /// The client of the player of this account id is gone with its base app: it is taken
-    /// out of the prebattle it is in here, if any, no one else telling it.
+    /// out of the queue and of the prebattle it is in here, if any, no one else telling them.
     fn client_lost(&self, account_id: u64) {
+
+        if self.random_queue.as_ref().is_some_and(|queue| queue.has_player(account_id)) {
+            self.call_global(GlobalName::RandomQueue, RandomQueueCall::Gone { account_id }.to_bytes());
+        }
 
         let prebattle = self.prebattles.iter()
             .find(|(_, prebattle)| prebattle.has_player(account_id))
@@ -803,6 +831,9 @@ impl BaseServer {
     /// empty on another one, so it is told of the prebattles here.
     fn global_lost(&mut self, name: &str) {
         match GlobalName::from_hub_name(name) {
+            Some(GlobalName::RandomQueue) => {
+                self.random_queue_lost();
+            }
             Some(GlobalName::Training) => {
                 for &id in self.prebattles.keys() {
                     self.list_prebattle(id);
@@ -815,6 +846,40 @@ impl BaseServer {
             Some(GlobalName::Battle(_)) |
             None => {}
         }
+    }
+
+    /// The random queue is gone with its base app: its players here are out of it, their
+    /// clients showing it, and may enter it again.
+    fn random_queue_lost(&mut self) {
+        for account_id in self.players_in(GlobalName::RandomQueue) {
+            info!(account_id, "Took a player out of the lost random queue");
+            self.left_global(account_id, GlobalName::RandomQueue);
+            self.kick_from_random_queue(account_id);
+        }
+    }
+
+    /// The account ids of the players here in the global of this name, or away from it in a
+    /// battle.
+    fn players_in(&self, name: GlobalName) -> Vec<u64> {
+        self.globals_joined.iter()
+            .filter(|(_, joined)| joined.contains(&name))
+            .map(|(&account_id, _)| account_id)
+            .collect()
+    }
+
+    /// Show the player of this account id, if on its account here, that it is no longer in
+    /// the queue.
+    fn kick_from_random_queue(&mut self, account_id: u64) {
+
+        let account = self.account_client(account_id).and_then(|client| self.accounts.get(&client).copied());
+        let Some(account) = account else { return };
+
+        let kicked = self.app.entity(account)
+            .and_then(|mut account| account.onKickedFromQueue(RANDOM_QUEUE_TYPE));
+        if let Err(e) = kicked {
+            warn!(account_id, "Failed to kick a player from the random queue: {e}");
+        }
+
     }
 
     /// The prebattle of this id is gone with its base app: it is no longer listed, and its
@@ -830,12 +895,7 @@ impl BaseServer {
             login_client.globals_joined.retain(|joined_name| *joined_name != name);
         }
 
-        let account_ids = self.globals_joined.iter()
-            .filter(|(_, joined)| joined.contains(&name))
-            .map(|(&account_id, _)| account_id)
-            .collect::<Vec<_>>();
-
-        for account_id in account_ids {
+        for account_id in self.players_in(name) {
             info!(account_id, prebattle = %id, "Took a player out of a lost prebattle");
             if let Err(e) = self.tell_prebattle_lost(account_id) {
                 warn!(account_id, "Failed to tell a player its prebattle is lost: {e}");
@@ -846,12 +906,16 @@ impl BaseServer {
     }
 
     /// The hub dropped this base app for a while, the others told that all here is lost: the
-    /// training list and the prebattles here are dropped, their players elsewhere out of
-    /// them already, and the players here are out of every prebattle. Its battles go on,
-    /// their fighters being here.
+    /// queue, the training list and the prebattles here are dropped, their players elsewhere
+    /// out of them already, and the players here are out of the queue and of every
+    /// prebattle. Its battles go on, their fighters being here.
     fn given_up(&mut self) {
 
         warn!(prebattles = self.prebattles.len(), "Gave up every prebattle: the hub had dropped this base app");
+
+        if self.random_queue.take().is_some() {
+            self.drop_global(GlobalName::RandomQueue);
+        }
 
         if self.training.take().is_some() {
             self.drop_global(GlobalName::Training);
@@ -867,8 +931,11 @@ impl BaseServer {
             .copied()
             .collect::<HashSet<_>>();
         for name in joined {
-            if let GlobalName::Prebattle(id) = name {
-                self.prebattle_lost(id);
+            match name {
+                GlobalName::RandomQueue => self.random_queue_lost(),
+                GlobalName::Prebattle(id) => self.prebattle_lost(id),
+                GlobalName::Training |
+                GlobalName::Battle(_) => {}
             }
         }
 
@@ -946,7 +1013,8 @@ impl BaseServer {
 
     }
 
-    /// Kick the clients of its garage, but those in a global, see [`KICKED_DRAINING`]:
+    /// Kick the clients of its garage, but those in a global, such as the queue, and those
+    /// being placed for their battle, see [`KICKED_DRAINING`]:
     /// the client hangs when switched to another base app from its garage, resetting its
     /// entities, and logs off when switched without.
     fn kick_garage(&mut self) {
@@ -954,6 +1022,7 @@ impl BaseServer {
         let clients = self.accounts.keys()
             .copied()
             .filter(|client| !self.players.get(client).is_some_and(|player| self.globals_joined.contains_key(&player.id)))
+            .filter(|client| !self.link.is_placing(|pending| matches!(pending, PendingPlacement::Client(placed) if placed == client)))
             .collect::<Vec<_>>();
 
         for client in clients {
@@ -963,30 +1032,38 @@ impl BaseServer {
 
     }
 
-    /// Drop the training global if its list is empty, draining, unless it is moving: the
-    /// next call hosts it on another base app.
-    fn drop_empty_training(&mut self) {
+    /// Drop the random queue and the training global if empty, draining, unless moving:
+    /// the next call hosts them on another base app.
+    fn drop_empty_globals(&mut self) {
 
-        let training_empty = self.training.as_ref().is_some_and(Training::is_empty);
-        if !training_empty || self.link.is_moving(&GlobalName::Training.hub_name()) {
-            return;
+        let queue_empty = self.random_queue.as_ref().is_some_and(RandomQueue::is_empty);
+        if queue_empty && !self.link.is_moving(&GlobalName::RandomQueue.hub_name()) {
+            self.random_queue = None;
+            self.drop_global(GlobalName::RandomQueue);
+            info!("Dropped the random queue global: draining, no player in it");
         }
 
-        self.training = None;
-        self.drop_global(GlobalName::Training);
-        info!("Dropped the training global: draining, its list empty");
+        let training_empty = self.training.as_ref().is_some_and(Training::is_empty);
+        if training_empty && !self.link.is_moving(&GlobalName::Training.hub_name()) {
+            self.training = None;
+            self.drop_global(GlobalName::Training);
+            info!("Dropped the training global: draining, its list empty");
+        }
 
     }
 
-    /// Move the training global and the prebattles to other base apps, draining, their
-    /// players staying where they are, see [`Self::global_moved`]: those moving already, and
-    /// the prebattles waiting for their battle to be placed, are left.
+    /// Move the random queue, the training global and the prebattles to other base apps,
+    /// draining, their players staying where they are, see [`Self::global_moved`]: those
+    /// moving already, and those waiting for a battle of theirs to be placed, are left.
     fn move_globals(&mut self) {
 
+        let queue = self.random_queue.as_ref()
+            .map(|_| GlobalName::RandomQueue);
         let training = self.training.as_ref()
             .map(|_| GlobalName::Training);
         let names = self.prebattles.keys()
             .map(|&id| GlobalName::Prebattle(id))
+            .chain(queue)
             .chain(training)
             .filter(|name| !self.link.is_moving(&name.hub_name()))
             .collect::<Vec<_>>();
@@ -1002,6 +1079,19 @@ impl BaseServer {
     fn move_global(&mut self, name: GlobalName) {
 
         let app_state = match name {
+            GlobalName::RandomQueue => {
+
+                let launching = self.link.is_placing(|pending| {
+                    matches!(pending, PendingPlacement::Battle(battle) if battle.is_of_random_queue())
+                });
+                if launching {
+                    return;
+                }
+
+                let Some(queue) = &self.random_queue else { return };
+                queue.to_bytes()
+
+            }
             GlobalName::Training => {
                 let Some(training) = &self.training else { return };
                 training.to_bytes()
@@ -1009,7 +1099,7 @@ impl BaseServer {
             GlobalName::Prebattle(id) => {
 
                 let starting = self.link.is_placing(|pending| {
-                    matches!(pending, PendingPlacement::Battle(battle) if battle.prebattle == Some(id))
+                    matches!(pending, PendingPlacement::Battle(battle) if battle.is_of_prebattle(id))
                 });
                 if starting {
                     return;
@@ -1027,7 +1117,7 @@ impl BaseServer {
 
     }
 
-    /// The hub answered the move of this global: it is no longer here if a base app hosts
+    /// The hub answered the move of the global of this name: it is no longer here if a base app hosts
     /// it, and else stays, to be moved again later.
     fn global_moved(&mut self, name: GlobalName, base_app: Option<SocketAddrV4>) {
 
@@ -1037,6 +1127,9 @@ impl BaseServer {
         };
 
         match name {
+            GlobalName::RandomQueue => {
+                self.random_queue = None;
+            }
             GlobalName::Training => {
                 self.training = None;
             }
@@ -1057,10 +1150,11 @@ impl BaseServer {
 
     /// Whether it has no client left, nor any switching to it, those it switched to
     /// another base app have their switch, and it no longer hosts any global, see
-    /// [`Self::move_globals`] and [`Self::drop_empty_training`].
+    /// [`Self::move_globals`] and [`Self::drop_empty_globals`].
     fn drained(&self) -> bool {
         self.players.is_empty()
             && self.gatherings.is_empty()
+            && self.random_queue.is_none()
             && self.training.is_none()
             && self.prebattles.is_empty()
             && !self.app.switches_unacknowledged()
@@ -1104,8 +1198,8 @@ impl BaseServer {
     /// A client placed on the base app at this address, or on none: handed over and
     /// switched to it, see [`Self::switch_handed_over`], its account first told its
     /// arena is created if it goes to fight, as the captured server did. Placed nowhere,
-    /// a fighter stays, back from the battle for its globals, and one leaving its battle
-    /// is kicked.
+    /// a fighter stays, back from the battle for its globals, or out of the queue it came
+    /// from, and one leaving its battle is kicked.
     fn client_placed(&mut self, client: ClientKey, base_app: Option<SocketAddrV4>) {
 
         let Some(player_id) = self.players.get(&client).map(|player| player.id) else { return };
@@ -1123,7 +1217,11 @@ impl BaseServer {
 
         } else if account.is_some() {
             info!(%client, "Refused a client's battle: no base app hosts it");
-            self.back_to_globals(player_id);
+            if self.globals_joined.contains_key(&player_id) {
+                self.back_to_globals(player_id);
+            } else {
+                self.kick_from_random_queue(player_id);
+            }
         } else {
             self.kick_client(client, KICKED_UNPLACED);
             info!(%client, "Kicked a client: no other base app took it");
@@ -1273,8 +1371,7 @@ impl BaseServer {
         Ok(())
     }
 
-    /// Forget a client gone: its player, its account or its battle, its place in the
-    /// queue, and its globals, quitting from its garage or a prebattle's battle. A
+    /// Forget a client gone: its player, its account or its battle, and its globals, quitting from its garage or a prebattle's battle. A
     /// client switching between them is no longer its player's then. A client whose
     /// player it forgets left this base app: the hub is told it no longer hosts it,
     /// and the globals it is in that it is gone.
@@ -1291,7 +1388,6 @@ impl BaseServer {
         }
 
         self.accounts.remove(&client);
-        self.dequeue(client);
         self.quit_battle(client);
         self.battle_clients.remove(&client);
         self.training_requests.forget_lists(client);
@@ -1387,34 +1483,34 @@ impl BaseServer {
                 self.update(client, account, [("intUserSettings", PickleValue::Dict(settings.collect()))])?;
                 self.app.entity(account)?.onCmdResponse(request_id, RES_SUCCESS, String::new())?;
             }
-            schema::AccountBase::DoCmdInt3 { cmd: CMD_REQ_QUEUE_INFO, .. } => {
-                let classes = self.enqueued.values()
-                    .filter_map(|&vehicle_id| self.garage.vehicle(vehicle_id))
-                    .map(|vehicle| vehicle.class);
-                let queue_info = queue_info(self.enqueued.len(), classes);
-                self.app.entity(account)?.receiveQueueInfo(queue_info)?;
+            schema::AccountBase::DoCmdInt3 { cmd: CMD_REQ_QUEUE_INFO, arg0: queue_type, .. }
+                if queue_type == i64::from(RANDOM_QUEUE_TYPE) =>
+            {
+                let account_id = self.players.get(&client)
+                    .ok_or_else(|| invalid_data("Asking the queue for no player"))?
+                    .id;
+                self.call_global(GlobalName::RandomQueue, RandomQueueCall::Info { account_id }.to_bytes());
             }
             // `[queue type, vehicle inventory id, ...]`.
             schema::AccountBase::DoCmdIntArr { cmd: CMD_ENQUEUE_IN_BATTLE_QUEUE, args: queue_args, .. } => {
                 let (Some(&queue_type), Some(&vehicle_id)) = (queue_args.first(), queue_args.get(1)) else {
                     return Err(invalid_data("Missing the queue type or the vehicle"));
                 };
-                if self.link.draining() {
+                if self.link.draining() || queue_type != i32::from(RANDOM_QUEUE_TYPE) {
                     let failure = QueueJoinFailure::QueueFailure;
                     self.app.entity(account)?.onEnqueueFailure(queue_type as u8, failure as u8, String::new())?;
-                    info!(%client, "Refused to enqueue a client: draining");
+                    info!(%client, queue_type, "Refused to enqueue a client: draining, or no such queue");
                 } else {
-                    self.enqueued.insert(client, vehicle_id.into());
-                    self.queued_since.get_or_insert_with(Instant::now);
-                    self.app.entity(account)?.onEnqueued(queue_type as u8)?;
-                    info!(%client, vehicle_id, queued = self.enqueued.len(), "Enqueued a client");
+                    self.enqueue_random(client, vehicle_id.into())?;
                 }
             }
-            // Told it left whether it was in the queue or not, so that it shows it left.
-            schema::AccountBase::DoCmdInt { cmd: CMD_DEQUEUE_FROM_BATTLE_QUEUE, arg: queue_type, .. } => {
-                self.dequeue(client);
-                self.app.entity(account)?.onDequeued(queue_type as u8)?;
-                info!(%client, queued = self.enqueued.len(), "Dequeued a client");
+            schema::AccountBase::DoCmdInt { cmd: CMD_DEQUEUE_FROM_BATTLE_QUEUE, arg: queue_type, .. }
+                if queue_type == i64::from(RANDOM_QUEUE_TYPE) =>
+            {
+                let account_id = self.players.get(&client)
+                    .ok_or_else(|| invalid_data("Dequeuing no player"))?
+                    .id;
+                self.call_global(GlobalName::RandomQueue, RandomQueueCall::Dequeue { account_id }.to_bytes());
             }
             // Only logged by the real server, but answered when asked.
             schema::AccountBase::DoCmdIntArrStrArr { request_id, cmd: CMD_LOG_CLIENT_XMPP_EVENTS, .. } => {
@@ -1565,27 +1661,25 @@ impl BaseServer {
         self.app.entity(account)?.update(Pickle(pickle_dict(diff.into_iter().chain(revs))))
     }
 
-    // -- The queue --
+    // -- The random queue --
 
-    /// Launch a battle for the clients in the queue once due: [`Self::queue_wait`] after
-    /// the first enqueued, everyone queued then goes into one battle, placed on the least
-    /// loaded base app, see [`Self::place_global`].
-    fn tick_queue(&mut self) {
+    /// Launch a battle for the players in the random queue once due, if hosting it:
+    /// [`Self::random_queue_wait`] after the first entered it, everyone waiting then goes
+    /// into one battle, placed on the least loaded base app, see [`Self::place_global`].
+    fn tick_random_queue(&mut self) {
 
-        // A draining base app starts no battle, its queued clients placed on another.
-        if self.link.draining() || !self.queued_since.is_some_and(|since| since.elapsed() >= self.queue_wait) {
+        // Draining, it moves instead, its players launched from there.
+        if self.link.draining() {
             return;
         }
 
-        self.queued_since = None;
-        let fighters = self.enqueued.drain()
-            .filter_map(|(client, vehicle_id)| Some((self.players.get(&client)?.id, vehicle_id)))
-            .collect::<HashMap<_, _>>();
-        if fighters.is_empty() {
+        let Some(queue) = &mut self.random_queue else { return };
+        if !queue.is_battle_due(self.random_queue_wait) {
             return;
         }
 
         let id = OsRng.next_u32();
+        let fighters = queue.launch(id);
         let map = self.maps.draw(MapModes::RANDOM);
         let placement = BattlePlacement::new(
             id,
@@ -1594,21 +1688,70 @@ impl BaseServer {
             PlacedLineup::Queue,
             ArenaBonusType::Regular,
             ArenaGuiType::Random,
-            fighters.len(),
+            fighters,
         );
 
-        info!(battle = id, fighters = fighters.len(), "Launched a battle on {}", self.maps.def(map).name);
-        let pending = PendingBattle { id, fighters, prebattle: None };
+        info!(battle = id, fighters, "Launched a battle on {}", self.maps.def(map).name);
+        let pending = PendingBattle { id, starter: BattleStarter::RandomQueue };
         self.place_global(GlobalName::Battle(id), placement.to_bytes(), PendingPlacement::Battle(pending));
 
     }
 
-    /// Take a client out of the battle queue, which waits no more once empty.
-    fn dequeue(&mut self, client: ClientKey) {
-        self.enqueued.remove(&client);
-        if self.enqueued.is_empty() {
-            self.queued_since = None;
+    /// Have the client's player enter the random queue, to fight in its vehicle of this
+    /// inventory id: the queue answers it, see [`Self::random_queue_call`].
+    fn enqueue_random(&self, client: ClientKey, vehicle_id: i64) -> io::Result<()> {
+
+        let account_id = self.players.get(&client)
+            .ok_or_else(|| invalid_data("Enqueuing no player"))?
+            .id;
+        let vehicle_class = self.garage.vehicle(vehicle_id)
+            .ok_or_else(|| invalid_data("Enqueuing in no such vehicle"))?
+            .class;
+
+        let call = RandomQueueCall::Enqueue { account_id, vehicle_id, vehicle_class };
+        self.call_global(GlobalName::RandomQueue, call.to_bytes());
+        Ok(())
+
+    }
+
+    /// A call to the random queue global, if it hosts it, see [`RandomQueue`]: the player
+    /// is answered, and its base app told it entered or left it, see
+    /// [`AccountMail::Joined`].
+    fn random_queue_call(&mut self, call: RandomQueueCall) {
+
+        let Some(queue) = &mut self.random_queue else {
+            debug!("Ignored a call to the random queue global: not hosted here");
+            return;
+        };
+
+        let mut courier = AccountCourier::new(&mut self.app, &self.link);
+        let answered = match call {
+            RandomQueueCall::Enqueue { account_id, vehicle_id, vehicle_class } => {
+                queue.enqueue(account_id, vehicle_id, vehicle_class);
+                info!(account_id, vehicle_id, queued = queue.len(), "Enqueued a player");
+                courier.mail(account_id, &AccountMail::Joined(GlobalName::RandomQueue));
+                courier.call([account_id], |account| account.onEnqueued(RANDOM_QUEUE_TYPE))
+            }
+            RandomQueueCall::Dequeue { account_id } => {
+                queue.dequeue(account_id);
+                info!(account_id, queued = queue.len(), "Dequeued a player");
+                courier.mail(account_id, &AccountMail::Left(GlobalName::RandomQueue));
+                courier.call([account_id], |account| account.onDequeued(RANDOM_QUEUE_TYPE))
+            }
+            RandomQueueCall::Info { account_id } => {
+                courier.call([account_id], |account| account.receiveQueueInfo(queue.info()))
+            }
+            RandomQueueCall::Gone { account_id } => {
+                queue.dequeue(account_id);
+                info!(account_id, queued = queue.len(), "Dequeued a player gone");
+                Ok(())
+            }
+        };
+
+        if let Err(e) = answered {
+            warn!("Failed to answer a call to the random queue: {e}");
         }
+
     }
 
     // -- Battles --
@@ -1858,53 +2001,71 @@ impl BaseServer {
 
     /// The hub answered the placement of this battle: each fighter's base app is
     /// told to switch it there, see [`AccountMail::Fight`], its prebattle that they are
-    /// away in it. Placed nowhere, the queue's fighters are queued again, a prebattle's
-    /// teams not ready.
+    /// away in it. Placed nowhere, the queue's fighters wait for another one, a prebattle's
+    /// teams are not ready.
     fn battle_placed(&mut self, pending: PendingBattle, placed: bool) {
 
-        if placed {
-
-            info!(battle = pending.id, fighters = pending.fighters.len(), "Placed a battle");
-            let courier = AccountCourier::new(&mut self.app, &self.link);
-            for (&account_id, &vehicle_id) in &pending.fighters {
-                courier.mail(account_id, &AccountMail::Fight { battle: pending.id, vehicle_id });
-            }
-
-            if let Some(prebattle) = pending.prebattle.and_then(|id| self.prebattles.get_mut(&id)) {
-                let mut courier = AccountCourier::new(&mut self.app, &self.link);
-                let started = prebattle.battle_started(&mut courier, |account_id| pending.fighters.contains_key(&account_id));
-                if let Err(e) = started {
-                    warn!(battle = pending.id, "Failed to tell a prebattle its battle started: {e}");
-                }
-            }
-
-        } else {
-
+        if !placed {
             info!(battle = pending.id, "Refused a battle: no base app hosts it");
-            if let Some(prebattle) = pending.prebattle.and_then(|id| self.prebattles.get_mut(&id)) {
-                let mut courier = AccountCourier::new(&mut self.app, &self.link);
-                let refused = prebattle.tell_server_message(&mut courier, UNPLACED_BATTLE_TEXT, true)
-                    .and_then(|()| prebattle.battle_refused(&mut courier));
-                if let Err(e) = refused {
-                    warn!(battle = pending.id, "Failed to tell a prebattle its battle was refused: {e}");
-                }
-            } else {
-                for (&account_id, &vehicle_id) in &pending.fighters {
-                    if let Some(client) = self.account_client(account_id) {
-                        self.enqueued.insert(client, vehicle_id);
-                        self.queued_since.get_or_insert_with(Instant::now);
-                    }
-                }
-            }
-
         }
+
+        match pending.starter {
+            BattleStarter::RandomQueue => {
+
+                let Some(queue) = &mut self.random_queue else { return };
+                if placed {
+                    let fighters = queue.take_fighters(pending.id);
+                    self.send_fighters(pending.id, fighters);
+                } else {
+                    queue.battle_refused(pending.id);
+                }
+
+            }
+            BattleStarter::Prebattle { id, fighters } => {
+
+                if placed {
+                    self.send_fighters(pending.id, fighters.iter().map(|(&account_id, &vehicle_id)| (account_id, vehicle_id)));
+                }
+
+                let Some(prebattle) = self.prebattles.get_mut(&id) else { return };
+                let mut courier = AccountCourier::new(&mut self.app, &self.link);
+                let told =
+                    if placed {
+                        prebattle.battle_started(&mut courier, |account_id| fighters.contains_key(&account_id))
+                    } else {
+                        prebattle.tell_server_message(&mut courier, UNPLACED_BATTLE_TEXT, true)
+                            .and_then(|()| prebattle.battle_refused(&mut courier))
+                    };
+
+                if let Err(e) = told {
+                    warn!(battle = pending.id, placed, "Failed to tell a prebattle of its battle: {e}");
+                }
+
+            }
+        }
+
+    }
+
+    /// Have the base apps of these players switch them to the battle of this id, placed,
+    /// each given as its account id and the inventory id of its vehicle.
+    fn send_fighters(&mut self, battle: u32, fighters: impl IntoIterator<Item = (u64, i64)>) {
+
+        let courier = AccountCourier::new(&mut self.app, &self.link);
+        let mut sent = 0;
+        for (account_id, vehicle_id) in fighters {
+            courier.mail(account_id, &AccountMail::Fight { battle, vehicle_id });
+            sent += 1;
+        }
+
+        info!(battle, fighters = sent, "Placed a battle");
 
     }
 
     /// The player of this account id fights the battle of this id in its vehicle of this
     /// inventory id, if on its account here: placed on the battle's base app, see
-    /// [`Self::place_client`].
+    /// [`Self::place_client`]. It is out of the queue, if it comes from it.
     fn fight(&mut self, account_id: u64, battle: u32, vehicle_id: i64) {
+        self.left_global(account_id, GlobalName::RandomQueue);
         if let Some(client) = self.account_client(account_id) {
             self.place_client(client, Some(BattleFighter::new(battle, vehicle_id)));
         } else {
@@ -2050,6 +2211,7 @@ impl BaseServer {
             .iter()
             .find_map(|name| match name {
                 GlobalName::Prebattle(id) => Some(*id),
+                GlobalName::RandomQueue |
                 GlobalName::Training |
                 GlobalName::Battle(_) => None,
             })
@@ -2162,6 +2324,7 @@ impl BaseServer {
     /// a battle, on its account, for the kinds that care.
     fn global_back(&self, name: GlobalName, account_id: u64) {
         match name {
+            GlobalName::RandomQueue |
             GlobalName::Training |
             GlobalName::Battle(_) => {}
             GlobalName::Prebattle(_) => {
@@ -2176,6 +2339,9 @@ impl BaseServer {
         match name {
             GlobalName::Training |
             GlobalName::Battle(_) => {}
+            GlobalName::RandomQueue => {
+                self.call_global(name, RandomQueueCall::Gone { account_id }.to_bytes());
+            }
             GlobalName::Prebattle(_) => {
                 self.call_global(name, PrebattleCall::Gone { account_id }.to_bytes());
             }
@@ -2186,6 +2352,9 @@ impl BaseServer {
     /// keeps it: the hub forgets its globals when their link is lost.
     fn host_global(&mut self, global: &GlobalState) -> bool {
         match GlobalName::from_hub_name(&global.name) {
+            Some(GlobalName::RandomQueue) => {
+                self.host_random_queue(&global.app_state)
+            }
             Some(GlobalName::Training) => {
                 self.host_training(&global.app_state)
             }
@@ -2200,6 +2369,28 @@ impl BaseServer {
                 false
             }
         }
+    }
+
+    /// Host the random queue global from this state, see [`RandomQueue::from_bytes`], if
+    /// not hosting it already. Whether it hosts it.
+    fn host_random_queue(&mut self, state: &[u8]) -> bool {
+
+        if self.random_queue.is_some() {
+            return true;
+        }
+
+        match RandomQueue::from_bytes(state) {
+            Ok(queue) => {
+                info!(queued = queue.len(), "Hosted the random queue global");
+                self.random_queue = Some(queue);
+                true
+            }
+            Err(e) => {
+                warn!("Failed to host the random queue global: {e}");
+                false
+            }
+        }
+
     }
 
     /// Host the training global from this state, see [`Training::from_bytes`], if not
@@ -2323,9 +2514,16 @@ impl BaseServer {
     }
 
     /// A call to a global, by its name: read for its kind, see
-    /// [`Self::training_call`] and [`Self::prebattle_call`], and else ignored.
+    /// [`Self::random_queue_call`], [`Self::training_call`] and [`Self::prebattle_call`],
+    /// and else ignored.
     fn global_call(&mut self, name: &str, data: &[u8]) {
         match GlobalName::from_hub_name(name) {
+            Some(GlobalName::RandomQueue) => {
+                match RandomQueueCall::from_bytes(data) {
+                    Ok(call) => self.random_queue_call(call),
+                    Err(e) => warn!("Failed to read a call to the random queue global: {e}"),
+                }
+            }
             Some(GlobalName::Training) => {
                 match TrainingCall::from_bytes(data) {
                     Ok(call) => self.training_call(call),
@@ -2502,8 +2700,10 @@ impl BaseServer {
         info!(prebattle = %id, battle, fighters = players.len(), "Launched a battle on {}", self.maps.def(map).name);
         let pending = PendingBattle {
             id: battle,
-            fighters: players.into_iter().collect(),
-            prebattle: Some(id),
+            starter: BattleStarter::Prebattle {
+                id,
+                fighters: players.into_iter().collect(),
+            },
         };
         self.place_global(GlobalName::Battle(battle), placement.to_bytes(), PendingPlacement::Battle(pending));
 
@@ -2871,24 +3071,6 @@ fn popup_notification(topic: &str, body: &str) -> String {
         <gui><popup><topic>{topic}</topic><body>{body}</body>\
         <priority>high</priority></popup></gui></notification>"
     )
-
-}
-
-/// The random battle queue as a player sees it: this many players, waiting with
-/// vehicles of these classes, counted by class in the clients' `VEHICLE_CLASSES` order
-/// (light, medium, heavy, SPG, AT-SPG). The client's queue window shows the sum of those
-/// counts as its players.
-fn queue_info(players: usize, classes: impl IntoIterator<Item = VehicleClass>) -> Pickle {
-
-    let mut class_counts = [0i64; 5];
-    for class in classes {
-        class_counts[class as usize] += 1;
-    }
-
-    Pickle(pickle_dict([
-        ("classes", PickleValue::List(class_counts.map(PickleValue::I64).to_vec())),
-        ("players", PickleValue::I64(players as i64)),
-    ]))
 
 }
 

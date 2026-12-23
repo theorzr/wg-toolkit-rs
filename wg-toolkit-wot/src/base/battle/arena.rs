@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 /// battle has all-chat (`COMMON_CHAT`), a random one doesn't.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ArenaBonusType {
-    /// A random battle, of the queue.
+    /// A random battle, of the random queue.
     Regular = 1,
     /// A training battle, of a training room.
     Training = 2,

@@ -3,7 +3,7 @@
 //! see [`Driver`].
 //!
 //! A battle is a global, placed on the least loaded base app, see [`BattlePlacement`].
-//! It gathers the clients the queue or a prebattle switched into it, waiting for
+//! It gathers the clients a queue or a prebattle switched into it, waiting for
 //! them to enter, see [`Gathering`], then is made with them all at once: their vehicles,
 //! each one's own arena info, and the bots, on the teams its lineup says, see
 //! [`Lineup`]. It counts down once they are all ready, done loading, and
