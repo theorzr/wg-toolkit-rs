@@ -1,7 +1,7 @@
 //! Providing an bundle-oriented socket, backed by an UDP socket.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::net::{SocketAddr, UdpSocket};
+use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 use std::io::{self, Cursor};
@@ -59,8 +59,8 @@ struct Stat {
 impl PacketSocket {
 
     /// Create a packet socket by creating an underlying UDP socket bound to the given
-    /// address.
-    pub fn bind(addr: SocketAddr) -> io::Result<Self> {
+    /// address, the first that can be if there are several.
+    pub fn bind(addr: impl ToSocketAddrs) -> io::Result<Self> {
         Ok(Self {
             inner: Arc::new(Inner {
                 socket: UdpSocket::bind(addr)?,

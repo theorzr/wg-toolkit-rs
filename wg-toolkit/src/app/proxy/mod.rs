@@ -124,13 +124,11 @@ struct Held {
 
 impl App {
 
-    /// Create a new proxy application with the given listening address and the address
-    /// to proxy to and from.
-    pub fn new(addr: SocketAddr) -> io::Result<Self> {
+    /// Create a new proxy application on this bound socket, where its clients reach it.
+    pub fn new(socket: PacketSocket) -> io::Result<Self> {
         
         let socket_poll = ThreadPoll::new();
 
-        let socket = PacketSocket::bind(addr)?;
         socket.set_recv_timeout(Some(RECV_TIMEOUT))?;
 
         let thread_socket = socket.clone();

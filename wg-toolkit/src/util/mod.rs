@@ -4,6 +4,7 @@ pub mod io;
 pub mod fnv;
 pub mod cuckoo;
 pub mod thread;
+pub mod socket;
 
 use std::fmt::{self, Write};
 

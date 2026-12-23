@@ -139,13 +139,13 @@ pub struct App {
 
 impl App {
 
-    /// An app bound to this address, its entities following this script model.
-    pub fn new(addr: SocketAddr, script: Script) -> io::Result<Self> {
+    /// An app on this bound socket, its entities following this script model.
+    pub fn new(socket: PacketSocket, script: Script) -> io::Result<Self> {
         Ok(Self {
             dispatch: ScriptDispatch::new(script),
             entity_schemas: Registry::default(),
             component_schemas: Registry::default(),
-            socket: PacketSocket::bind(addr)?,
+            socket,
             protocol: Protocol::new(),
             events: VecDeque::new(),
             outbox: Outbox::default(),

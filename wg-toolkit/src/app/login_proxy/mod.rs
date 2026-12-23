@@ -113,11 +113,10 @@ struct SocketPollRet {
 
 impl App {
 
-    pub fn new(addr: SocketAddr, real_addr: SocketAddr, real_encryption_key: Option<Arc<RsaPublicKey>>) -> io::Result<Self> {
+    pub fn new(socket: PacketSocket, real_addr: SocketAddr, real_encryption_key: Option<Arc<RsaPublicKey>>) -> io::Result<Self> {
         
         let socket_poll = ThreadPoll::new();
 
-        let socket = PacketSocket::bind(addr)?;
         socket.set_recv_timeout(Some(RECV_TIMEOUT))?;
 
         let thread_socket = socket.clone();

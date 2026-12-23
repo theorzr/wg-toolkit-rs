@@ -58,9 +58,9 @@ pub struct App {
 }
 impl App {
 
-    pub fn new(addr: SocketAddr) -> io::Result<Self> {
+    pub fn new(socket: PacketSocket) -> io::Result<Self> {
         Ok(Self {
-            socket: PacketSocket::bind(addr)?,
+            socket,
             protocol: Protocol::new(),
             events: VecDeque::new(),
             bundle: Bundle::new(),
