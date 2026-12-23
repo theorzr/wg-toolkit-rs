@@ -287,6 +287,13 @@ pub enum LinkCommand {
 ///
 ///   $ wgtk link hub -s 'wot app login' -s 'wot app base --bind 127.0.0.1:20017-20020'
 ///
+/// Start a command with a number, such as 2*, to run that many of it, each with a port of
+/// its own from the range. It needs twice as many ports to replace them all at once:
+/// those finding none wait for one to be free. One that exits by itself is only started
+/// again from the next build.
+///
+///   $ wgtk link hub -s 'wot app login' -s '2* wot app base --bind 127.0.0.1:20017-20020'
+///
 /// Their environment's WGTK_HUB_LINK is the hub's address, which the apps' --hub-link
 /// defaults to.
 #[derive(Debug, Args)]
@@ -295,7 +302,8 @@ pub struct LinkHubArgs {
     /// The address where the apps should link with the hub.
     #[arg(long, default_value = "127.0.0.1:20019")]
     pub bind: SocketAddr,
-    /// Run this command, and again from each new build of its program. Can be repeated.
+    /// Run this command, and again from each new build of its program, as many times as
+    /// its prefix says, such as 2*, or once. Can be repeated.
     #[arg(short, long, value_name = "COMMAND")]
     pub start: Vec<String>,
 }

@@ -3,12 +3,15 @@
 //! without a cut: the new one runs beside the old one, and once it registered with the
 //! hub, the old one is told to stop, then draining. Any other command is stopped, then
 //! started again.
+//!
+//! A command may run as several replicas, all replaced by the next build. One that exits by
+//! itself isn't started again before that.
 
 use std::process::{Child, Command};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 use std::net::SocketAddr;
-use std::{env, fs};
+use std::{env, fs, mem};
 
 use tracing::{info, warn};
 
@@ -33,8 +36,8 @@ pub struct RunningCommand {
     process: Child,
     /// Whether it registered with the hub.
     registered: bool,
-    /// Whether it registered then left the hub, draining or frozen.
-    left: bool,
+    /// Whether its program was replaced since, by a new build.
+    replaced: bool,
     /// Whether it was told to stop.
     stopping: bool,
 }
@@ -58,7 +61,7 @@ impl RunningCommand {
             name,
             process,
             registered: false,
-            left: false,
+            replaced: false,
             stopping: false,
         })
 
@@ -79,9 +82,13 @@ impl RunningCommand {
         }
     }
 
-    /// Tell its process to stop, by SIGTERM, which has a base app drain.
+    /// Tell its process to stop, if not already, by SIGTERM, which has a base app drain.
     #[cfg(unix)]
     pub fn stop(&mut self) {
+
+        if self.stopping {
+            return;
+        }
 
         self.stopping = true;
         let pid = self.process.id() as libc::pid_t;
@@ -111,21 +118,21 @@ pub struct StartedCommand {
     args: Vec<String>,
     /// Its program's file.
     program: PathBuf,
-    /// The program's file the newest was started from, or will be.
+    /// The program's file the newest were started from, or will be.
     stamp: Option<ProgramStamp>,
     /// The program's file as last seen, if it changed since.
     seen_stamp: Option<ProgramStamp>,
     /// When its program's file is next looked at.
     next_watch: Instant,
-    /// Those running, the newest last.
+    /// How many run at once.
+    replicas: usize,
+    /// Those running, the replaced ones first.
     running: Vec<RunningCommand>,
-    /// Whether one is to start.
-    wanted: bool,
-    /// Whether the last started exited before it registered, no port being free say. It
-    /// is started again once another exits.
-    start_failed: bool,
-    /// Whether it is a base app, one having registered with the hub.
-    base_app: bool,
+    /// How many are to start.
+    to_start: usize,
+    /// How many of this build exited before they registered, no port being free say. They
+    /// are started again once another exits.
+    failed: usize,
     /// Whether it was told to stop, none being started any more.
     stopping: bool,
 }
@@ -141,11 +148,17 @@ struct ProgramStamp {
 
 impl StartedCommand {
 
-    /// This command, its first to start, given as a shell would be: words separated by
-    /// spaces, quotes keeping those within one.
+    /// This command, its replicas to start, given as a shell would be: words separated by
+    /// spaces, quotes keeping those within one. A prefix such as `3*` is its number of
+    /// replicas, one without it.
     pub fn new(command: &str) -> CliResult<Self> {
 
-        let args = shlex::split(command)
+        let replicated = split_replicas(command).unwrap_or((1, command));
+        if replicated.0 == 0 {
+            return Err(format!("Expected at least one replica, got {command}").into());
+        }
+
+        let args = shlex::split(replicated.1)
             .ok_or_else(|| format!("Expected a command with its quotes closed, got {command}"))?;
         let name = args.first()
             .ok_or("Expected a command, got none")?;
@@ -158,26 +171,22 @@ impl StartedCommand {
             program,
             seen_stamp: None,
             next_watch: Instant::now() + WATCH_PERIOD,
+            replicas: replicated.0,
             running: Vec::new(),
-            wanted: true,
-            start_failed: false,
-            base_app: false,
+            to_start: replicated.0,
+            failed: 0,
             stopping: false,
         })
 
     }
 
-    /// Forget those that exited, start one if wanted, from a new build say, and stop the
-    /// older ones once the newest registered with the hub.
+    /// Forget those that exited, start those that are to, and stop as many replaced ones as
+    /// registered with the hub since.
     pub fn poll(&mut self, hub: &LinkHub, hub_link: SocketAddr) {
 
         self.forget_exited();
-
         for command in &mut self.running {
-            let registered = hub.is_registered(command.process.id());
-            command.left = command.registered && !registered;
-            command.registered |= registered;
-            self.base_app |= registered;
+            command.registered |= hub.is_registered(command.process.id());
         }
 
         if self.stopping {
@@ -189,39 +198,44 @@ impl StartedCommand {
             self.watch_program();
         }
 
-        // Only beside base apps handing over to it: others exit first.
-        if self.wanted && self.running.iter().all(|command| command.registered) {
+        // Only beside base apps handing over to them: others exit first.
+        if self.running.iter().all(|command| command.registered || !command.replaced) {
             self.start(hub_link);
         }
 
-        let Some((newest, older)) = self.running.split_last_mut() else { return };
-        if newest.registered {
-            older.iter_mut()
-                .filter(|command| !command.stopping)
-                .for_each(RunningCommand::stop);
-        }
+        let registered = self.running.iter()
+            .filter(|command| command.registered && !command.replaced)
+            .count();
+        self.running.iter_mut()
+            .filter(|command| command.replaced && !command.stopping)
+            .skip(self.replicas.saturating_sub(registered))
+            .for_each(RunningCommand::stop);
 
     }
 
-    /// Forget those that exited, wanting one started again if it failed to start while
-    /// one of these ran.
+    /// Forget those that exited. Once one that had started well does, its port is free for
+    /// those that failed to start.
     fn forget_exited(&mut self) {
 
-        let exited = self.running.extract_if(.., |command| command.exited());
-        for command in exited {
-            if !command.registered && !command.stopping {
-                self.start_failed = true;
-            } else if self.start_failed {
-                self.start_failed = false;
-                self.wanted = true;
+        let mut freed = false;
+        for command in self.running.extract_if(.., |command| command.exited()) {
+            if command.registered || command.stopping {
+                freed = true;
+            } else {
+                self.failed += 1;
             }
         }
 
+        if freed {
+            self.to_start += self.failed;
+            self.failed = 0;
+        }
+
     }
 
-    /// Look at its program's file, wanting one started once it was replaced, and stayed
-    /// so since the last look, a build being written. Those that can't hand over to it,
-    /// not registered with the hub, are told to stop.
+    /// Look at its program's file. Once it was replaced, and stayed so since the last look, a
+    /// build being written, all are to start again. Those that can't hand over, not
+    /// registered with the hub, are told to stop.
     fn watch_program(&mut self) {
 
         let stamp = ProgramStamp::of(&self.program);
@@ -234,41 +248,34 @@ impl StartedCommand {
             info!("Found a new build: {}", self.program.display());
             self.stamp = stamp;
             self.seen_stamp = None;
-            self.wanted = true;
+            self.to_start = self.replicas;
+            self.failed = 0;
 
-            self.running.iter_mut()
-                .filter(|command| !command.registered && !command.stopping)
-                .for_each(RunningCommand::stop);
+            for command in &mut self.running {
+                command.replaced = true;
+                if !command.registered {
+                    command.stop();
+                }
+            }
 
         }
 
     }
 
-    /// Start one.
+    /// Start those that are to.
     fn start(&mut self, hub_link: SocketAddr) {
-
-        self.wanted = false;
-        self.start_failed = false;
-
-        match RunningCommand::start(&self.args, hub_link) {
-            Ok(command) => self.running.push(command),
-            Err(e) => warn!("{e}"),
+        for _ in 0..mem::take(&mut self.to_start) {
+            match RunningCommand::start(&self.args, hub_link) {
+                Ok(command) => self.running.push(command),
+                Err(e) => warn!("{e}"),
+            }
         }
-
-    }
-
-    /// A client found no base app: if it is one, one is to start if all are stopping or
-    /// left the hub.
-    pub fn want_base_app(&mut self) {
-        self.wanted |= self.base_app && self.running.iter().all(|command| command.stopping || command.left);
     }
 
     /// Tell those running to stop, none being started any more.
     pub fn stop(&mut self) {
         self.stopping = true;
-        self.running.iter_mut()
-            .filter(|command| !command.stopping)
-            .for_each(RunningCommand::stop);
+        self.running.iter_mut().for_each(RunningCommand::stop);
     }
 
     /// Whether none runs.
@@ -289,6 +296,13 @@ impl ProgramStamp {
         })
     }
 
+}
+
+/// The number of replicas this command starts with, `3*` say, and the command after it,
+/// none if it doesn't.
+fn split_replicas(command: &str) -> Option<(usize, &str)> {
+    let parts = command.split_once('*')?;
+    Some((parts.0.trim().parse().ok()?, parts.1))
 }
 
 /// The file of this program, as the system finds it: a path, or a name looked for in the
@@ -322,6 +336,25 @@ mod tests {
 
         assert!(StartedCommand::new(&format!("'{program}' 'a")).is_err());
         assert!(StartedCommand::new(" ").is_err());
+
+    }
+
+    /// A prefix such as `3*` gives the number of replicas, one by default.
+    #[test]
+    fn counts_replicas() {
+
+        let program = env::current_exe().unwrap().display().to_string();
+        let one = StartedCommand::new(&format!("'{program}' 2*")).unwrap();
+        assert_eq!((one.replicas, one.args.len()), (1, 2));
+
+        let three = StartedCommand::new(&format!("3* '{program}' a")).unwrap();
+        assert_eq!((three.replicas, three.args.len()), (3, 2));
+
+        let two = StartedCommand::new(&format!("2*'{program}'")).unwrap();
+        assert_eq!((two.replicas, two.args.len()), (2, 1));
+
+        assert!(StartedCommand::new(&format!("0* '{program}'")).is_err());
+        assert!(StartedCommand::new("3*").is_err());
 
     }
 

@@ -8,7 +8,7 @@ use std::io;
 
 use tracing::info;
 
-use wgtk::link::{LinkHub, LinkHubEvent, LinkListener, LINK_POLL};
+use wgtk::link::{LinkHub, LinkListener, LINK_POLL};
 
 use crate::{CliResult, LinkHubArgs};
 
@@ -98,11 +98,7 @@ impl CommandHub {
             }
 
             self.hub.wait(LINK_POLL);
-            while let Some(event) = self.hub.poll() {
-                if event == (LinkHubEvent::ClientPlaced { base_app: None }) {
-                    self.commands.iter_mut().for_each(StartedCommand::want_base_app);
-                }
-            }
+            while self.hub.poll().is_some() {}
 
         }
 
