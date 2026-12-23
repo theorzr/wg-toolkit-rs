@@ -65,11 +65,11 @@ World of Tanks. This crate also provides an implementation of the network protoc
 Server emulator and proxy for World of Tanks, installed as the `wot` binary. The
 script model (entities, interfaces, aliases) is loaded dynamically from the game's
 own resources at startup.
-- `server`: a proof of concept server, running a login app and a base app
+- `app login` and `app base`: a proof of concept server
   - Hangar with configurable vehicles (`--give-vehicle`)
   - Battles against bots on a configurable map (`--map`)
-- `proxy`: a proxy of the real server, running a login proxy and a base proxy that
-  forward and decode the traffic to/from the real login and base apps, for
+- `app login --real-login-app` and `app proxy`: a proxy of the real server, that
+  forwards and decodes the traffic to/from the real login and base apps, for
   debugging and protocol analysis
   - Optional recording of every decrypted base app packet (`--capture`)
 - `tool`: work on files offline, `--help` describing each one's output format
@@ -80,8 +80,13 @@ own resources at startup.
     for the physics' drive harness
   - `tool spawns`: extract each map's spawn slots from game battle replays, as
     `data/spawn_slots.csv` holds them
-- `app login|base|proxy`: run each app on its own, base apps (or base proxies)
-  linking to a login app which hands its clients over to them
+
+The apps link with a hub, `wgtk link hub`, which can run them too, and `wgtk link gui`
+shows them in a window:
+
+```sh
+wgtk link hub -s 'wot app login' -s 'wot app base --bind 127.0.0.1:20017-20020'
+```
 
 ## Contributing guidelines
 When contributing to the code base, some rules should be followed:

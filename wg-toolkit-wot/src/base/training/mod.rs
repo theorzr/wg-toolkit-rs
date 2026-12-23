@@ -1,10 +1,10 @@
 //! The `training` global: the list of the training prebattles of the cluster, and their
 //! ids, each prebattle being a global of its own, see the `prebattle` module. What the
-//! players ask of it goes to it as a [`TrainingCall`], through the login app, which
+//! players ask of it goes to it as a [`TrainingCall`], through the hub, which
 //! hosts it on its least loaded base app at the first call:
 //!
 //! ```text
-//!   player's base app           login app          training's base app
+//!   player's base app           hub                training's base app
 //!   Create, Join, List    ->    GlobalCall   ->    Training
 //!                                 "training"         creates a prebattle by placing
 //!                                                    its global, forwards a join
@@ -21,6 +21,9 @@ mod request;
 use std::collections::HashMap;
 use std::io;
 
+use rsa::rand_core::OsRng;
+use rand::Rng;
+
 use wgtk::pickle::Value as PickleValue;
 use wgtk::app::entity::EntityId;
 
@@ -33,14 +36,18 @@ pub use request::TrainingRequests;
 pub use call::TrainingCall;
 
 
+/// What the ids of the prebattles are below, drawn at random: a list hosted again
+/// doesn't know those of the prebattles there already. Our choice, positive for the
+/// client.
+const MAX_PREBATTLE_ID: u32 = 0x4000_0000;
+
+
 /// The training prebattles' list, on the base app hosting the global, see the module's
 /// documentation.
 #[derive(Debug)]
 pub struct Training {
     /// What the list shows of each prebattle, by id, as each tells it.
     listings: HashMap<EntityId, PrebattleListing>,
-    /// The id of the next prebattle.
-    next_prebattle: u32,
 }
 
 impl Training {
@@ -49,7 +56,6 @@ impl Training {
     pub fn new() -> Self {
         Self {
             listings: HashMap::new(),
-            next_prebattle: 1,
         }
     }
 
@@ -59,10 +65,9 @@ impl Training {
     }
 
     /// The setup of the training prebattle the player creates with these settings, of
-    /// the next id, its global to be placed from it.
-    pub fn create(&mut self, player: Player, settings: PrebattleSettings) -> PrebattleSetup {
-        let id = EntityId(self.next_prebattle);
-        self.next_prebattle += 1;
+    /// a random id, its global to be placed from it.
+    pub fn create(&self, player: Player, settings: PrebattleSettings) -> PrebattleSetup {
+        let id = EntityId(OsRng.gen_range(1..MAX_PREBATTLE_ID));
         PrebattleSetup::new(id, PrebattleType::Training, settings, player)
     }
 

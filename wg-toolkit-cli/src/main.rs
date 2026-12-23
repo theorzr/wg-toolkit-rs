@@ -4,12 +4,15 @@ mod pxml;
 mod res;
 mod space;
 mod havok;
+mod link;
 
 use std::io::{self, IsTerminal, Read};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::net::SocketAddr;
 
 use clap::{Args, Parser, Subcommand};
+
 
 
 /// Global options for the command line interface.
@@ -41,10 +44,11 @@ pub struct Cli {
 #[derive(Debug, Subcommand)]
 pub enum Command {
     #[command(name = "pxml")]
-    PackedXml(PackedXmlArgs),
+    Pxml(PxmlArgs),
     Res(ResArgs),
     Space(SpaceArgs),
     Havok(HavokArgs),
+    Link(LinkArgs),
 }
 
 /// Packed XML read and write utilities.
@@ -54,7 +58,7 @@ pub enum Command {
 /// (.xml), a packed XML file can be replaced by a clear XML file and will work the
 /// same.
 #[derive(Debug, Args)]
-pub struct PackedXmlArgs {
+pub struct PxmlArgs {
     /// If specified, the packed XML is read from a file instead of stdin (fd 0).
     /// 
     /// This is essentially the same as piping 'cat' of the packed XML file into it. 
@@ -255,6 +259,56 @@ pub struct HavokTreeArgs {
     pub elements: usize,
 }
 
+/// Run the hub that links the apps of a cluster, or look at it.
+#[derive(Debug, Args)]
+pub struct LinkArgs {
+    #[command(subcommand)]
+    pub cmd: LinkCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum LinkCommand {
+    Hub(LinkHubArgs),
+    #[cfg(feature = "gui")]
+    Gui(LinkGuiArgs),
+}
+
+/// Run a hub, which every app of a cluster links with.
+///
+/// It has the base apps host the clients the login apps log in, and routes what they
+/// tell each other. A cluster may have several, each app given them all: they don't know
+/// each other, and the next is used once one fails.
+///
+/// It also runs the commands given with --start, each quoted as a whole, and again from
+/// each new build of its program. Quotes within keep an argument's spaces. A base app
+/// hands over to the new one, which takes the clients while it drains: give it a range of
+/// ports, as both run meanwhile. Any other command is stopped, then started again. On
+/// SIGTERM, it tells them all to stop, and runs until they did:
+///
+///   $ wgtk link hub -s 'wot app login' -s 'wot app base --bind 127.0.0.1:20017-20020'
+///
+/// Their environment's WGTK_HUB_LINK is the hub's address, which the apps' --hub-link
+/// defaults to.
+#[derive(Debug, Args)]
+#[command(verbatim_doc_comment)]
+pub struct LinkHubArgs {
+    /// The address where the apps should link with the hub.
+    #[arg(long, default_value = "127.0.0.1:20019")]
+    pub bind: SocketAddr,
+    /// Run this command, and again from each new build of its program. Can be repeated.
+    #[arg(short, long, value_name = "COMMAND")]
+    pub start: Vec<String>,
+}
+
+/// Show a running cluster in a window: its apps, their loads and globals.
+#[cfg(feature = "gui")]
+#[derive(Debug, Args)]
+pub struct LinkGuiArgs {
+    /// The hub to look at, its `--bind`. Can be repeated, or a list, to see what each knows.
+    #[arg(long, default_value = "127.0.0.1:20019", value_delimiter = ',', env = "WGTK_HUB_LINK")]
+    pub hub_link: Vec<SocketAddr>,
+}
+
 /// Type alias for a result that simply returns a string on error, this will be output
 /// on stderr and process returns a failed exit code. This allows easier error handling
 /// by just mapping the error type to an explanatory text.
@@ -281,10 +335,11 @@ fn main() -> ExitCode {
     };
 
     let res = match args.cmd {
-        Command::PackedXml(args) => pxml::cmd_pxml(args),
+        Command::Pxml(args) => pxml::cmd_pxml(args),
         Command::Res(args) => res::cmd_res(opts, args),
         Command::Space(args) => space::cmd_space(opts, args),
         Command::Havok(args) => havok::cmd_havok(opts, args),
+        Command::Link(args) => link::cmd_link(args),
     };
 
     if let Err(message) = res {

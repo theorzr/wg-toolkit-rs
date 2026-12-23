@@ -1,11 +1,11 @@
 //! How the base app reaches players' accounts, those it hosts and those of the other
 //! base apps of its cluster alike, by account id. A call is encoded once, see
 //! [`EncodedCall`], for every account it goes to. It is made right away on an account
-//! here, and otherwise sent to the login app, which routes it to the base app hosting
-//! the account's client, see [`BaseLinkStream::call_client`]:
+//! here, and otherwise sent to the hub, which routes it to the base app hosting
+//! the account's client, see [`AppLinkStream::call_client`]:
 //!
 //! ```text
-//!   base app A                    login app              base app B
+//!   base app A                    hub                    base app B
 //!   AccountCourier::call    ->    ClientCall       ->    AccountCourier::deliver
 //!                                   account id             made on the account
 //!                                   mail                   of that id, if there
@@ -13,7 +13,7 @@
 //!
 //! What a `ClientCall` carries is an [`AccountMail`]: a call, or what only the base app
 //! of the account can handle, such as a stream for its client. Those always go through
-//! the login app, even to an account here, and come back to the base app as calls do.
+//! the hub, even to an account here, and come back to the base app as calls do.
 //!
 //! An account is found by its entity id, given by its account id, see
 //! [`account_entity_id`]. A call for a client no longer on its account, in a battle say,
@@ -25,7 +25,7 @@ use tracing::{debug, warn};
 
 use wgtk::app::entity::{EncodedCall, EntityKey};
 use wgtk::app::base::{self, ClientKey};
-use wgtk::link::BaseLinkStream;
+use wgtk::link::AppLinkStream;
 
 use crate::game::schema;
 
@@ -50,8 +50,8 @@ const MAIL_FIGHT: u8 = 4;
 pub struct AccountCourier<'a> {
     /// This base app, hosting the accounts here.
     app: &'a mut base::App,
-    /// Its link with the login app, which routes the calls to the other base apps.
-    link: &'a BaseLinkStream<ClientKey, PendingGlobal>,
+    /// Its link with the hub, which routes the calls to the other base apps.
+    link: &'a AppLinkStream<ClientKey, PendingGlobal>,
 }
 
 /// What reaches an account of the cluster, as the data of a `ClientCall`: its kind in
@@ -84,8 +84,8 @@ pub enum AccountMail {
 
 impl<'a> AccountCourier<'a> {
 
-    /// The courier of this base app, linked with the login app by this link.
-    pub fn new(app: &'a mut base::App, link: &'a BaseLinkStream<ClientKey, PendingGlobal>) -> Self {
+    /// The courier of this base app, linked with the hub by this link.
+    pub fn new(app: &'a mut base::App, link: &'a AppLinkStream<ClientKey, PendingGlobal>) -> Self {
         Self { app, link }
     }
 
@@ -122,14 +122,14 @@ impl<'a> AccountCourier<'a> {
         self.app.cast(entity)
     }
 
-    /// Send this mail's bytes to the account of this account id, through the login app.
+    /// Send this mail's bytes to the account of this account id, through the hub.
     fn send(&self, account_id: u64, data: Vec<u8>) {
         if let Err(e) = self.link.call_client(account_id, data) {
             warn!(account_id, "Failed to send a mail to an account: {e}");
         }
     }
 
-    /// Send a mail to the account of this account id through the login app, even if
+    /// Send a mail to the account of this account id through the hub, even if
     /// the account is here: the base app hosting it handles it, see the module's
     /// documentation.
     pub fn mail(&self, account_id: u64, mail: &AccountMail) {
@@ -190,7 +190,7 @@ impl AccountMail {
 
     }
 
-    /// The global named by a mail, as the login app knows it.
+    /// The global named by a mail, as the hub knows it.
     fn global_name(data: &[u8]) -> io::Result<GlobalName> {
         str::from_utf8(data).ok()
             .and_then(GlobalName::from_link)

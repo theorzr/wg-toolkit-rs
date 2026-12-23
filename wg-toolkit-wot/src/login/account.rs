@@ -1,24 +1,30 @@
-//! The accounts' ids, standing in for stored accounts: each name logging in has an
-//! account id of its own, given by the login app at its first login and kept until the
-//! login app stops. Base apps get it with each client they host, so that a player keeps
-//! its id from one base app to another.
+//! The accounts' ids, standing in for stored accounts: the id of a player's account comes
+//! from its name, so that every login app of a cluster gives it the same, and gives it
+//! again once started again. Base apps get it with each client they host, so that a player
+//! keeps its id from one base app to another.
 
-use std::collections::HashMap;
+/// How many account ids there are: base apps give each account an entity id of its own
+/// from it, in a range this long, see `FIRST_ACCOUNT_ENTITY_ID`.
+const ACCOUNT_IDS: u32 = 0x3F00_0000;
 
 
-/// The account ids given to names, see the module's documentation.
-#[derive(Debug, Default)]
-pub struct AccountIds {
-    ids: HashMap<String, u64>,
+/// The account id of the player of this name, from 1, as 0 is no account.
+pub fn account_id(name: &str) -> u64 {
+    u64::from(crc32fast::hash(name.as_bytes()) % (ACCOUNT_IDS - 1)) + 1
 }
 
-impl AccountIds {
 
-    /// The account id of a player of this name logging in, given now if it is its first
-    /// login: from 1, as 0 is no account.
-    pub fn id(&mut self, name: &str) -> u64 {
-        let next = self.ids.len() as u64 + 1;
-        *self.ids.entry(name.to_string()).or_insert(next)
+#[cfg(test)]
+mod tests {
+
+    use super::*;
+
+    /// A name keeps its id, others having theirs.
+    #[test]
+    fn ids_of_names() {
+        assert_eq!(account_id("theo"), account_id("theo"));
+        assert_ne!(account_id("theo"), account_id("Player"));
+        assert!((1..u64::from(ACCOUNT_IDS)).contains(&account_id("")));
     }
 
 }

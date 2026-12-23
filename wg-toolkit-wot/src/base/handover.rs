@@ -1,5 +1,5 @@
 //! What a base app hands over of a client it places on another, or on itself, as the
-//! state of its `ClientHost`, see [`ClientHandover`]: its player, the globals it is in,
+//! app state of its `ClientState`, see [`ClientHandover`]: its player, the globals it is in,
 //! and the battle it goes to fight, if any. A client logging in has none.
 
 use std::io;
@@ -11,7 +11,7 @@ use super::global::GlobalName;
 use super::invalid_data;
 
 
-/// A client handed over by its base app, as JSON in its `ClientHost`'s state.
+/// A client handed over by its base app, as JSON in its `ClientState`'s app state.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ClientHandover {
     /// Its player.
@@ -38,7 +38,7 @@ impl ClientHandover {
         Self { player, globals_joined, fighter }
     }
 
-    /// Read a hand-over from the state of a `ClientHost`.
+    /// Read a hand-over from the app state of a `ClientState`.
     pub fn from_bytes(data: &[u8]) -> io::Result<Self> {
         serde_json::from_slice(data).map_err(|e| invalid_data(&format!("Invalid client hand-over: {e}")))
     }

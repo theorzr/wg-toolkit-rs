@@ -1,22 +1,25 @@
 //! The server's login app, logging every client in.
 
-use std::net::{SocketAddr, SocketAddrV4};
+use std::net::SocketAddr;
 use std::collections::HashMap;
 use std::time::Instant;
 use std::sync::Arc;
 
 use serde_json::{json, Value as JsonValue};
-use tracing::{info, instrument, warn};
+use tracing::{debug, info, instrument, warn};
 use rsa::rand_core::{OsRng, RngCore};
 use rsa::RsaPrivateKey;
 
-use wgtk::link::{ClientHost, LinkListener, ManagerLinkEvent, ManagerLinkListener, LINK_POLL};
+use wgtk::link::{AppLinkEvent, ClientState, LINK_POLL};
 use wgtk::app::login::element::LoginError;
+use wgtk::net::socket::PacketSocket;
+use wgtk::util::load::LoadMeter;
 use wgtk::app::login;
 
 use crate::CliResult;
 
-use super::account::AccountIds;
+use super::account::account_id;
+use super::LoginLink;
 
 
 /// What the tokens this server gives start with, its player's name following, see
@@ -30,26 +33,27 @@ const NAME_LOGIN_SUFFIX: &str = "@wgtk.test";
 #[derive(Debug)]
 pub struct LoginThread {
     app: login::App,
-    link_listener: ManagerLinkListener,
+    /// Its link with the hub, which places its clients.
+    link: LoginLink,
+    /// How busy it is, as the hub is told.
+    load_meter: LoadMeter,
     login_challenges: HashMap<SocketAddr, bool>,
     /// The name of the players logging in without a username, by token.
     name: String,
-    /// The account id of each name, given to the base app hosting its client.
-    account_ids: AccountIds,
 }
 
 impl LoginThread {
 
-    /// The login app, at this address, sending its clients to these base apps.
+    /// The login app, on this socket, its clients placed through this link.
     pub fn new(
-        addr: SocketAddrV4,
+        socket: PacketSocket,
         encryption_key: Option<Arc<RsaPrivateKey>>,
-        link_listener: LinkListener,
+        link: LoginLink,
         name: &str,
     ) -> CliResult<Self> {
 
-        let mut app = login::App::new(addr.into())
-            .map_err(|e| format!("Failed to bind login app: {e}"))?;
+        let mut app = login::App::new(socket)
+            .map_err(|e| format!("Failed to create the login app: {e}"))?;
 
         if let Some(encryption_key) = encryption_key {
             app.set_encryption(encryption_key);
@@ -57,10 +61,10 @@ impl LoginThread {
 
         Ok(Self {
             app,
-            link_listener: ManagerLinkListener::new(link_listener),
+            link,
+            load_meter: LoadMeter::new(),
             login_challenges: HashMap::new(),
             name: name.to_string(),
-            account_ids: AccountIds::default(),
         })
 
     }
@@ -76,12 +80,13 @@ impl LoginThread {
             info!("Enabled encryption");
         }
 
+        let mut work_start = Instant::now();
+
         loop {
 
-            while let Some(event) = self.link_listener.poll() {
+            while let Some(event) = self.link.poll() {
 
-                // A placement is answered already, to the base app placing the client.
-                let ManagerLinkEvent::ClientHosted { client, base_app } = event else { continue };
+                let AppLinkEvent::ClientPlaced { pending: client, base_app } = event else { continue };
 
                 let addr = client.addr;
                 match base_app {
@@ -97,7 +102,17 @@ impl LoginThread {
 
             }
 
-            match self.app.poll_until(Instant::now() + LINK_POLL) {
+            self.link.tell_status(self.link.placing_clients_count() as u32, self.load_meter.load());
+
+            let wait_start = Instant::now();
+            let event = self.app.poll_until(wait_start + LINK_POLL);
+            // The time it has to work ends when it should next look at its links.
+            let wait_end = Instant::now();
+            let available = (wait_end - work_start).min(LINK_POLL);
+            self.load_meter.update(wait_start - work_start, available);
+            work_start = wait_end;
+
+            match event {
                 Event::Timeout => {}
                 Event::IoError(error) => {
                     if let Some(addr) = error.addr {
@@ -120,14 +135,14 @@ impl LoginThread {
                         // client before the client knows of it.
                         info!(addr = %login.addr, "Accepted a login, handing the client to a base app");
                         let name = player_name(&login.request.username, &self.name);
-                        self.link_listener.host_client(ClientHost {
+                        self.place_client(ClientState {
                             login_key: OsRng.next_u32(),
                             addr: login.addr,
                             blowfish_key: login.request.blowfish_key.clone(),
-                            account_id: self.account_ids.id(&name),
+                            account_id: account_id(&name),
                             name,
                             real_base_app: None,
-                            state: Vec::new(),
+                            app_state: Vec::new(),
                         });
 
                         // app.answer_login_error(login.addr, LoginError::Banned, "{\"bans\":\"{\\\"expiryTime\\\":1726435530,\\\"reason\\\":\\\"It's the reason\\\"}\"}".to_string());
@@ -144,6 +159,19 @@ impl LoginThread {
             }
 
         }
+
+    }
+
+    /// Have the hub place this client logging in, unless it already is: clients repeat
+    /// their login until answered.
+    fn place_client(&mut self, client: ClientState) {
+
+        if self.link.is_placing_client(|placing| placing.addr == client.addr) {
+            debug!(addr = %client.addr, "Ignored a login: its client is being placed");
+            return;
+        }
+
+        self.link.place_client(client.clone(), None, client);
 
     }
 

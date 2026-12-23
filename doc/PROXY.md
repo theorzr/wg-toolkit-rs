@@ -1,6 +1,6 @@
 # The MITM proxy: architecture and safety lessons
 
-`wg-toolkit-wot`'s `wot proxy` command (`wg-toolkit-wot/src/proxy/`, built on
+`wg-toolkit-wot`'s `wot app proxy` command (`wg-toolkit-wot/src/proxy/`, built on
 `wg-toolkit`'s generic `app/proxy/`) sits between a real WoT client and the real
 game servers, decoding traffic for observation/logging while forwarding it. This
 document covers the parts of that design that matter for *safety* — what happens when
@@ -71,17 +71,14 @@ and flagged as such. The login app is not captured: its traffic is only the RSA 
 exchange.
 
 ```sh
-wot --game-dir <game-dir> proxy --real-login-app <addr> --real-pub-key-path <key> --capture session.wgcap
+wgtk link hub \
+  -s 'wot app login --real-login-app <addr> --real-pub-key-path <key>' \
+  -s 'wot --game-dir <game-dir> app proxy --real-login-app <addr> --capture session.wgcap'
 wot --game-dir <game-dir> tool replay session.wgcap
 ```
 
-The login proxy and the base proxy can also run as separate processes, the login proxy
-handing each client over to the base proxy's peer address:
-
-```sh
-wot --game-dir <game-dir> app proxy --real-login-app <addr> --capture session.wgcap
-wot app login --real-login-app <addr> --real-pub-key-path <key>
-```
+Here the hub, `wgtk link hub`, runs both the login proxy and the base proxy. They link with
+it, and it hands each client over from the first to the second.
 
 `wot tool replay` feeds the capture through `app::proxy::replay` to the same `BaseHandler`
 the live proxy uses, so it logs the same lines, to the console and to `replay-trace.jsonl`.

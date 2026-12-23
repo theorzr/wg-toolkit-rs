@@ -3,17 +3,12 @@
 mod login;
 mod base;
 mod proxy;
-mod cluster;
-mod child;
-mod dev;
 mod tool;
 mod game;
 
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::net::{SocketAddr, SocketAddrV4};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::ffi::OsString;
-use std::str::FromStr;
 use std::sync::Arc;
 use std::fs::File;
 use std::fmt;
@@ -31,6 +26,8 @@ use rsa::{RsaPrivateKey, RsaPublicKey};
 use clap::{Args, Parser, Subcommand};
 use tracing::{Event, Subscriber};
 
+use wgtk::util::socket::RangeSocketAddr;
+use wgtk::net::socket::PacketSocket;
 use wgtk::res::fs::ResFilesystem;
 use wgtk::script::{self, Script};
 
@@ -39,10 +36,11 @@ use crate::base::{AdvertiseRule, DebugChannel};
 
 /// World of Tanks server tools.
 ///
-/// Each app runs on its own with `app`, base apps linking to a login app which hands
-/// its clients over to them, `app dev` running base apps from every new build. `server`,
-/// `proxy` and `dev` run the apps usually run together, from this process. `tool` works on
-/// files offline, without running any app.
+/// `app` runs an app of a server, or of a proxy of the real one, which links with a hub:
+/// `wgtk link hub` runs one, and the apps with it. `tool` works on files offline, without
+/// running any app. A server:
+///
+///   $ wgtk link hub -s 'wot app login' -s 'wot app base --bind 127.0.0.1:20017-20020'
 ///
 /// The client should be modified to register the login app into
 /// `res/scripts_config.xml`, with the login app's public key when given its private
@@ -64,9 +62,6 @@ pub struct Cli {
 #[derive(Debug, Subcommand)]
 pub enum Command {
     App(AppArgs),
-    Server(ServerArgs),
-    Proxy(ProxyArgs),
-    Dev(DevArgs),
     Tool(ToolArgs),
 }
 
@@ -82,24 +77,25 @@ pub enum AppCommand {
     Login(AppLoginArgs),
     Base(AppBaseArgs),
     Proxy(AppProxyArgs),
-    Dev(AppDevArgs),
 }
 
 /// Run a login app.
 ///
-/// It logs clients in and hands them over to the base apps linked with it. With
+/// It logs clients in and hands them over to the base apps its hub places them on. With
 /// `--real-login-app`, it forwards them to the real login app instead, and hands them
-/// over to a base proxy (`app proxy`) linked with it.
+/// over to a base proxy (`app proxy`).
 #[derive(Debug, Args)]
 pub struct AppLoginArgs {
-    /// The address where the login app should be bound.
+    /// The address where the login app should be bound. Given a range of
+    /// ports, as 127.0.0.1:20017-20020, it takes a free one at random.
     #[arg(long, default_value = "127.0.0.1:20016")]
-    pub bind: SocketAddrV4,
+    pub bind: RangeSocketAddr,
     #[command(flatten)]
     pub login: LoginArgs,
-    /// The address where base apps (or base proxies) should link with the login app.
-    #[arg(long, default_value = "127.0.0.1:20019")]
-    pub bind_link: SocketAddr,
+    /// The hub to link with, `wgtk link hub`'s `--bind`. Can be repeated, or a list: it
+    /// links with them all, and uses the next once one fails.
+    #[arg(long, default_value = "127.0.0.1:20019", value_delimiter = ',', env = "WGTK_HUB_LINK")]
+    pub hub_link: Vec<SocketAddr>,
     /// Forward login requests to this real login app, instead of logging clients in.
     #[arg(long)]
     pub real_login_app: Option<SocketAddrV4>,
@@ -113,33 +109,37 @@ pub struct AppLoginArgs {
 
 /// Run a base app.
 ///
-/// It takes the clients the login app it links with hands over. On SIGTERM, it drains:
+/// It takes the clients the hub it links with hands over. On SIGTERM, it drains:
 /// it takes no more clients, and stops once those it has left.
 #[derive(Debug, Args)]
 pub struct AppBaseArgs {
-    /// The address where the base app should be bound.
+    /// The address where the base app should be bound. Given a range of
+    /// ports, as 127.0.0.1:20017-20020, it takes a free one at random.
     #[arg(long, default_value = "127.0.0.1:20017")]
-    pub bind: SocketAddrV4,
-    /// The login app to link with, its `--bind-link`.
-    #[arg(long, default_value = "127.0.0.1:20019")]
-    pub login_link: SocketAddr,
+    pub bind: RangeSocketAddr,
+    /// The hub to link with, `wgtk link hub`'s `--bind`. Can be repeated, or a list: it
+    /// links with them all, and uses the next once one fails.
+    #[arg(long, default_value = "127.0.0.1:20019", value_delimiter = ',', env = "WGTK_HUB_LINK")]
+    pub hub_link: Vec<SocketAddr>,
     #[command(flatten)]
     pub base: BaseArgs,
 }
 
 /// Run a base proxy.
 ///
-/// It takes the clients the login proxy (`app login --real-login-app`) it links with
-/// hands over, and forwards them to their real base app, logging everything they
-/// exchange.
+/// It takes the clients a login proxy (`app login --real-login-app`) logs in, which the
+/// hub it links with hands over, and forwards them to their real base app, logging
+/// everything they exchange.
 #[derive(Debug, Args)]
 pub struct AppProxyArgs {
-    /// The address where the base proxy should be bound.
+    /// The address where the base proxy should be bound. Given a range of
+    /// ports, as 127.0.0.1:20017-20020, it takes a free one at random.
     #[arg(long, default_value = "127.0.0.1:20017")]
-    pub bind: SocketAddrV4,
-    /// The login proxy to link with, its `--bind-link`.
-    #[arg(long, default_value = "127.0.0.1:20019")]
-    pub login_link: SocketAddr,
+    pub bind: RangeSocketAddr,
+    /// The hub to link with, `wgtk link hub`'s `--bind`. Can be repeated, or a list: it
+    /// links with them all, and uses the next once one fails.
+    #[arg(long, default_value = "127.0.0.1:20019", value_delimiter = ',', env = "WGTK_HUB_LINK")]
+    pub hub_link: Vec<SocketAddr>,
     /// The real login app the login proxies forward to, only to check the base apps
     /// clients are switched to are on its network.
     #[arg(long)]
@@ -148,108 +148,9 @@ pub struct AppProxyArgs {
     pub capture: CaptureArgs,
 }
 
-/// Run base apps for development, as clients come, from every new build.
-///
-/// Like a manager, it links with a login app (`app login`) as a base app would, and has
-/// its own base apps host the clients it is asked to: `app base`, given the arguments
-/// after `--`, each in a child process linking with it. It starts one from this
-/// program's file when a client comes and none runs, or when every one drains, killed
-/// ones simply forgotten. Once that file is replaced, by a new build say, it starts a new
-/// base app from it if one runs, on the first free port of its `--bind` range, then has
-/// the old one drain, see `app base`: its garage's players are kicked, to log in again on
-/// the new one, the others switch to it as they leave their battle. Ctrl-C stops it all at
-/// once; SIGTERM drains its base apps first.
-#[derive(Debug, Args)]
-pub struct AppDevArgs {
-    /// The address where its base apps should be bound, with the range of their ports,
-    /// one each: as many base apps may run at once, the newest and those still draining.
-    #[arg(long, default_value = "127.0.0.1:20017-20020", value_name = "IP:FIRST-LAST")]
-    pub bind: BindRange,
-    /// The login app to link with, its `--bind-link`.
-    #[arg(long, default_value = "127.0.0.1:20019")]
-    pub login_link: SocketAddr,
-    /// The arguments of its base apps after `--`, as `app base` takes them but its
-    /// `--bind` and `--login-link`: `--give-vehicle`…
-    #[arg(last = true)]
-    pub base_args: Vec<OsString>,
-}
-
-/// Run a simple WoT server: a login app and a base app.
-///
-/// They run in child processes, `app login` and `app base`, given the arguments after
-/// `--`, linked over the loopback. On SIGTERM, its base app drains, see `app base`, and
-/// the server stops with it.
-#[derive(Debug, Args)]
-pub struct ServerArgs {
-    #[command(flatten)]
-    pub apps: AppsArgs,
-    #[command(flatten)]
-    pub login: LoginArgs,
-    /// The name of the players logging in without a username, by token, until
-    /// accounts are stored.
-    #[arg(long, default_value = "Player")]
-    pub name: String,
-    /// The arguments of its base app after `--`, as `app base` takes them but its
-    /// `--bind` and `--login-link`: `--give-vehicle`…
-    #[arg(last = true)]
-    pub base_args: Vec<OsString>,
-}
-
-/// Run a proxy of the real WoT server: a login proxy and a base proxy.
-///
-/// They run in child processes, `app login --real-login-app` and `app proxy`, linked
-/// over the loopback.
-///
-/// The login proxy forwards login requests to the real login app by emulating a virtual
-/// client from the point of view of the real login app. Once the login process has been
-/// completed, it hands this virtual client and its blowfish key over to the base proxy,
-/// so that it is able to keep spying on the communication without altering packets.
-#[derive(Debug, Args)]
-pub struct ProxyArgs {
-    #[command(flatten)]
-    pub apps: AppsArgs,
-    #[command(flatten)]
-    pub login: LoginArgs,
-    /// The real login app to forward login requests to.
-    #[arg(long)]
-    pub real_login_app: SocketAddrV4,
-    #[command(flatten)]
-    pub real: RealLoginArgs,
-    #[command(flatten)]
-    pub capture: CaptureArgs,
-}
-
-/// Run a WoT server for development: a login app, and base apps from every new build.
-///
-/// It runs the login app, and the development manager of its base apps, see `app dev`,
-/// in child processes linked over the loopback: its base apps are `app base`, given the
-/// arguments after `--`, each in a child process of the manager, started as clients come.
-/// Ctrl-C stops it all at once; SIGTERM drains its base apps first, and it stops with
-/// them.
-#[derive(Debug, Args)]
-pub struct DevArgs {
-    /// The address where the login app should be bound.
-    #[arg(long, default_value = "127.0.0.1:20016")]
-    pub bind_login_app: SocketAddrV4,
-    /// The address where its base apps should be bound, with the range of their ports,
-    /// one each: as many base apps may run at once, the newest and those still draining.
-    #[arg(long, default_value = "127.0.0.1:20017-20020", value_name = "IP:FIRST-LAST")]
-    pub bind_base_app: BindRange,
-    #[command(flatten)]
-    pub login: LoginArgs,
-    /// The name of the players logging in without a username, by token, until
-    /// accounts are stored.
-    #[arg(long, default_value = "Player")]
-    pub name: String,
-    /// The arguments of its base apps after `--`, as `app base` takes them but its
-    /// `--bind` and `--login-link`: `--give-vehicle`…
-    #[arg(last = true)]
-    pub base_args: Vec<OsString>,
-}
-
 /// Work on files offline, without running any app.
 ///
-/// `replay` decodes the captures `proxy --capture` records, `drive` and `spawns` read the
+/// `replay` decodes the captures `app proxy --capture` records, `drive` and `spawns` read the
 /// game's own battle replays, its `.wotreplay` files.
 #[derive(Debug, Args)]
 pub struct ToolArgs {
@@ -266,15 +167,15 @@ pub enum ToolCommand {
 
 /// Decode a base proxy capture, logging exactly what the base proxy logged live.
 ///
-/// The capture is the file `proxy --capture` or `app proxy --capture` records: every
+/// The capture is the file `app proxy --capture` records: every
 /// base app packet, decrypted, then gzip-compressed.
 ///
 /// Output:
 ///
 /// - The console gets the proxy's protocol trace, one line per element, such as
-///   `<- Nrl update: …`, filtered by RUST_LOG (DEBUG and up without it).
+///   `<- Nrl update: …`, filtered by RUST_LOG (INFO and up without it).
 ///
-/// - `replay-trace.jsonl`, in the current directory, gets the same events from INFO up,
+/// - `replay-trace.jsonl`, in the current directory, gets the same events from DEBUG up,
 ///   as JSON Lines: one object per event, `timestamp`, `level`, `target`, and its
 ///   `fields`, the message and the event's structured fields (`addr`, `id`,
 ///   `request_id`, `entity_id`…).
@@ -465,16 +366,6 @@ pub struct ToolSpawnsArgs {
 }
 
 #[derive(Debug, Args)]
-pub struct AppsArgs {
-    /// The address where the login app should be bound.
-    #[arg(long, default_value = "127.0.0.1:20016")]
-    pub bind_login_app: SocketAddrV4,
-    /// The address where the base app should be bound.
-    #[arg(long, default_value = "127.0.0.1:20017")]
-    pub bind_base_app: SocketAddrV4,
-}
-
-#[derive(Debug, Args)]
 pub struct LoginArgs {
     /// The path to the private key, used for login app encryption.
     /// Encryption is disabled if not provided.
@@ -581,11 +472,7 @@ fn main() -> ExitCode {
             AppCommand::Login(args) => login::run(args),
             AppCommand::Base(args) => game_dir.and_then(|dir| base::run(args, dir)),
             AppCommand::Proxy(args) => game_dir.and_then(|dir| proxy::run(args, dir)),
-            AppCommand::Dev(args) => game_dir.and_then(|dir| dev::run(args, dir)),
         },
-        Command::Server(args) => game_dir.and_then(|dir| cluster::server::run(args, dir)),
-        Command::Proxy(args) => game_dir.and_then(|dir| cluster::proxy::run(args, dir)),
-        Command::Dev(args) => game_dir.and_then(|dir| cluster::dev::run(args, dir)),
         Command::Tool(args) => game_dir.and_then(|dir| tool::run(args, dir)),
     };
 
@@ -598,11 +485,25 @@ fn main() -> ExitCode {
 
 }
 
+/// Bind the socket of an app on a free port of this range.
+fn bind_app(range: RangeSocketAddr) -> CliResult<PacketSocket> {
+    PacketSocket::bind(range).map_err(|e| format!("Failed to bind the app at {range}: {e}"))
+}
+
+/// Where the socket of an app is bound, on IPv4 as its clients are told addresses.
+fn app_addr(socket: &PacketSocket) -> CliResult<SocketAddrV4> {
+    match socket.addr() {
+        Ok(SocketAddr::V4(addr)) => Ok(addr),
+        Ok(SocketAddr::V6(addr)) => Err(format!("Expected an app bound on IPv4, got {addr}")),
+        Err(e) => Err(format!("Failed to read the address of the app: {e}")),
+    }
+}
+
 /// Log to the console, each line after the app's name if any, its port say, and to this
 /// trace file.
 ///
-/// The console gets the usual human-readable, env-filtered log. The trace file always
-/// gets INFO-and-up (regardless of RUST_LOG) as JSON Lines, one line per event with its
+/// The console gets the usual human-readable log, filtered by RUST_LOG, or INFO-and-up
+/// without it. The trace file always gets DEBUG-and-up as JSON Lines, one line per event with its
 /// structured fields (element id, request id, decoded/raw content, ...), so a full
 /// session (login, hangar, a battle, ...) can be replayed and its message exchanges
 /// reconstructed afterwards -- this is the same `tracing` call sites used for the
@@ -623,12 +524,12 @@ fn init_tracing(trace_path: &str, name: Option<&str>) -> CliResult<()> {
                 format: Format::default(),
             })
             .with_filter(EnvFilter::builder()
-                .with_default_directive(LevelFilter::DEBUG.into())
+                .with_default_directive(LevelFilter::INFO.into())
                 .from_env_lossy()))
         .with(tracing_subscriber::fmt::layer()
             .json()
             .with_writer(std::sync::Mutex::new(trace_file))
-            .with_filter(LevelFilter::INFO))
+            .with_filter(LevelFilter::DEBUG))
         .init();
 
     Ok(())
@@ -701,99 +602,6 @@ impl RealLoginArgs {
 
         Ok(Some(Arc::new(RsaPublicKey::from_public_key_pem(&pub_key_content)
             .map_err(|e| format!("Failed to decode PEM public key: {e}"))?)))
-
-    }
-
-}
-
-/// Addresses to bind base apps at, one per port of a range, as `<ip>:<first>-<last>`, of
-/// two ports at least: a new build's base app starts beside the old one.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BindRange {
-    /// The address bound, on every port.
-    ip: Ipv4Addr,
-    /// The first port of the range.
-    first_port: u16,
-    /// The last port of the range, included.
-    last_port: u16,
-}
-
-impl BindRange {
-
-    /// The first address of the range.
-    pub fn first(&self) -> SocketAddrV4 {
-        SocketAddrV4::new(self.ip, self.first_port)
-    }
-
-    /// Every address of the range, the first port first.
-    pub fn addrs(&self) -> impl Iterator<Item = SocketAddrV4> + '_ {
-        (self.first_port..=self.last_port).map(|port| SocketAddrV4::new(self.ip, port))
-    }
-
-}
-
-impl FromStr for BindRange {
-
-    type Err = String;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-
-        let Some(ip_ports) = value.rsplit_once(':') else {
-            return Err(format!("Expected <ip>:<first>-<last>, got {value}"));
-        };
-
-        let Some(port_range) = ip_ports.1.split_once('-') else {
-            return Err(format!("Expected a range of ports, <first>-<last>, got {}", ip_ports.1));
-        };
-
-        let ip = ip_ports.0.parse::<Ipv4Addr>()
-            .map_err(|e| format!("Expected an IPv4 address, got {}: {e}", ip_ports.0))?;
-        let range = Self {
-            ip,
-            first_port: parse_port(port_range.0)?,
-            last_port: parse_port(port_range.1)?,
-        };
-
-        if range.last_port <= range.first_port {
-            return Err(format!("Expected two ports at least, the last after the first, got {}", ip_ports.1));
-        }
-
-        Ok(range)
-
-    }
-
-}
-
-impl fmt::Display for BindRange {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}:{}-{}", self.ip, self.first_port, self.last_port)
-    }
-}
-
-/// Parse a port of a range.
-fn parse_port(port: &str) -> Result<u16, String> {
-    port.parse::<u16>().map_err(|e| format!("Expected a port, got {port}: {e}"))
-}
-
-
-#[cfg(test)]
-mod tests {
-
-    use super::*;
-
-    #[test]
-    fn bind_range_parse() {
-
-        let range = "0.0.0.0:20017-20020".parse::<BindRange>().unwrap();
-        assert_eq!(range.first(), SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 20017));
-        assert_eq!(range.addrs().count(), 4);
-        assert_eq!(range.to_string(), "0.0.0.0:20017-20020");
-
-        assert!("127.0.0.1:20017".parse::<BindRange>().is_err());
-        assert!("127.0.0.1:20017-20017".parse::<BindRange>().is_err());
-        assert!("127.0.0.1:20020-20017".parse::<BindRange>().is_err());
-        assert!("127.0.0.1:20017-".parse::<BindRange>().is_err());
-        assert!("20017-20020".parse::<BindRange>().is_err());
 
     }
 

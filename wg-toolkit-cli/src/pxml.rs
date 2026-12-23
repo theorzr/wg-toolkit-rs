@@ -4,10 +4,10 @@ use std::fs::File;
 
 use wgtk::pxml::{self, Element, Value};
 
-use super::{CliResult, PackedXmlArgs};
+use super::{CliResult, PxmlArgs};
 
 
-pub fn cmd_pxml(args: PackedXmlArgs) -> CliResult<()> {
+pub fn cmd_pxml(args: PxmlArgs) -> CliResult<()> {
 
     let mut root_xml_tag = "root".to_string();
     let mut root_elt = match args.file {

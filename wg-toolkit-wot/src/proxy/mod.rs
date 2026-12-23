@@ -18,17 +18,19 @@ use glam::Vec3;
 use wgtk::net::element::{DebugElementUndefined, DebugElementVariable16, DebugElementVariable32, SimpleElement, REPLY_ID};
 use wgtk::app::dispatch::{ScriptDispatch, MethodCall, MethodDef, PropertyDef};
 use wgtk::app::math::{PackedXyz, PackedXz, calculate_reference_position};
-use wgtk::link::{ClientHost, LinkEvent, LinkStream, Message, LINK_POLL};
+use wgtk::link::{AppLinkEvent, AppLinkStream, ClientState, Role, LINK_POLL};
 use wgtk::app::base::element::{CellMethodTables, BaseAppLoginReply};
 use wgtk::net::bundle::{Bundle, NextElementReader, ElementReader};
 use wgtk::app::proxy::capture::CaptureWriter;
 use wgtk::app::{proxy, base, client};
 use wgtk::net::codec::WgSocketAddrV4;
+use wgtk::net::socket::PacketSocket;
 use wgtk::script::{Script, Value};
+use wgtk::util::load::LoadMeter;
 use wgtk::app::nrl::NrlTree;
 use wgtk::pickle;
 
-use crate::{init_tracing, load_script, AppProxyArgs, CliResult};
+use crate::{app_addr, bind_app, init_tracing, load_script, AppProxyArgs, CliResult};
 
 
 /// Tracing target for the Python-level descriptions (see [`python`]), so they can be
@@ -38,12 +40,13 @@ const PYTHON_TARGET: &str = "wot::python";
 
 pub fn run(args: AppProxyArgs, game_dir: &Path) -> CliResult<()> {
 
-    init_tracing("proxy-trace.jsonl", Some(&args.bind.port().to_string()))?;
+    let socket = bind_app(args.bind)?;
+    init_tracing("proxy-trace.jsonl", Some(&app_addr(&socket)?.port().to_string()))?;
 
     let script = load_script(game_dir)?;
-    let link = LinkStream::connect(args.login_link)
-        .map_err(|e| format!("Failed to link with the login proxy: {e}"))?;
-    BaseProxy::new(args.bind, args.real_login_app, script, args.capture.capture.as_deref(), link)?.run();
+    let link = AppLinkStream::connect(&args.hub_link, Role::BaseProxy, app_addr(&socket)?)
+        .map_err(|e| format!("Failed to link with the hubs: {e}"))?;
+    BaseProxy::new(socket, args.real_login_app, script, args.capture.capture.as_deref(), link)?.run();
 
     Ok(())
 
@@ -174,7 +177,7 @@ macro_rules! trace_dbg_entity {
         // known yet -- in which case the packed bytes below are still the honest record.
         let world = $self.position.resolve(Some(entity_id), &e.element.position);
         // INFO, like the aliased family, so the values land in `proxy-trace.jsonl`
-        // (which is INFO-and-up; TRACE there is transport bookkeeping, not protocol
+        // (which is DEBUG-and-up; TRACE there is transport bookkeeping, not protocol
         // content).
         info!(addr = %$addr, id = <$ty as SimpleElement>::ID, request_id = ?e.request_id,
             entity_id, world = ?world.map(|w| w.to_string()),
@@ -201,7 +204,7 @@ macro_rules! trace_dbg_alias {
         // resolve clears the selection rather than leaving a stale one, so the element
         // stops on "no dispatch table" instead of silently mis-decoding.
         $self.selected_entity_id = entity_id;
-        // Logged at INFO so it reaches `proxy-trace.jsonl`, which is INFO-and-up by
+        // Logged at INFO so it reaches `proxy-trace.jsonl`, which is DEBUG-and-up by
         // design (TRACE there is transport bookkeeping). This replaced a bounded raw-hex
         // sampler that existed only while the AVUPMSG field splits were unknown; now that
         // all 24 layouts are settled, the parsed values are what's actually wanted.
@@ -225,24 +228,27 @@ pub struct BaseProxy {
     app: proxy::App,
     handler: BaseHandler,
     addr: SocketAddrV4,
-    /// The link with the login proxy, none once stopped by it.
-    link: Option<LinkStream>,
+    /// Its links with the hubs, which hand it clients. It places none itself.
+    link: AppLinkStream<(), ()>,
+    /// How busy it is, as the hubs are told.
+    load_meter: LoadMeter,
 }
 
 impl BaseProxy {
 
-    /// The base proxy at this address, taking the clients of the login proxy it is
-    /// linked with. The real login app only serves to check `SwitchBaseApp` addresses.
+    /// The base proxy on this socket, taking the clients the hub it is linked
+    /// with hands over. The real login app only serves to check `SwitchBaseApp` addresses.
     pub fn new(
-        addr: SocketAddrV4,
+        socket: PacketSocket,
         real_login_app: SocketAddrV4,
         script: Script,
         capture_path: Option<&Path>,
-        link: LinkStream,
+        link: AppLinkStream<(), ()>,
     ) -> CliResult<Self> {
 
-        let mut app = proxy::App::new(addr.into())
-            .map_err(|e| format!("Failed to bind base app: {e}"))?;
+        let addr = app_addr(&socket)?;
+        let mut app = proxy::App::new(socket)
+            .map_err(|e| format!("Failed to create the base proxy: {e}"))?;
 
         if let Some(capture_path) = capture_path {
             let capture = CaptureWriter::create(capture_path)
@@ -261,7 +267,8 @@ impl BaseProxy {
             app,
             handler,
             addr,
-            link: Some(link),
+            link,
+            load_meter: LoadMeter::new(),
         })
 
     }
@@ -271,46 +278,55 @@ impl BaseProxy {
         let _span = info_span!("base").entered();
         info!("Running on: {}", self.addr);
 
+        let mut work_start = Instant::now();
+
         loop {
+
             self.link_events();
-            let event = self.app.poll_until(Instant::now() + LINK_POLL);
+            self.link.tell_status(0, self.load_meter.load());
+
+            let wait_start = Instant::now();
+            let event = self.app.poll_until(wait_start + LINK_POLL);
+            // The time it has to work ends when it should next look at its links.
+            let wait_end = Instant::now();
+            let available = (wait_end - work_start).min(LINK_POLL);
+            self.load_meter.update(wait_start - work_start, available);
+            work_start = wait_end;
+
             self.handler.handle_event(&mut self.app, event);
+
         }
 
     }
 
-    /// Handle the events of the link with the login proxy, keeping the clients it hands
-    /// over until they connect.
+    /// Handle the events of its links with the hubs, keeping the clients they hand over
+    /// until they connect.
     fn link_events(&mut self) {
 
-        let Some(link) = &self.link else { return };
-
-        while let Some(event) = link.try_event() {
+        while let Some(event) = self.link.poll() {
             match event {
-                LinkEvent::Linked(()) => {
-                    if let Err(e) = link.send(&Message::Status { players: 0, load: 0.0, bind: Some(self.addr) }) {
-                        warn!("Failed to register with the login proxy: {e}");
-                    }
-                }
-                LinkEvent::Message((), Message::ClientHost { request_id, client }) => {
+                AppLinkEvent::HostClient { request_id, client } => {
                     let hosted = pending_client(&client)
                         .map(|pending_client| self.handler.pending_clients.insert(client.addr, pending_client))
                         .is_some();
-                    let message = Message::ClientHosted {
-                        request_id,
-                        base_app: hosted.then_some(self.addr),
-                    };
-                    if let Err(e) = link.send(&message) {
-                        warn!(addr = %client.addr, "Failed to answer the login proxy: {e}");
+                    let base_app = hosted.then_some(self.addr);
+                    if let Err(e) = self.link.client_hosted(request_id, client.account_id, base_app) {
+                        warn!(addr = %client.addr, "Failed to answer the hub: {e}");
                     }
                 }
-                LinkEvent::Message((), Message::Bye) => {
-                    info!("Stopped by the login proxy, no longer taking clients");
-                    self.link = None;
-                    return;
+                AppLinkEvent::HostGlobal { request_id, name, .. } => {
+                    debug!(name, "Refused to host a global: a proxy hosts none");
+                    if let Err(e) = self.link.global_hosted(request_id, &name, false) {
+                        warn!(name, "Failed to answer the hub: {e}");
+                    }
                 }
-                LinkEvent::Message((), message) => warn!("Received an unexpected message from the login proxy: {message:?}"),
-                LinkEvent::Unlinked(()) => {}
+                AppLinkEvent::Bye => {
+                    info!("Stopped by a hub, no longer taking clients");
+                    self.link.drain();
+                }
+                event => {
+                    warn!("Ignored an event of the hubs: {event:?}");
+                }
             }
         }
 
@@ -625,7 +641,7 @@ struct PendingClient {
 }
 
 /// The client of the login proxy to forward to its real base app, if valid.
-fn pending_client(client: &ClientHost) -> Option<PendingClient> {
+fn pending_client(client: &ClientState) -> Option<PendingClient> {
     let Some(real_base_app) = client.real_base_app else {
         warn!(addr = %client.addr, "Refused a client handed without its real base app");
         return None;

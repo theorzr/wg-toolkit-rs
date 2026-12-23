@@ -49,10 +49,12 @@ use blowfish::Blowfish;
 use glam::Vec2;
 
 use wgtk::app::entity::{AnyComponent, AnyEntity, ComponentKey, EntityId, EntityKey, Pickle};
-use wgtk::link::{BaseLinkEvent, BaseLinkStream, ClientHost, LinkStream};
+use wgtk::link::{AppLinkEvent, AppLinkStream, ClientState, HubRequestId, Role};
 use wgtk::pickle::{self, Value as PickleValue};
 use wgtk::app::dispatch::MethodCall;
+use wgtk::net::socket::PacketSocket;
 use wgtk::res::fs::ResFilesystem;
+use wgtk::util::load::LoadMeter;
 use wgtk::app::base::ClientKey;
 use wgtk::script::Script;
 use wgtk::app::base;
@@ -70,7 +72,7 @@ use crate::game::item_defs::{
     SecondaryGunDef, ShotDef, SiegeDef, SightPointerDef, TargetDesignatorDef, VehicleClass, VehicleDef,
     VisionDef,
 };
-use crate::{init_tracing, load_script, AppBaseArgs, BaseArgs, CliResult};
+use crate::{app_addr, bind_app, init_tracing, load_script, AppBaseArgs, BaseArgs, CliResult};
 use crate::game::items::{IntCompactDescr, TankmanDescr, VehicleDescr};
 use crate::game::collision::VehicleCollision;
 use crate::game::arena_defs::ArenaGameplay;
@@ -102,6 +104,11 @@ pub use advertise::AdvertiseRule;
 pub use debug::DebugChannel;
 
 
+/// How often the clients that never logged in are looked for. Our choice.
+const FORGET_PERIOD: Duration = Duration::from_secs(1);
+/// How long a client handed over may take to log in here before it is forgotten. Our
+/// choice: longer than a client keeps trying.
+const LOGIN_WAIT: Duration = Duration::from_secs(60);
 /// The tier of the battle.
 const BATTLE_LEVEL: i64 = 10;
 /// How many players a player may report each day.
@@ -188,22 +195,19 @@ const UNPLAYED_MAP_TEXT: &str = "This map or this game mode isn't played in trai
 const UNPLACED_BATTLE_TEXT: &str = "No server could host the battle: get ready again to \
     try once more.";
 
-/// How long each measure of the load lasts. Our choice: the login app is told it at most
-/// once a second.
-const LOAD_MEASURE: Duration = Duration::from_secs(1);
-
 
 /// Run a base app with these arguments, from the game in this directory: linked with
-/// the login app, until it stops, drained or told to.
+/// the hub, until it stops, drained or told to.
 pub fn run(args: AppBaseArgs, game_dir: &Path) -> CliResult<()> {
 
-    let port = args.bind.port().to_string();
+    let socket = bind_app(args.bind)?;
+    let port = app_addr(&socket)?.port().to_string();
     init_tracing(&format!("base-{port}-trace.jsonl"), Some(&port))?;
 
     let script = load_script(game_dir)?;
-    let link = LinkStream::connect(args.login_link)
-        .map_err(|e| format!("Failed to link with the login app: {e}"))?;
-    BaseServer::new(args.bind, script, game_dir, &args.base, link)?.run();
+    let link = AppLinkStream::connect(&args.hub_link, Role::Base, app_addr(&socket)?)
+        .map_err(|e| format!("Failed to link with the hubs: {e}"))?;
+    BaseServer::new(socket, script, game_dir, &args.base, link)?.run();
 
     Ok(())
 
@@ -211,7 +215,7 @@ pub fn run(args: AppBaseArgs, game_dir: &Path) -> CliResult<()> {
 
 
 /// A base app's server: its clients, in their garage, their prebattles or their
-/// battles, and its link with the login app, see the module's documentation.
+/// battles, and its link with the hub, see the module's documentation.
 #[derive(Debug)]
 pub struct BaseServer {
     /// The game's resources, whose vehicle definitions complete what the account says,
@@ -236,25 +240,20 @@ pub struct BaseServer {
     /// What address each client is told to reach it at, by the client's network, see
     /// the `advertise` module.
     advertise: Vec<AdvertiseRule>,
-    /// Its link with the login app, or a manager, which hands it clients and globals,
+    /// Its link with the hub, which hands it clients and globals,
     /// and places its own.
-    link: BaseLinkStream<ClientKey, PendingGlobal>,
+    link: AppLinkStream<ClientKey, PendingGlobal>,
+    /// When it next forgets the clients that never logged in, see
+    /// [`Self::forget_absent_clients`].
+    next_forget: Instant,
 
-    /// How busy it is, as the login app is told: the time its ticks take to run over the
-    /// time they last at their rate, see [`Self::tick_load`]. Above 1, it falls behind.
-    /// It is 0 before the first measure.
-    load: f32,
-    /// When the current measure of the load started.
-    load_since: Instant,
-    /// How long the ticks of the current measure took to run.
-    load_ticking: Duration,
-    /// How many ticks the current measure counts.
-    load_ticks: u32,
+    /// How busy it is, as the hub is told.
+    load_meter: LoadMeter,
 
     /// Set on SIGTERM, which has it drain, see [`Self::drain`].
     drain_requested: Arc<AtomicBool>,
 
-    /// Clients the login app handed over, by the login key they will log in with.
+    /// Clients the hub handed over, by the login key they will log in with.
     login_clients: HashMap<u32, LoginClient>,
     /// Each logged in client's player.
     players: HashMap<ClientKey, Player>,
@@ -293,9 +292,9 @@ pub struct BaseServer {
     training_requests: TrainingRequests,
 }
 
-/// A global it asked the login app to place, with what follows once placed.
+/// A global it asked the hub to place, with what follows once placed.
 #[derive(Debug)]
-enum PendingGlobal {
+pub enum PendingGlobal {
     /// A prebattle the training global created, whose creator is told if none hosts it.
     Prebattle {
         /// Its creator's account id.
@@ -305,9 +304,9 @@ enum PendingGlobal {
     Battle(PendingBattle),
 }
 
-/// A battle it asked the login app to place.
+/// A battle it asked the hub to place.
 #[derive(Debug)]
-struct PendingBattle {
+pub struct PendingBattle {
     /// Its id.
     id: u32,
     /// The inventory id of the vehicle each of its fighters fights in, by its account
@@ -328,8 +327,8 @@ struct BattleClient {
     avatar: Option<EntityKey<schema::Avatar>>,
 }
 
-/// A client the login app handed over, or another base app placed here, see
-/// [`BaseLinkEvent::HostClient`].
+/// A client the hub handed over, or another base app placed here, see
+/// [`AppLinkEvent::HostClient`].
 #[derive(Debug)]
 struct LoginClient {
     /// Where it is, whose IP its login must come from.
@@ -342,6 +341,8 @@ struct LoginClient {
     globals_joined: Vec<GlobalName>,
     /// The battle it fights here, if placed for one.
     fighter: Option<BattleFighter>,
+    /// When it was handed over, see [`LOGIN_WAIT`].
+    handed_at: Instant,
 }
 
 /// Why a client could not join the battle queue, numbered as the client's `JOIN_FAILURE`.
@@ -353,18 +354,19 @@ enum QueueJoinFailure {
 
 impl BaseServer {
 
-    /// The base app, at this address, taking the clients of the login app it is
+    /// The base app, on this socket, taking the clients of the hub it is
     /// linked with.
     pub fn new(
-        addr: SocketAddrV4,
+        socket: PacketSocket,
         script: Script,
         game_dir: &Path,
         args: &BaseArgs,
-        link: LinkStream,
+        link: AppLinkStream<ClientKey, PendingGlobal>,
     ) -> CliResult<Self> {
 
-        let mut app = base::App::new(addr.into(), script)
-            .map_err(|e| format!("Failed to bind base app: {e}"))?;
+        let addr = app_addr(&socket)?;
+        let mut app = base::App::new(socket, script)
+            .map_err(|e| format!("Failed to create the base app: {e}"))?;
         schema::register(&mut app)
             .map_err(|e| format!("Failed to bind the entity schemas: {e}"))?;
         app.reserve_entity_ids(EntityId(FIRST_ACCOUNT_ENTITY_ID));
@@ -438,11 +440,9 @@ impl BaseServer {
             app,
             addr,
             advertise: args.advertise.clone(),
-            link: BaseLinkStream::new(link),
-            load: 0.0,
-            load_since: Instant::now(),
-            load_ticking: Duration::ZERO,
-            load_ticks: 0,
+            link,
+            next_forget: Instant::now(),
+            load_meter: LoadMeter::new(),
             drain_requested,
             login_clients: HashMap::new(),
             players: HashMap::new(),
@@ -467,29 +467,33 @@ impl BaseServer {
         info!("Running on: {}", self.app.addr().unwrap());
 
         let mut next_tick = Instant::now() + TICK;
+        let mut work_start = Instant::now();
 
         loop {
 
             // Every tick due, late ones included, so that no tick number is skipped: those
             // due while they run come at once, the wait for packets ending at once.
             let now = Instant::now();
-            let mut ticks = 0;
+            let mut ticks_time = Duration::ZERO;
             while next_tick <= now {
                 next_tick += TICK;
+                ticks_time += TICK;
                 self.tick_queue();
                 self.tick_battles();
                 self.tick_prebattle_lists();
-                ticks += 1;
             }
 
-            self.tick_load(now, ticks);
-            
             if !self.link_events() {
-                info!("Stopped by the login app");
+                info!("Stopped by the hub");
                 return;
             }
             
             self.link_status();
+
+            if self.next_forget <= now {
+                self.next_forget = now + FORGET_PERIOD;
+                self.forget_absent_clients();
+            }
 
             if self.drain_requested.load(Ordering::Relaxed) && !self.link.draining() {
                 self.drain();
@@ -505,8 +509,15 @@ impl BaseServer {
                 return;
             }
 
+            // The time it has to work is that of its ticks: the load tells if they are late.
+            let wait_start = Instant::now();
+            self.load_meter.update(wait_start - work_start, ticks_time);
+
             // Wait for packets until the next tick is due, no longer.
-            match self.app.poll_until(next_tick) {
+            let event = self.app.poll_until(next_tick);
+            work_start = Instant::now();
+
+            match event {
                 base::Event::IoError(error) => {
                     if let Some(addr) = error.addr {
                         warn!(%addr, "Failed to talk with a client: {}", error.error);
@@ -614,12 +625,12 @@ impl BaseServer {
 
     // -- Its link --
 
-    /// Handle the events of the link with the login app, returning false once stopped.
+    /// Handle the events of the link with the hub, returning false once stopped.
     fn link_events(&mut self) -> bool {
 
         while let Some(event) = self.link.poll() {
             match event {
-                BaseLinkEvent::HostClient { request_id, client } => {
+                AppLinkEvent::HostClient { request_id, client } => {
 
                     let hosted = login_client(&client)
                         .filter(|login_client| self.takes_client(login_client))
@@ -627,27 +638,27 @@ impl BaseServer {
                         .is_some();
 
                     let base_app = advertise::advertised(&self.advertise, self.addr, client.addr);
-                    if let Err(e) = self.link.client_hosted(request_id, hosted.then_some(base_app)) {
-                        warn!(addr = %client.addr, "Failed to answer the login app: {e}");
+                    if let Err(e) = self.link.client_hosted(request_id, client.account_id, hosted.then_some(base_app)) {
+                        warn!(addr = %client.addr, "Failed to answer the hub: {e}");
                     }
 
                 }
-                BaseLinkEvent::ClientPlaced { pending, base_app } => {
+                AppLinkEvent::ClientPlaced { pending, base_app } => {
                     self.client_placed(pending, base_app);
                 }
-                BaseLinkEvent::ClientCall { account_id, data } => {
+                AppLinkEvent::ClientCall { account_id, data } => {
                     self.receive_mail(account_id, &data);
                 }
-                BaseLinkEvent::HostGlobal { request_id, name, state } => {
+                AppLinkEvent::HostGlobal { request_id, name, state } => {
                     self.host_global(request_id, name, &state);
                 }
-                BaseLinkEvent::GlobalPlaced { pending, placed } => {
+                AppLinkEvent::GlobalPlaced { pending, placed } => {
                     self.global_placed(pending, placed);
                 }
-                BaseLinkEvent::GlobalCall { name, data } => {
+                AppLinkEvent::GlobalCall { name, data } => {
                     self.global_call(&name, &data);
                 }
-                BaseLinkEvent::Bye => {
+                AppLinkEvent::Bye => {
                     return false;
                 }
             }
@@ -658,7 +669,7 @@ impl BaseServer {
     }
 
     /// A mail to the account of this account id, from another base app or from itself
-    /// through the login app, see [`AccountMail`]. A player said in a global but gone
+    /// through the hub, see [`AccountMail`]. A player said in a global but gone
     /// from here meanwhile is said gone to it. One out of its prebattle makes the call to
     /// the training global it left it for, see [`Self::leave_then_call_training`].
     fn receive_mail(&mut self, account_id: u64, data: &[u8]) {
@@ -721,56 +732,21 @@ impl BaseServer {
 
     }
 
-    /// Tell the login app its status, if it changed, see [`BaseLinkStream::tell_status`].
+    /// Tell the hub its status, if it changed, see [`AppLinkStream::tell_status`].
     fn link_status(&mut self) {
-
-        let bind = match self.app.addr() {
-            Ok(SocketAddr::V4(bind)) => Some(bind),
-            _ => None,
-        };
-
-        self.link.tell_status(self.players.len() as u32, self.load, bind);
-
-    }
-
-    // -- Its load --
-
-    /// The base app ran this many ticks from this time, none maybe, measuring its load:
-    /// the current measure ends if it lasted long enough by then, the next starting. One
-    /// without a tick keeps the last load.
-    fn tick_load(&mut self, started: Instant, ticks: u32) {
-
-        if ticks > 0 {
-            self.load_ticks += ticks;
-            self.load_ticking += started.elapsed();
-        }
-
-        if started - self.load_since < LOAD_MEASURE {
-            return;
-        }
-
-        if self.load_ticks > 0 {
-            self.load = self.load_ticking.as_secs_f32() / (self.load_ticks as f32 * TICK.as_secs_f32());
-        }
-
-        self.load_since = started;
-        self.load_ticking = Duration::ZERO;
-        self.load_ticks = 0;
-
+        self.link.tell_status(self.players.len() as u32, self.load_meter.load());
     }
 
     // -- Draining --
 
-    /// Take no more clients, keeping those it has: it unregisters from the login app, which
+    /// Take no more clients, keeping those it has: it unregisters from the hub, which
     /// no longer hands it any. Those of its garage are then kicked, at once or as they
     /// leave their prebattle, see [`Self::kick_garage`], and those leaving their battle
     /// placed on other base apps, see [`Self::place_client`]. It stops once they all left, see
     /// [`Self::drained`].
     fn drain(&mut self) {
 
-        if let Err(e) = self.link.drain() {
-            warn!("Failed to unregister from the login app: {e}");
-        }
+        self.link.drain();
 
         info!(players = self.players.len(), "Started draining, on SIGTERM");
         self.tell_draining();
@@ -845,11 +821,9 @@ impl BaseServer {
 
     }
 
-    /// Tell the login app it no longer hosts the global of this name.
-    fn drop_global(&self, name: GlobalName) {
-        if let Err(e) = self.link.global_dropped(name.to_link()) {
-            warn!(?name, "Failed to tell the login app it dropped a global: {e}");
-        }
+    /// Tell the hub it no longer hosts the global of this name.
+    fn drop_global(&mut self, name: GlobalName) {
+        self.link.global_dropped(name.to_link());
     }
 
     /// Whether it has no client left, nor any switching to it, those it switched to
@@ -863,7 +837,7 @@ impl BaseServer {
             && !self.app.switches_unacknowledged()
     }
 
-    /// Ask the login app to place a client, handing it over, see [`Self::client_placed`]:
+    /// Ask the hub to place a client, handing it over, see [`Self::client_placed`]:
     /// a fighter on the base app of its battle, one leaving its battle on the least loaded
     /// base app, this one maybe.
     fn place_client(&mut self, client: ClientKey, fighter: Option<BattleFighter>) {
@@ -874,10 +848,10 @@ impl BaseServer {
 
     }
 
-    /// The client as the login app is asked to place it, logging in with its session
+    /// The client as the hub is asked to place it, logging in with its session
     /// key, handed over with its player, its globals, and the battle it fights if any,
     /// see [`ClientHandover`].
-    fn client_host(&self, client: ClientKey, fighter: Option<BattleFighter>) -> Option<ClientHost> {
+    fn client_host(&self, client: ClientKey, fighter: Option<BattleFighter>) -> Option<ClientState> {
 
         let session_key = self.app.session_key(client)?;
         let blowfish_key = self.app.blowfish_key(client)?;
@@ -886,14 +860,14 @@ impl BaseServer {
         let globals_joined = self.globals_joined.get(&player.id).cloned().unwrap_or_default();
         let handover = ClientHandover::new(player.clone(), globals_joined, fighter);
 
-        Some(ClientHost {
+        Some(ClientState {
             login_key: session_key,
             addr: client.addr(),
             blowfish_key: blowfish_key.to_vec(),
             name: player.name.clone(),
             real_base_app: None,
             account_id: player.id,
-            state: handover.to_bytes(),
+            app_state: handover.to_bytes(),
         })
 
     }
@@ -930,10 +904,11 @@ impl BaseServer {
 
     /// Switch a client to the base app at this address, which took it over, resetting
     /// its entities, the client logging off when switched without: forgotten, without
-    /// telling the login app nor its globals, its new base app keeping them.
+    /// telling its globals, its new base app keeping them.
     fn switch_handed_over(&mut self, client: ClientKey, base_app: SocketAddrV4) {
 
         if let Some(player) = self.players.remove(&client) {
+            self.link.client_gone(player.id);
             self.globals_joined.remove(&player.id);
             self.training_requests.take_after_leave(player.id);
         }
@@ -948,7 +923,7 @@ impl BaseServer {
 
     // -- Its clients --
 
-    /// Accept the login of a client the login app handed over: it gets the update
+    /// Accept the login of a client the hub handed over: it gets the update
     /// frequency, plays as its player, and is in the globals it was.
     fn accept_login(&mut self, addr: SocketAddr, login_client: LoginClient) -> Option<ClientKey> {
 
@@ -1000,15 +975,34 @@ impl BaseServer {
         }
     }
 
-    /// Whether it takes this client the login app hands over: any going to its account,
+    /// Whether it takes this client the hub hands over: any going to its account,
     /// a fighter only for a battle it hosts.
     fn takes_client(&self, login_client: &LoginClient) -> bool {
         login_client.fighter.is_none_or(|fighter| self.gatherings.contains_key(&fighter.battle()))
     }
 
-    /// The client the login app handed over with this login key.
+    /// The client the hub handed over with this login key.
     fn login_client(&mut self, login_key: u32) -> Option<LoginClient> {
         self.login_clients.remove(&login_key)
+    }
+
+    /// Forget the clients handed over that never logged in: the hubs are told they are not
+    /// here, and the globals they were in that they are gone.
+    fn forget_absent_clients(&mut self) {
+
+        let absent = self.login_clients
+            .extract_if(|_, login_client| login_client.handed_at.elapsed() >= LOGIN_WAIT)
+            .map(|(_, login_client)| login_client)
+            .collect::<Vec<_>>();
+
+        for login_client in absent {
+            info!(addr = %login_client.addr, name = %login_client.player.name, "Forgot a client: it never logged in");
+            self.link.client_gone(login_client.player.id);
+            for name in login_client.globals_joined {
+                self.global_gone(name, login_client.player.id);
+            }
+        }
+
     }
 
     /// Kick the clients playing as this player, logging in again from another: told why,
@@ -1053,16 +1047,13 @@ impl BaseServer {
     /// Forget a client gone: its player, its account or its battle, its place in the
     /// queue, and its globals, quitting from its garage or a prebattle's battle. A
     /// client switching between them is no longer its player's then. A client whose
-    /// player it forgets left this base app: the login app is told it no longer hosts it,
+    /// player it forgets left this base app: the hub is told it no longer hosts it,
     /// and the globals it is in that it is gone.
     fn forget(&mut self, client: ClientKey) {
 
         if let Some(player) = self.players.remove(&client) {
 
-            if let Err(e) = self.link.client_gone(player.id) {
-                debug!(%client, "Failed to tell the login app a client left: {e}");
-            }
-
+            self.link.client_gone(player.id);
             self.training_requests.take_after_leave(player.id);
             for name in self.globals_joined.remove(&player.id).unwrap_or_default() {
                 self.global_gone(name, player.id);
@@ -1640,7 +1631,7 @@ impl BaseServer {
         }
     }
 
-    /// The login app answered the placement of this battle: each fighter's base app is
+    /// The hub answered the placement of this battle: each fighter's base app is
     /// told to switch it there, see [`AccountMail::Fight`], its prebattle that they are
     /// away in it. Placed nowhere, the queue's fighters are queued again, a prebattle's
     /// teams not ready.
@@ -1966,10 +1957,10 @@ impl BaseServer {
         }
     }
 
-    /// Host a global the login app asks, as its request of this id, by its name, from
+    /// Host a global the hub asks, as its request of this id, by its name, from
     /// this state, its link refusing those asked while it drains. Hosting one again
-    /// keeps it: the login app forgets its globals when their link is lost.
-    fn host_global(&mut self, request_id: u32, name: String, state: &[u8]) {
+    /// keeps it: the hub forgets its globals when their link is lost.
+    fn host_global(&mut self, request_id: HubRequestId, name: String, state: &[u8]) {
 
         let hosted = match GlobalName::from_link(&name) {
             Some(GlobalName::Training) => {
@@ -1989,8 +1980,8 @@ impl BaseServer {
             }
         };
 
-        if let Err(e) = self.link.global_hosted(request_id, hosted) {
-            warn!(name, "Failed to answer the login app: {e}");
+        if let Err(e) = self.link.global_hosted(request_id, &name, hosted) {
+            warn!(name, "Failed to answer the hub: {e}");
         }
 
     }
@@ -2105,7 +2096,7 @@ impl BaseServer {
     }
 
     /// A call to the training global, if it hosts it, see [`Training`]: a prebattle
-    /// created is placed by the login app, see [`Self::place_global`], and a join
+    /// created is placed by the hub, see [`Self::place_global`], and a join
     /// forwarded to its prebattle, if listed.
     fn training_call(&mut self, call: TrainingCall) {
 
@@ -2153,7 +2144,7 @@ impl BaseServer {
 
     }
 
-    /// Ask the login app to place a global of this name, hosted from this state on its
+    /// Ask the hub to place a global of this name, hosted from this state on its
     /// least loaded base app, see [`Self::host_global`], what follows once placed coming
     /// with its reply, see [`Self::global_placed`].
     fn place_global(&mut self, name: GlobalName, state: Vec<u8>, pending: PendingGlobal) {
@@ -2162,7 +2153,7 @@ impl BaseServer {
 
     }
 
-    /// The login app answered the placement of a global, placed somewhere or nowhere,
+    /// The hub answered the placement of a global, placed somewhere or nowhere,
     /// see [`Self::prebattle_placed`] and [`Self::battle_placed`].
     fn global_placed(&mut self, pending: PendingGlobal, placed: bool) {
         match pending {
@@ -2171,7 +2162,7 @@ impl BaseServer {
         }
     }
 
-    /// The login app answered the placement of the prebattle of this creator's account
+    /// The hub answered the placement of the prebattle of this creator's account
     /// id: its creator is told if none hosts it.
     fn prebattle_placed(&mut self, creator_id: u64, placed: bool) {
 
@@ -2397,8 +2388,8 @@ fn account_entity_id(account_id: u64) -> EntityId {
     EntityId(FIRST_ACCOUNT_ENTITY_ID.wrapping_add(account_id as u32))
 }
 
-/// The client the login app handed over, if its blowfish key is one.
-fn login_client(client: &ClientHost) -> Option<LoginClient> {
+/// The client the hub handed over, if its blowfish key is one.
+fn login_client(client: &ClientState) -> Option<LoginClient> {
 
     if <Blowfish as KeyInit>::new_from_slice(&client.blowfish_key).is_err() {
         warn!(addr = %client.addr, "Refused a client with an invalid blowfish key: {:?}", client.blowfish_key);
@@ -2406,17 +2397,18 @@ fn login_client(client: &ClientHost) -> Option<LoginClient> {
     }
 
     let blowfish_key = Arc::from(client.blowfish_key.as_slice());
-    if client.state.is_empty() {
+    if client.app_state.is_empty() {
         return Some(LoginClient {
             addr: client.addr,
             blowfish_key,
             player: Player::new(client.account_id, &client.name),
             globals_joined: Vec::new(),
             fighter: None,
+            handed_at: Instant::now(),
         });
     }
 
-    let handover = match ClientHandover::from_bytes(&client.state) {
+    let handover = match ClientHandover::from_bytes(&client.app_state) {
         Ok(handover) => handover,
         Err(e) => {
             warn!(addr = %client.addr, "Refused a client handed over: {e}");
@@ -2430,6 +2422,7 @@ fn login_client(client: &ClientHost) -> Option<LoginClient> {
         player: handover.player().clone(),
         globals_joined: handover.globals_joined().to_vec(),
         fighter: handover.fighter(),
+        handed_at: Instant::now(),
     })
 
 }

@@ -7,11 +7,15 @@ use std::sync::Arc;
 use rsa::{RsaPrivateKey, RsaPublicKey};
 use tracing::{info, instrument, warn};
 
-use wgtk::link::{ClientHost, LinkListener, ManagerLinkEvent, ManagerLinkListener, LINK_POLL};
+use wgtk::link::{AppLinkEvent, ClientState, LINK_POLL};
 use wgtk::app::login_proxy::element::LoginError;
+use wgtk::net::socket::PacketSocket;
+use wgtk::util::load::LoadMeter;
 use wgtk::app::login_proxy;
 
 use crate::CliResult;
+
+use super::LoginLink;
 
 
 /// The login app of the proxy, forwarding to the real login app and sending its
@@ -19,23 +23,26 @@ use crate::CliResult;
 #[derive(Debug)]
 pub struct LoginProxy {
     app: login_proxy::App,
-    link_listener: ManagerLinkListener,
+    /// Its link with the hub, which places its clients.
+    link: LoginLink,
+    /// How busy it is, as the hub is told.
+    load_meter: LoadMeter,
 }
 
 impl LoginProxy {
 
-    /// The login proxy at this address, sending the clients of the real login app to
-    /// the base proxies among these base apps.
+    /// The login proxy on this socket, the clients of the real login app placed
+    /// on the base proxies through this link.
     pub fn new(
-        addr: SocketAddrV4,
+        socket: PacketSocket,
         encryption_key: Option<Arc<RsaPrivateKey>>,
         real_login_app: SocketAddrV4,
         real_encryption_key: Option<Arc<RsaPublicKey>>,
-        link_listener: LinkListener,
+        link: LoginLink,
     ) -> CliResult<Self> {
 
-        let mut app = login_proxy::App::new(addr.into(), real_login_app.into(), real_encryption_key)
-            .map_err(|e| format!("Failed to bind login app: {e}"))?;
+        let mut app = login_proxy::App::new(socket, real_login_app.into(), real_encryption_key)
+            .map_err(|e| format!("Failed to create the login proxy: {e}"))?;
 
         if let Some(encryption_key) = encryption_key {
             app.set_encryption(encryption_key);
@@ -43,7 +50,8 @@ impl LoginProxy {
 
         Ok(Self {
             app,
-            link_listener: ManagerLinkListener::new(link_listener),
+            link,
+            load_meter: LoadMeter::new(),
         })
 
     }
@@ -55,12 +63,13 @@ impl LoginProxy {
 
         info!("Running on: {}", self.app.addr().unwrap());
 
+        let mut work_start = Instant::now();
+
         loop {
 
-            while let Some(event) = self.link_listener.poll() {
+            while let Some(event) = self.link.poll() {
 
-                // A placement is answered already, to the base app placing the client.
-                let ManagerLinkEvent::ClientHosted { client, base_app } = event else { continue };
+                let AppLinkEvent::ClientPlaced { pending: client, base_app } = event else { continue };
 
                 let addr = client.addr;
                 match base_app {
@@ -77,7 +86,17 @@ impl LoginProxy {
 
             }
 
-            match self.app.poll_until(Instant::now() + LINK_POLL) {
+            self.link.tell_status(self.link.placing_clients_count() as u32, self.load_meter.load());
+
+            let wait_start = Instant::now();
+            let event = self.app.poll_until(wait_start + LINK_POLL);
+            // The time it has to work ends when it should next look at its links.
+            let wait_end = Instant::now();
+            let available = (wait_end - work_start).min(LINK_POLL);
+            self.load_meter.update(wait_start - work_start, available);
+            work_start = wait_end;
+
+            match event {
                 Event::Timeout => {}
                 Event::IoError(error) => {
                     if let Some(addr) = error.addr {
@@ -91,15 +110,16 @@ impl LoginProxy {
                 }
                 Event::LoginSuccess(success) => {
                     info!(addr = %success.addr, real_base_app = %success.base_app, "Logged in on the real login app, handing the client to a base proxy");
-                    self.link_listener.host_client(ClientHost {
+                    let client = ClientState {
                         login_key: success.login_key,
                         addr: success.addr,
                         blowfish_key: success.blowfish_key,
                         name: String::new(),
                         real_base_app: Some(success.base_app),
                         account_id: 0,
-                        state: Vec::new(),
-                    });
+                        app_state: Vec::new(),
+                    };
+                    self.link.place_client(client.clone(), None, client);
                 }
                 Event::LoginError(error) => {
                     warn!(addr = %error.addr, data = ?error.data, "Failed to log in on the real login app: {:?}", error.error);

@@ -1,5 +1,5 @@
 //! The globals a base app hosts: what lives once in the cluster, apart from the
-//! players, on the base app the login app picks by load, see `Message::GlobalHost`.
+//! players, on the base app the hub picks by load, see `Message::GlobalHost`.
 //! Each has its name, see [`GlobalName`], by which the other base apps call it, see
 //! `Message::GlobalCall`, each kind with calls of its own. Their players stay on their
 //! own base app, and are reached by account id, see the `courier` module:
@@ -27,7 +27,7 @@ use wgtk::app::entity::EntityId;
 use super::{courier::AccountMail, prebattle::Prebattle, training::Training};
 
 
-/// What separates the kind of a global from its id in its name, as the login app knows
+/// What separates the kind of a global from its id in its name, as the hub knows
 /// it: `prebattle:12`. Our choice.
 const ID_SEPARATOR: char = ':';
 /// The kind of the [`GlobalName::Training`] global, its whole name.
@@ -51,7 +51,7 @@ pub enum GlobalName {
 
 impl GlobalName {
 
-    /// The global of this name, as the login app knows it, if one of ours: its kind,
+    /// The global of this name, as the hub knows it, if one of ours: its kind,
     /// then its id after [`ID_SEPARATOR`] for the kinds that have one.
     pub fn from_link(name: &str) -> Option<Self> {
 
@@ -71,7 +71,7 @@ impl GlobalName {
 
     }
 
-    /// Its name as the login app knows it, see [`Self::from_link`].
+    /// Its name as the hub knows it, see [`Self::from_link`].
     pub fn to_link(self) -> String {
         match self.id() {
             Some(id) => format!("{}{ID_SEPARATOR}{id}", self.kind()),
