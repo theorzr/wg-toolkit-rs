@@ -65,6 +65,14 @@ World of Tanks. This crate also provides an implementation of the network protoc
 Server emulator and proxy for World of Tanks, installed as the `wot` binary. The
 script model (entities, interfaces, aliases) is loaded dynamically from the game's
 own resources at startup.
+- `gui`, also run by `wot` alone: a window to set everything up and play, step by step
+  - Finds the game, installs what the client mod's build needs (Python 3 and
+    Python 2.7, with winget), builds and installs the client mod, generates the login
+    app's RSA key pair, and adds the local server to the game's server list with its
+    public key
+  - A Play button starting the server, then the game
+  - The server's options, the `dev` and `proxy` modes and the log folded below
+  - Built with the default `gui` feature
 - `server`: a proof of concept server, running a login app and a base app
   - Hangar with configurable vehicles (`--give-vehicle`)
   - Battles against bots on a configurable map (`--map`)
@@ -82,6 +90,15 @@ own resources at startup.
     `data/spawn_slots.csv` holds them
 - `app login|base|proxy`: run each app on its own, base apps (or base proxies)
   linking to a login app which hands its clients over to them
+
+### Quick start
+With [Rust](https://rustup.rs/) installed, from the repository:
+
+```sh
+cargo run --release -p wg-toolkit-wot
+```
+
+The window opens: follow its checklist, each step has its button, then click *Play*.
 
 ## Contributing guidelines
 When contributing to the code base, some rules should be followed:
