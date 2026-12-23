@@ -244,9 +244,8 @@ impl Hub {
             HubStreamEvent::Message(app_id, Message::Status { players, load }) => {
                 self.learn_status(app_id, AppStatus { players, load, told_at: Instant::now() });
             }
-            // A base app stopping may keep its link while it drains, but is no longer
-            // picked, keeping its clients.
-            HubStreamEvent::Message(app_id, Message::Bye) => {
+            // No longer picked, it keeps its link and its clients.
+            HubStreamEvent::Message(app_id, Message::Drain) => {
                 self.unregister(app_id);
                 self.start_draining(app_id);
             }
@@ -920,7 +919,7 @@ mod tests {
 
         base.send(&status(1, 0.5)).unwrap();
         base.send(&Message::Here { id: training() }).unwrap();
-        base.send(&Message::Bye).unwrap();
+        base.send(&Message::Drain).unwrap();
         base.send(&status(2, 0.25)).unwrap();
         assert_eq!(settle(&mut hub), None);
         assert!(hub.base_apps.is_empty());
@@ -1064,7 +1063,7 @@ mod tests {
 
         let Some(Message::Host { request_id, .. }) = next_message(&draining) else { panic!("not asked") };
         draining.send(&Message::Hosted { request_id, base_app: Some(bind()) }).unwrap();
-        draining.send(&Message::Bye).unwrap();
+        draining.send(&Message::Drain).unwrap();
         assert_eq!(settle(&mut hub), None);
 
         observer.send(&Message::Snapshot).unwrap();
@@ -1101,7 +1100,7 @@ mod tests {
         let mut hub = settled_hub(listener);
 
         draining.send(&status(1, 0.0)).unwrap();
-        draining.send(&Message::Bye).unwrap();
+        draining.send(&Message::Drain).unwrap();
         draining.send(&place(7, client(2))).unwrap();
 
         // No other base app registered: told at once, the draining one too.
@@ -1250,7 +1249,7 @@ mod tests {
 
         from.send(&Message::Here { id: training() }).unwrap();
         from.send(&status(1, 0.0)).unwrap();
-        from.send(&Message::Bye).unwrap();
+        from.send(&Message::Drain).unwrap();
         to.send(&status(0, 0.5)).unwrap();
         assert_eq!(settle(&mut hub), None);
 
@@ -1336,7 +1335,7 @@ mod tests {
         free.send(&status(0, 0.0)).unwrap();
         assert_eq!(settle(&mut hub), None);
 
-        draining.send(&Message::Bye).unwrap();
+        draining.send(&Message::Drain).unwrap();
         draining.send(&place(5, client(4))).unwrap();
         assert_eq!(settle(&mut hub), None);
 

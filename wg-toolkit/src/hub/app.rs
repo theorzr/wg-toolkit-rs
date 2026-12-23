@@ -103,8 +103,6 @@ pub enum HubLinkEvent<P> {
     /// it hosts is lost. Linked again, it is to give up what the others already did: its
     /// globals, and its clients' places in those of the others.
     GivenUp,
-    /// The hub tells it to exit.
-    Bye,
 }
 
 impl<P> HubLink<P> {
@@ -177,9 +175,6 @@ impl<P> HubLink<P> {
                     self.events.push_back(HubLinkEvent::GivenUp);
                 }
             }
-            HubStreamEvent::Message((), Message::Bye) => {
-                self.events.push_back(HubLinkEvent::Bye);
-            }
             HubStreamEvent::Message((), Message::Host { request_id, state }) => {
                 self.host(request_id, state);
             }
@@ -212,9 +207,9 @@ impl<P> HubLink<P> {
 
         let hosted = self.hosted.keys()
             .map(|id| Message::Here { id: id.clone() });
-        let bye = self.draining.then_some(Message::Bye);
+        let drain = self.draining.then_some(Message::Drain);
 
-        for message in hosted.chain(bye) {
+        for message in hosted.chain(drain) {
             self.tell(&message);
         }
 
@@ -305,7 +300,7 @@ impl<P> HubLink<P> {
     /// those it is still asked to host, and keeps its link for those it has.
     pub fn drain(&mut self) {
         self.draining = true;
-        self.tell(&Message::Bye);
+        self.tell(&Message::Drain);
     }
 
     // -- Its clients and globals --
@@ -620,7 +615,7 @@ mod tests {
         linked.base.drain();
         linked.base.told_status.as_mut().unwrap().told_at -= STATUS_PERIOD;
         linked.base.tell_status(2, 0.8);
-        assert_eq!(next_message(&linked.listener), Some(Message::Bye));
+        assert_eq!(next_message(&linked.listener), Some(Message::Drain));
         assert_eq!(next_message(&linked.listener), status(2, 0.8));
 
     }
@@ -638,7 +633,7 @@ mod tests {
 
         linked.base.drain();
         linked.base.tell_status(1, 0.5);
-        assert_eq!(next_message(&linked.listener), Some(Message::Bye));
+        assert_eq!(next_message(&linked.listener), Some(Message::Drain));
         assert_eq!(next_message(&linked.listener), status(1, 0.5));
 
         let host_client = Message::Host { request_id: 2, state: client() };

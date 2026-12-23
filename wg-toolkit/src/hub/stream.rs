@@ -33,7 +33,7 @@ pub enum HubStreamEvent<L = ()> {
     Linked(L),
     /// A message came on the link, the first being the other side's `Hello`.
     Message(L, Message),
-    /// The link closed, an implicit `Bye`.
+    /// The link closed, its other side gone.
     Unlinked(L),
 }
 
@@ -280,7 +280,7 @@ mod tests {
 
         drop(stream);
         assert_eq!(listener.event_timeout(WAIT), Some(HubStreamEvent::Unlinked(id)));
-        assert!(listener.send(id, &Message::Bye).is_err());
+        assert!(listener.send(id, &Message::Drain).is_err());
 
     }
 

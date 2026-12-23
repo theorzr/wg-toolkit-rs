@@ -58,10 +58,10 @@
 //!
 //! # Draining
 //!
-//! A draining base app unregisters with `Bye` but keeps its link, refuses the clients it
-//! is still asked to host, and places its own on other base apps, each when it sees fit.
-//! One placed nowhere is left to its base app, which may kick it. Once it has no client
-//! left, the base app exits.
+//! A draining base app unregisters with `Drain` but keeps its link, still telling its
+//! status on it. It refuses the clients it is still asked to host, and places its own on
+//! other base apps, each when it sees fit. One placed nowhere is left to its base app,
+//! which may kick it. Once it has no client nor global left, the base app exits.
 //!
 //! # Calls
 //!

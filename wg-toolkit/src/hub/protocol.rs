@@ -3,13 +3,12 @@
 //!
 //! Over TCP, a frame is its body's length (`u32`) then its body, a message id (`u8`) and
 //! the message's fields. Both sides open a link with `Hello`, closing it if of
-//! another [`VERSION`], and leave it with `Bye`.
+//! another [`VERSION`], and leave it by closing it.
 //!
 //! | Id | Message         | Direction | Fields                     | Meaning                             |
 //! |----|-----------------|-----------|----------------------------|-------------------------------------|
 //! | 0  | `Hello`         | both      | version, role, bind, pid   | opens a link                        |
-//! | 1  | `Bye`           | to hub    |                            | unregisters a base app              |
-//! | 1  | `Bye`           | to app    |                            | exit                                |
+//! | 1  | `Drain`         | to hub    |                            | unregisters a base app              |
 //! | 2  | `Status`        | to hub    | players, load              | its load, registering a base app    |
 //! | 3  | `Host`          | to app    | request id, state          | host this                           |
 //! | 4  | `Hosted`        | to hub    | request id, base app       | hosted there, or refused            |
@@ -28,8 +27,8 @@
 //! client, or the global's name and state, see [`HostedState`].
 //!
 //! A reply gives its request's id back, ids being local to a link and to the side asking.
-//! A base app's address is the one its clients are told, none for a refusal. A link
-//! closing is an implicit `Bye`, a base app killed included.
+//! A base app's address is the one its clients are told, none for a refusal. Once
+//! its link closes, a base app is gone with all it hosts, killed or not.
 
 use std::net::{SocketAddr, SocketAddrV4};
 use std::io::{self, Read};
@@ -174,9 +173,9 @@ pub enum Message {
         /// The id of its process, by which what started it recognizes it.
         process_id: u32,
     },
-    /// Its sender leaves the link: from a base app, it unregisters, taking no more
-    /// clients, its link kept for those it has until it exits; to one, it should exit.
-    Bye,
+    /// The base app drains: unregistered, it is handed no more clients nor globals, and
+    /// keeps its link, telling its status, for those it has until it exits.
+    Drain,
     /// How busy an app is, which any may tell, then regularly, to show it still runs. A base
     /// app must, to be registered with the first one, once ready for clients.
     Status {
@@ -282,7 +281,7 @@ impl Message {
                 write_addr(buf, *bind)?;
                 buf.write_u32(*process_id)?;
             }
-            Self::Bye => buf.write_u8(1)?,
+            Self::Drain => buf.write_u8(1)?,
             Self::Status { players, load } => {
                 buf.write_u8(2)?;
                 buf.write_u32(*players)?;
@@ -348,7 +347,7 @@ impl Message {
                 },
                 version => return Err(invalid_data(format!("version {version} instead of {VERSION}"))),
             },
-            1 => Self::Bye,
+            1 => Self::Drain,
             2 => Self::Status {
                 players: buf.read_u32()?,
                 load: buf.read_f32()?,
@@ -561,7 +560,7 @@ mod tests {
                 players: 3,
                 load: 0.25,
             },
-            Message::Bye,
+            Message::Drain,
             Message::Host { request_id: 7, state: HostedState::Client(client(0xDEADBEEF)) },
             Message::Host { request_id: 7, state: global() },
             Message::Hosted { request_id: 7, base_app: None },

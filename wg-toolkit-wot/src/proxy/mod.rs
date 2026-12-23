@@ -325,10 +325,6 @@ impl BaseProxy {
                     }
 
                 }
-                HubLinkEvent::Bye => {
-                    info!("Stopped by the hub, no longer taking clients");
-                    self.link.drain();
-                }
                 event => {
                     warn!("Ignored an event of the hub: {event:?}");
                 }

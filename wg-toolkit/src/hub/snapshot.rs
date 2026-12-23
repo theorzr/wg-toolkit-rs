@@ -54,7 +54,7 @@ pub enum HubAppState {
     Linked,
     /// It is registered, and may be asked to host clients and globals.
     Registered,
-    /// It left with `Bye` but keeps its link while its clients and globals leave it.
+    /// It drains, unregistered, and keeps its link while its clients and globals leave it.
     Draining,
 }
 

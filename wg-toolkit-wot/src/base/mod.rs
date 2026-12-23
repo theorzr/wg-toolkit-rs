@@ -534,11 +534,7 @@ impl BaseServer {
                 self.tick_prebattle_lists();
             }
 
-            if !self.hub_events() {
-                info!("Stopped by the hub");
-                return;
-            }
-            
+            self.hub_events();
             self.hub_status();
 
             if self.next_forget <= now {
@@ -680,8 +676,8 @@ impl BaseServer {
 
     // -- Its link --
 
-    /// Handle the events of the link with the hub, returning false once stopped.
-    fn hub_events(&mut self) -> bool {
+    /// Handle the events of the link with the hub.
+    fn hub_events(&mut self) {
 
         while let Some(event) = self.link.poll() {
             match event {
@@ -711,13 +707,8 @@ impl BaseServer {
                 HubLinkEvent::GivenUp => {
                     self.given_up();
                 }
-                HubLinkEvent::Bye => {
-                    return false;
-                }
             }
         }
-
-        true
 
     }
 
