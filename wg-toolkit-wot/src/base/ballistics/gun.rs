@@ -657,11 +657,13 @@ impl Gun {
 
     /// Fire its secondary gun's shells due by game time `now`, see
     /// [`SecondaryGun::fire_due`], along its gun aimed so, as much more dispersed as the
-    /// secondary gun is, each from its barrel, starting at `barrel_starts`, by barrel.
-    pub fn fire_secondary_due(&mut self, now: f64, aim: &GunAim, barrel_starts: &[Vec3]) -> Vec<Shot> {
+    /// secondary gun is, each from its barrel, starting where
+    /// `barrel_start` gives for the barrel's place in the turret's frame.
+    pub fn fire_secondary_due(&mut self, now: f64, aim: &GunAim, barrel_start: impl Fn(Vec3) -> Vec3) -> Vec<Shot> {
 
         let Some(secondary_gun) = self.secondary_gun.as_mut() else { return Vec::new() };
         let barrels = secondary_gun.fire_due(now);
+        let barrel_places = &secondary_gun.def().barrels;
         let def = &secondary_gun.def().shot_def;
         let dispersion = GunDispersion {
             angle: aim.dispersion.angle * secondary_gun.dispersion_factor(),
@@ -673,7 +675,7 @@ impl Gun {
             let id = self.next_shot_id;
             self.next_shot_id += 1;
             let direction = disperse(aim.velocity.normalize(), dispersion, &mut rand::thread_rng());
-            let start = barrel_starts.get(usize::from(barrel)).copied().unwrap_or(aim.position);
+            let start = barrel_places.get(usize::from(barrel)).map_or(aim.position, |&place| barrel_start(place));
             let mut shot = Shot::new(id, def.clone(), start, direction * def.speed);
             shot.installation = GunInstallation::Secondary;
             shot.barrel = barrel;

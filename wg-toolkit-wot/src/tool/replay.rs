@@ -2,8 +2,10 @@
 
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::io::BufReader;
 use std::cell::RefCell;
+use std::path::Path;
+use std::fs::File;
 use std::rc::Rc;
 
 use tracing::{info, info_span, warn};
@@ -42,12 +44,9 @@ pub fn replay(
     round_trip: bool,
 ) -> CliResult<()> {
 
-    let open = || CaptureReader::open(capture_path)
-        .map_err(|e| format!("Failed to open packet capture at {}: {e}", capture_path.display()));
-
     let real_login_app = match real_login_app {
         Some(addr) => addr,
-        None => match open()?.next() {
+        None => match open_capture(capture_path)?.next() {
             Some(Ok(record)) => match record.real_addr {
                 SocketAddr::V4(addr) => addr,
                 SocketAddr::V6(addr) => return Err(format!("Unexpected IPv6 real address {addr}, give the real login app address")),
@@ -57,7 +56,7 @@ pub fn replay(
         },
     };
 
-    let capture = open()?;
+    let capture = open_capture(capture_path)?;
     info!(unix_time = capture.start_unix().as_secs(), "Replaying: {}",
         capture_path.display());
 
@@ -98,6 +97,12 @@ pub fn replay(
 
     Ok(())
 
+}
+
+/// Open the packet capture at this path.
+fn open_capture(capture_path: &Path) -> CliResult<CaptureReader<BufReader<File>>> {
+    CaptureReader::open(capture_path)
+        .map_err(|e| format!("Failed to open packet capture at {}: {e}", capture_path.display()))
 }
 
 
@@ -234,26 +239,28 @@ fn pickle_equal(original: &[u8], encoded: &[u8]) -> bool {
 }
 
 fn print_round_trips(stats: &BTreeMap<&'static str, RoundTripStats>) {
-    // Drop module paths, including inside generics (`Reply<…u8::MAX>>` stays readable):
-    // each `::` replaces the identifier before it with the part after it.
-    let short = |name: &str| {
-        let mut out = String::new();
-        for part in name.split("::") {
-            let ident = out.chars().rev().take_while(|c| c.is_alphanumeric() || *c == '_').count();
-            out.truncate(out.len() - ident);
-            out.push_str(part);
-        }
-        out
-    };
     println!("{:<48} {:>8} {:>8} {:>8} {:>8} {:>8}  ids", "element", "same", "pickle=", "differ", "failed", "no enc");
     let mut rows: Vec<_> = stats.iter().collect();
     rows.sort_by_key(|(_, s)| (s.same > 0 && s.different == 0 && s.failed == 0 && s.not_encodable == 0, std::cmp::Reverse(s.different + s.failed + s.not_encodable)));
     for (name, s) in rows {
         let ids: Vec<String> = s.ids.iter().map(|id| format!("{id:02X}")).collect();
         let ids = if ids.len() > 6 { format!("{} ids", ids.len()) } else { ids.join(" ") };
-        println!("{:<48} {:>8} {:>8} {:>8} {:>8} {:>8}  {ids}", short(name), s.same, s.pickle_equal, s.different, s.failed, s.not_encodable);
+        println!("{:<48} {:>8} {:>8} {:>8} {:>8} {:>8}  {ids}", short_name(name), s.same, s.pickle_equal, s.different, s.failed, s.not_encodable);
         if let Some(example) = &s.example {
             println!("    {example}");
         }
     }
+}
+
+/// An element type's name without its module paths, including inside generics
+/// (`Reply<…u8::MAX>>` stays readable): each `::` replaces the identifier before it with
+/// the part after it.
+fn short_name(name: &str) -> String {
+    let mut out = String::new();
+    for part in name.split("::") {
+        let ident = out.chars().rev().take_while(|c| c.is_alphanumeric() || *c == '_').count();
+        out.truncate(out.len() - ident);
+        out.push_str(part);
+    }
+    out
 }

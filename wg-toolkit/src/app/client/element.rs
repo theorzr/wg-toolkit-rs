@@ -2829,10 +2829,8 @@ fn encode_compressed_path(
     write: &mut dyn Write,
 ) -> io::Result<()> {
 
-    let invalid = |message: &str| io::Error::new(io::ErrorKind::InvalidData, format!("entity property path {path:?}: {message}"));
-
     let descend = match leaf {
-        PathLeaf::Single(_) => &path[..path.len().checked_sub(1).ok_or_else(|| invalid("empty"))?],
+        PathLeaf::Single(_) => &path[..path.len().checked_sub(1).ok_or_else(|| invalid_path(path, "empty"))?],
         PathLeaf::Slice { .. } => path,
     };
 
@@ -2841,10 +2839,10 @@ fn encode_compressed_path(
     let mut live: Option<&Value> = None;
 
     for step in descend {
-        let index = container.index_of(step).ok_or_else(|| invalid("a step not in its container"))?;
+        let index = container.index_of(step).ok_or_else(|| invalid_path(path, "a step not in its container"))?;
         bits.push((1, 1));
         bits.push((bits_required(container.count()), index));
-        let (_, child_ty) = container.child(index).ok_or_else(|| invalid("a step not in its container"))?;
+        let (_, child_ty) = container.child(index).ok_or_else(|| invalid_path(path, "a step not in its container"))?;
         // Same tracked value lookup as `walk_path`, for the `Array` lengths below.
         let live_child = match (&container, step) {
             (PathContainer::Top(_), EntityPropertyPathStep::Field(name)) => values.and_then(|values| values.get(name)),
@@ -2861,9 +2859,9 @@ fn encode_compressed_path(
             ContainerKind::Resolved(child) => child,
             ContainerKind::UnresolvedArray(elem_ty) => match live_child {
                 Some(Value::Seq(items)) => PathContainer::Seq(elem_ty, items.len() as u32),
-                _ => return Err(invalid("an Array whose live length isn't tracked")),
+                _ => return Err(invalid_path(path, "an Array whose live length isn't tracked")),
             },
-            ContainerKind::NotAContainer => return Err(invalid("a step into a non-container")),
+            ContainerKind::NotAContainer => return Err(invalid_path(path, "a step into a non-container")),
         };
         live = live_child;
     }
@@ -2872,16 +2870,16 @@ fn encode_compressed_path(
     let leaf_values: Vec<(&Value, &Ty)> = match leaf {
         PathLeaf::Single(value) => {
             let step = path.last().unwrap();
-            let index = container.index_of(step).ok_or_else(|| invalid("a leaf not in its container"))?;
+            let index = container.index_of(step).ok_or_else(|| invalid_path(path, "a leaf not in its container"))?;
             bits.push((bits_required(container.count()), index));
             vec![(value, container.child(index).unwrap().1)]
         }
         PathLeaf::Slice { start, end, values } => {
             let PathContainer::Seq(elem_ty, count) = container else {
-                return Err(invalid("a slice of something else than an Array"));
+                return Err(invalid_path(path, "a slice of something else than an Array"));
             };
             if start > end || end > count {
-                return Err(invalid("a slice outside the Array"));
+                return Err(invalid_path(path, "a slice outside the Array"));
             }
             let idx_bits = bits_required(count + 1);
             bits.push((idx_bits, start));
@@ -2904,6 +2902,11 @@ fn encode_compressed_path(
 
     Ok(())
 
+}
+
+/// The error of a path that can't be written, saying why.
+fn invalid_path(path: &[EntityPropertyPathStep], message: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, format!("entity property path {path:?}: {message}"))
 }
 
 /// Write a single value at `path` as a compressed path from the `top` property table,

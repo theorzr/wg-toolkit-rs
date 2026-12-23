@@ -807,7 +807,7 @@ impl<S: Deref<Target = Space>> World<S> {
     /// Draw its space's foliage to be debugged, as [`Self::foliage`] sees it: the hull of
     /// each plant around these points, the nearest [`DEBUG_FOLIAGE_PLANTS`] to each on the
     /// ground plane, standing or knocked down, as far as it fell yet.
-    pub fn debug_draw_foliage(&self, around: &[Vec3]) {
+    pub fn debug_draw_foliage(&self, around: impl Iterator<Item = Vec3>) {
 
         if !debug::draws(DebugChannel::Foliage) {
             return;
@@ -815,7 +815,7 @@ impl<S: Deref<Target = Space>> World<S> {
 
         // The plants around each point, the nearest first, each drawn once.
         let mut drawn = Vec::new();
-        for &point in around {
+        for point in around {
 
             let mut near = self.space.foliage.plants().iter()
                 .map(|plant| (Vec3::from(plant.transform.translation).xz().distance(point.xz()), plant))

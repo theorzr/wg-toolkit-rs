@@ -104,19 +104,22 @@ impl HeightMap {
     /// wound counter-clockwise seen from above, its normal up.
     fn cell_triangles(&self, x: usize, z: usize, chunk_size: f32, corner: Vec2) -> [[Vec3; 3]; 2] {
         let spacing = self.spacing(chunk_size);
-        let at = |x: usize, z: usize| {
-            let flat = corner + Vec2::new(x as f32 - VISIBLE_OFFSET as f32, z as f32 - VISIBLE_OFFSET as f32) * spacing;
-            Vec3::new(flat.x, self.get(x, z), flat.y)
-        };
-        let h00 = at(x, z);
-        let h10 = at(x + 1, z);
-        let h01 = at(x, z + 1);
-        let h11 = at(x + 1, z + 1);
+        let h00 = self.vertex(x, z, spacing, corner);
+        let h10 = self.vertex(x + 1, z, spacing, corner);
+        let h01 = self.vertex(x, z + 1, spacing, corner);
+        let h11 = self.vertex(x + 1, z + 1, spacing, corner);
         if (x ^ z) & 1 != 0 {
             [[h00, h01, h10], [h11, h10, h01]]
         } else {
             [[h00, h11, h10], [h00, h01, h11]]
         }
+    }
+
+    /// Where a sample is, in a chunk of samples of this spacing whose corner is at
+    /// `corner`.
+    fn vertex(&self, x: usize, z: usize, spacing: Vec2, corner: Vec2) -> Vec3 {
+        let flat = corner + Vec2::new(x as f32 - VISIBLE_OFFSET as f32, z as f32 - VISIBLE_OFFSET as f32) * spacing;
+        Vec3::new(flat.x, self.get(x, z), flat.y)
     }
 
     fn get(&self, x: usize, z: usize) -> f32 {
@@ -296,12 +299,13 @@ impl Terrain {
             fs.read(entry.path())?.read_to_end(&mut data)?;
             
             let mut archive = PackageReader::new(Cursor::new(data))?;
-            let context = |e: io::Error| io::Error::new(e.kind(), format!("{}: {e}", entry.path()));
-            let heights = HeightMap::decode(archive.read_by_name("terrain2/heights")?).map_err(context)?;
+            let heights = HeightMap::decode(archive.read_by_name("terrain2/heights")?)
+                .map_err(|e| chunk_error(&entry.path(), e))?;
+
             let grounds = match archive.read_by_name("terrain2/dominanttextures") {
-                Ok(file) => Some(GroundMap::decode(file).map_err(context)?),
+                Ok(file) => Some(GroundMap::decode(file).map_err(|e| chunk_error(&entry.path(), e))?),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-                Err(e) => return Err(context(e)),
+                Err(e) => return Err(chunk_error(&entry.path(), e)),
             };
             
             chunks.insert((x as i16, z as i16), Chunk { heights, grounds });
@@ -389,17 +393,21 @@ impl Terrain {
     /// slope over [`NORMAL_STEP`] either way, which is its triangle's away from their
     /// edges.
     pub fn normal_at(&self, x: f32, z: f32) -> Option<Vec3> {
-        let height = |x, z| self.height_at(x, z);
-        let center = height(x, z)?;
-        let east = height(x + NORMAL_STEP, z).unwrap_or(center);
-        let west = height(x - NORMAL_STEP, z).unwrap_or(center);
-        let north = height(x, z + NORMAL_STEP).unwrap_or(center);
-        let south = height(x, z - NORMAL_STEP).unwrap_or(center);
+        let center = self.height_at(x, z)?;
+        let east = self.height_at(x + NORMAL_STEP, z).unwrap_or(center);
+        let west = self.height_at(x - NORMAL_STEP, z).unwrap_or(center);
+        let north = self.height_at(x, z + NORMAL_STEP).unwrap_or(center);
+        let south = self.height_at(x, z - NORMAL_STEP).unwrap_or(center);
         Some(Vec3::new(west - east, 2.0 * NORMAL_STEP, south - north).normalize())
     }
 
 }
 
+
+/// An error of the chunk's file at this path, naming it.
+fn chunk_error(path: &str, error: io::Error) -> io::Error {
+    io::Error::new(error.kind(), format!("{path}: {error}"))
+}
 
 fn invalid<E: Into<Box<dyn std::error::Error + Send + Sync>>>(error: E) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, error)

@@ -125,7 +125,6 @@ impl Garage {
             let shells = vehicle.shells_value();
             let layout_key = wgtk::pickle!(((vehicle.descr.turret_int_descr().to_int()), (vehicle.descr.gun_int_descr().to_int())));
             let crew_ids = Value::List(crew.iter().copied().map(Value::from).collect());
-            let empty_layout = || wgtk::pickle!([[]]);
             for (table, value) in [
                 ("compDescr", Value::Bytes(vehicle.descr.encode())),
                 ("crew", crew_ids.clone()),
@@ -148,12 +147,9 @@ impl Garage {
             }
         }
 
-        let tables = |tables: BTreeMap<&str, BTreeMap<Value, Value>>| {
-            Value::dict(tables.into_iter().map(|(name, table)| (name, Value::Dict(table))))
-        };
         let mut inventory = BTreeMap::from([
-            (Value::from(ItemType::Vehicle as i64), tables(vehicles)),
-            (Value::from(ItemType::Tankman as i64), tables(tankmen)),
+            (Value::from(ItemType::Vehicle as i64), tables_value(vehicles)),
+            (Value::from(ItemType::Tankman as i64), tables_value(tankmen)),
             // `SkinInvData`: the skins by id, and those worn by tankman, which the
             // client reads without a default.
             (Value::from(ItemType::CrewSkin as i64), wgtk::pickle!({1: {}, 2: {}})),
@@ -198,7 +194,6 @@ impl Garage {
         let unlocks = self.vehicles.iter()
             .flat_map(|vehicle| [vehicle.descr.int_descr()].into_iter().chain(vehicle.descr.module_int_descrs()))
             .map(|cd| Value::from(cd.to_int()));
-        let set = |items: BTreeSet<Value>| Value::Set(items);
         wgtk::pickle!({
             "credits": CREDITS,
             "gold": GOLD,
@@ -209,10 +204,10 @@ impl Garage {
             "bpcoin": 0,
             "slots": SLOTS,
             "berths": BERTHS,
-            "unlocks": (set(unlocks.collect())),
-            "eliteVehicles": (set(BTreeSet::new())),
-            "multipliedXPVehs": (set(BTreeSet::new())),
-            "multipliedRankedBattlesVehs": (set(BTreeSet::new())),
+            "unlocks": (Value::Set(unlocks.collect())),
+            "eliteVehicles": (Value::Set(BTreeSet::new())),
+            "multipliedXPVehs": (Value::Set(BTreeSet::new())),
+            "multipliedRankedBattlesVehs": (Value::Set(BTreeSet::new())),
             "vehTypeXP": {},
             "vehTypeLocks": {},
             "globalVehicleLocks": {},
@@ -270,24 +265,38 @@ impl GarageVehicle {
 
 }
 
+/// The layout of a vehicle without any item of a kind.
+fn empty_layout() -> Value {
+    wgtk::pickle!([[]])
+}
+
+/// The tables of an item type, by name, as the client reads them.
+fn tables_value(tables: BTreeMap<&str, BTreeMap<Value, Value>>) -> Value {
+    Value::dict(tables.into_iter().map(|(name, table)| (name, Value::Dict(table))))
+}
+
 /// The personal missions of an account that has none.
 fn potapov_quests() -> Value {
-    let campaign = || wgtk::pickle!({
-        "lastIDs": {},
-        "rewards": ({}, {}),
-        "selected": (Value::Set(BTreeSet::new())),
-        "slots": 3,
-    });
     wgtk::pickle!({
         "activeCampaigns": [],
         // The progress of no quest.
         "compDescr": (Value::Bytes(Vec::new())),
         "lastActiveOperationID": None,
-        "regular": (campaign()),
-        "pm2": (campaign()),
-        "pm3": (campaign()),
-        "pm4": (campaign()),
+        "regular": (empty_campaign()),
+        "pm2": (empty_campaign()),
+        "pm3": (empty_campaign()),
+        "pm4": (empty_campaign()),
         "tiles": (Value::Set(BTreeSet::new())),
+    })
+}
+
+/// A campaign of personal missions with none selected.
+fn empty_campaign() -> Value {
+    wgtk::pickle!({
+        "lastIDs": {},
+        "rewards": ({}, {}),
+        "selected": (Value::Set(BTreeSet::new())),
+        "slots": 3,
     })
 }
 
@@ -334,22 +343,27 @@ impl Passports {
             .find(|group| group.get_child_string("sex").map(str::trim) == Some("male")
                 && group.get_child_boolean("notInShop") != Some(true))
             .ok_or_else(|| item_defs::invalid(format!("no group of men among the {nation_name} tankmen")))?;
-        // Ids are named `_<id>`.
-        let ids = |name: &str| -> io::Result<Vec<u16>> {
-            let ids = group.get_child_element(name).into_iter()
-                .flat_map(Element::iter_children_all)
-                .filter_map(|(key, _)| key.strip_prefix('_')?.parse().ok())
-                .collect::<Vec<_>>();
-            if ids.is_empty() {
-                return Err(item_defs::invalid(format!("no {name} for the {nation_name} tankmen")));
-            }
-            Ok(ids)
-        };
         Ok(Self {
-            first_names: ids("firstNames")?,
-            last_names: ids("lastNames")?,
-            icons: ids("icons")?,
+            first_names: Self::read_ids(group, "firstNames", nation_name)?,
+            last_names: Self::read_ids(group, "lastNames", nation_name)?,
+            icons: Self::read_ids(group, "icons", nation_name)?,
         })
+    }
+
+    /// The ids of this section of a nation's group of tankmen, each named `_<id>` there.
+    fn read_ids(group: &Element, name: &str, nation_name: &str) -> io::Result<Vec<u16>> {
+
+        let ids = group.get_child_element(name).into_iter()
+            .flat_map(Element::iter_children_all)
+            .filter_map(|(key, _)| key.strip_prefix('_')?.parse().ok())
+            .collect::<Vec<_>>();
+
+        if ids.is_empty() {
+            return Err(item_defs::invalid(format!("no {name} for the {nation_name} tankmen")));
+        }
+
+        Ok(ids)
+
     }
 
 }

@@ -1980,13 +1980,12 @@ impl BattleVehicle {
     /// secondary gun firing, and reloading. The shells fired.
     pub fn fire_secondary_due(&mut self, app: &mut base::App, battle: u32, driven: &Vehicle, now: f64) -> io::Result<Vec<Shot>> {
 
-        let Some(secondary_gun) = self.gun.secondary_gun() else { return Ok(Vec::new()) };
-        let barrel_starts = secondary_gun.def().barrels.iter()
-            .map(|&barrel| driven.turret.barrel_start(&driven.hull, barrel))
-            .collect::<Vec<_>>();
+        if self.gun.secondary_gun().is_none() {
+            return Ok(Vec::new());
+        }
 
         let aim = driven.turret.gun_aim(&driven.hull);
-        let mut shots = self.gun.fire_secondary_due(now, &aim, &barrel_starts);
+        let mut shots = self.gun.fire_secondary_due(now, &aim, |barrel| driven.turret.barrel_start(&driven.hull, barrel));
         if shots.is_empty() {
             return Ok(shots);
         }
@@ -2927,7 +2926,7 @@ impl BattleVehicle {
         &mut self,
         app: &mut base::App,
         battle: u32,
-        vehicles_infos: &[ComponentKey<schema::AvatarVehiclesInfo>],
+        vehicles_infos: impl Iterator<Item = ComponentKey<schema::AvatarVehiclesInfo>>,
         now: f64,
     ) -> io::Result<()> {
 
@@ -3074,7 +3073,12 @@ impl BattleVehicle {
     }
 
     /// Every client lists it destroyed by a shot, by whom, see [`Self::mark_destroyed`].
-    pub fn mark_killed(&mut self, app: &mut base::App, vehicles_infos: &[ComponentKey<schema::AvatarVehiclesInfo>], killer: EntityId) -> io::Result<()> {
+    pub fn mark_killed(
+        &mut self,
+        app: &mut base::App,
+        vehicles_infos: impl Iterator<Item = ComponentKey<schema::AvatarVehiclesInfo>>,
+        killer: EntityId,
+    ) -> io::Result<()> {
         self.mark_destroyed(app, vehicles_infos, killer, AttackReason::Shot)
     }
 
@@ -3084,7 +3088,7 @@ impl BattleVehicle {
     fn mark_destroyed(
         &mut self,
         app: &mut base::App,
-        vehicles_infos: &[ComponentKey<schema::AvatarVehiclesInfo>],
+        vehicles_infos: impl Iterator<Item = ComponentKey<schema::AvatarVehiclesInfo>>,
         killer: EntityId,
         reason: AttackReason,
     ) -> io::Result<()> {
@@ -3102,7 +3106,7 @@ impl BattleVehicle {
         info.isAlive = false;
         info.__generation += 1;
         let index = self.info_index;
-        for &vehicles_info in vehicles_infos {
+        for vehicles_info in vehicles_infos {
             let mut vehicles_info = app.component(vehicles_info)?;
             vehicles_info.set_vehiclesInfo_at(info_path(index, "deathInfo"), Some(death.clone()))?;
             vehicles_info.set_vehiclesInfo_at(info_path(index, "isAlive"), false)?;
@@ -3127,7 +3131,7 @@ impl BattleVehicle {
     pub fn count_kill(
         &mut self,
         app: &mut base::App,
-        vehicles_infos: &[ComponentKey<schema::AvatarVehiclesInfo>],
+        vehicles_infos: impl Iterator<Item = ComponentKey<schema::AvatarVehiclesInfo>>,
         target: EntityId,
     ) -> io::Result<()> {
 
@@ -3137,7 +3141,7 @@ impl BattleVehicle {
         info.frags += 1;
         info.__generation += 1;
         let index = self.info_index;
-        for &vehicles_info in vehicles_infos {
+        for vehicles_info in vehicles_infos {
             let mut vehicles_info = app.component(vehicles_info)?;
             vehicles_info.set_vehiclesInfo_at(info_path(index, "frags"), info.frags)?;
             vehicles_info.set_vehiclesInfo_at(info_path(index, "__generation"), info.__generation)?;

@@ -387,17 +387,17 @@ impl BaseServer {
             .map_err(|e| format!("Failed to open resource filesystem: {e}"))?;
         let maps = MapRegistry::load(&fs, &args.map)?;
 
-        let load_vehicle = |vehicle: &String| {
-            let (nation, name) = vehicle.split_once(':')
-                .ok_or_else(|| format!("Expected <nation>:<name>, got {vehicle}"))?;
-            VehicleDef::load(&fs, nation, name).map_err(|e| format!("Failed to load vehicle {vehicle}: {e}"))
-        };
+        let vehicles = args.give_vehicle.iter()
+            .map(|vehicle| load_vehicle(&fs, vehicle))
+            .collect::<CliResult<Vec<_>>>()?;
+        let bot_vehicle_defs = args.bot_vehicle.iter()
+            .map(|vehicle| load_vehicle(&fs, vehicle))
+            .collect::<CliResult<Vec<_>>>()?;
 
-        let vehicles = args.give_vehicle.iter().map(load_vehicle).collect::<CliResult<Vec<_>>>()?;
         let battle_options = BattleOptions {
             team_size: args.team_size,
             same_team: args.same_team,
-            bot_vehicle_defs: args.bot_vehicle.iter().map(load_vehicle).collect::<CliResult<Vec<_>>>()?,
+            bot_vehicle_defs,
             debug_draw: DebugChannels::of(&args.debug_draw),
             enemy_distance: args.enemy_distance,
             spawn: args.spawn.map(|(x, z, yaw)| (Vec2::new(x, z), yaw.to_radians())),
@@ -1786,10 +1786,10 @@ impl BaseServer {
                 courier.mail(account_id, &AccountMail::Fight { battle: pending.id, vehicle_id });
             }
 
-            let fighters = pending.fighters.keys().copied().collect::<Vec<_>>();
             if let Some(prebattle) = pending.prebattle.and_then(|id| self.prebattles.get_mut(&id)) {
                 let mut courier = AccountCourier::new(&mut self.app, &self.link);
-                if let Err(e) = prebattle.battle_started(&mut courier, &fighters) {
+                let started = prebattle.battle_started(&mut courier, |account_id| pending.fighters.contains_key(&account_id));
+                if let Err(e) = started {
                     warn!(battle = pending.id, "Failed to tell a prebattle its battle started: {e}");
                 }
             }
@@ -2492,6 +2492,13 @@ pub struct VehicleLoadout {
     target_designator_def: Option<TargetDesignatorDef>,
 }
 
+/// Load the vehicle named so on the command line, `<nation>:<name>`.
+fn load_vehicle(fs: &ResFilesystem, vehicle: &str) -> CliResult<VehicleDef> {
+    let (nation, name) = vehicle.split_once(':')
+        .ok_or_else(|| format!("Expected <nation>:<name>, got {vehicle}"))?;
+    VehicleDef::load(fs, nation, name).map_err(|e| format!("Failed to load vehicle {vehicle}: {e}"))
+}
+
 /// The client version the server requires, which the client checks against the
 /// default of the same property in its own `AccountVersion.def`, so it is the game's.
 fn required_version(fs: &ResFilesystem) -> io::Result<String> {
@@ -2846,7 +2853,15 @@ fn vehicle_health_info(entity_id: EntityId, health: i64) -> schema::VehicleHealt
 /// The `vehicleAmmoList` of a vehicle with these shells, by integer descriptor, count
 /// and count in the magazine, and the standard consumables.
 fn ammo_list(shells: impl Iterator<Item = (i64, u32, u32)>) -> Vec<schema::VehicleAmmo> {
-    let ammo = |compact_descr: i64, quantity: u16, in_clip: u16, stage: u16, total_time: i16| schema::VehicleAmmo {
+    shells
+        .map(|(cd, count, in_magazine)| vehicle_ammo(cd, count as u16, in_magazine as u16, 0, 0))
+        .chain(CONSUMABLES.iter().map(|&cd| vehicle_ammo(cd, u16::MAX, 3, 3, 60)))
+        .collect()
+}
+
+/// An entry of `vehicleAmmoList`, of a shell or a consumable by integer descriptor.
+fn vehicle_ammo(compact_descr: i64, quantity: u16, in_clip: u16, stage: u16, total_time: i16) -> schema::VehicleAmmo {
+    schema::VehicleAmmo {
         compactDescr: compact_descr as i32,
         endTime: 0.0,
         index: 0,
@@ -2854,11 +2869,7 @@ fn ammo_list(shells: impl Iterator<Item = (i64, u32, u32)>) -> Vec<schema::Vehic
         quantity,
         quantityInClip: in_clip,
         totalTime: total_time,
-    };
-    shells
-        .map(|(cd, count, in_magazine)| ammo(cd, count as u16, in_magazine as u16, 0, 0))
-        .chain(CONSUMABLES.iter().map(|&cd| ammo(cd, u16::MAX, 3, 3, 60)))
-        .collect()
+    }
 }
 
 /// The `vehicleGunReloadTime` of a gun reloading in `base_time` seconds, done at game

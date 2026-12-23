@@ -75,12 +75,6 @@ impl ItemPrices {
                 ids.insert(kind.0, kind_ids);
             }
 
-            let module = |kind: &str, name: &str, item_type| -> io::Result<IntCompactDescr> {
-                let id = ids[kind].get(name).copied()
-                    .ok_or_else(|| item_defs::invalid(format!("no id for {kind} {name} in {nation_name}")))?;
-                Ok(IntCompactDescr { item_type, nation, id })
-            };
-
             // Vehicles, and the modules they define themselves rather than share.
             let list = item_defs::read_xml(fs, &format!("{dir}/list.xml"))?;
             for (name, vehicle) in elements(Some(&list)) {
@@ -94,12 +88,12 @@ impl ItemPrices {
                 let vehicle = item_defs::read_xml(fs, &format!("{dir}/{name}.xml"))?;
                 for &(section, kind, item_type) in MODULES {
                     for (module_name, def) in local(vehicle.get_child_element(section)) {
-                        prices.add(module(kind, module_name, item_type)?, def);
+                        prices.add(module_descr(&ids[kind], nation, item_type, module_name)?, def);
                     }
                 }
                 for (_, turret) in elements(vehicle.get_child_element("turrets0")) {
                     for (gun_name, gun) in local(turret.get_child_element("guns")) {
-                        prices.add(module("guns", gun_name, ItemType::Gun)?, gun);
+                        prices.add(module_descr(&ids["guns"], nation, ItemType::Gun, gun_name)?, gun);
                     }
                 }
             }
@@ -152,6 +146,13 @@ impl ItemPrices {
         }
     }
 
+}
+
+/// The descriptor of a nation's module, its id from those of its kind by name.
+fn module_descr(ids: &HashMap<String, u16>, nation: u8, item_type: ItemType, name: &str) -> io::Result<IntCompactDescr> {
+    let id = ids.get(name).copied()
+        .ok_or_else(|| item_defs::invalid(format!("no id for {item_type:?} {name} in {}", NATIONS[usize::from(nation)])))?;
+    Ok(IntCompactDescr { item_type, nation, id })
 }
 
 /// The child elements of a section, if any.

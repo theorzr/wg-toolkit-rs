@@ -36,9 +36,6 @@ impl Shop {
 
 fn shop(prices: &ItemPrices) -> Value {
 
-    let per_nation = |value: Value| Value::List(vec![value; NATIONS.len()]);
-    let empty_set = || Value::Set(BTreeSet::new());
-
     let item_prices = Value::Dict(prices.prices.iter()
         .map(|(cd, price)| (Value::from(cd.to_int()), Value::dict([(price.currency, Value::from(price.amount))])))
         .collect());
@@ -128,4 +125,14 @@ fn shop(prices: &ItemPrices) -> Value {
         "winXPFactorMode": 0,
     })
 
+}
+
+/// An empty set.
+fn empty_set() -> Value {
+    Value::Set(BTreeSet::new())
+}
+
+/// A list of this value for each nation.
+fn per_nation(value: Value) -> Value {
+    Value::List(vec![value; NATIONS.len()])
 }

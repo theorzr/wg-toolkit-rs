@@ -3287,23 +3287,28 @@ fn read_armor(materials: &Element, armor: &Element) -> HashMap<String, ArmorMate
                 pxml::Value::Element(element) => (element.value.as_float()?, Some(&**element)),
                 value => (value.as_float()?, None),
             };
-            let flag = |param: &str| overrides.and_then(|o| o.get_child_boolean(param))
-                .or_else(|| default.get_child_boolean(param))
-                .unwrap_or(false);
             let material = ArmorMaterial {
                 armor: thickness,
                 vehicle_damage_factor: overrides.and_then(|o| o.get_child_float("vehicleDamageFactor"))
                     .or_else(|| default.get_child_float("vehicleDamageFactor"))
                     .unwrap_or(0.0),
-                use_hit_angle: flag("useHitAngle"),
-                may_ricochet: flag("mayRicochet"),
-                check_caliber_for_ricochet: flag("checkCaliberForRicochet"),
-                check_caliber_for_hit_angle_norm: flag("checkCaliberForHitAngleNorm"),
-                collide_once_only: flag("collideOnceOnly"),
+                use_hit_angle: material_flag(overrides, default, "useHitAngle"),
+                may_ricochet: material_flag(overrides, default, "mayRicochet"),
+                check_caliber_for_ricochet: material_flag(overrides, default, "checkCaliberForRicochet"),
+                check_caliber_for_hit_angle_norm: material_flag(overrides, default, "checkCaliberForHitAngleNorm"),
+                collide_once_only: material_flag(overrides, default, "collideOnceOnly"),
             };
             Some((name.clone(), material))
         })
         .collect()
+}
+
+/// A flag of an armour material, false if not given: the armour section's own,
+/// `overrides`, else the game's default for it.
+fn material_flag(overrides: Option<&Element>, default: &Element, param: &str) -> bool {
+    overrides.and_then(|overrides| overrides.get_child_boolean(param))
+        .or_else(|| default.get_child_boolean(param))
+        .unwrap_or(false)
 }
 
 /// How the vehicle `name` aims with its default turret and gun, as its definition
@@ -3482,57 +3487,44 @@ fn mobility(
     [bounds, turret_bounds]: [[Vec3; 2]; 2],
 ) -> io::Result<MobilityDef> {
 
-    let missing = |what: &str| invalid(format!("{name} has no {what}"));
-    let first = |section: &str| vehicle.get_child_element(section)
-        .and_then(|section| section.iter_children_all().next())
-        .ok_or_else(|| missing(section));
-    // A module's own value, else its shared definition's.
-    let module_float = |section: &str, kind: &str, key: &str| -> io::Result<f32> {
-        let (module, own) = first(section)?;
-        if let Some(value) = own.as_element().and_then(|own| own.get_child_float(key)) {
-            return Ok(value);
-        }
-        read_xml(fs, &format!("{dir}/components/{kind}.xml"))?
-            .get_child_element("shared")
-            .and_then(|shared| shared.get_child_element(module))
-            .and_then(|shared| shared.get_child_float(key))
-            .ok_or_else(|| missing(&format!("{key} for {module}")))
-    };
-
-    let (_, chassis) = first("chassis")?;
-    let chassis = chassis.as_element().ok_or_else(|| missing("chassis"))?;
-    let chassis_float = |key: &str| chassis.get_child_float(key).ok_or_else(|| missing(&format!("chassis {key}")));
+    let (_, chassis) = named_default_module(name, vehicle, "chassis")?;
+    let chassis = chassis.as_element().ok_or_else(|| missing_from(name, "chassis"))?;
     let terrain_resistance = chassis.get_child("terrainResistance").and_then(pxml::Value::as_vec3)
-        .ok_or_else(|| missing("chassis terrainResistance"))?;
+        .ok_or_else(|| missing_from(name, "chassis terrainResistance"))?;
     let carrying_point = chassis.get_child("topRightCarryingPoint").and_then(pxml::Value::as_vec2)
-        .ok_or_else(|| missing("chassis topRightCarryingPoint"))?;
+        .ok_or_else(|| missing_from(name, "chassis topRightCarryingPoint"))?;
 
     // What the client keeps of the server's physics, by module name.
     let physics = vehicle.get_child_element("physics").and_then(|physics| physics.get_child_element("detailed"));
-    let (engine_name, _) = first("engines")?;
-    let (chassis_name, _) = first("chassis")?;
+    let (engine_name, _) = named_default_module(name, vehicle, "engines")?;
+    let (chassis_name, _) = named_default_module(name, vehicle, "chassis")?;
     let engine_power = match physics.and_then(|physics| physics.get_child_value_at(&["engines", engine_name.as_str(), "smplEnginePower"])).and_then(pxml::Value::as_float) {
         Some(power) => power,
-        None => module_float("engines", "engines", "power")?,
+        None => module_float(fs, dir, name, vehicle, "engines", "power")?,
     };
     let rolling_friction = ["firm", "medium", "soft"].map(|ground| physics
         .and_then(|physics| physics.get_child_value_at(&["chassis", chassis_name.as_str(), "grounds", ground, "rollingFriction"]))
         .and_then(pxml::Value::as_float));
     let [Some(firm), Some(medium), Some(soft)] = rolling_friction else {
-        return Err(missing("rolling friction in its physics section"));
+        return Err(missing_from(name, "rolling friction in its physics section"));
     };
 
     let hull_weight = vehicle.get_child_element("hull").and_then(|hull| hull.get_child_float("weight"))
-        .ok_or_else(|| missing("hull weight"))?;
-    let turret_weight = turret.get_child_float("weight").ok_or_else(|| missing("turret weight"))?;
+        .ok_or_else(|| missing_from(name, "hull weight"))?;
+    let turret_weight = turret.get_child_float("weight").ok_or_else(|| missing_from(name, "turret weight"))?;
     let gun_weight = own_gun.and_then(|gun| gun.get_child_float("weight")).or_else(|| gun.get_child_float("weight"))
-        .ok_or_else(|| missing("gun weight"))?;
-    let weight = hull_weight + chassis_float("weight")? + turret_weight + gun_weight
-        + module_float("engines", "engines", "weight")?
-        + module_float("fuelTanks", "fuelTanks", "weight")?
-        + module_float("radios", "radios", "weight")?;
+        .ok_or_else(|| missing_from(name, "gun weight"))?;
+    let chassis_weight = chassis.get_child_float("weight")
+        .ok_or_else(|| missing_from(name, "chassis weight"))?;
+    let weight = hull_weight + chassis_weight + turret_weight + gun_weight
+        + module_float(fs, dir, name, vehicle, "engines", "weight")?
+        + module_float(fs, dir, name, vehicle, "fuelTanks", "weight")?
+        + module_float(fs, dir, name, vehicle, "radios", "weight")?;
 
-    let rotation_speed = chassis_float("rotationSpeed")?.to_radians();
+    let rotation_speed = chassis.get_child_float("rotationSpeed")
+        .ok_or_else(|| missing_from(name, "chassis rotationSpeed"))?
+        .to_radians();
+
     let wheels = read_wheels(fs, chassis)
         .inspect_err(|e| warn!(vehicle = name, "Failed to read a chassis' wheels: {e}"))
         .ok()
@@ -3553,6 +3545,43 @@ fn mobility(
         wheels,
         general_wheels,
     })
+
+}
+
+/// The default module of a section of the vehicle `name`, its first one, with its name.
+fn named_default_module<'a>(name: &str, vehicle: &'a Element, section: &str) -> io::Result<&'a (String, pxml::Value)> {
+    vehicle.get_child_element(section)
+        .and_then(|section| section.iter_children_all().next())
+        .ok_or_else(|| missing_from(name, section))
+}
+
+/// The error of something the definition of the vehicle `name` should have.
+fn missing_from(name: &str, what: &str) -> io::Error {
+    invalid(format!("{name} has no {what}"))
+}
+
+/// A number of the default module of a section of the vehicle `name`: the vehicle's own
+/// value for it, else that of the module its nation's vehicles share, in the file named
+/// after the section.
+fn module_float(
+    fs: &ResFilesystem,
+    dir: &str,
+    name: &str,
+    vehicle: &Element,
+    section: &str,
+    key: &str,
+) -> io::Result<f32> {
+
+    let (module, own) = named_default_module(name, vehicle, section)?;
+    if let Some(value) = own.as_element().and_then(|own| own.get_child_float(key)) {
+        return Ok(value);
+    }
+
+    read_xml(fs, &format!("{dir}/components/{section}.xml"))?
+        .get_child_element("shared")
+        .and_then(|shared| shared.get_child_element(module))
+        .and_then(|shared| shared.get_child_float(key))
+        .ok_or_else(|| missing_from(name, &format!("{key} for {module}")))
 
 }
 

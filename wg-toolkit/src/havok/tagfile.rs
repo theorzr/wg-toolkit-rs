@@ -112,13 +112,12 @@ impl Tagfile {
         }
         let type_strings = type_strings.ok_or(DeError::MissingSection("TST1"))?;
         let field_strings = field_strings.ok_or(DeError::MissingSection("FST1"))?;
-        let string = |strings: &[String], index: u64| strings.get(index as usize).cloned().ok_or(DeError::InvalidString(index));
 
         let mut names = Varints(type_names.ok_or(DeError::MissingSection("TNA1"))?);
         let count = names.next()? as usize;
         let mut types: Vec<Type> = (0..count).map(|_| Type::default()).collect();
         for ty in types.iter_mut().skip(1) {
-            ty.name = string(&type_strings, names.next()?)?;
+            ty.name = string_at(&type_strings, names.next()?)?;
             // Template arguments: we only need the types' layouts, which do not use them.
             for _ in 0..names.next()? {
                 names.next()?;
@@ -154,7 +153,7 @@ impl Tagfile {
             }
             if flags & 0x20 != 0 {
                 for _ in 0..bodies.next()? & 0xFFFF {
-                    let name = string(&field_strings, bodies.next()?)?;
+                    let name = string_at(&field_strings, bodies.next()?)?;
                     bodies.next()?; // Member flags
                     let offset = bodies.next()? as usize;
                     let ty = bodies.next()? as usize;
@@ -179,12 +178,11 @@ impl Tagfile {
                 continue;
             }
             for item in content.chunks_exact(12) {
-                let word = |i: usize| u32::from_le_bytes(item[i..i + 4].try_into().unwrap()) as usize;
                 items.push(Item {
-                    ty: word(0) & 0xFFFFFF,
-                    single: word(0) >> 24 & 0x10 != 0,
-                    offset: word(4),
-                    count: word(8),
+                    ty: word_at(item, 0) & 0xFFFFFF,
+                    single: word_at(item, 0) >> 24 & 0x10 != 0,
+                    offset: word_at(item, 4),
+                    count: word_at(item, 8),
                 });
             }
         }
@@ -561,6 +559,16 @@ fn sections(mut bytes: &[u8]) -> impl Iterator<Item = Result<([u8; 4], &[u8]), D
 /// The null-terminated strings of a strings section.
 fn strings(bytes: &[u8]) -> Vec<String> {
     bytes.split(|&b| b == 0).map(|s| String::from_utf8_lossy(s).into_owned()).collect()
+}
+
+/// The string at this index of a strings section.
+fn string_at(strings: &[String], index: u64) -> Result<String, DeError> {
+    strings.get(index as usize).cloned().ok_or(DeError::InvalidString(index))
+}
+
+/// The little-endian `u32` at this offset of an item.
+fn word_at(item: &[u8], offset: usize) -> usize {
+    u32::from_le_bytes(item[offset..offset + 4].try_into().unwrap()) as usize
 }
 
 /// The variable-length integers of a types section: the first byte's high bits give the

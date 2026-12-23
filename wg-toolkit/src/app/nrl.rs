@@ -353,21 +353,16 @@ impl NrlTree {
             }
         }
 
-        // A path from a property table always starts with the property it names.
-        let property = |path: &mut Vec<EntityPropertyPathStep>| match path.remove(0) {
-            EntityPropertyPathStep::Field(property) => property,
-            EntityPropertyPathStep::Index(_) => unreachable!("a path from a property table starts with a property"),
-        };
         Ok(match outcome? {
             PathOutcome::Single { mut path, value } =>
                 NrlChange::Nested {
-                    property: property(&mut path),
+                    property: take_property(&mut path),
                     path,
                     value,
                 },
             PathOutcome::Slice { mut path, start, end, values } =>
                 NrlChange::Slice {
-                    property: property(&mut path),
+                    property: take_property(&mut path),
                     path,
                     start,
                     end,
@@ -444,6 +439,15 @@ fn read_node_id(read: &mut &[u8]) -> io::Result<u16> {
     let mut bytes = [0; 2];
     io::Read::read_exact(read, &mut bytes)?;
     Ok(u16::from_be_bytes(bytes))
+}
+
+/// Take the first step out of a path from a property table, which is always the property
+/// it names.
+fn take_property(path: &mut Vec<EntityPropertyPathStep>) -> Arc<str> {
+    match path.remove(0) {
+        EntityPropertyPathStep::Field(property) => property,
+        EntityPropertyPathStep::Index(_) => unreachable!("a path from a property table starts with a property"),
+    }
 }
 
 fn invalid(message: String) -> io::Error {

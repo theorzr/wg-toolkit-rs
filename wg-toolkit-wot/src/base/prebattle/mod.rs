@@ -1234,13 +1234,14 @@ impl Prebattle {
         ChatAction::unit_server_message(text, error).send_to_accounts(courier, self.account_ids())
     }
 
-    /// Its battle started with the players of these account ids, switched into it: they
+    /// Its battle started with the players whose account ids fight in it, as `fights`
+    /// tells, switched into it: they
     /// are away in it, their accounts gone, which the others are told, until they come
     /// back, see [`Self::rejoin`]. Both teams are not ready again.
-    pub fn battle_started(&mut self, courier: &mut AccountCourier<'_>, fighters: &[u64]) -> io::Result<()> {
+    pub fn battle_started(&mut self, courier: &mut AccountCourier<'_>, fights: impl Fn(u64) -> bool) -> io::Result<()> {
 
         for member in &mut self.members {
-            let fighting = member.account_id().is_some_and(|account_id| fighters.contains(&account_id));
+            let fighting = member.account_id().is_some_and(&fights);
             if fighting {
                 member.control = PrebattleMemberControl::InBattle;
                 member.state = PrebattleAccountState::IN_BATTLE;

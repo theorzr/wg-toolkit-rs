@@ -206,12 +206,11 @@ impl ScriptType for Pickle {
         }
     }
     fn from_value(value: Value) -> Option<Self> {
-        let unpickle = |raw: Vec<u8>| pickle::from_bytes(&raw).ok();
         Some(Self(match value {
             Value::String(StringValue::Python(value)) |
             Value::Python(PythonValue::Decoded(value)) => value,
             Value::String(StringValue::Raw(raw)) |
-            Value::Python(PythonValue::Raw(raw)) => unpickle(raw)?,
+            Value::Python(PythonValue::Raw(raw)) => pickle::from_bytes(&raw).ok()?,
             _ => return None,
         }))
     }
@@ -479,35 +478,11 @@ pub fn bind<S: Schema>(dispatch: &EntityDispatch) -> Result<Bound, BindError> {
 
     let mut errors = Vec::new();
 
-    let mut bind_methods = |kind: &str, decls: &[MethodDecl], table: &[MethodDef]| -> Vec<u16> {
-        decls.iter().filter_map(|decl| {
-            let Some(exposed_id) = table.iter().position(|def| &*def.name == decl.name) else {
-                errors.push(format!("no {kind} method {}", decl.name));
-                return None;
-            };
-            let def = &table[exposed_id];
-            if def.args.len() != decl.args.len() {
-                errors.push(format!("{kind} method {} takes {} arguments, not {}", decl.name, def.args.len(), decl.args.len()));
-            }
-            for (i, (ty, arg)) in def.args.iter().zip(decl.args).enumerate() {
-                if !(arg.check)(ty) {
-                    errors.push(format!("{kind} method {} argument {i} is a {}, not a {}", decl.name, describe(ty), (arg.name)()));
-                }
-            }
-            Some(exposed_id as u16)
-        }).collect()
-    };
-
-    let client_methods = bind_methods("client", S::CLIENT_METHODS, &dispatch.client_methods);
-    let by_exposed_id = |exposed_ids: Vec<u16>, len: usize| {
-        let mut indices = vec![None; len];
-        for (index, exposed_id) in exposed_ids.into_iter().enumerate() {
-            indices[exposed_id as usize] = Some(index as u16);
-        }
-        indices
-    };
-    let base_methods = by_exposed_id(bind_methods("base", S::BASE_METHODS, &dispatch.base_methods), dispatch.base_methods.len());
-    let cell_methods = by_exposed_id(bind_methods("cell", S::CELL_METHODS, &dispatch.cell_methods), dispatch.cell_methods.len());
+    let client_methods = bind_methods("client", S::CLIENT_METHODS, &dispatch.client_methods, &mut errors);
+    let base_methods = bind_methods("base", S::BASE_METHODS, &dispatch.base_methods, &mut errors);
+    let base_methods = by_exposed_id(base_methods, dispatch.base_methods.len());
+    let cell_methods = bind_methods("cell", S::CELL_METHODS, &dispatch.cell_methods, &mut errors);
+    let cell_methods = by_exposed_id(cell_methods, dispatch.cell_methods.len());
 
     let properties = S::PROPERTIES.iter().filter_map(|decl| {
         let Some(exposed_id) = dispatch.properties.iter().position(|def| &*def.name == decl.name) else {
@@ -540,6 +515,42 @@ pub fn bind<S: Schema>(dispatch: &EntityDispatch) -> Result<Bound, BindError> {
         Err(BindError { schema: S::NAME, errors })
     }
 
+}
+
+/// The exposed ids of the declared methods of this kind in its dispatch table, in their
+/// order, those that don't bind left out, each with an error saying why.
+fn bind_methods(kind: &str, decls: &[MethodDecl], table: &[MethodDef], errors: &mut Vec<String>) -> Vec<u16> {
+    decls.iter().filter_map(|decl| {
+        let Some(exposed_id) = table.iter().position(|def| &*def.name == decl.name) else {
+            errors.push(format!("no {kind} method {}", decl.name));
+            return None;
+        };
+        let def = &table[exposed_id];
+        if def.args.len() != decl.args.len() {
+            errors.push(format!("{kind} method {} takes {} arguments, not {}", decl.name, def.args.len(), decl.args.len()));
+        }
+        for (i, (ty, arg)) in def.args.iter().zip(decl.args).enumerate() {
+            if !(arg.check)(ty) {
+                errors.push(format!("{kind} method {} argument {i} is a {}, not a {}", decl.name, describe(ty), (arg.name)()));
+            }
+        }
+        Some(exposed_id as u16)
+    }).collect()
+}
+
+/// The index of each declared method by exposed id, in a dispatch table of `len` methods,
+/// from their exposed ids in declared order.
+fn by_exposed_id(exposed_ids: Vec<u16>, len: usize) -> Vec<Option<u16>> {
+    let mut indices = vec![None; len];
+    for (index, exposed_id) in exposed_ids.into_iter().enumerate() {
+        indices[exposed_id as usize] = Some(index as u16);
+    }
+    indices
+}
+
+/// The error of a path leading to no value in this property.
+fn no_value_at(path: &[PathStep], property: &str) -> io::Error {
+    io_invalid_data(format_args!("no value at {path:?} in {property}"))
 }
 
 /// The schemas of entity types, or of component types, registered with an app, by type
@@ -970,22 +981,21 @@ impl RawEntity<'_> {
 
         let exposed_id = self.bound.properties[index];
         let def = &self.dispatch.properties[exposed_id as usize];
-        let invalid = || io_invalid_data(format_args!("no value at {path:?} in {}", def.name));
         let ty = path.iter().try_fold(&def.ty, |ty, step| match (kind(ty), step) {
             (TyKind::Dict(dict), PathStep::Field(name)) => dict.properties.iter().find(|prop| prop.name == *name).map(|prop| &prop.ty),
             (TyKind::Array(seq) | TyKind::Tuple(seq), PathStep::Index(_)) => Some(&seq.ty),
             _ => None,
-        }).ok_or_else(invalid)?;
+        }).ok_or_else(|| no_value_at(&path, &def.name))?;
         let value = value.into_value(ty);
         let own_client = def.is_own_client();
 
-        let root = self.properties[exposed_id as usize].as_mut().ok_or_else(invalid)?;
+        let root = self.properties[exposed_id as usize].as_mut().ok_or_else(|| no_value_at(&path, &def.name))?;
         let before = root.clone();
         let slot = path.iter().try_fold(root, |value, step| match (value, step) {
             (Value::Dict(dict), PathStep::Field(name)) => dict.get_mut(name),
             (Value::Seq(items), PathStep::Index(index)) => items.get_mut(*index as usize),
             _ => None,
-        }).ok_or_else(invalid)?;
+        }).ok_or_else(|| no_value_at(&path, &def.name))?;
         *slot = value.clone();
 
         self.emit(EntityEventKind::Nested { exposed_id, path, value, before }, own_client)
@@ -1125,20 +1135,20 @@ impl RawComponent<'_> {
     pub fn set_property_at<V: ScriptType>(&mut self, index: usize, path: Vec<PathStep>, value: V) -> io::Result<()> {
 
         let property = self.bound.properties[index];
-        let invalid = || io_invalid_data(format_args!("no value at {path:?}"));
-        let ty = path.iter().try_fold(&self.dispatch.properties[usize::from(property)].ty, |ty, step| match (kind(ty), step) {
+        let def = &self.dispatch.properties[usize::from(property)];
+        let ty = path.iter().try_fold(&def.ty, |ty, step| match (kind(ty), step) {
             (TyKind::Dict(dict), PathStep::Field(name)) => dict.properties.iter().find(|prop| prop.name == *name).map(|prop| &prop.ty),
             (TyKind::Array(seq) | TyKind::Tuple(seq), PathStep::Index(_)) => Some(&seq.ty),
             _ => None,
-        }).ok_or_else(invalid)?;
+        }).ok_or_else(|| no_value_at(&path, &def.name))?;
         let value = value.into_value(ty);
 
-        let root = self.state.values[usize::from(property)].as_mut().ok_or_else(invalid)?;
+        let root = self.state.values[usize::from(property)].as_mut().ok_or_else(|| no_value_at(&path, &def.name))?;
         let slot = path.iter().try_fold(root, |value, step| match (value, step) {
             (Value::Dict(dict), PathStep::Field(name)) => dict.get_mut(name),
             (Value::Seq(items), PathStep::Index(index)) => items.get_mut(*index as usize),
             _ => None,
-        }).ok_or_else(invalid)?;
+        }).ok_or_else(|| no_value_at(&path, &def.name))?;
         *slot = value.clone();
 
         self.state.events.push(ComponentEvent::SetAt { property, path, value });
@@ -1152,6 +1162,12 @@ impl RawComponent<'_> {
         V::from_value(self.state.values[usize::from(property)].clone()?)
     }
 
+}
+
+/// Mark the child at this index as present in a presence mask, see
+/// [`ComponentState::create`].
+fn mark_present(present: &mut [u8], index: usize) {
+    present[index / 8] |= 1 << (index % 8);
 }
 
 /// Insert at `start` the packed length of what follows it in an update record.
@@ -1417,26 +1433,26 @@ impl ComponentState {
         // The children present, in order, each with a bit in the presence mask.
         let mut present = vec![0u8; count.div_ceil(8)];
         let mut children = Vec::new();
-        let mut add = |index: usize, child| {
-            present[index / 8] |= 1 << (index % 8);
-            children.push((ids[index], child));
-        };
-
         for (index, value) in self.values.iter().enumerate() {
             if let Some(value) = value {
-                add(index, NrlChild::Property {
+                mark_present(&mut present, index);
+                children.push((ids[index], NrlChild::Property {
                     name: Arc::clone(&dispatch.properties[index].name),
                     value: value.clone(),
-                });
+                }));
             }
         }
         for (method_index, def) in dispatch.client_methods.iter().enumerate() {
-            add(self.values.len() + method_index, NrlChild::Method {
+            let index = self.values.len() + method_index;
+            mark_present(&mut present, index);
+            children.push((ids[index], NrlChild::Method {
                 name: Arc::clone(&def.name),
                 method_index: method_index as u32,
-            });
+            }));
         }
-        add(count - 1, NrlChild::Trailing);
+
+        mark_present(&mut present, count - 1);
+        children.push((ids[count - 1], NrlChild::Trailing));
 
         Ok(NrlMessage {
             node_id: self.node,
@@ -2119,6 +2135,10 @@ mod tests {
         }
     }
 
+    fn known_call(exposed_id: u16, args: Vec<Value>) -> MethodCall {
+        MethodCall::Known { exposed_id, name: "".into(), args }
+    }
+
     fn method(name: &str, args: Vec<Ty>) -> MethodDef {
         MethodDef {
             name: name.into(),
@@ -2242,11 +2262,10 @@ mod tests {
     #[test]
     fn decodes_calls_into_their_enum() {
         let bound = bind::<Tank>(&dispatch()).unwrap();
-        let call = |exposed_id, args| MethodCall::Known { exposed_id, name: "".into(), args };
-        assert!(matches!(bound.decode::<TankCell>(&call(0, vec![Value::UInt8(3)])), Some(TankCell::VehicleMoveWith { flags: 3 })));
-        assert!(matches!(bound.decode::<TankCell>(&call(2, vec![])), Some(TankCell::VehicleShoot {})));
-        assert!(bound.decode::<TankCell>(&call(1, vec![])).is_none(), "undeclared");
-        assert!(bound.decode::<TankCell>(&call(0, vec![Value::Int8(3)])).is_none(), "wrong type");
+        assert!(matches!(bound.decode::<TankCell>(&known_call(0, vec![Value::UInt8(3)])), Some(TankCell::VehicleMoveWith { flags: 3 })));
+        assert!(matches!(bound.decode::<TankCell>(&known_call(2, vec![])), Some(TankCell::VehicleShoot {})));
+        assert!(bound.decode::<TankCell>(&known_call(1, vec![])).is_none(), "undeclared");
+        assert!(bound.decode::<TankCell>(&known_call(0, vec![Value::Int8(3)])).is_none(), "wrong type");
     }
 
     #[test]

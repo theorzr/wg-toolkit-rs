@@ -26,7 +26,6 @@ pub fn compressed_mesh_triangles(shape: Node) -> Option<Vec<[Vec3; 3]>> {
     let shared = tree.get("sharedVertices")?.elements()?;
     let shared_index = tree.get("sharedVerticesIndex")?.elements()?;
     let primitives = tree.get("primitives")?.elements()?;
-    let int = |node: Option<Node>| node?.as_int();
 
     let mut triangles = Vec::new();
     for section in tree.get("sections")?.elements()? {
@@ -34,24 +33,11 @@ pub fn compressed_mesh_triangles(shape: Node) -> Option<Vec<[Vec3; 3]>> {
         let parms = section.get("codecParms")?.as_f32s::<6>()?;
         let offset = Vec3::from_slice(&parms[..3]);
         let scale = Vec3::from_slice(&parms[3..]);
-        let first_packed = int(section.get("firstPackedVertexIndex"))? as usize;
-        let num_packed = int(section.get("numPackedVertices"))? as usize;
-        let first_shared = int(section.get("firstSharedVertexIndex"))? as usize;
-        let first_primitive = int(section.get("firstPrimitiveIndex"))? as usize;
-        let num_primitives = int(section.get("numPrimitives"))? as usize;
-
-        let vertex = |index: usize| -> Option<Vec3> {
-            if index < num_packed {
-                let v = int(packed.get(first_packed + index))? as u32;
-                let q = Vec3::new((v & 0x7FF) as f32, (v >> 11 & 0x7FF) as f32, (v >> 22) as f32);
-                Some(offset + q * scale)
-            } else {
-                let shared_at = int(shared_index.get(first_shared + index - num_packed))? as usize;
-                let v = int(shared.get(shared_at))? as u64;
-                let q = Vec3::new((v & 0x1FFFFF) as f32, (v >> 21 & 0x1FFFFF) as f32, (v >> 42) as f32);
-                Some(domain_min + q * shared_scale)
-            }
-        };
+        let first_packed = integer(section.get("firstPackedVertexIndex"))? as usize;
+        let num_packed = integer(section.get("numPackedVertices"))? as usize;
+        let first_shared = integer(section.get("firstSharedVertexIndex"))? as usize;
+        let first_primitive = integer(section.get("firstPrimitiveIndex"))? as usize;
+        let num_primitives = integer(section.get("numPrimitives"))? as usize;
 
         for primitive in (first_primitive..first_primitive + num_primitives).map(|i| primitives.get(i)) {
             let indices = primitive?.get("indices")?.elements()?;
@@ -62,7 +48,19 @@ pub fn compressed_mesh_triangles(shape: Node) -> Option<Vec<[Vec3; 3]>> {
             if index[0] == index[2] {
                 continue;
             }
-            let [a, b, c, d] = index.map(vertex);
+            let [a, b, c, d] = index.map(|index| {
+                if index < num_packed {
+                    let v = integer(packed.get(first_packed + index))? as u32;
+                    let q = Vec3::new((v & 0x7FF) as f32, (v >> 11 & 0x7FF) as f32, (v >> 22) as f32);
+                    Some(offset + q * scale)
+                } else {
+                    let shared_at = integer(shared_index.get(first_shared + index - num_packed))? as usize;
+                    let v = integer(shared.get(shared_at))? as u64;
+                    let q = Vec3::new((v & 0x1FFFFF) as f32, (v >> 21 & 0x1FFFFF) as f32, (v >> 42) as f32);
+                    Some(domain_min + q * shared_scale)
+                }
+            });
+
             let (a, b, c) = (a?, b?, c?);
             triangles.push([a, b, c]);
             if index[2] != index[3] {
@@ -74,4 +72,9 @@ pub fn compressed_mesh_triangles(shape: Node) -> Option<Vec<[Vec3; 3]>> {
 
     Some(triangles)
 
+}
+
+/// The integer a node holds, if there is one and it does.
+fn integer(node: Option<Node>) -> Option<i64> {
+    node?.as_int()
 }

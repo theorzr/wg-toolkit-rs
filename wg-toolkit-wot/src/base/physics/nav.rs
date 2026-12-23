@@ -134,7 +134,6 @@ impl NavGrid {
         let start = self.cell_of(from)?;
         let goal = self.nearest_cell(to);
         let (columns, rows) = self.size;
-        let index = |(column, row): (usize, usize)| row * columns + column;
 
         // 1. A*: each cell's cost from the start, and the cell it was reached from; the
         //    cell nearest the goal reached so far, where the way ends if it can't get
@@ -142,7 +141,7 @@ impl NavGrid {
         let mut cost = vec![f32::INFINITY; columns * rows];
         let mut from_cell = vec![u32::MAX; columns * rows];
         let mut open = BinaryHeap::new();
-        cost[index(start)] = 0.0;
+        cost[self.index_of(start)] = 0.0;
         open.push(Open {
             estimate: self.distance(start, goal),
             cell: start,
@@ -154,7 +153,7 @@ impl NavGrid {
                 nearest = (0.0, cell);
                 break;
             }
-            let here = cost[index(cell)];
+            let here = cost[self.index_of(cell)];
             if estimate > here + self.distance(cell, goal) + 1e-3 {
                 continue;
             }
@@ -171,11 +170,11 @@ impl NavGrid {
                 }
                 let near_wall = (radius + WALL_MARGIN - clearance).max(0.0) / WALL_MARGIN;
                 let through = here + self.distance(cell, next) * (1.0 + WALL_COST * near_wall);
-                if through >= cost[index(next)] {
+                if through >= cost[self.index_of(next)] {
                     continue;
                 }
-                cost[index(next)] = through;
-                from_cell[index(next)] = index(cell) as u32;
+                cost[self.index_of(next)] = through;
+                from_cell[self.index_of(next)] = self.index_of(cell) as u32;
                 let left = self.distance(next, goal);
                 if left < nearest.0 {
                     nearest = (left, next);
@@ -190,7 +189,7 @@ impl NavGrid {
         // 2. Its cells, from its end back to its start.
         let mut cells = vec![nearest.1];
         while let Some(&last) = cells.last() {
-            let previous = from_cell[index(last)];
+            let previous = from_cell[self.index_of(last)];
             if previous == u32::MAX {
                 break;
             }
@@ -237,6 +236,11 @@ impl NavGrid {
         )
     }
 
+    /// A cell's place in what is kept by cell, row by row.
+    fn index_of(&self, cell: (usize, usize)) -> usize {
+        cell.1 * self.size.0 + cell.0
+    }
+
     /// The distance between two cells' middles, in metres.
     fn distance(&self, a: (usize, usize), b: (usize, usize)) -> f32 {
         cell_vec(a).distance(cell_vec(b)) * CELL
@@ -245,7 +249,7 @@ impl NavGrid {
     /// A cell's clearance, in metres, see the module's documentation: the distance to the
     /// nearest cell around it a tank can't enter, else [`MAX_CLEARANCE`].
     fn clearance(&mut self, cell: (usize, usize), space: &Space, keep: &impl Fn(&StaticTriangle) -> bool) -> f32 {
-        let index = cell.1 * self.size.0 + cell.0;
+        let index = self.index_of(cell);
         if let Some(clearance) = self.clearance[index] {
             return clearance;
         }
@@ -268,7 +272,7 @@ impl NavGrid {
     /// Whether a tank can't enter a cell: nothing under it, too steep, or a step too high
     /// from a neighbour, either side of it; or on the grid's edge.
     fn blocked(&mut self, cell: (usize, usize), space: &Space, keep: &impl Fn(&StaticTriangle) -> bool) -> bool {
-        let index = cell.1 * self.size.0 + cell.0;
+        let index = self.index_of(cell);
         if let Some(blocked) = self.blocked[index] {
             return blocked;
         }

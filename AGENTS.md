@@ -286,8 +286,9 @@ Write degree constants as `25.0f32.to_radians()`, and convert for display with
   module's files. Give a module's types methods rather than free functions over them.
 - Inside a private module, declare items plain `pub`. Use `pub(crate)` only for items of
   public modules that must stay inside the crate.
-- Keep fields private, read through getters named after them: `map.def()`,
-  `spawn_slot.position()`. What is kept per team, per kind…, is asked by that enum rather
+- Keep the fields of the types holding the app's state private, `BaseThread`, `Battle`,
+  `Map`…, read through getters named after them: `map.def()`, `spawn_slot.position()`.
+  Plain data, such as what a codec reads and writes, may have public fields. What is kept per team, per kind…, is asked by that enum rather
   than indexed from outside: `map.spawn_slots(team)`, not `map.spawn_slots[team.index()]`.
 - No `std::env::var` switches in the emulator's own code, such as the physics. To compare
   variants, write a temporary test, or edit the constant, and remove it afterwards.
@@ -398,13 +399,7 @@ which `wot tool replay` reproduces.
 Older code that breaks the rules above, to be swept through the whole workspace in a
 refactor of its own, when asked. Code touched meanwhile is fixed as usual.
 
-- Public fields made private behind getters (see "Types and modules"): the `…Def` types
-  read from the game's files (`ArenaTypeDef`, `VehicleDef` and what they hold), the
-  battle's `Gathering`, `BattleSetup`, `Arrival`…
 - Structs and tuples destructured into bindings (see "Destructuring"): `let BattleSetup
   { … } = setup;` in `Battle::new`, `let LoginClient { … } = client;`, tuple-returning
   functions such as `Prebattle::lineup`.
 - Plural module names (see "Naming"): `arena_defs`, `item_defs`, `item_prices`…
-- Named helper closures (see "Control flow"), such as `corner` in
-  `arena_defs::read_bounds` and `load_vehicle` in `BaseThread::new`.
-- Temporary collections only handed over or gone through once (see "Control flow").

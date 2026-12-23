@@ -844,15 +844,8 @@ impl BaseHandler {
     }
 
     pub fn log_census(&self) {
-        let fmt = |census: &HashMap<u8, u32>| {
-            let mut counts: Vec<(u32, u8)> =
-                census.iter().map(|(&id, &n)| (n, id)).collect();
-            counts.sort_unstable_by(|a, b| b.cmp(a));
-            counts.iter().map(|(n, id)| format!("0x{id:02X}:{n}"))
-                .collect::<Vec<_>>().join(" ")
-        };
-        info!("element census <- {}", fmt(&self.census_in));
-        info!("element census -> {}", fmt(&self.census_out));
+        info!("element census <- {}", format_census(&self.census_in));
+        info!("element census -> {}", format_census(&self.census_out));
     }
 
     /// Seed [`Self::entity_properties`] from an entity-creation payload's initial property
@@ -2167,6 +2160,21 @@ impl BaseHandler {
         Ok(true)
 
     }
+
+}
+
+/// An element census, `<id>:<count>` each, the most frequent first.
+fn format_census(census: &HashMap<u8, u32>) -> String {
+
+    let mut counts: Vec<(u32, u8)> = census.iter()
+        .map(|(&id, &n)| (n, id))
+        .collect();
+    counts.sort_unstable_by(|a, b| b.cmp(a));
+
+    counts.iter()
+        .map(|(n, id)| format!("0x{id:02X}:{n}"))
+        .collect::<Vec<_>>()
+        .join(" ")
 
 }
 

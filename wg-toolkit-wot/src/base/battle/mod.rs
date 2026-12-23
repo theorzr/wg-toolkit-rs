@@ -1846,7 +1846,6 @@ impl Battle {
         let fighting = self.period.fighting();
         let avatars = self.avatars();
         let Self { participants, vehicles, world, spotting, route, shells, history, team_infos, .. } = self;
-        let vehicles_infos: Vec<_> = participants.iter().map(|participant| participant.vehicles_info).collect();
 
         for vehicle in vehicles.iter_mut() {
 
@@ -1900,10 +1899,8 @@ impl Battle {
             route.debug_draw();
         }
         world.debug_draw_water();
-        let around = participants.iter()
-            .map(|participant| world.vehicle(vehicles[participant.vehicle].id).hull.position)
-            .collect::<Vec<_>>();
-        world.debug_draw_foliage(&around);
+        world.debug_draw_foliage(participants.iter()
+            .map(|participant| world.vehicle(vehicles[participant.vehicle].id).hull.position));
 
         spotting.update(now, vehicles, world, history);
         for participant in participants.iter_mut() {
@@ -1951,7 +1948,8 @@ impl Battle {
             let driven = world.vehicle(vehicle.id);
 
             if vehicle.drowns(app, id, driven, now)? {
-                vehicle.drown(app, id, &vehicles_infos, now)?;
+                let vehicles_infos = participants.iter().map(|participant| participant.vehicles_info);
+                vehicle.drown(app, id, vehicles_infos, now)?;
                 continue;
             }
             vehicle.show_gun_lock(app, driven)?;
@@ -2153,7 +2151,6 @@ impl Battle {
 
         let id = self.id;
         let now = self.game_time();
-        let vehicles_infos: Vec<_> = self.participants.iter().map(|participant| participant.vehicles_info).collect();
         let Some(index) = self.vehicles.iter().position(|vehicle| vehicle.entity.id() == entity_id) else {
             return Ok(None);
         };
@@ -2168,7 +2165,8 @@ impl Battle {
         let mut flags = shell_hit.flags;
         let killed = !vehicle.alive();
         if killed {
-            vehicle.mark_killed(app, &vehicles_infos, shooter)?;
+            let vehicles_infos = self.participants.iter().map(|participant| participant.vehicles_info);
+            vehicle.mark_killed(app, vehicles_infos, shooter)?;
             flags |= VehicleHitFlags::VEHICLE_KILLED;
         }
 
@@ -2184,7 +2182,8 @@ impl Battle {
             let enemy = &mut self.vehicles[enemy];
             enemy.efficiency.dealt(entity_id, dealt, &shot.def, shown);
             if killed {
-                enemy.count_kill(app, &vehicles_infos, entity_id)?;
+                let vehicles_infos = self.participants.iter().map(|participant| participant.vehicles_info);
+                enemy.count_kill(app, vehicles_infos, entity_id)?;
             }
 
             // Its semi-automatic loading counts the enemies it sees, a bot's all of them,

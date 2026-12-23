@@ -255,9 +255,8 @@ impl VehicleIntersection {
         let to = self.local_point + self.local_direction * reach;
         let header = (self.part as u64) << 8 | u64::from(context);
         let Some((enter, exit)) = clip_to_box(from, to, min, max) else { return header };
-        let quantize = |point: Vec3| ((point - min) * 255.0 / (max - min)).round().clamp(Vec3::ZERO, Vec3::splat(255.0));
-        let a = quantize(from.lerp(to, enter));
-        let b = quantize(from.lerp(to, exit));
+        let a = quantize(from.lerp(to, enter), min, max);
+        let b = quantize(from.lerp(to, exit), min, max);
         (b.z as u64) << 56 | (b.y as u64) << 48 | (b.x as u64) << 40
             | (a.z as u64) << 32 | (a.y as u64) << 24 | (a.x as u64) << 16
             | header
@@ -286,6 +285,11 @@ fn clip_to_box(from: Vec3, to: Vec3, min: Vec3, max: Vec3) -> Option<(f32, f32)>
         }
     }
     Some((enter, exit))
+}
+
+/// A point of a box as fractions of it, from 0 to 255 on each axis.
+fn quantize(point: Vec3, min: Vec3, max: Vec3) -> Vec3 {
+    ((point - min) * 255.0 / (max - min)).round().clamp(Vec3::ZERO, Vec3::splat(255.0))
 }
 
 impl fmt::Debug for CollisionModel {
@@ -371,6 +375,17 @@ mod tests {
     use super::*;
     use crate::game::item_defs::VehicleDef;
 
+    /// The end of an encoded segment at this bit, as `decodeSegment` reads it, in a box
+    /// from -1 to 1.
+    fn segment_end(segment: u64, shift: u32) -> Vec3 {
+        let fractions = Vec3::new(
+            (segment >> shift & 255) as f32,
+            (segment >> (shift + 8) & 255) as f32,
+            (segment >> (shift + 16) & 255) as f32,
+        );
+        fractions * 2.0 / 255.0 - Vec3::ONE
+    }
+
     #[test]
     fn encodes_a_hit_as_the_client_decodes_it() {
         let hit = VehicleIntersection {
@@ -386,13 +401,9 @@ mod tests {
         };
         let bounds = [Vec3::splat(-1.0), Vec3::splat(1.0)];
         let segment = hit.encode_segment(bounds, 4);
-        // As `decodeSegment` does.
-        let decode = |shift: u32| Vec3::new(
-            (segment >> shift & 255) as f32, (segment >> (shift + 8) & 255) as f32, (segment >> (shift + 16) & 255) as f32,
-        ) * 2.0 / 255.0 - Vec3::ONE;
         assert_eq!((segment >> 8 & 255, segment & 255), (1, 4));
-        assert!((decode(16) - Vec3::new(0.0, 0.0, 1.0)).length() < 0.01, "{}", decode(16));
-        assert!((decode(40) - Vec3::new(0.0, 0.0, -1.0)).length() < 0.01, "{}", decode(40));
+        assert!((segment_end(segment, 16) - Vec3::new(0.0, 0.0, 1.0)).length() < 0.01, "{}", segment_end(segment, 16));
+        assert!((segment_end(segment, 40) - Vec3::new(0.0, 0.0, -1.0)).length() < 0.01, "{}", segment_end(segment, 40));
     }
 
     #[test]

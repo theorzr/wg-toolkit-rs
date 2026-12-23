@@ -1627,10 +1627,10 @@ impl App {
         let space = self.spaces.get_mut(key.slot)
             .ok_or_else(|| io_invalid_data(format_args!("no such space: {key}")))?;
 
-        let clients: Vec<_> = space.entities.iter()
+        let clients = space.entities.iter()
             .filter_map(|entity| self.entities.get(entity.slot)?.client)
-            .filter(|client| self.clients.get(client.slot).is_some_and(|c| c.witness.is_some()))
-            .collect();
+            .filter(|client| self.clients.get(client.slot).is_some_and(|c| c.witness.is_some()));
+
         for client in clients {
             data.write(self.outbox.client(client.addr, &mut self.protocol, &self.socket)?, key)?;
         }
@@ -2287,9 +2287,8 @@ impl Witness {
     fn write_components(&mut self, out: &mut ClientOutbox, view: &TickView) -> io::Result<()> {
 
         let created = self.known.iter().filter(|known| known.created).map(|known| known.entity);
-        let entities: Vec<_> = std::iter::once(self.entity).chain(created).collect();
 
-        for entity in entities {
+        for entity in std::iter::once(self.entity).chain(created) {
 
             let Some((_, cell)) = view.get(entity) else { continue };
             let Some(entity_node) = cell.nrl_node else { continue };
@@ -2504,6 +2503,11 @@ mod tests {
 
     use super::*;
 
+    /// An entity of this space, this far from its origin along X.
+    fn cell_at(space: SpaceKey, x: f32) -> EntityCell {
+        EntityCell::new(space, Vec3::new(x, 5.0, 0.0), Vec3::ZERO, true, None, Visibility::Interest)
+    }
+
     #[test]
     fn interest_keeps_entities_until_past_the_leave_radius_and_shows_others() {
 
@@ -2511,25 +2515,24 @@ mod tests {
         let space = SpaceKey { slot: slots.insert(()), id: 1 };
         let key = EntityKey::new(slots.insert(()), 2);
         let player = EntityKey::new(slots.insert(()), 3);
-        let at = |x| EntityCell::new(space, Vec3::new(x, 5.0, 0.0), Vec3::ZERO, true, None, Visibility::Interest);
 
         let mut witness = Witness::new(player, 1.0);
         witness.interest = Interest::Radius { enter: 10.0, leave: 15.0 };
-        assert!(witness.sees(Vec3::ZERO, key, &at(9.0), false));
-        assert!(!witness.sees(Vec3::ZERO, key, &at(12.0), false));
-        assert!(witness.sees(Vec3::ZERO, key, &at(12.0), true));
-        assert!(!witness.sees(Vec3::ZERO, key, &at(16.0), true));
+        assert!(witness.sees(Vec3::ZERO, key, &cell_at(space, 9.0), false));
+        assert!(!witness.sees(Vec3::ZERO, key, &cell_at(space, 12.0), false));
+        assert!(witness.sees(Vec3::ZERO, key, &cell_at(space, 12.0), true));
+        assert!(!witness.sees(Vec3::ZERO, key, &cell_at(space, 16.0), true));
 
-        let mut controlled = at(1000.0);
+        let mut controlled = cell_at(space, 1000.0);
         controlled.controlled_by = Some(player);
         assert!(witness.sees(Vec3::ZERO, key, &controlled, false));
 
         witness.interest = Interest::Manual;
-        assert!(!witness.sees(Vec3::ZERO, key, &at(0.0), false));
+        assert!(!witness.sees(Vec3::ZERO, key, &cell_at(space, 0.0), false));
         witness.shown.insert(key);
-        assert!(witness.sees(Vec3::ZERO, key, &at(0.0), false));
+        assert!(witness.sees(Vec3::ZERO, key, &cell_at(space, 0.0), false));
 
-        let mut always = at(1000.0);
+        let mut always = cell_at(space, 1000.0);
         always.visibility = Visibility::Always;
         assert!(witness.sees(Vec3::ZERO, player, &always, false));
 

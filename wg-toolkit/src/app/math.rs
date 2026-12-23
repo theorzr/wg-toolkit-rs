@@ -484,18 +484,22 @@ mod tests {
 
     #[test]
     fn xyz_roundtrip() {
-        // Tolerance scales with magnitude: this is a floating-point-style compression
-        // (4-bit exponent + 12-bit mantissa for x/z), so absolute error roughly doubles
-        // per exponent step -- checked against `getError` in `msgtypes.ipp`.
         for &(x, y, z) in &[(0.0f32, 0.0f32, 0.0f32), (12.34, -5.6, 78.9), (-100.0, 30.0, -0.001), (509.9, 511.9, -509.9)] {
             let scale = 1.0f32;
             let packed = PackedXyz::pack(Vec3::new(x, y, z), scale);
             let unpacked = packed.unpack(scale);
-            let tol = |v: f32| (v.abs() / 256.0).max(0.02);
-            assert!((unpacked.x - x).abs() < tol(x), "x: {} vs {}", unpacked.x, x);
-            assert!((unpacked.y - y).abs() < tol(y), "y: {} vs {}", unpacked.y, y);
-            assert!((unpacked.z - z).abs() < tol(z), "z: {} vs {}", unpacked.z, z);
+            assert!((unpacked.x - x).abs() < tolerance(x), "x: {} vs {}", unpacked.x, x);
+            assert!((unpacked.y - y).abs() < tolerance(y), "y: {} vs {}", unpacked.y, y);
+            assert!((unpacked.z - z).abs() < tolerance(z), "z: {} vs {}", unpacked.z, z);
         }
+    }
+
+    /// How far a coordinate may be from the one packed. It scales with magnitude: this is
+    /// a floating-point-style compression (4-bit exponent + 12-bit mantissa for x/z), so
+    /// absolute error roughly doubles per exponent step -- checked against `getError` in
+    /// `msgtypes.ipp`.
+    fn tolerance(value: f32) -> f32 {
+        (value.abs() / 256.0).max(0.02)
     }
 
     #[test]

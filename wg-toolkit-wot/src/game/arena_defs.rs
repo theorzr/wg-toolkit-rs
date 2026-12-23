@@ -149,9 +149,14 @@ impl ArenaTypeDef {
 /// A map's playable area from its definition, as [`ArenaTypeDef::bounds`] gives it:
 /// every map has one, those without standard battles too, story mode's say.
 pub fn read_bounds(def: &Element, name: &str) -> io::Result<(Vec2, Vec2)> {
-    let corner = |key| def.get_child_value_at(&["boundingBox", key]).and_then(|value| value.as_vec2())
-        .ok_or_else(|| invalid(format!("map {name} has no bounding box")));
-    Ok((corner("bottomLeft")?, corner("upperRight")?))
+    Ok((read_corner(def, name, "bottomLeft")?, read_corner(def, name, "upperRight")?))
+}
+
+/// A corner of a map's playable area from its definition, by its key there.
+fn read_corner(def: &Element, name: &str, key: &str) -> io::Result<Vec2> {
+    def.get_child_value_at(&["boundingBox", key])
+        .and_then(|value| value.as_vec2())
+        .ok_or_else(|| invalid(format!("map {name} has no bounding box")))
 }
 
 /// Where a team spawns in a map's standard battles, from its definition, as
