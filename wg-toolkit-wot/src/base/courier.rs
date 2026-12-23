@@ -2,7 +2,7 @@
 //! base apps of its cluster alike, by account id. A call is encoded once, see
 //! [`EncodedCall`], for every account it goes to. It is made right away on an account
 //! here, and otherwise sent to the login app, which routes it to the base app hosting
-//! the account's client, see [`Message::ClientCall`]:
+//! the account's client, see [`BaseLinkStream::call_client`]:
 //!
 //! ```text
 //!   base app A                    login app              base app B
@@ -24,12 +24,12 @@ use std::io;
 use tracing::{debug, warn};
 
 use wgtk::app::entity::{EncodedCall, EntityKey};
-use wgtk::link::{LinkStream, Message};
-use wgtk::app::base;
+use wgtk::app::base::{self, ClientKey};
+use wgtk::link::BaseLinkStream;
 
 use crate::game::schema;
 
-use super::{account_entity_id, invalid_data};
+use super::{account_entity_id, invalid_data, PendingGlobal};
 use super::global::GlobalName;
 
 
@@ -51,7 +51,7 @@ pub struct AccountCourier<'a> {
     /// This base app, hosting the accounts here.
     app: &'a mut base::App,
     /// Its link with the login app, which routes the calls to the other base apps.
-    link: &'a LinkStream,
+    link: &'a BaseLinkStream<ClientKey, PendingGlobal>,
 }
 
 /// What reaches an account of the cluster, as the data of a `ClientCall`: its kind in
@@ -85,7 +85,7 @@ pub enum AccountMail {
 impl<'a> AccountCourier<'a> {
 
     /// The courier of this base app, linked with the login app by this link.
-    pub fn new(app: &'a mut base::App, link: &'a LinkStream) -> Self {
+    pub fn new(app: &'a mut base::App, link: &'a BaseLinkStream<ClientKey, PendingGlobal>) -> Self {
         Self { app, link }
     }
 
@@ -124,7 +124,7 @@ impl<'a> AccountCourier<'a> {
 
     /// Send this mail's bytes to the account of this account id, through the login app.
     fn send(&self, account_id: u64, data: Vec<u8>) {
-        if let Err(e) = self.link.send(&Message::ClientCall { account_id, data }) {
+        if let Err(e) = self.link.call_client(account_id, data) {
             warn!(account_id, "Failed to send a mail to an account: {e}");
         }
     }

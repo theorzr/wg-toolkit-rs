@@ -9,7 +9,8 @@
 //! [`ManagerLinkEvent`].
 //! Once open, a link is two-way. Both sides are event-based, a [`LinkListener`] above and
 //! a [`LinkStream`] below, which links again whenever unlinked, over TCP, apps of one
-//! machine through its loopback.
+//! machine through its loopback. On top of them, a [`ManagerLinkListener`] manages the
+//! base apps below, and a [`BaseLinkStream`] is a base app's side.
 //!
 //! # Messages
 //!
@@ -164,6 +165,7 @@
 //! [`EncodedCall`]: crate::app::entity::EncodedCall
 
 mod manager;
+mod base;
 
 use std::net::{SocketAddr, SocketAddrV4, TcpListener, TcpStream, Shutdown};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -179,6 +181,7 @@ use tracing::{debug, info, warn};
 use crate::util::io::{WgReadExt, WgWriteExt};
 
 pub use manager::{ManagerLinkEvent, ManagerLinkListener};
+pub use base::{BaseLinkEvent, BaseLinkStream};
 
 
 /// The version of the protocol, links of other versions are refused.

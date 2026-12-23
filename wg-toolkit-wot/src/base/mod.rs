@@ -49,7 +49,7 @@ use blowfish::Blowfish;
 use glam::Vec2;
 
 use wgtk::app::entity::{AnyComponent, AnyEntity, ComponentKey, EntityId, EntityKey, Pickle};
-use wgtk::link::{ClientHost, LinkEvent, LinkStream, Message};
+use wgtk::link::{BaseLinkEvent, BaseLinkStream, ClientHost, LinkStream};
 use wgtk::pickle::{self, Value as PickleValue};
 use wgtk::app::dispatch::MethodCall;
 use wgtk::res::fs::ResFilesystem;
@@ -191,8 +191,6 @@ const UNPLACED_BATTLE_TEXT: &str = "No server could host the battle: get ready a
 /// How long each measure of the load lasts. Our choice: the login app is told it at most
 /// once a second.
 const LOAD_MEASURE: Duration = Duration::from_secs(1);
-/// How much the load changes before the login app is told it again. Our choice.
-const LOAD_NOTICEABLE_CHANGE: f32 = 0.05;
 
 
 /// Run a base app with these arguments, from the game in this directory: linked with
@@ -238,15 +236,9 @@ pub struct BaseServer {
     /// What address each client is told to reach it at, by the client's network, see
     /// the `advertise` module.
     advertise: Vec<AdvertiseRule>,
-    /// Its link with the login app, or a manager, which hands it clients and globals.
-    link: LinkStream,
-    /// The number of players and the load last told to the login app, none when they
-    /// should be told again.
-    last_link_status: Option<(u32, f32)>,
-    /// The requests it sent the login app, by the id of each waiting for a reply.
-    requests: HashMap<u32, LinkRequest>,
-    /// The id of its next request.
-    next_request: u32,
+    /// Its link with the login app, or a manager, which hands it clients and globals,
+    /// and places its own.
+    link: BaseLinkStream<ClientKey, PendingGlobal>,
 
     /// How busy it is, as the login app is told: the time its ticks take to run over the
     /// time they last at their rate, see [`Self::tick_load`]. Above 1, it falls behind.
@@ -261,9 +253,6 @@ pub struct BaseServer {
 
     /// Set on SIGTERM, which has it drain, see [`Self::drain`].
     drain_requested: Arc<AtomicBool>,
-    /// Whether it drains: it told the login app it takes no more clients, and stops once
-    /// it has none left, see [`Self::drained`].
-    draining: bool,
 
     /// Clients the login app handed over, by the login key they will log in with.
     login_clients: HashMap<u32, LoginClient>,
@@ -304,15 +293,6 @@ pub struct BaseServer {
     training_requests: TrainingRequests,
 }
 
-/// A request it sent the login app, waiting for a reply.
-#[derive(Debug)]
-enum LinkRequest {
-    /// A client placed, see [`BaseServer::place_client`].
-    Client(ClientKey),
-    /// A global placed, see [`BaseServer::place_global`].
-    Global(PendingGlobal),
-}
-
 /// A global it asked the login app to place, with what follows once placed.
 #[derive(Debug)]
 enum PendingGlobal {
@@ -349,7 +329,7 @@ struct BattleClient {
 }
 
 /// A client the login app handed over, or another base app placed here, see
-/// [`Message::ClientHost`].
+/// [`BaseLinkEvent::HostClient`].
 #[derive(Debug)]
 struct LoginClient {
     /// Where it is, whose IP its login must come from.
@@ -458,16 +438,12 @@ impl BaseServer {
             app,
             addr,
             advertise: args.advertise.clone(),
-            link,
-            last_link_status: None,
-            requests: HashMap::new(),
-            next_request: 0,
+            link: BaseLinkStream::new(link),
             load: 0.0,
             load_since: Instant::now(),
             load_ticking: Duration::ZERO,
             load_ticks: 0,
             drain_requested,
-            draining: false,
             login_clients: HashMap::new(),
             players: HashMap::new(),
             accounts: HashMap::new(),
@@ -515,16 +491,16 @@ impl BaseServer {
             
             self.link_status();
 
-            if self.drain_requested.load(Ordering::Relaxed) && !self.draining {
+            if self.drain_requested.load(Ordering::Relaxed) && !self.link.draining() {
                 self.drain();
             }
 
-            if self.draining {
+            if self.link.draining() {
                 self.kick_garage();
                 self.drop_empty_training();
             }
 
-            if self.draining && self.drained() {
+            if self.link.draining() && self.drained() {
                 info!("Stopped once drained");
                 return;
             }
@@ -641,49 +617,39 @@ impl BaseServer {
     /// Handle the events of the link with the login app, returning false once stopped.
     fn link_events(&mut self) -> bool {
 
-        while let Some(event) = self.link.try_event() {
+        while let Some(event) = self.link.poll() {
             match event {
-                LinkEvent::Linked(()) |
-                LinkEvent::Unlinked(()) => self.last_link_status = None,
-                LinkEvent::Message((), Message::ClientHost { request_id, client }) => {
-                    
-                    let hosted = !self.draining && login_client(&client)
+                BaseLinkEvent::HostClient { request_id, client } => {
+
+                    let hosted = login_client(&client)
                         .filter(|login_client| self.takes_client(login_client))
                         .map(|login_client| self.login_clients.insert(client.login_key, login_client))
                         .is_some();
 
                     let base_app = advertise::advertised(&self.advertise, self.addr, client.addr);
-                    let message = Message::ClientHosted {
-                        request_id,
-                        base_app: hosted.then_some(base_app),
-                    };
-                    
-                    if let Err(e) = self.link.send(&message) {
+                    if let Err(e) = self.link.client_hosted(request_id, hosted.then_some(base_app)) {
                         warn!(addr = %client.addr, "Failed to answer the login app: {e}");
                     }
 
                 }
-                LinkEvent::Message((), Message::ClientPlaced { request_id, base_app }) => {
-                    if let Some(LinkRequest::Client(client)) = self.requests.remove(&request_id) {
-                        self.client_placed(client, base_app);
-                    }
+                BaseLinkEvent::ClientPlaced { pending, base_app } => {
+                    self.client_placed(pending, base_app);
                 }
-                LinkEvent::Message((), Message::Bye) => return false,
-                LinkEvent::Message((), Message::ClientCall { account_id, data }) => {
+                BaseLinkEvent::ClientCall { account_id, data } => {
                     self.receive_mail(account_id, &data);
                 }
-                LinkEvent::Message((), Message::GlobalHost { request_id, name, state }) => {
+                BaseLinkEvent::HostGlobal { request_id, name, state } => {
                     self.host_global(request_id, name, &state);
                 }
-                LinkEvent::Message((), Message::GlobalPlaced { request_id, placed }) => {
-                    if let Some(LinkRequest::Global(pending)) = self.requests.remove(&request_id) {
-                        self.global_placed(pending, placed);
-                    }
+                BaseLinkEvent::GlobalPlaced { pending, placed } => {
+                    self.global_placed(pending, placed);
                 }
-                LinkEvent::Message((), Message::GlobalCall { name, data }) => {
+                BaseLinkEvent::GlobalCall { name, data } => {
                     self.global_call(&name, &data);
                 }
-                LinkEvent::Message((), message) => warn!("Received an unexpected message from the login app: {message:?}"),
+                BaseLinkEvent::Bye => {
+                    return false;
+                }
             }
         }
 
@@ -755,22 +721,15 @@ impl BaseServer {
 
     }
 
-    /// Tell the login app the status if it changed since it was last told, or if the link
-    /// came back since. Draining, it no longer tells it, which would register it again
-    /// once it links again.
+    /// Tell the login app its status, if it changed, see [`BaseLinkStream::tell_status`].
     fn link_status(&mut self) {
 
-        let players = self.players.len() as u32;
-        let load = self.load;
-        let told = self.last_link_status.is_some_and(|told| told.0 == players && (load - told.1).abs() < LOAD_NOTICEABLE_CHANGE);
         let bind = match self.app.addr() {
             Ok(SocketAddr::V4(bind)) => Some(bind),
             _ => None,
         };
 
-        if !self.draining && !told && self.link.send(&Message::Status { players, load, bind }).is_ok() {
-            self.last_link_status = Some((players, load));
-        }
+        self.link.tell_status(self.players.len() as u32, self.load, bind);
 
     }
 
@@ -805,12 +764,11 @@ impl BaseServer {
     /// Take no more clients, keeping those it has: it unregisters from the login app, which
     /// no longer hands it any. Those of its garage are then kicked, at once or as they
     /// leave their prebattle, see [`Self::kick_garage`], and those leaving their battle
-    /// placed on other base apps, see [`Self::place`]. It stops once they all left, see
+    /// placed on other base apps, see [`Self::place_client`]. It stops once they all left, see
     /// [`Self::drained`].
     fn drain(&mut self) {
 
-        self.draining = true;
-        if let Err(e) = self.link.send(&Message::Bye) {
+        if let Err(e) = self.link.drain() {
             warn!("Failed to unregister from the login app: {e}");
         }
 
@@ -889,7 +847,7 @@ impl BaseServer {
 
     /// Tell the login app it no longer hosts the global of this name.
     fn drop_global(&self, name: GlobalName) {
-        if let Err(e) = self.link.send(&Message::GlobalDropped { name: name.to_link() }) {
+        if let Err(e) = self.link.global_dropped(name.to_link()) {
             warn!(?name, "Failed to tell the login app it dropped a global: {e}");
         }
     }
@@ -911,21 +869,8 @@ impl BaseServer {
     fn place_client(&mut self, client: ClientKey, fighter: Option<BattleFighter>) {
 
         let Some(host) = self.client_host(client, fighter) else { return };
-
-        let request_id = self.new_request_id();
-        let message = Message::ClientPlace {
-            request_id,
-            client: host,
-            global: fighter.map(|fighter| GlobalName::Battle(fighter.battle()).to_link()),
-        };
-
-        if let Err(e) = self.link.send(&message) {
-            warn!(%client, "Failed to ask the login app to place a client: {e}");
-            self.client_placed(client, None);
-            return;
-        }
-
-        self.requests.insert(request_id, LinkRequest::Client(client));
+        let global = fighter.map(|fighter| GlobalName::Battle(fighter.battle()).to_link());
+        self.link.place_client(host, global, client);
 
     }
 
@@ -951,13 +896,6 @@ impl BaseServer {
             state: handover.to_bytes(),
         })
 
-    }
-
-    /// The id of a new request to the login app.
-    fn new_request_id(&mut self) -> u32 {
-        let request_id = self.next_request;
-        self.next_request = self.next_request.wrapping_add(1);
-        request_id
     }
 
     /// A client placed on the base app at this address, or on none: handed over and
@@ -1121,7 +1059,7 @@ impl BaseServer {
 
         if let Some(player) = self.players.remove(&client) {
 
-            if let Err(e) = self.link.send(&Message::ClientGone { account_id: player.id }) {
+            if let Err(e) = self.link.client_gone(player.id) {
                 debug!(%client, "Failed to tell the login app a client left: {e}");
             }
 
@@ -1241,7 +1179,7 @@ impl BaseServer {
                 let (Some(&queue_type), Some(&vehicle_id)) = (queue_args.first(), queue_args.get(1)) else {
                     return Err(invalid_data("Missing the queue type or the vehicle"));
                 };
-                if self.draining {
+                if self.link.draining() {
                     let failure = QueueJoinFailure::QueueFailure;
                     self.app.entity(account)?.onEnqueueFailure(queue_type as u8, failure as u8, String::new())?;
                     info!(%client, "Refused to enqueue a client: draining");
@@ -1415,7 +1353,7 @@ impl BaseServer {
     fn tick_queue(&mut self) {
 
         // A draining base app starts no battle, its queued clients placed on another.
-        if self.draining || !self.queued_since.is_some_and(|since| since.elapsed() >= self.queue_wait) {
+        if self.link.draining() || !self.queued_since.is_some_and(|since| since.elapsed() >= self.queue_wait) {
             return;
         }
 
@@ -1868,8 +1806,7 @@ impl BaseServer {
 
     /// Send a call to the global of this name, wherever it is.
     fn call_global(&self, name: GlobalName, data: Vec<u8>) {
-        let message = Message::GlobalCall { name: name.to_link(), data };
-        if let Err(e) = self.link.send(&message) {
+        if let Err(e) = self.link.call_global(name.to_link(), data) {
             warn!(?name, "Failed to call a global: {e}");
         }
     }
@@ -2030,35 +1967,29 @@ impl BaseServer {
     }
 
     /// Host a global the login app asks, as its request of this id, by its name, from
-    /// this state, while not draining. Hosting one again keeps it: the login app
-    /// forgets its globals when their link is lost.
+    /// this state, its link refusing those asked while it drains. Hosting one again
+    /// keeps it: the login app forgets its globals when their link is lost.
     fn host_global(&mut self, request_id: u32, name: String, state: &[u8]) {
 
-        let hosted =
-            if self.draining {
-                debug!(name, "Refused to host a global: draining");
+        let hosted = match GlobalName::from_link(&name) {
+            Some(GlobalName::Training) => {
+                self.training.get_or_insert_with(Training::new);
+                info!(name, "Hosted a global");
+                true
+            }
+            Some(GlobalName::Prebattle(id)) => {
+                self.host_prebattle(id, state)
+            }
+            Some(GlobalName::Battle(id)) => {
+                self.host_battle(id, state)
+            }
+            None => {
+                debug!(name, "Refused to host a global: unknown");
                 false
-            } else {
-                match GlobalName::from_link(&name) {
-                    Some(GlobalName::Training) => {
-                        self.training.get_or_insert_with(Training::new);
-                        info!(name, "Hosted a global");
-                        true
-                    }
-                    Some(GlobalName::Prebattle(id)) => {
-                        self.host_prebattle(id, state)
-                    }
-                    Some(GlobalName::Battle(id)) => {
-                        self.host_battle(id, state)
-                    }
-                    None => {
-                        debug!(name, "Refused to host a global: unknown");
-                        false
-                    }
-                }
-            };
+            }
+        };
 
-        if let Err(e) = self.link.send(&Message::GlobalHosted { request_id, hosted }) {
+        if let Err(e) = self.link.global_hosted(request_id, hosted) {
             warn!(name, "Failed to answer the login app: {e}");
         }
 
@@ -2227,20 +2158,7 @@ impl BaseServer {
     /// with its reply, see [`Self::global_placed`].
     fn place_global(&mut self, name: GlobalName, state: Vec<u8>, pending: PendingGlobal) {
 
-        let request_id = self.new_request_id();
-        let message = Message::GlobalPlace {
-            request_id,
-            name: name.to_link(),
-            state,
-        };
-
-        self.requests.insert(request_id, LinkRequest::Global(pending));
-        if let Err(e) = self.link.send(&message) {
-            warn!(?name, "Failed to place a global: {e}");
-            if let Some(LinkRequest::Global(pending)) = self.requests.remove(&request_id) {
-                self.global_placed(pending, false);
-            }
-        }
+        self.link.place_global(name.to_link(), state, pending);
 
     }
 
@@ -2282,7 +2200,7 @@ impl BaseServer {
         };
 
         let mut courier = AccountCourier::new(&mut self.app, &self.link);
-        match prebattle.call(&mut courier, &self.fs, call, self.draining) {
+        match prebattle.call(&mut courier, &self.fs, call, self.link.draining()) {
             Ok(PrebattleCallOutcome::Done) => {
                 self.list_prebattle(id);
             }
