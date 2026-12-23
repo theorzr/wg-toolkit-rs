@@ -43,7 +43,7 @@ pub fn cmd_link_hub(args: LinkHubArgs) -> CliResult<()> {
         .map_err(|e| format!("Failed to handle SIGTERM: {e}"))?;
 
     CommandHub {
-        hub_link: local_addr(link_listener.addr()),
+        hub_bind: local_addr(link_listener.addr()),
         hub: LinkHub::new(link_listener),
         commands,
     }.run(&stop_requested);
@@ -66,7 +66,7 @@ fn local_addr(mut addr: SocketAddr) -> SocketAddr {
 #[derive(Debug)]
 struct CommandHub {
     /// Where the commands reach the hub.
-    hub_link: SocketAddr,
+    hub_bind: SocketAddr,
     /// The hub.
     hub: LinkHub,
     /// The commands.
@@ -83,7 +83,7 @@ impl CommandHub {
         loop {
 
             for command in &mut self.commands {
-                command.poll(&self.hub, self.hub_link);
+                command.poll(&self.hub, self.hub_bind);
             }
 
             if stop_requested.load(Ordering::Relaxed) && !stopping {

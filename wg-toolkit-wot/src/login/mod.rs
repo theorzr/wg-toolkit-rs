@@ -25,8 +25,8 @@ pub fn run(args: AppLoginArgs) -> CliResult<()> {
     init_tracing("login-trace.jsonl", Some(&addr.port().to_string()))?;
 
     let encryption_key = args.login.encryption_key()?;
-    let link = AppLinkStream::connect(&args.hub_link, Role::Login, addr)
-        .map_err(|e| format!("Failed to link with the hubs: {e}"))?;
+    let link = AppLinkStream::connect(&[args.hub], Role::Login, addr)
+        .map_err(|e| format!("Failed to link with the hub: {e}"))?;
 
     if let Some(real_login_app) = args.real_login_app {
         let real_encryption_key = args.real.encryption_key()?;

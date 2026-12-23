@@ -21,7 +21,7 @@ use crate::CliResult;
 
 
 /// The environment variable telling the commands where the hub is.
-const HUB_LINK_ENV: &str = "WGTK_HUB_LINK";
+const HUB_ENV: &str = "WGTK_HUB";
 /// How often the file of a program is looked at, and how long it must stay the same to be
 /// taken as built. Our choice.
 const WATCH_PERIOD: Duration = Duration::from_secs(1);
@@ -44,15 +44,15 @@ pub struct RunningCommand {
 
 impl RunningCommand {
 
-    /// Start this command, told where the hub is, see [`HUB_LINK_ENV`].
-    pub fn start(args: &[String], hub_link: SocketAddr) -> CliResult<Self> {
+    /// Start this command, told where the hub is, see [`HUB_ENV`].
+    pub fn start(args: &[String], hub_bind: SocketAddr) -> CliResult<Self> {
 
         let name = Path::new(&args[0]).file_name()
             .map_or_else(|| args[0].clone(), |name| name.to_string_lossy().into_owned());
 
         let process = Command::new(&args[0])
             .args(&args[1..])
-            .env(HUB_LINK_ENV, hub_link.to_string())
+            .env(HUB_ENV, hub_bind.to_string())
             .spawn()
             .map_err(|e| format!("Failed to start {}: {e}", args[0]))?;
 
@@ -182,7 +182,7 @@ impl StartedCommand {
 
     /// Forget those that exited, start those that are to, and stop as many replaced ones as
     /// registered with the hub since.
-    pub fn poll(&mut self, hub: &LinkHub, hub_link: SocketAddr) {
+    pub fn poll(&mut self, hub: &LinkHub, hub_bind: SocketAddr) {
 
         self.forget_exited();
         for command in &mut self.running {
@@ -200,7 +200,7 @@ impl StartedCommand {
 
         // Only beside base apps handing over to them: others exit first.
         if self.running.iter().all(|command| command.registered || !command.replaced) {
-            self.start(hub_link);
+            self.start(hub_bind);
         }
 
         let registered = self.running.iter()
@@ -263,9 +263,9 @@ impl StartedCommand {
     }
 
     /// Start those that are to.
-    fn start(&mut self, hub_link: SocketAddr) {
+    fn start(&mut self, hub_bind: SocketAddr) {
         for _ in 0..mem::take(&mut self.to_start) {
-            match RunningCommand::start(&self.args, hub_link) {
+            match RunningCommand::start(&self.args, hub_bind) {
                 Ok(command) => self.running.push(command),
                 Err(e) => warn!("{e}"),
             }

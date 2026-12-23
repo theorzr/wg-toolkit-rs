@@ -92,10 +92,9 @@ pub struct AppLoginArgs {
     pub bind: RangeSocketAddr,
     #[command(flatten)]
     pub login: LoginArgs,
-    /// The hub to link with, `wgtk link hub`'s `--bind`. Can be repeated, or a list: it
-    /// links with them all, and uses the next once one fails.
-    #[arg(long, default_value = "127.0.0.1:20019", value_delimiter = ',', env = "WGTK_HUB_LINK")]
-    pub hub_link: Vec<SocketAddr>,
+    /// The hub to link with, `wgtk link hub`'s `--bind`.
+    #[arg(long, default_value = "127.0.0.1:20019", env = "WGTK_HUB")]
+    pub hub: SocketAddr,
     /// Forward login requests to this real login app, instead of logging clients in.
     #[arg(long)]
     pub real_login_app: Option<SocketAddrV4>,
@@ -117,10 +116,9 @@ pub struct AppBaseArgs {
     /// ports, as 127.0.0.1:20017-20020, it takes a free one at random.
     #[arg(long, default_value = "127.0.0.1:20017")]
     pub bind: RangeSocketAddr,
-    /// The hub to link with, `wgtk link hub`'s `--bind`. Can be repeated, or a list: it
-    /// links with them all, and uses the next once one fails.
-    #[arg(long, default_value = "127.0.0.1:20019", value_delimiter = ',', env = "WGTK_HUB_LINK")]
-    pub hub_link: Vec<SocketAddr>,
+    /// The hub to link with, `wgtk link hub`'s `--bind`.
+    #[arg(long, default_value = "127.0.0.1:20019", env = "WGTK_HUB")]
+    pub hub: SocketAddr,
     #[command(flatten)]
     pub base: BaseArgs,
 }
@@ -136,10 +134,9 @@ pub struct AppProxyArgs {
     /// ports, as 127.0.0.1:20017-20020, it takes a free one at random.
     #[arg(long, default_value = "127.0.0.1:20017")]
     pub bind: RangeSocketAddr,
-    /// The hub to link with, `wgtk link hub`'s `--bind`. Can be repeated, or a list: it
-    /// links with them all, and uses the next once one fails.
-    #[arg(long, default_value = "127.0.0.1:20019", value_delimiter = ',', env = "WGTK_HUB_LINK")]
-    pub hub_link: Vec<SocketAddr>,
+    /// The hub to link with, `wgtk link hub`'s `--bind`.
+    #[arg(long, default_value = "127.0.0.1:20019", env = "WGTK_HUB")]
+    pub hub: SocketAddr,
     /// The real login app the login proxies forward to, only to check the base apps
     /// clients are switched to are on its network.
     #[arg(long)]

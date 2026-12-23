@@ -212,8 +212,8 @@ pub fn run(args: AppBaseArgs, game_dir: &Path) -> CliResult<()> {
     init_tracing(&format!("base-{port}-trace.jsonl"), Some(&port))?;
 
     let script = load_script(game_dir)?;
-    let link = AppLinkStream::connect(&args.hub_link, Role::Base, app_addr(&socket)?)
-        .map_err(|e| format!("Failed to link with the hubs: {e}"))?;
+    let link = AppLinkStream::connect(&[args.hub], Role::Base, app_addr(&socket)?)
+        .map_err(|e| format!("Failed to link with the hub: {e}"))?;
     BaseServer::new(socket, script, game_dir, &args.base, link)?.run();
 
     Ok(())

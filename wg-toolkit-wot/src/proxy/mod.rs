@@ -44,8 +44,8 @@ pub fn run(args: AppProxyArgs, game_dir: &Path) -> CliResult<()> {
     init_tracing("proxy-trace.jsonl", Some(&app_addr(&socket)?.port().to_string()))?;
 
     let script = load_script(game_dir)?;
-    let link = AppLinkStream::connect(&args.hub_link, Role::BaseProxy, app_addr(&socket)?)
-        .map_err(|e| format!("Failed to link with the hubs: {e}"))?;
+    let link = AppLinkStream::connect(&[args.hub], Role::BaseProxy, app_addr(&socket)?)
+        .map_err(|e| format!("Failed to link with the hub: {e}"))?;
     BaseProxy::new(socket, args.real_login_app, script, args.capture.capture.as_deref(), link)?.run();
 
     Ok(())

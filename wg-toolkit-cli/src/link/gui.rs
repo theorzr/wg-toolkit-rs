@@ -60,7 +60,7 @@ const LOAD_COLORS: [(f32, Color32); 4] = [
 
 pub fn cmd_link_gui(args: LinkGuiArgs) -> CliResult<()> {
 
-    let hubs = args.hub_link.iter()
+    let hubs = args.hub.iter()
         .map(|&addr| ObservedHub::connect(addr))
         .collect::<CliResult<Vec<_>>>()?;
 

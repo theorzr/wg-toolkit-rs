@@ -276,8 +276,7 @@ pub enum LinkCommand {
 /// Run a hub, which every app of a cluster links with.
 ///
 /// It has the base apps host the clients the login apps log in, and routes what they
-/// tell each other. A cluster may have several, each app given them all: they don't know
-/// each other, and the next is used once one fails.
+/// tell each other. A cluster has only one.
 ///
 /// It also runs the commands given with --start, each quoted as a whole, and again from
 /// each new build of its program. Quotes within keep an argument's spaces. A base app
@@ -294,7 +293,7 @@ pub enum LinkCommand {
 ///
 ///   $ wgtk link hub -s 'wot app login' -s '2* wot app base --bind 127.0.0.1:20017-20020'
 ///
-/// Their environment's WGTK_HUB_LINK is the hub's address, which the apps' --hub-link
+/// Their environment's WGTK_HUB is the hub's address, which the apps' --hub
 /// defaults to.
 #[derive(Debug, Args)]
 #[command(verbatim_doc_comment)]
@@ -313,8 +312,8 @@ pub struct LinkHubArgs {
 #[derive(Debug, Args)]
 pub struct LinkGuiArgs {
     /// The hub to look at, its `--bind`. Can be repeated, or a list, to see what each knows.
-    #[arg(long, default_value = "127.0.0.1:20019", value_delimiter = ',', env = "WGTK_HUB_LINK")]
-    pub hub_link: Vec<SocketAddr>,
+    #[arg(long, default_value = "127.0.0.1:20019", value_delimiter = ',', env = "WGTK_HUB")]
+    pub hub: Vec<SocketAddr>,
 }
 
 /// Type alias for a result that simply returns a string on error, this will be output
