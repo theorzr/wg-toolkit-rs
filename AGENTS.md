@@ -257,14 +257,15 @@ pub fn pierced(&mut self, shot: &Shot, now: f64) {
 
 ### Destructuring
 
-Don't destructure a struct or a tuple into bindings: no `let Foo { a, b } = x;`, no
-`let (a, b) = pair;`, no `let Self { app, battles, .. } = self;`, nor such patterns in a
-function's arguments. Name the value and use its fields: `map.def`, `map.space`. Two
-fields of `self` need no pattern to be borrowed at once: `&mut self.app` and
-`&mut self.battles` are disjoint borrows. Matching an enum or an `Option` is fine
-(`if let Some(space) = &map.space`, `let Some(x) = … else`, `match`), and so is the
-tuple an iterator adapter gives its closure, `enumerate`'s or `zip`'s:
-`.filter(|(index, map)| …)`.
+Don't destructure a struct into bindings: no `let Foo { a, b } = x;`, no
+`let Self { app, battles, .. } = self;`, nor such patterns in a function's arguments or a
+`for`. Name the value and use its fields: `map.def`, `map.space`. Two fields of `self`
+need no pattern to be borrowed at once: `&mut self.app` and `&mut self.battles` are
+disjoint borrows.
+
+Destructuring a tuple is fine, its fields having no names: `let (shot, landed) = …;`,
+`.filter(|(index, map)| …)`. So is matching an enum or an `Option`
+(`if let Some(space) = &map.space`, `let Some(x) = … else`, `match`).
 
 ```rust
 // Not this:
@@ -399,6 +400,4 @@ which `wot tool replay` reproduces.
 Older code that breaks the rules above, to be swept through the whole workspace in a
 refactor of its own, when asked. Code touched meanwhile is fixed as usual.
 
-- Tuples destructured into bindings or in arguments (see "Destructuring"), and the
-  functions returning them, such as `Prebattle::lineup`.
 - Plural module names (see "Naming"): `arena_defs`, `item_defs`, `item_prices`…
