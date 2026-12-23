@@ -21,6 +21,10 @@ pub const HUB_POLL: Duration = Duration::from_millis(20);
 /// How long a hub stream waits before linking again after failing to, or after
 /// being unlinked.
 pub const RELINK_DELAY: Duration = Duration::from_secs(1);
+/// How long sending a message on a link may take, the other side no longer reading what it
+/// is sent, before the link is closed. Our choice: long for the systems' buffers to stay
+/// full, but short for a hub to be held up, every other app waiting meanwhile.
+const SEND_WAIT: Duration = Duration::from_millis(500);
 
 /// An event of a link, of this id on the listener's side, of none on the stream's.
 #[derive(Debug, Clone, PartialEq)]
@@ -75,10 +79,10 @@ impl HubStream {
 
     }
 
-    /// Send a message on the link, failing if unlinked.
+    /// Send a message on the link, failing if unlinked, see [`send`].
     pub fn send(&self, message: &Message) -> io::Result<()> {
         match self.stream.lock().unwrap().as_mut() {
-            Some(stream) => stream.write_all(&message.encode()),
+            Some(stream) => send(stream, message),
             None => Err(io::ErrorKind::NotConnected.into()),
         }
     }
@@ -151,6 +155,15 @@ fn link_thread(
     }
 }
 
+/// Send a message on a link. Failing to, for longer than [`SEND_WAIT`] say, closes the link,
+/// as part of the message may have been sent.
+pub fn send(stream: &mut TcpStream, message: &Message) -> io::Result<()> {
+    stream.write_all(&message.encode())
+        .inspect_err(|_| {
+            let _ = stream.shutdown(Shutdown::Both);
+        })
+}
+
 /// Give every message received on the link to `message` until the link closes, or
 /// until `message` returns false.
 pub fn receive(
@@ -192,6 +205,7 @@ pub fn hello(stream: &mut TcpStream, own_hello: &Message) -> Option<Message> {
 
     let addr = stream.peer_addr().ok()?;
     let res = stream.set_nodelay(true)
+        .and_then(|()| stream.set_write_timeout(Some(SEND_WAIT)))
         .and_then(|()| stream.write_all(&own_hello.encode()))
         .and_then(|()| read_frame(stream))
         .and_then(|frame| Message::decode(&frame));
@@ -218,7 +232,9 @@ pub fn hello(stream: &mut TcpStream, own_hello: &Message) -> Option<Message> {
 #[cfg(test)]
 mod tests {
 
-    use crate::hub::{ClientState, HostedState, HubListener};
+    use std::time::Instant;
+
+    use crate::hub::{ClientState, HostedId, HostedState, HubListener};
 
     use super::*;
 
@@ -265,6 +281,28 @@ mod tests {
         drop(stream);
         assert_eq!(listener.event_timeout(WAIT), Some(HubStreamEvent::Unlinked(id)));
         assert!(listener.send(id, &Message::Bye).is_err());
+
+    }
+
+    /// An app no longer reading is unlinked, holding up the hub no longer than
+    /// [`SEND_WAIT`], once.
+    #[test]
+    fn unread_link() {
+
+        let listener = HubListener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let mut app = TcpStream::connect(listener.addr()).unwrap();
+        let app_hello = Message::Hello { role: Some(Role::Base), bind: None, process_id: 1 };
+        assert!(hello(&mut app, &app_hello).is_some());
+
+        let wait = Duration::from_secs(5);
+        let Some(HubStreamEvent::Linked(id)) = listener.event_timeout(wait) else { panic!("not linked") };
+        assert!(matches!(listener.event_timeout(wait), Some(HubStreamEvent::Message(..))));
+
+        let call = Message::Call { id: HostedId::Client(1), data: vec![0; 1 << 20] };
+        let start = Instant::now();
+        assert!((0..100).any(|_| listener.send(id, &call).is_err()));
+        assert!(start.elapsed() < SEND_WAIT * 4);
+        assert_eq!(listener.event_timeout(wait), Some(HubStreamEvent::Unlinked(id)));
 
     }
 

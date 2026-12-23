@@ -6,14 +6,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::{fmt, process, thread};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::io::{self, Write};
 use std::time::Duration;
+use std::io;
 
 use crossbeam_channel::{Receiver, Sender};
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
-use super::stream::{hello, receive, HubStreamEvent};
+use super::stream::{hello, receive, send, HubStreamEvent};
 use super::protocol::Message;
 
 
@@ -85,10 +85,10 @@ impl HubListener {
         self.addr
     }
 
-    /// Send a message on this link.
+    /// Send a message on this link, which closes if it takes too long, see [`send`].
     pub fn send(&self, link: HubAppId, message: &Message) -> io::Result<()> {
         match self.shared.links.lock().unwrap().get_mut(&link) {
-            Some(stream) => stream.write_all(&message.encode()),
+            Some(stream) => send(stream, message),
             None => Err(io::ErrorKind::NotConnected.into()),
         }
     }

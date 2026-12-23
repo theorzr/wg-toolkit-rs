@@ -25,8 +25,8 @@
 //! late. A base app must tell them, which registers it.
 //!
 //! An app that told its status keeps telling it every second, even draining: the hub drops
-//! one silent for too long, as it does one whose link closes. If it was only frozen for a
-//! while, it links again.
+//! one silent for too long, or no longer reading what it is sent, as it does one whose link
+//! closes. If it was only frozen for a while, it links again.
 //!
 //! An app has a client hosted with `Place`: the hub asks its least loaded base app
 //! first, and on a refusal, or no answer in time, the next one, and answers once one hosts
