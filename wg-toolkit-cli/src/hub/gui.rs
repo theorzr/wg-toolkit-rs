@@ -1,6 +1,5 @@
-//! The window showing a cluster, `hub gui`: it links with its hubs as an observer, see
-//! [`wgtk::hub`]'s "Observing", asks each what it knows every second, and draws the
-//! cluster as the one selected knows it.
+//! The window showing a cluster, `hub gui`: it links with its hub as an observer, see
+//! [`wgtk::hub`]'s "Observing", asks it what it knows every second, and draws it.
 
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
@@ -17,9 +16,9 @@ use wgtk::hub::{
 use crate::{CliResult, HubGuiArgs};
 
 
-/// How often each hub is asked what it knows. Our choice.
+/// How often the hub is asked what it knows. Our choice.
 const OBSERVE_PERIOD: Duration = Duration::from_secs(1);
-/// How often the window looks at its links. Our choice.
+/// How often the window looks at its link. Our choice.
 const REFRESH_PERIOD: Duration = Duration::from_millis(100);
 /// How old a snapshot is, at most, to be taken as current. Our choice.
 const STALE_AGE: Duration = Duration::from_secs(3);
@@ -37,8 +36,6 @@ const FULL_LOAD: f32 = 0.95;
 const GRAPH_TOP_LOAD: f32 = 1.1;
 /// The size of the graph of a load, in points.
 const GRAPH_SIZE: egui::Vec2 = egui::vec2(180.0, 28.0);
-/// The size of the dot telling the state of a hub, in points.
-const DOT_SIZE: egui::Vec2 = egui::vec2(10.0, 10.0);
 /// The space between the cells of the table of apps, in points.
 const CELL_SPACING: egui::Vec2 = egui::vec2(24.0, 8.0);
 /// The colour of what goes well.
@@ -61,39 +58,27 @@ const LOAD_COLORS: [(f32, Color32); 4] = [
 
 pub fn cmd_hub_gui(args: HubGuiArgs) -> CliResult<()> {
 
-    let hubs = args.hub.iter()
-        .map(|&addr| ObservedHub::connect(addr))
-        .collect::<CliResult<Vec<_>>>()?;
-
+    let window = ClusterWindow::connect(args.hub)?;
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_inner_size([1100.0, 720.0]),
         ..Default::default()
     };
 
-    let window = ClusterWindow { hubs, selected: 0 };
     eframe::run_native("wgtk cluster", options, Box::new(|_| Ok(Box::new(window))))
         .map_err(|e| format!("Failed to open the window: {e}"))
 
 }
 
 
-/// The window showing a cluster.
+/// The window showing a cluster, and what it last learned from its hub.
 struct ClusterWindow {
-    /// The cluster's hubs.
-    hubs: Vec<ObservedHub>,
-    /// The index of the hub whose snapshot is shown.
-    selected: usize,
-}
-
-/// A hub, and what the window last learned from it.
-struct ObservedHub {
-    /// Where it listens.
-    addr: SocketAddr,
+    /// Where the hub listens.
+    hub: SocketAddr,
     /// The link with it.
     link: HubStream,
     /// Whether it is linked now.
     linked: bool,
-    /// When it is next asked what it knows.
+    /// When the hub is next asked what it knows.
     next_observe: Instant,
     /// The last snapshot it answered, none yet.
     snapshot: Option<HubSnapshot>,
@@ -110,53 +95,26 @@ struct LoadHistory(VecDeque<f32>);
 impl eframe::App for ClusterWindow {
 
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        for hub in &mut self.hubs {
-            hub.poll();
-        }
+        self.poll();
         ctx.request_repaint_after(REFRESH_PERIOD);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-
-        egui::Panel::top("hubs").show(ui, |ui| {
-            ui.add_space(4.0);
-            self.show_hubs(ui);
-            ui.add_space(4.0);
-        });
-
         egui::CentralPanel::default().show(ui, |ui| {
-            egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-                self.hubs[self.selected].show(ui);
-            });
+            egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| self.show(ui));
         });
-
     }
 
 }
 
 impl ClusterWindow {
 
-    /// Show the hubs, each with its state, to select one.
-    fn show_hubs(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal_wrapped(|ui| {
-            for (index, hub) in self.hubs.iter().enumerate() {
-                let dot = ui.allocate_painter(DOT_SIZE, egui::Sense::hover());
-                dot.1.circle_filled(dot.0.rect.center(), DOT_SIZE.x / 2.0, hub.color());
-                ui.selectable_value(&mut self.selected, index, format!("Hub {}", hub.addr));
-            }
-        });
-    }
-
-}
-
-impl ObservedHub {
-
     /// Link with the hub listening there, in the background.
-    fn connect(addr: SocketAddr) -> CliResult<Self> {
-        let link = HubStream::connect(addr, Role::Observer, None)
-            .map_err(|e| format!("Failed to link with the hub at {addr}: {e}"))?;
+    fn connect(hub: SocketAddr) -> CliResult<Self> {
+        let link = HubStream::connect(hub, Role::Observer, None)
+            .map_err(|e| format!("Failed to link with the hub at {hub}: {e}"))?;
         Ok(Self {
-            addr,
+            hub,
             link,
             linked: false,
             next_observe: Instant::now(),
@@ -219,22 +177,11 @@ impl ObservedHub {
         self.linked && self.snapshot.is_some() && self.snapshot_at.elapsed() < STALE_AGE
     }
 
-    /// The colour of its state.
-    fn color(&self) -> Color32 {
-        if self.is_current() {
-            GOOD_COLOR
-        } else if self.linked {
-            WARNING_COLOR
-        } else {
-            BAD_COLOR
-        }
-    }
-
-    /// Show the cluster as it knows it, faded once it no longer tells.
+    /// Show the cluster as the hub knows it, faded once it no longer answers.
     fn show(&self, ui: &mut egui::Ui) {
 
         let Some(snapshot) = &self.snapshot else {
-            ui.weak(format!("Waiting for the hub at {}", self.addr));
+            ui.weak(format!("Waiting for the hub at {}", self.hub));
             return;
         };
 

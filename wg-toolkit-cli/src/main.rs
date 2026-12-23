@@ -311,9 +311,9 @@ pub struct HubRunArgs {
 #[cfg(feature = "gui")]
 #[derive(Debug, Args)]
 pub struct HubGuiArgs {
-    /// The hub to look at, its `--bind`. Can be repeated, or a list, to see what each knows.
-    #[arg(long, default_value = "127.0.0.1:20019", value_delimiter = ',', env = "WGTK_HUB")]
-    pub hub: Vec<SocketAddr>,
+    /// The hub to look at, its `--bind`.
+    #[arg(long, default_value = "127.0.0.1:20019", env = "WGTK_HUB")]
+    pub hub: SocketAddr,
 }
 
 /// Type alias for a result that simply returns a string on error, this will be output
