@@ -12,8 +12,8 @@
 //!   Listed, Closed        ->    Call         ->      its list kept up to date
 //! ```
 //!
-//! A draining base app moves the global to another one with its list, or drops it if the
-//! list is empty, the next call then hosting it again.
+//! A draining base app moves the global to another one with its list. If no other one takes
+//! it, it keeps it, or drops it once its list is empty, the next call then hosting it again.
 
 mod call;
 mod request;

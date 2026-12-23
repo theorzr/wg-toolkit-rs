@@ -17,7 +17,8 @@
 //! one if no base app hosts it, and that one leaving meanwhile isn't sent to it.
 //!
 //! A draining base app moves the global to another one with its players, whose wait then
-//! starts again, or drops it if it is empty, the next call then hosting it again.
+//! starts again. If no other one takes it, it keeps it, or drops it once empty, the next
+//! call then hosting it again.
 
 mod call;
 

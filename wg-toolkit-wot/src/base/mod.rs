@@ -130,10 +130,9 @@ const DOSSIERS_VERSION: i32 = 1;
 /// Why a client is kicked once its player logs in again from another: what it shows,
 /// and `ACCOUNT_KICK_REASONS.UNKNOWN`, the reason shown as is.
 const KICKED_LOGGED_IN_AGAIN: &str = "Logged in again from another client";
-/// Why a client is kicked from the garage of a draining base app, what it shows: the
-/// client can't be switched to another base app from there, see `BaseServer::kick_garage`.
-/// Our choice.
-const KICKED_DRAINING: &str = "This server is draining: log in again to play on another one";
+/// Why a client is kicked from the garage of a base app draining for [`GARAGE_DRAIN_WAIT`],
+/// what it shows. Our choice.
+const KICKED_DRAINING: &str = "This server was replaced: log in again to play on the new one";
 /// Why a client is kicked once no other base app takes it from a draining one, what it
 /// shows. Our choice.
 const KICKED_UNPLACED: &str = "This server is draining and no other one could take you: \
@@ -188,10 +187,14 @@ const CONSUMABLES: [i64; 3] = [1531, 1019, 507];
 /// starting.
 const MOVE_PERIOD: Duration = Duration::from_secs(2);
 
-/// What a draining base app tells its players, in a notification in their garage, in
-/// their chat in a battle. Our choice.
-const DRAINING_TEXT: &str = "This server is draining: once your battle is over, you will move \
-    to another one, and once you leave your training room, you will have to log in again.";
+/// How long the players of a draining base app may stay in their garage, before they are
+/// kicked, see [`BaseServer::kick_garage`]. Our choice, about as long as a battle.
+const GARAGE_DRAIN_WAIT: Duration = Duration::from_secs(15 * 60);
+
+/// How long a player entering the random queue waits for its answer before it is refused:
+/// no base app may be there to host the queue. Our choice, well above the time the queue
+/// takes to move.
+const ENQUEUE_WAIT: Duration = Duration::from_secs(10);
 
 /// What a player whose training room was on a server that stopped is told, in a
 /// notification in their garage. Our choice.
@@ -293,6 +296,10 @@ pub struct BaseServer {
     prebattles: HashMap<EntityId, Prebattle>,
     /// When it next moves its globals, once it drains.
     next_move: Instant,
+    /// When it kicks the players still in their garage, none until it drains.
+    garage_kick_at: Option<Instant>,
+    /// Since when each player entering the random queue waits for its answer, by account id.
+    enqueuing: HashMap<u64, Instant>,
     /// The globals each of its players is in, on its account or away in a battle, by
     /// account id, as they tell it, see [`AccountMail::Joined`].
     globals_joined: HashMap<u64, Vec<GlobalName>>,
@@ -375,7 +382,7 @@ struct LoginClient {
 /// Why a client could not join a battle queue, numbered as the client's `JOIN_FAILURE`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum QueueJoinFailure {
-    /// The queue takes nobody: its base app drains, or it doesn't exist.
+    /// The queue takes nobody: no base app hosts it, or it doesn't exist.
     QueueFailure = 18,
 }
 
@@ -496,6 +503,8 @@ impl BaseServer {
             training: None,
             prebattles: HashMap::new(),
             next_move: Instant::now(),
+            garage_kick_at: None,
+            enqueuing: HashMap::new(),
             globals_joined: HashMap::new(),
             training_requests: TrainingRequests::new(),
         })
@@ -520,6 +529,7 @@ impl BaseServer {
                 next_tick += TICK;
                 ticks_time += TICK;
                 self.tick_random_queue();
+                self.refuse_unanswered_enqueues();
                 self.tick_battles();
                 self.tick_prebattle_lists();
             }
@@ -540,9 +550,8 @@ impl BaseServer {
                 self.drain();
             }
 
-            if self.link.draining() {
+            if self.garage_kick_at.is_some_and(|kick_at| kick_at <= now) {
                 self.kick_garage();
-                self.drop_empty_globals();
             }
 
             if self.link.draining() && self.next_move <= now {
@@ -771,6 +780,9 @@ impl BaseServer {
                 }
             }
             AccountMail::Joined(name) => {
+                if name == GlobalName::RandomQueue {
+                    self.enqueuing.remove(&account_id);
+                }
                 if self.players.values().any(|player| player.id == account_id) {
                     let joined = self.globals_joined.entry(account_id).or_default();
                     if !joined.contains(&name) {
@@ -964,25 +976,32 @@ impl BaseServer {
     // -- Draining --
 
     /// Take no more clients, keeping those it has: it unregisters from the hub, which
-    /// no longer hands it any. Those of its garage are then kicked, at once or as they
-    /// leave their prebattle, see [`Self::kick_garage`], and those leaving their battle
-    /// placed on other base apps, see [`Self::place_client`], as are its globals, see
-    /// [`Self::move_globals`]. It stops once they all left, see [`Self::drained`].
+    /// no longer hands it any. Those in their garage go on as before, their battles on
+    /// other base apps, but those still there after [`GARAGE_DRAIN_WAIT`] are kicked, see
+    /// [`Self::kick_garage`]. Those leaving their battle are placed on other base apps, see
+    /// [`Self::place_client`], as are its globals, see [`Self::move_globals`]. It stops
+    /// once they all left, see [`Self::drained`].
     fn drain(&mut self) {
 
         self.link.drain();
+        self.garage_kick_at = Some(Instant::now() + GARAGE_DRAIN_WAIT);
 
         info!(players = self.players.len(), "Started draining, on SIGTERM");
         self.tell_draining();
 
     }
 
-    /// Tell its players it drains, see [`DRAINING_TEXT`]: those in their garage with a
+    /// Tell its players it drains, and how long they may stay: those in their garage with a
     /// notification, those in a battle in its chat, see [`Battle::tell_server_message`],
     /// or on their team's channel while it is made.
     fn tell_draining(&mut self) {
 
-        let notification = popup_notification("Server draining", DRAINING_TEXT);
+        let text = format!(
+            "This server is being replaced. You can keep playing: your next battle will move you \
+            to the new one. If you are still in your garage in {} minutes, you will have to log in again.",
+            GARAGE_DRAIN_WAIT.as_secs() / 60,
+        );
+        let notification = popup_notification("Server being replaced", &text);
 
         for (client, &account) in &self.accounts {
             let res = self.app.entity(account)
@@ -997,9 +1016,9 @@ impl BaseServer {
 
             let res =
                 if let Some(battle) = self.battles.get(&battle_client.battle) {
-                    battle.tell_server_message(&mut self.app, *client, DRAINING_TEXT)
+                    battle.tell_server_message(&mut self.app, *client, &text)
                 } else if let Some(avatar) = battle_client.avatar {
-                    ChatAction::battle_server_message(BattleChannel::Team, DRAINING_TEXT, false)
+                    ChatAction::battle_server_message(BattleChannel::Team, &text, false)
                         .send_to_avatar(&mut self.app, avatar)
                 } else {
                     continue;
@@ -1013,41 +1032,19 @@ impl BaseServer {
 
     }
 
-    /// Kick the clients of its garage, but those in a global, such as the queue, and those
-    /// being placed for their battle, see [`KICKED_DRAINING`]:
-    /// the client hangs when switched to another base app from its garage, resetting its
-    /// entities, and logs off when switched without.
+    /// Kick the clients in their garage, but those being placed for their battle, see
+    /// [`KICKED_DRAINING`]: the client hangs when switched to another base app from its
+    /// garage, resetting its entities, and logs off when switched without.
     fn kick_garage(&mut self) {
 
         let clients = self.accounts.keys()
             .copied()
-            .filter(|client| !self.players.get(client).is_some_and(|player| self.globals_joined.contains_key(&player.id)))
             .filter(|client| !self.link.is_placing(|pending| matches!(pending, PendingPlacement::Client(placed) if placed == client)))
             .collect::<Vec<_>>();
 
         for client in clients {
             self.kick_client(client, KICKED_DRAINING);
             info!(%client, "Kicked a client: draining");
-        }
-
-    }
-
-    /// Drop the random queue and the training global if empty, draining, unless moving:
-    /// the next call hosts them on another base app.
-    fn drop_empty_globals(&mut self) {
-
-        let queue_empty = self.random_queue.as_ref().is_some_and(RandomQueue::is_empty);
-        if queue_empty && !self.link.is_moving(&GlobalName::RandomQueue.hub_name()) {
-            self.random_queue = None;
-            self.drop_global(GlobalName::RandomQueue);
-            info!("Dropped the random queue global: draining, no player in it");
-        }
-
-        let training_empty = self.training.as_ref().is_some_and(Training::is_empty);
-        if training_empty && !self.link.is_moving(&GlobalName::Training.hub_name()) {
-            self.training = None;
-            self.drop_global(GlobalName::Training);
-            info!("Dropped the training global: draining, its list empty");
         }
 
     }
@@ -1117,14 +1114,15 @@ impl BaseServer {
 
     }
 
-    /// The hub answered the move of the global of this name: it is no longer here if a base app hosts
-    /// it, and else stays, to be moved again later.
+    /// The hub answered the move of this global: it is no longer here if a base app hosts
+    /// it, nor if none does and it is empty, see [`Self::is_global_empty`]. Otherwise it
+    /// stays, to be moved again later.
     fn global_moved(&mut self, name: GlobalName, base_app: Option<SocketAddrV4>) {
 
-        let Some(base_app) = base_app else {
+        if base_app.is_none() && !self.is_global_empty(name) {
             debug!(name = name.hub_name(), "Failed to move a global: no other base app hosts it");
             return;
-        };
+        }
 
         match name {
             GlobalName::RandomQueue => {
@@ -1139,8 +1137,24 @@ impl BaseServer {
             GlobalName::Battle(_) => {}
         }
 
-        info!(name = name.hub_name(), %base_app, "Moved a global to another base app");
+        if let Some(base_app) = base_app {
+            info!(name = name.hub_name(), %base_app, "Moved a global to another base app");
+        } else {
+            self.drop_global(name);
+            info!(name = name.hub_name(), "Dropped an empty global: no other base app hosts it");
+        }
 
+    }
+
+    /// Whether this global holds nothing worth keeping: hosted again by the next call to it,
+    /// it would be the same.
+    fn is_global_empty(&self, name: GlobalName) -> bool {
+        match name {
+            GlobalName::RandomQueue => self.random_queue.as_ref().is_none_or(RandomQueue::is_empty),
+            GlobalName::Training => self.training.as_ref().is_none_or(Training::is_empty),
+            GlobalName::Prebattle(_) |
+            GlobalName::Battle(_) => false,
+        }
     }
 
     /// Tell the hub it no longer hosts the global of this name.
@@ -1150,7 +1164,7 @@ impl BaseServer {
 
     /// Whether it has no client left, nor any switching to it, those it switched to
     /// another base app have their switch, and it no longer hosts any global, see
-    /// [`Self::move_globals`] and [`Self::drop_empty_globals`].
+    /// [`Self::move_globals`].
     fn drained(&self) -> bool {
         self.players.is_empty()
             && self.gatherings.is_empty()
@@ -1381,6 +1395,7 @@ impl BaseServer {
 
             self.link.gone(HostedId::Client(player.id));
             self.training_requests.take_after_leave(player.id);
+            self.enqueuing.remove(&player.id);
             for name in self.globals_joined.remove(&player.id).unwrap_or_default() {
                 self.global_gone(name, player.id);
             }
@@ -1496,10 +1511,10 @@ impl BaseServer {
                 let (Some(&queue_type), Some(&vehicle_id)) = (queue_args.first(), queue_args.get(1)) else {
                     return Err(invalid_data("Missing the queue type or the vehicle"));
                 };
-                if self.link.draining() || queue_type != i32::from(RANDOM_QUEUE_TYPE) {
+                if queue_type != i32::from(RANDOM_QUEUE_TYPE) {
                     let failure = QueueJoinFailure::QueueFailure;
                     self.app.entity(account)?.onEnqueueFailure(queue_type as u8, failure as u8, String::new())?;
-                    info!(%client, queue_type, "Refused to enqueue a client: draining, or no such queue");
+                    info!(%client, queue_type, "Refused to enqueue a client: no such queue");
                 } else {
                     self.enqueue_random(client, vehicle_id.into())?;
                 }
@@ -1699,7 +1714,7 @@ impl BaseServer {
 
     /// Have the client's player enter the random queue, to fight in its vehicle of this
     /// inventory id: the queue answers it, see [`Self::random_queue_call`].
-    fn enqueue_random(&self, client: ClientKey, vehicle_id: i64) -> io::Result<()> {
+    fn enqueue_random(&mut self, client: ClientKey, vehicle_id: i64) -> io::Result<()> {
 
         let account_id = self.players.get(&client)
             .ok_or_else(|| invalid_data("Enqueuing no player"))?
@@ -1709,8 +1724,33 @@ impl BaseServer {
             .class;
 
         let call = RandomQueueCall::Enqueue { account_id, vehicle_id, vehicle_class };
+        self.enqueuing.insert(account_id, Instant::now());
         self.call_global(GlobalName::RandomQueue, call.to_bytes());
         Ok(())
+
+    }
+
+    /// Refuse the players whose entry in the random queue wasn't answered for
+    /// [`ENQUEUE_WAIT`]: the queue is told they are gone, so that a late entry is undone.
+    fn refuse_unanswered_enqueues(&mut self) {
+
+        let unanswered = self.enqueuing
+            .extract_if(|_, since| since.elapsed() >= ENQUEUE_WAIT)
+            .map(|(account_id, _)| account_id)
+            .collect::<Vec<_>>();
+
+        for account_id in unanswered {
+
+            info!(account_id, "Refused to enqueue a player: the random queue didn't answer");
+            self.call_global(GlobalName::RandomQueue, RandomQueueCall::Gone { account_id }.to_bytes());
+
+            let failure = QueueJoinFailure::QueueFailure as u8;
+            let mut courier = AccountCourier::new(&mut self.app, &self.link);
+            if let Err(e) = courier.call([account_id], |account| account.onEnqueueFailure(RANDOM_QUEUE_TYPE, failure, String::new())) {
+                warn!(account_id, "Failed to refuse to enqueue a player: {e}");
+            }
+
+        }
 
     }
 
