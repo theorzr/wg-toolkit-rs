@@ -1,6 +1,6 @@
 //! Spaces, as the game ships them in `spaces/<name>`: their compiled space, see
 //! [`bin`], and what moves in a space needs of it, see [`Space`]. [`Space::load`] opens
-//! the compiled space once, see [`files::SpaceFiles`], its parts each reading their
+//! the compiled space once, see [`file::SpaceFiles`], its parts each reading their
 //! sections from it, and each part is found near a point, a box or a line through its
 //! own grid of square cells over the ground plane (`grid::SpaceGrid`).
 //!
@@ -20,7 +20,7 @@
 //!   ├─ SpTr  speed trees: transform,     │                    │
 //!   │        .srt hash                   │                    │
 //!   └─ WGDE  the client's numbering:     │                    ▼
-//!            chunk → index → BSMI ids,   │           destructibles::Destructibles
+//!            chunk → index → BSMI ids,   │           destructible::Destructibles
 //!            or a SpTr id                │                    │
 //!                    │                   ▼                    │
 //!                    │        <model>.havok collision         │
@@ -52,7 +52,7 @@
 //! 2. [`crate::havok::collision::Collision`] reads each model's `.havok` once: its
 //!    *bodies*, each a set of triangles with a name (`s_wall_1`, `n_wood0_1`,
 //!    `s_ramp_0`) and a material kind.
-//! 3. [`destructibles::DestructibleDefs`] reads `scripts/destructibles.xml`: which
+//! 3. [`destructible::DestructibleDefs`] reads `scripts/destructibles.xml`: which
 //!    models are destructible, of which kind, with which health, and a house's modules.
 //! 4. [`statics::StaticBodyKind::of`] sorts each body by its name and its model's entry.
 //!    Every triangle of every placed model visible in the battle goes into the statics,
@@ -101,11 +101,11 @@
 pub mod bin;
 pub mod terrain;
 pub mod statics;
-pub mod destructibles;
+pub mod destructible;
 pub mod foliage;
 pub mod contact;
 pub mod water;
-pub mod files;
+pub mod file;
 pub mod prefab;
 mod grid;
 
@@ -120,8 +120,8 @@ use crate::pxml;
 use contact::{box_triangle, keep_deepest, ray_triangle, spanning, sphere_triangle, SphereTouch};
 use contact::{SpaceContact, SpaceContacts, SpaceCuboid, SpaceHit, SpaceSurface};
 use statics::{StaticBodyKind, StaticTriangle, Statics};
-use destructibles::DestructibleDefs;
-use files::SpaceFiles;
+use destructible::DestructibleDefs;
+use file::SpaceFiles;
 use foliage::Foliage;
 use terrain::Terrain;
 use water::Water;

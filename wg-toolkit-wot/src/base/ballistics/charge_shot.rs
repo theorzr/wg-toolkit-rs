@@ -13,7 +13,7 @@
 
 use bitflags::bitflags;
 
-use crate::game::item_defs::ChargeShotDef;
+use crate::game::item_def::ChargeShotDef;
 
 
 /// `CHARGE_SHOT_FLAGS.PUBLIC_MASK`: the flags every client is told, the others only

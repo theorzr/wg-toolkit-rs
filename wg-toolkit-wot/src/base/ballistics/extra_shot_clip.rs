@@ -9,7 +9,7 @@
 //!   last fired     reloading whole, longer, its magazine empty
 //! ```
 
-use crate::game::item_defs::ExtraShotClipDef;
+use crate::game::item_def::ExtraShotClipDef;
 
 
 /// A magazine reloading while it holds its last shell, see the module's documentation.

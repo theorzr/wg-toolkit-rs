@@ -10,7 +10,7 @@ use glam::Vec2;
 use wgtk::res::fs::ResFilesystem;
 use wgtk::pxml::Element;
 
-use super::item_defs::{invalid, read_xml};
+use super::item_def::{invalid, read_xml};
 
 
 /// How far an arena type id's gameplay id is shifted above its map's geometry id, as the

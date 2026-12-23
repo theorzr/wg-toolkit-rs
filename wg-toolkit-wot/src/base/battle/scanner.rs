@@ -16,7 +16,7 @@
 
 use glam::Vec3;
 
-use crate::game::item_defs::{SightPointerDef, SightPointerStageDef};
+use crate::game::item_def::{SightPointerDef, SightPointerStageDef};
 use crate::game::schema;
 
 use super::VIEW_RANGE;

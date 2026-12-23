@@ -31,7 +31,7 @@ use wgtk::space::Space;
 
 use crate::game::collision::{segment_triangle, VehicleCollision, VehicleIntersection};
 use crate::base::physics::{DestructiblePiece, Rubble};
-use crate::game::item_defs::{ShellKind, ShotDef};
+use crate::game::item_def::{ShellKind, ShotDef};
 use crate::base::debug::{self, DebugChannel};
 
 use super::history::ShotTargetHistory;
@@ -88,7 +88,7 @@ pub struct Shot {
     /// client tells its hits by it. The same off its ricochets.
     pub installation: GunInstallation,
     /// Whether its damage is decisive, fired at a heated shot's top level, see
-    /// [`GunOverheatStacks`](super::overheat_stacks::GunOverheatStacks): a vehicle it
+    /// [`GunOverheatStacks`](super::overheat_stack::GunOverheatStacks): a vehicle it
     /// pierces with less health than its damage, before its spread, has its ammo bay
     /// destroyed, and it with it. The same off its ricochets.
     pub decisive: bool,
@@ -189,8 +189,8 @@ pub enum ShotLanding {
 /// An HE, APHE or HEAT shell explodes on whatever it meets, its fuze set off by a fence
 /// too, and flies through nothing.
 ///
-/// [`DestructibleDefs::shoot_through_health`]: wgtk::space::destructibles::DestructibleDefs::shoot_through_health
-/// [`DestructibleDefs::shoot_through_loss`]: wgtk::space::destructibles::DestructibleDefs::shoot_through_loss
+/// [`DestructibleDefs::shoot_through_health`]: wgtk::space::destructible::DestructibleDefs::shoot_through_health
+/// [`DestructibleDefs::shoot_through_loss`]: wgtk::space::destructible::DestructibleDefs::shoot_through_loss
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ShotPiece {
     /// The placed model of the triangle it met, its index in `Bsmi`.
@@ -673,13 +673,13 @@ fn debug_landing(at: Vec3, landing: &ShotLanding) {
 #[cfg(test)]
 mod tests {
 
-    use wgtk::space::destructibles::{DestructibleKind, DestructibleModuleDef, PenetrationLoss};
+    use wgtk::space::destructible::{DestructibleKind, DestructibleModuleDef, PenetrationLoss};
     use wgtk::space::statics::{DestructibleModel, Statics, StaticTriangle};
 
     use crate::game::collision::{ArmorGroup, CollisionModel, VehiclePart};
     use crate::base::physics::World;
 
-    use super::super::fixtures::shot;
+    use super::super::fixture::shot;
     use super::*;
 
     /// An AP shell of 120 mm, piercing 250 mm, down to 240 mm from 50 to 500 m.

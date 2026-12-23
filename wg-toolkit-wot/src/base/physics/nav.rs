@@ -389,8 +389,8 @@ mod tests {
 
     use wgtk::res::fs::ResFilesystem;
 
-    use crate::game::arena_defs::{self, ArenaGameplay, ArenaTypeDef, Spawn};
-    use crate::game::item_defs;
+    use crate::game::arena_def::{self, ArenaGameplay, ArenaTypeDef, Spawn};
+    use crate::game::item_def;
 
     use super::super::body::blocking;
     use super::super::Rubble;
@@ -401,7 +401,7 @@ mod tests {
         let Ok(res) = std::env::var("WGT_RES_PATH") else { return };
         let res = ResFilesystem::new(res).unwrap();
         let space = Space::load(&res, "spaces/02_malinovka", ArenaGameplay::Ctf.name()).unwrap();
-        let bounds = arena_defs::read_bounds(&*item_defs::read_xml(&res, "scripts/arena_defs/02_malinovka.xml").unwrap(), "02_malinovka").unwrap();
+        let bounds = arena_def::read_bounds(&*item_def::read_xml(&res, "scripts/arena_defs/02_malinovka.xml").unwrap(), "02_malinovka").unwrap();
         let arena = ArenaTypeDef::load_all(&res).unwrap()
             .into_iter()
             .find(|arena| arena.name == "02_malinovka")

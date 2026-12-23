@@ -52,7 +52,7 @@ pub struct ArmorGroup {
     /// Its material kind: the armour index, 1 for `armor_1`, or a device's kind.
     pub material_kind: u32,
     /// What it is made of, as the vehicle's definitions give it, see
-    /// [`super::item_defs::VehicleDef::load`]: none for a group they don't armour.
+    /// [`super::item_def::VehicleDef::load`]: none for a group they don't armour.
     pub material: Option<ArmorMaterial>,
     pub triangles: Vec<[Vec3; 3]>,
 }
@@ -372,8 +372,8 @@ pub fn segment_triangle(from: Vec3, delta: Vec3, [a, b, c]: &[Vec3; 3]) -> Optio
 #[cfg(test)]
 mod tests {
 
+    use crate::game::item_def::VehicleDef;
     use super::*;
-    use crate::game::item_defs::VehicleDef;
 
     /// The end of an encoded segment at this bit, as `decodeSegment` reads it, in a box
     /// from -1 to 1.

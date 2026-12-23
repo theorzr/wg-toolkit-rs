@@ -14,7 +14,7 @@
 //! Put out while burning, they are preparing; lit while primed, they burn what they
 //! hold.
 
-use crate::game::item_defs::RechargeableNitroDef;
+use crate::game::item_def::RechargeableNitroDef;
 use crate::game::schema;
 
 
@@ -83,7 +83,7 @@ impl LiquidBoosters {
     }
 
     /// Whether they push their vehicle at game time `now`: as they light, for their
-    /// push's duration, see [`RocketPushDef`](crate::game::item_defs::RocketPushDef).
+    /// push's duration, see [`RocketPushDef`](crate::game::item_def::RocketPushDef).
     pub fn pushing(&self, now: f64) -> bool {
         self.burning() && now < self.since + f64::from(self.def.push_def.duration)
     }
@@ -240,7 +240,7 @@ mod tests {
 
     use glam::Vec3;
 
-    use crate::game::item_defs::{BoosterMobilityDef, RocketPushDef};
+    use crate::game::item_def::{BoosterMobilityDef, RocketPushDef};
 
     use super::*;
 

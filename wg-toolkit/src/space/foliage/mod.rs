@@ -1,6 +1,6 @@
 //! A space's foliage: its speed trees, trees and bushes alike, each the hull of its
 //! foliage, which hides what is behind it as much as its kind's `density` says, see
-//! [`super::destructibles::DestructibleDef::density`].
+//! [`super::destructible::DestructibleDef::density`].
 //!
 //! A plant is a speed tree of [`Sptr`](super::bin::Sptr), numbered by the client as a
 //! destructible or not: a young pine or a hawthorn the client doesn't number hides as
@@ -40,8 +40,8 @@ use std::sync::Arc;
 
 use glam::{Affine3A, BVec3, Vec2, Vec3, Vec3Swizzles};
 
-use super::destructibles::DestructibleDefs;
-use super::files::SpaceFiles;
+use super::destructible::DestructibleDefs;
+use super::file::SpaceFiles;
 use super::bin::SpeedTreeId;
 use super::grid::SpaceGrid;
 

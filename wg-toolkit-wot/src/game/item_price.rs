@@ -12,8 +12,8 @@ use std::io;
 use wgtk::res::fs::ResFilesystem;
 use wgtk::pxml::{self, Element};
 
-use super::items::{IntCompactDescr, ItemType};
-use super::item_defs::{self, NATIONS};
+use super::item_descr::{IntCompactDescr, ItemType};
+use super::item_def::{self, NATIONS};
 
 
 /// The currencies a price can be in other than credits, as `_xml.readPrice` reads them.
@@ -62,7 +62,7 @@ impl ItemPrices {
             // Each kind's ids by module name, guns included, and its shared modules.
             let mut ids = HashMap::new();
             for kind in MODULES.iter().map(|&(_, kind, item_type)| (kind, item_type)).chain([("guns", ItemType::Gun)]) {
-                let components = item_defs::read_xml(fs, &format!("{dir}/components/{}.xml", kind.0))?;
+                let components = item_def::read_xml(fs, &format!("{dir}/components/{}.xml", kind.0))?;
                 let kind_ids = components.get_child_element("ids").into_iter()
                     .flat_map(|ids| ids.iter_children_all())
                     .filter_map(|(name, id)| Some((name.clone(), id.as_integer()? as u16)))
@@ -76,16 +76,16 @@ impl ItemPrices {
             }
 
             // Vehicles, and the modules they define themselves rather than share.
-            let list = item_defs::read_xml(fs, &format!("{dir}/list.xml"))?;
+            let list = item_def::read_xml(fs, &format!("{dir}/list.xml"))?;
             for (name, vehicle) in elements(Some(&list)) {
                 let id = vehicle.get_child_integer("id")
-                    .ok_or_else(|| item_defs::invalid(format!("no id for vehicle {name} in {nation_name}")))?;
+                    .ok_or_else(|| item_def::invalid(format!("no id for vehicle {name} in {nation_name}")))?;
                 prices.add(IntCompactDescr {
                     item_type: ItemType::Vehicle,
                     nation,
                     id: id as u16,
                 }, vehicle);
-                let vehicle = item_defs::read_xml(fs, &format!("{dir}/{name}.xml"))?;
+                let vehicle = item_def::read_xml(fs, &format!("{dir}/{name}.xml"))?;
                 for &(section, kind, item_type) in MODULES {
                     for (module_name, def) in local(vehicle.get_child_element(section)) {
                         prices.add(module_descr(&ids[kind], nation, item_type, module_name)?, def);
@@ -98,7 +98,7 @@ impl ItemPrices {
                 }
             }
 
-            let shells = item_defs::read_xml(fs, &format!("{dir}/components/shells.xml"))?;
+            let shells = item_def::read_xml(fs, &format!("{dir}/components/shells.xml"))?;
             for (_, shell) in elements(Some(&shells)) {
                 if let Some(id) = shell.get_child_integer("id") {
                     prices.add(IntCompactDescr {
@@ -112,7 +112,7 @@ impl ItemPrices {
         }
 
         for (file, item_type) in [("optional_devices", ItemType::OptionalDevice), ("equipments", ItemType::Equipment)] {
-            let artefacts = item_defs::read_xml(fs, &format!("scripts/item_defs/vehicles/common/{file}.xml"))?;
+            let artefacts = item_def::read_xml(fs, &format!("scripts/item_defs/vehicles/common/{file}.xml"))?;
             for (_, artefact) in elements(Some(&artefacts)) {
                 if let Some(id) = artefact.get_child_integer("id") {
                     prices.add(IntCompactDescr {
@@ -151,7 +151,7 @@ impl ItemPrices {
 /// The descriptor of a nation's module, its id from those of its kind by name.
 fn module_descr(ids: &HashMap<String, u16>, nation: u8, item_type: ItemType, name: &str) -> io::Result<IntCompactDescr> {
     let id = ids.get(name).copied()
-        .ok_or_else(|| item_defs::invalid(format!("no id for {item_type:?} {name} in {}", NATIONS[usize::from(nation)])))?;
+        .ok_or_else(|| item_def::invalid(format!("no id for {item_type:?} {name} in {}", NATIONS[usize::from(nation)])))?;
     Ok(IntCompactDescr { item_type, nation, id })
 }
 

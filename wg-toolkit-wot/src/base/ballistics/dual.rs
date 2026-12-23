@@ -13,7 +13,7 @@
 //! One barrel reloads at a time: a barrel fired while the other one reloads waits empty
 //! for it, then reloads, the active one first after a volley.
 
-use crate::game::item_defs::DualGunDef;
+use crate::game::item_def::DualGunDef;
 
 
 /// A dual gun, see the module's documentation.

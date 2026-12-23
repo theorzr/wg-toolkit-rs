@@ -18,8 +18,8 @@ use wgtk::res::fs::ResFilesystem;
 use wgtk::pickle::{self, Value};
 use wgtk::pxml::Element;
 
-use crate::game::items::{IntCompactDescr, ItemType, TankmanDescr, VehicleDescr};
-use crate::game::item_defs::{self, VehicleClass, VehicleDef, NATIONS};
+use crate::game::item_descr::{IntCompactDescr, ItemType, TankmanDescr, VehicleDescr};
+use crate::game::item_def::{self, VehicleClass, VehicleDef, NATIONS};
 
 
 /// The money of every account, until accounts are stored.
@@ -335,14 +335,14 @@ impl Passports {
 
     fn load(fs: &ResFilesystem, nation: u8) -> io::Result<Self> {
         let nation_name = NATIONS.get(nation as usize)
-            .ok_or_else(|| item_defs::invalid(format!("no nation {nation}")))?;
-        let config = item_defs::read_xml(fs, &format!("scripts/item_defs/tankmen/{nation_name}.xml"))?;
+            .ok_or_else(|| item_def::invalid(format!("no nation {nation}")))?;
+        let config = item_def::read_xml(fs, &format!("scripts/item_defs/tankmen/{nation_name}.xml"))?;
         let group = config.get_child_element("normalGroups").into_iter()
             .flat_map(Element::iter_child_elements)
             .map(|(_, group)| group)
             .find(|group| group.get_child_string("sex").map(str::trim) == Some("male")
                 && group.get_child_boolean("notInShop") != Some(true))
-            .ok_or_else(|| item_defs::invalid(format!("no group of men among the {nation_name} tankmen")))?;
+            .ok_or_else(|| item_def::invalid(format!("no group of men among the {nation_name} tankmen")))?;
         Ok(Self {
             first_names: Self::read_ids(group, "firstNames", nation_name)?,
             last_names: Self::read_ids(group, "lastNames", nation_name)?,
@@ -359,7 +359,7 @@ impl Passports {
             .collect::<Vec<_>>();
 
         if ids.is_empty() {
-            return Err(item_defs::invalid(format!("no {name} for the {nation_name} tankmen")));
+            return Err(item_def::invalid(format!("no {name} for the {nation_name} tankmen")));
         }
 
         Ok(ids)

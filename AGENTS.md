@@ -39,7 +39,7 @@ use super::CLOSE_RANGE;
 - Never import a name only for the docs, with `#[cfg(doc)]`: give the link its path, at the
   end of the doc comment, ``[`AccountMail`]: super::courier::AccountMail``.
 - Don't import names that are ambiguous outside their module, like a free function
-  `read_xml`: import the module and call `item_defs::read_xml`.
+  `read_xml`: import the module and call `item_def::read_xml`.
 
 ### Constants
 
@@ -400,4 +400,4 @@ which `wot tool replay` reproduces.
 Older code that breaks the rules above, to be swept through the whole workspace in a
 refactor of its own, when asked. Code touched meanwhile is fixed as usual.
 
-- Plural module names (see "Naming"): `arena_defs`, `item_defs`, `item_prices`…
+None for now.

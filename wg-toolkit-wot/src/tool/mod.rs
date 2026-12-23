@@ -3,7 +3,7 @@
 
 mod replay;
 mod drive;
-mod spawns;
+mod spawn;
 
 use std::path::Path;
 
@@ -14,6 +14,6 @@ pub fn run(args: ToolArgs, game_dir: &Path) -> CliResult<()> {
     match args.cmd {
         ToolCommand::Replay(args) => replay::run(args, game_dir),
         ToolCommand::Drive(args) => drive::run(args, game_dir),
-        ToolCommand::Spawns(args) => spawns::run(args, game_dir),
+        ToolCommand::Spawns(args) => spawn::run(args, game_dir),
     }
 }

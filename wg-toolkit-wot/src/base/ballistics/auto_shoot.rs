@@ -16,7 +16,7 @@
 //! [`AutoShootGun::take_shots`], while continuous shooting has its own, a sound loop
 //! played from its start to its end.
 
-use crate::game::item_defs::AutoShootDef;
+use crate::game::item_def::AutoShootDef;
 use crate::base::TICK;
 
 

@@ -25,15 +25,15 @@
 //!   spotting     what each team spots of the other's vehicles
 //!   period       waiting, counting down, fighting
 //!   vehicle      a vehicle of it, a player's or a bot's: shown, its gun, damaged
-//!   rockets      a vehicle's rocket boosters: deployed, lit, burning, reloading
+//!   rocket       a vehicle's rocket boosters: deployed, lit, burning, reloading
 //!   nitro        a vehicle's liquid fuel boosters: lit, put out, refilling
 //!   scanner      a vehicle's infrared scanner: deployed, scanning, cooling down
 //!   designator   a vehicle's laser target designator: deployed, on, cooling down
 //!   team_info    each team's info entity, and its designators' markers
 //!   bot          the server driving a vehicle as a dev orders it: where, at what
-//!   shells       its shells in flight, and their tracers
+//!   shell        its shells in flight, and their tracers
 //!   hit          what a shell does to a vehicle, as the clients are told
-//!   areas        what broke of its destructibles, by chunk
+//!   area         what broke of its destructibles, by chunk
 //!   spawn        where its vehicles start
 //!   chat         its clients' messages, and the server's commands
 //! ```
@@ -45,17 +45,17 @@ mod arena;
 mod spotting;
 mod period;
 mod vehicle;
-mod rockets;
+mod rocket;
 mod nitro;
 mod scanner;
 mod designator;
 mod team_info;
 mod fury;
 mod bot;
-mod shells;
+mod shell;
 mod hit;
 mod efficiency;
-mod areas;
+mod area;
 mod spawn;
 mod chat;
 mod team;
@@ -81,12 +81,12 @@ use crate::base::physics::{ground_at, MovementFlags, Vehicle, VehicleId, World};
 use crate::base::debug::{self, DebugChannel, DebugChannels, DebugFrame};
 use crate::game::collision::{VehicleIntersection, VehiclePart};
 use crate::base::ballistics::ricochet::{self, GroundMaterial};
+use crate::base::messenger::{self, BattleChannel, ChatAction};
 use crate::base::ballistics::impact::{self, ShellOutcome};
 use crate::base::ballistics::dual::DualGunChargerAction;
 use crate::base::ballistics::history::ShotTargetHistory;
-use crate::base::messenger::{self, BattleChannel, ChatAction};
-use crate::game::item_defs::{ShellKind, VehicleDef};
-use crate::game::arena_defs::ArenaGameplay;
+use crate::game::item_def::{ShellKind, VehicleDef};
+use crate::game::arena_def::ArenaGameplay;
 use crate::base::garage::player::Player;
 use crate::base::map::{Map, MapId};
 use crate::game::schema;
@@ -94,9 +94,9 @@ use crate::game::schema;
 use bot::{Bot, BotAlly, BotFire, BotFireMode, BotRoute, BotSpot, BotTravel};
 use vehicle::{hold_gun, BattleVehicle, Driver, MobilityFactors};
 use hit::{ShellHit, ShellHitResult, VehicleHitFlags};
-use areas::{explosion_obstacle, DestructibleAreas};
+use area::{explosion_obstacle, DestructibleAreas};
 pub use arena::{ArenaBonusType, ArenaGuiType};
-use shells::{show_shot, show_tracer, Shells};
+use shell::{show_shot, show_tracer, Shells};
 pub use lineup::{Lineup, LineupBot};
 pub use placement::BattlePlacement;
 use spawn::{TeamSpawn, TeamStart};
@@ -2263,11 +2263,11 @@ impl Battle {
     }
 
     /// A stunning shell explodes where it ended, see
-    /// [`StunDef`](crate::game::item_defs::StunDef): the crews of the vehicles alive
+    /// [`StunDef`](crate::game::item_def::StunDef): the crews of the vehicles alive
     /// with main armour within its stun's radius as they were at game time `seen`, see
     /// [`Self::explosion_targets`], the shooter's own too, are stunned,
     /// each for the share of the shell's damage it took, as `results` has it, see
-    /// [`StunDef::of_damage`](crate::game::item_defs::StunDef::of_damage). Each newly
+    /// [`StunDef::of_damage`](crate::game::item_def::StunDef::of_damage). Each newly
     /// stunned has its result flag the stun's start, a result of its own if undamaged.
     fn stun(&mut self, app: &mut base::App, seen: f64, shot: &Shot, results: &mut Vec<ShellHitResult>) -> io::Result<()> {
 

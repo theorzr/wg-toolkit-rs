@@ -150,7 +150,7 @@ mod tests {
 
     use glam::{Affine3A, Quat};
 
-    use super::super::fixtures::vehicle;
+    use super::super::fixture::vehicle;
     use super::*;
 
     /// The vehicle of entity id 7, at `x` along X, turned this much about Y.

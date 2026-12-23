@@ -12,9 +12,9 @@ use serde::{Deserialize, Serialize};
 
 use wgtk::res::fs::ResFilesystem;
 
-use crate::game::item_defs::VehicleDef;
-use crate::game::arena_defs::ArenaGameplay;
-use crate::game::items::VehicleDescr;
+use crate::game::arena_def::ArenaGameplay;
+use crate::game::item_descr::VehicleDescr;
+use crate::game::item_def::VehicleDef;
 use crate::base::invalid_data;
 
 use super::{ArenaBonusType, ArenaGuiType, Lineup, LineupBot, Team};

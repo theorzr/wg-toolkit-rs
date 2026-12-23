@@ -10,7 +10,7 @@ use tracing::{info, warn};
 use glam::Vec3;
 
 use wgtk::app::base::{self, EntityInit, SpaceKey, Visibility};
-use wgtk::space::destructibles::DestructibleKind;
+use wgtk::space::destructible::DestructibleKind;
 use wgtk::space::statics::Statics;
 use wgtk::app::entity::EntityKey;
 

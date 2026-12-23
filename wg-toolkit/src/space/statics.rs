@@ -26,7 +26,7 @@
 //! - **Trees**: a [`DestructibleSpeedTree`] for each speed tree of
 //!   [`Sptr`](super::bin::Sptr) the client numbers as a destructible, but bushes, which
 //!   nothing breaks (see
-//!   [`DestructibleDef::bush`](super::destructibles::DestructibleDef::bush)): its
+//!   [`DestructibleDef::bush`](super::destructible::DestructibleDef::bush)): its
 //!   placement, its number, its health at its scale and how it falls. Speed trees have
 //!   no havok collision: each is given its model's trunk, the `.srt`'s tetrahedra
 //!   stacked up its curve, or an upright prism of our own for a model without one, see
@@ -66,7 +66,7 @@
 //! was, never stops one: only shells.
 //!
 //! A house's module and its walls share a material kind: the game gives each module
-//! one, see [`super::destructibles::FIRST_MODULE_MATERIAL_KIND`], and its collision's
+//! one, see [`super::destructible::FIRST_MODULE_MATERIAL_KIND`], and its collision's
 //! bodies carry it. A gun emplacement's `s_wall_1` is the solid side of its wooden
 //! `n_wood0_1`, both 73, and breaks with it.
 //!
@@ -108,12 +108,12 @@ use tracing::warn;
 use crate::havok::collision::Collision;
 use crate::speedtree::SpeedTree;
 
-use super::destructibles::{
+use super::destructible::{
     scaled_health, DestructibleDefs, DestructibleFallDef, DestructibleKind, DestructibleModuleDef,
 };
 use super::bin::{StaticModelInstance, PrefabInstance, SpeedTreeId, Bsmi, Bsmo, Bwst, Gobj, Wgde};
 use super::contact::nearest_on_triangle;
-use super::files::SpaceFiles;
+use super::file::SpaceFiles;
 use super::grid::SpaceGrid;
 use super::prefab::Prefab;
 

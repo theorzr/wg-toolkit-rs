@@ -41,12 +41,12 @@ use wgtk::app::entity::{Bytes, EntityId};
 use wgtk::res::fs::ResFilesystem;
 
 use crate::base::battle::{ArenaBonusType, ArenaGuiType, Lineup, LineupBot, Team};
-use crate::game::account_commands::{RES_FAILURE, RES_SUCCESS};
 use crate::base::messenger::{ChatAction, BROADCAST_UNIT_MESSAGE};
+use crate::game::account_command::{RES_FAILURE, RES_SUCCESS};
 use crate::base::courier::{AccountCourier, AccountMail};
+use crate::game::item_descr::VehicleDescr;
 use crate::base::garage::player::Player;
-use crate::game::item_defs::VehicleDef;
-use crate::game::items::VehicleDescr;
+use crate::game::item_def::VehicleDef;
 use crate::base::account_entity_id;
 
 use super::global::GlobalName;

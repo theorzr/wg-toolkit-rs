@@ -20,7 +20,7 @@
 //!
 //! What a piece still standing does depends on its kind:
 //!
-//! - A **house's module** blocks like a wall ([`Rubble::blocks`], see the `walls`
+//! - A **house's module** blocks like a wall ([`Rubble::blocks`], see the `wall`
 //!   module) until it breaks.
 //! - A **tree** does too, by its trunk, which the statics give it, see
 //!   [`StaticTriangle::trunk`](wgtk::space::statics::StaticTriangle::trunk). A bush is
@@ -61,7 +61,7 @@
 //! The damage adds up from tick to tick in `rubble.damage`. Once it reaches the piece's
 //! health, the piece breaks: it goes into `rubble.broken` with the modules it brings
 //! down
-//! ([`DestructibleModuleDef::depends`](wgtk::space::destructibles::DestructibleModuleDef::depends)),
+//! ([`DestructibleModuleDef::depends`](wgtk::space::destructible::DestructibleModuleDef::depends)),
 //! and into `rubble.fresh` for the battle to tell its clients. The hull keeps its
 //! speed, less what [`RAM_IMPULSE`] for each point of the health it took takes of its
 //! weight's: a light vehicle loses more through a house than a heavy one, but as much
@@ -104,14 +104,14 @@ use glam::{Vec2, Vec3, Vec3Swizzles};
 use smallvec::SmallVec;
 
 use wgtk::space::statics::{StaticBodyKind, DestructibleModel, Statics, StaticTriangle};
-use wgtk::space::destructibles::DestructibleKind;
+use wgtk::space::destructible::DestructibleKind;
 use wgtk::space::contact::SpaceCuboid;
 use wgtk::space::Space;
 
-use crate::game::item_defs::MobilityDef;
+use crate::game::item_def::MobilityDef;
 
 use super::drive::{MAX_ACCELERATION, POWER_FACTOR};
-use super::walls::wall_contact;
+use super::wall::wall_contact;
 use super::{Footprint, Hull};
 
 
@@ -161,7 +161,7 @@ impl Hull {
     /// Damage the destructibles it is about to drive into, in a tick of `dt` seconds,
     /// see [`KINETIC_DAMAGE`], and break those whose health it took: it goes on through,
     /// less the speed their health took; those still standing stop it as walls do, see
-    /// the `walls` module. Its damage adds up from a tick to the next, so a crawl through a fence
+    /// the `wall` module. Its damage adds up from a tick to the next, so a crawl through a fence
     /// takes a few, and so does pressing against one, see [`RAM_PRESS`].
     pub fn ram(&mut self, dt: f32, space: &Space, rubble: &mut Rubble) {
 
@@ -491,13 +491,13 @@ mod tests {
 
     use glam::{Affine3A, Vec3};
 
-    use wgtk::space::destructibles::DestructibleModuleDef;
+    use wgtk::space::destructible::DestructibleModuleDef;
     use wgtk::space::statics::StaticBodyKind;
     use wgtk::space::bin::SpeedTreeId;
     use wgtk::speedtree::SpeedTree;
     use wgtk::space::Space;
 
-    use super::super::fixtures::{blocks, chieftain, ebr, nose, quad, wall};
+    use super::super::fixture::{blocks, chieftain, ebr, nose, quad, wall};
     use super::super::MovementFlags;
     use super::*;
 

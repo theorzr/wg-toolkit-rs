@@ -136,7 +136,7 @@ mod tests {
 
     use glam::Vec3;
 
-    use super::super::fixtures::chieftain;
+    use super::super::fixture::chieftain;
     use super::*;
 
     #[test]

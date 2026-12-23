@@ -8,7 +8,7 @@
 //!   cooldown   reloading, until its reload time is over
 //! ```
 
-use crate::game::item_defs::SecondaryGunDef;
+use crate::game::item_def::SecondaryGunDef;
 
 use super::gun::GunReload;
 
@@ -173,9 +173,9 @@ mod tests {
 
     use glam::Vec3;
 
-    use crate::game::item_defs::{SecondaryGunKind, ShellKind};
+    use crate::game::item_def::{SecondaryGunKind, ShellKind};
 
-    use super::super::fixtures::shot;
+    use super::super::fixture::shot;
     use super::*;
 
     /// A secondary gun of `burst` shells 0.5 s apart from two barrels, reloading in

@@ -734,7 +734,7 @@ mod tests {
     use wgtk::space::foliage::{Foliage, FoliageHull, FoliagePlant};
     use wgtk::space::bin::SpeedTreeId;
 
-    use crate::base::physics::fixtures::blocks;
+    use crate::base::physics::fixture::blocks;
     use super::*;
 
     #[test]

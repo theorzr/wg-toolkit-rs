@@ -35,7 +35,7 @@
 use smallvec::SmallVec;
 use glam::Vec3;
 
-use crate::game::item_defs::{GeneralWheels, MobilityDef, Wheels, MAX_GENERAL_WHEELS, MAX_ROAD_WHEELS, MAX_TRACK_ENDS};
+use crate::game::item_def::{GeneralWheels, MobilityDef, Wheels, MAX_GENERAL_WHEELS, MAX_ROAD_WHEELS, MAX_TRACK_ENDS};
 
 use super::drive::TrackSide;
 
@@ -398,7 +398,7 @@ pub fn tyre_edge(radius: f32, half_width: f32, way: Vec3) -> Vec3 {
 #[cfg(test)]
 mod tests {
 
-    use super::super::fixtures::chieftain_mobility;
+    use super::super::fixture::chieftain_mobility;
     use super::*;
 
     #[test]

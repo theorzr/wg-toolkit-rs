@@ -12,7 +12,7 @@
 
 use bitflags::bitflags;
 
-use crate::game::item_defs::AutoReloadSurgeDef;
+use crate::game::item_def::AutoReloadSurgeDef;
 
 
 bitflags! {

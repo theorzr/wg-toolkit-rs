@@ -65,11 +65,11 @@
 //!   body        its rigid body: gravity, suspension, its tracks gripping the ground
 //!   ground      the kind of ground under it, firm, medium or soft
 //!   rubble      destructibles: what it rams and breaks, what shells break
-//!   contacts    where its body touches the space: its springs, its tracks' ends,
+//!   contact     where its body touches the space: its springs, its tracks' ends,
 //!               or its tyres, its hull's boxes and its turret's
 //!   collision   vehicles' bodies against each other: where they touch, and the
 //!               impulses holding them apart
-//!   walls       the map's edge, what it rams
+//!   wall        the map's edge, what it rams
 //!   turret      the turret and its gun: turning, aiming, dispersion
 //!   client      what the client is told beyond positions: engine and tracks
 //!
@@ -167,18 +167,18 @@
 
 mod drive;
 mod body;
-mod contacts;
+mod contact;
 mod ground;
 mod rubble;
 mod fall;
-mod walls;
+mod wall;
 mod collision;
 mod nav;
 mod turret;
 mod client;
 mod captured;
 #[cfg(test)]
-pub mod fixtures;
+pub mod fixture;
 
 use std::collections::HashMap;
 use std::vec::Drain;
@@ -191,18 +191,18 @@ use bitflags::bitflags;
 use smallvec::SmallVec;
 
 use wgtk::space::foliage::{FoliageCrossing, FoliagePlant};
-use wgtk::space::destructibles::DestructibleKind;
+use wgtk::space::destructible::DestructibleKind;
 use wgtk::space::statics::StaticTriangle;
-use wgtk::app::slots::{SlotKey, Slots};
+use wgtk::app::slot::{SlotKey, Slots};
 use wgtk::space::terrain::GroundKind;
 use wgtk::space::Space;
 
 use crate::base::debug::{self, DebugChannel, DebugPlace};
-use crate::game::item_defs::{AimingDef, MobilityDef};
+use crate::game::item_def::{AimingDef, MobilityDef};
 
 use self::body::{blocking, HullStep, HullTick, CONTACT_MARGIN, CONTACT_PASSES, SUBSTEPS};
 use self::collision::{hold_apart, touching, HullPose, HullSolid, HullTouching};
-use self::contacts::{contacts_of, HullContacts, MAX_CONTACTS};
+use self::contact::{contacts_of, HullContacts, MAX_CONTACTS};
 use self::nav::NavGrid;
 
 pub use self::rubble::{DestructibleBreakage, DestructiblePiece, Rubble};
@@ -1023,7 +1023,7 @@ pub struct Hull {
     /// resist how fast they sink, see [`Self::begin_step`].
     depths: [f32; MAX_CONTACTS],
     /// Where its suspension and its body touch the ground, in its own frame, made once
-    /// from its mobility, see [`contacts::contacts_of`].
+    /// from its mobility, see [`contact::contacts_of`].
     contacts: HullContacts,
     /// The wrecks it drives out of, which stop the others: those of the pieces that
     /// broke around it, see [`Self::find_wrecks`].
@@ -1120,7 +1120,7 @@ impl Hull {
         std::mem::swap(&mut world.rubble, rubble);
         let id = world.add(Vehicle {
             hull: self.clone(),
-            turret: Turret::new(fixtures::chieftain_aiming()),
+            turret: Turret::new(fixture::chieftain_aiming()),
         });
         world.step_on(dt, ground);
         std::mem::swap(&mut world.rubble, rubble);
@@ -1384,9 +1384,9 @@ mod tests {
 
     use wgtk::space::statics::{StaticBodyKind, Statics};
 
-    use crate::game::item_defs::{HullAimingDef, HullPitchDef, PitchCurve};
+    use crate::game::item_def::{HullAimingDef, HullPitchDef, PitchCurve};
 
-    use super::fixtures::{blocks, chieftain, chieftain_aiming, chieftain_mobility, slope, GUN_HEIGHT};
+    use super::fixture::{blocks, chieftain, chieftain_aiming, chieftain_mobility, slope, GUN_HEIGHT};
     use super::*;
 
     /// A wall 40 m wide and 3 m high across +Z at 40 m, shells passing it if

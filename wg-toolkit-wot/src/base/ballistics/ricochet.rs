@@ -33,7 +33,7 @@ use rand::Rng;
 
 use wgtk::space::terrain::GroundKind;
 
-use crate::game::item_defs::{ShellKind, ShotDef};
+use crate::game::item_def::{ShellKind, ShotDef};
 
 
 /// The share of what of its velocity goes into armour a shell bounces back at, see
@@ -179,7 +179,7 @@ mod tests {
     use rand::SeedableRng;
 
     use super::super::speed::pen_at_speed;
-    use super::super::fixtures::shot;
+    use super::super::fixture::shot;
     use super::*;
 
     /// A velocity coming down onto flat ground at this grazing angle, in degrees.

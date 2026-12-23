@@ -24,7 +24,7 @@ pub mod dispatch;
 pub mod entity;
 pub mod nrl;
 
-pub mod slots;
+pub mod slot;
 pub mod math;
 mod bit;
 mod outbox;

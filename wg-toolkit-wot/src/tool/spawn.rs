@@ -1,6 +1,6 @@
 //! Extracting where the real server starts the vehicles of random standard battles,
 //! each map's spawn slots, from battle replays of the game's, for
-//! `game::arena_defs` to start a battle's vehicles where the real server does.
+//! `game::arena_def` to start a battle's vehicles where the real server does.
 //!
 //! The real server starts each team's vehicles on slots of its own per map and team,
 //! each class on its own, which the client's map definitions don't hold. A replay's
@@ -19,8 +19,8 @@ use glam::Vec2;
 use wgtk::replay::{Replay, ReplayRecord};
 use wgtk::res::fs::ResFilesystem;
 
-use crate::game::arena_defs::ArenaGameplay;
-use crate::game::item_defs::VehicleClass;
+use crate::game::arena_def::ArenaGameplay;
+use crate::game::item_def::VehicleClass;
 use crate::{CliResult, ToolSpawnsArgs};
 
 

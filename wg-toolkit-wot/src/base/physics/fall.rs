@@ -34,7 +34,7 @@ use std::f32::consts::PI;
 use glam::{Affine3A, Mat3A, Quat, Vec3, Vec3A};
 
 use wgtk::space::statics::{DestructibleSpeedTree, StaticTriangle};
-use wgtk::space::destructibles::DestructibleFallDef;
+use wgtk::space::destructible::DestructibleFallDef;
 use wgtk::space::bin::{SpeedTreeId, TREE_INSTANCE};
 use wgtk::space::Space;
 
@@ -255,7 +255,7 @@ mod tests {
 
     use std::f32::consts::FRAC_PI_2;
 
-    use super::super::fixtures::wall;
+    use super::super::fixture::wall;
     use super::*;
 
     /// A tree of the most common kind's way of falling, standing at `foot`.

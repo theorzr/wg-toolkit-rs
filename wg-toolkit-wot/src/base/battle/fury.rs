@@ -1,6 +1,6 @@
 //! A vehicle's semi-automatic loading, a T803's, see [`BattleFury`].
 
-use crate::game::item_defs::BattleFuryDef;
+use crate::game::item_def::BattleFuryDef;
 use crate::game::schema;
 
 

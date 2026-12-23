@@ -189,7 +189,7 @@ mod tests {
 
     use glam::Vec3;
 
-    use super::super::fixtures::{chieftain, nose, slope, wall};
+    use super::super::fixture::{chieftain, nose, slope, wall};
     use super::super::MovementFlags;
     use super::*;
 

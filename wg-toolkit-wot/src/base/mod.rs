@@ -60,23 +60,23 @@ use wgtk::script::Script;
 use wgtk::app::base;
 use wgtk::pxml;
 
-use crate::game::account_commands::{
+use crate::game::account_command::{
     token_type, CMD_ADD_INT_USER_SETTINGS, CMD_DEQUEUE_FROM_BATTLE_QUEUE, CMD_ENQUEUE_IN_BATTLE_QUEUE, CMD_LOG_CLIENT_XMPP_EVENTS,
     CMD_PRB_ASSIGN, CMD_PRB_CH_ARENA, CMD_PRB_CH_ARENAVOIP, CMD_PRB_CH_COMMENT, CMD_PRB_CH_ROUND, CMD_PRB_JOIN, CMD_PRB_KICK,
     CMD_PRB_LEAVE, CMD_PRB_NOT_READY, CMD_PRB_OPEN, CMD_PRB_READY, CMD_PRB_SWAP_TEAM, CMD_PRB_TEAM_NOT_READY, CMD_PRB_TEAM_READY,
     CMD_REQ_PREBATTLES, CMD_REQ_QUEUE_INFO, CMD_REQ_SERVER_STATS, CMD_RESET_SESSION_STAT, CMD_SET_ACTIVE_VEH_SEASON, CMD_SYNC_DATA,
     CMD_SYNC_DOSSIERS, CMD_SYNC_SHOP, REQUEST_ID_NO_RESPONSE, RES_CACHE, RES_FAILURE, RES_STREAM, RES_SUCCESS,
 };
-use crate::game::item_defs::{
+use crate::game::item_def::{
     self, AimingDef, BattleFuryDef, MagazineDef, MobilityDef, RechargeableNitroDef, RocketAccelerationDef,
     SecondaryGunDef, ShotDef, SiegeDef, SightPointerDef, TargetDesignatorDef, VehicleClass, VehicleDef,
     VisionDef,
 };
 use crate::{app_addr, bind_app, init_tracing, load_script, AppBaseArgs, BaseArgs, CliResult};
-use crate::game::items::{IntCompactDescr, TankmanDescr, VehicleDescr};
+use crate::game::item_descr::{IntCompactDescr, TankmanDescr, VehicleDescr};
 use crate::game::collision::VehicleCollision;
-use crate::game::arena_defs::ArenaGameplay;
-use crate::game::item_prices::ItemPrices;
+use crate::game::arena_def::ArenaGameplay;
+use crate::game::item_price::ItemPrices;
 use crate::game::schema;
 
 use prebattle::{
@@ -88,7 +88,7 @@ use battle::{
     Team,
 };
 use messenger::{BattleChannel, ChatAction, BROADCAST_UNIT_MESSAGE};
-use garage::contacts::{self, REQUEST_USERS_ROSTER_COMMAND};
+use garage::contact::{self, REQUEST_USERS_ROSTER_COMMAND};
 use training::{Training, TrainingCall, TrainingRequests};
 use handover::{BattleFighter, ClientHandover};
 use courier::{AccountCourier, AccountMail};
@@ -1341,9 +1341,9 @@ impl BaseServer {
                 self.app.entity(account)?.onTokenReceived(request_id, token_type, token_data(token_type, id))?;
             }
             // The old chat's request for the player's contacts, which the client
-            // awaits to show a prebattle's chat, see `garage::contacts`.
+            // awaits to show a prebattle's chat, see `garage::contact`.
             schema::AccountBase::ChatCommandFromClient { request_id, action: REQUEST_USERS_ROSTER_COMMAND, .. } => {
-                contacts::answer_users_roster(&mut self.app, account, request_id)?;
+                contact::answer_users_roster(&mut self.app, account, request_id)?;
             }
             schema::AccountBase::ChatCommandFromClient { action, .. } => {
                 debug!(%client, "Ignored a chat action: {action}");
@@ -2498,7 +2498,7 @@ fn load_vehicle(fs: &ResFilesystem, vehicle: &str) -> CliResult<VehicleDef> {
 /// The client version the server requires, which the client checks against the
 /// default of the same property in its own `AccountVersion.def`, so it is the game's.
 fn required_version(fs: &ResFilesystem) -> io::Result<String> {
-    let def = item_defs::read_xml(fs, "scripts/entity_defs/interfaces/AccountVersion.def")?;
+    let def = item_def::read_xml(fs, "scripts/entity_defs/interfaces/AccountVersion.def")?;
     def.get_child_value_at(&["Properties", "requiredVersion_2420", "Default"])
         .and_then(pxml::Value::as_string)
         .map(str::to_string)

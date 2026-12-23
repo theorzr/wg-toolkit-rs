@@ -7,7 +7,7 @@ use std::io;
 use wgtk::app::entity::{ComponentKey, EntityId};
 use wgtk::app::base;
 
-use crate::game::item_defs::ShotDef;
+use crate::game::item_def::ShotDef;
 use crate::game::schema;
 
 
@@ -162,8 +162,8 @@ mod tests {
 
     use super::*;
 
-    use crate::base::ballistics::fixtures::shot;
-    use crate::game::item_defs::ShellKind;
+    use crate::base::ballistics::fixture::shot;
+    use crate::game::item_def::ShellKind;
 
     /// Packs as the client's `BATTLE_EVENT_TYPE.packDamage(350, 0, shellTypeID=1)`.
     #[test]

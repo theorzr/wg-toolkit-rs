@@ -9,8 +9,8 @@ use std::io;
 
 use wgtk::pickle::{Global, Value};
 
-use crate::game::item_prices::ItemPrices;
-use crate::game::item_defs::NATIONS;
+use crate::game::item_price::ItemPrices;
+use crate::game::item_def::NATIONS;
 
 use super::account;
 

@@ -26,7 +26,7 @@ use glam::{Affine3A, Vec3};
 use rand::Rng;
 
 use crate::game::collision::{ArmorMaterial, VehicleCollision, VehicleIntersection, VehiclePart};
-use crate::game::item_defs::{ShellKind, ShotDef};
+use crate::game::item_def::{ShellKind, ShotDef};
 use crate::base::debug::{self, DebugChannel};
 
 use super::speed;
@@ -521,9 +521,9 @@ mod tests {
     use wgtk::res::fs::ResFilesystem;
 
     use crate::game::collision::ArmorGroup;
-    use crate::game::item_defs::VehicleDef;
+    use crate::game::item_def::VehicleDef;
 
-    use super::super::fixtures::{material, plate, shot, vehicle};
+    use super::super::fixture::{material, plate, shot, vehicle};
     use super::*;
 
     /// A shell coming down `z` at this angle from the plates' normal, at full speed,

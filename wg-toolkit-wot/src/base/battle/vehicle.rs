@@ -17,7 +17,7 @@ use crate::base::{
     ammo_list, gun_reload_time, targeting_info, vehicle_health_info, vehicle_settings, VehicleLoadout,
     VehicleSettingCode, NO_PREFAB_EFFECTS,
 };
-use crate::game::item_defs::{
+use crate::game::item_def::{
     AimingDef, GeneralWheels, MobilityDef, PillboxSiegeDef, SecondaryGunKind, ShotDef, SiegeDef, StunEffects, VehicleDef,
     VisionDef,
 };
@@ -26,22 +26,22 @@ use crate::base::ballistics::charge_shot::{ChargeShotFlags, CHARGE_SHOT_PUBLIC_F
 use crate::base::physics::{GunAim, Hull, HullThrust, Vehicle, VehicleId, World};
 use crate::base::ballistics::shot::{GunInstallation, Shot, ShotTarget};
 use crate::base::ballistics::dual::{DualGun, DualGunChargerStatus};
-use crate::base::ballistics::overheat_stacks::GunOverheatStacks;
-use crate::base::ballistics::accuracy_stacks::GunAccuracyStacks;
+use crate::base::ballistics::overheat_stack::GunOverheatStacks;
+use crate::base::ballistics::accuracy_stack::GunAccuracyStacks;
 use crate::base::ballistics::low_charge_shot::GunLowChargeShot;
 use crate::game::collision::{VehicleCollision, VehiclePart};
 use crate::base::ballistics::propellant_gun::GunPropellant;
 use crate::base::ballistics::secondary_gun::SecondaryGun;
+use crate::game::item_descr::IntCompactDescr;
 use crate::base::ballistics::heat::GunHeat;
 use crate::base::garage::player::Player;
-use crate::game::items::IntCompactDescr;
 use crate::base::ballistics::gun::Gun;
 use crate::game::schema;
 
 use super::designator::{TargetDesignator, TargetDesignatorMark};
 use super::efficiency::{AttackReason, VehicleEfficiency};
 use super::scanner::{InfraredScanner, ScanSector};
-use super::rockets::RocketBoosters;
+use super::rocket::RocketBoosters;
 use super::nitro::LiquidBoosters;
 use super::spawn::TeamStart;
 use super::fury::BattleFury;
@@ -2157,8 +2157,8 @@ impl BattleVehicle {
     /// it, how it aims and how far it sees now.
     ///
     /// [`GunDualAccuracy::dispersion_factor`]: crate::base::ballistics::dual_accuracy::GunDualAccuracy::dispersion_factor
-    /// [`ChargeableBurstDef::aiming`]: crate::game::item_defs::ChargeableBurstDef::aiming
-    /// [`AccuracyStacksDef::stabilized`]: crate::game::item_defs::AccuracyStacksDef::stabilized
+    /// [`ChargeableBurstDef::aiming`]: crate::game::item_def::ChargeableBurstDef::aiming
+    /// [`AccuracyStacksDef::stabilized`]: crate::game::item_def::AccuracyStacksDef::stabilized
     fn apply_modifiers(&mut self, app: &mut base::App, driven: &mut Vehicle) -> io::Result<()> {
 
         let effects = self.stun.as_ref().map(|stun| stun.effects.scaled(stun.effect));
@@ -2244,7 +2244,7 @@ impl BattleVehicle {
     // -- Its siege mode --
 
     /// Step its siege mode at game time `now`, `driven` in the world: one that switches
-    /// on its own, see [`AutoSiegeDef`](crate::game::item_defs::AutoSiegeDef), switches
+    /// on its own, see [`AutoSiegeDef`](crate::game::item_def::AutoSiegeDef), switches
     /// on below its speed and off above its own, then its switching ends once due, see
     /// [`Self::finish_switching`].
     pub fn step_siege(&mut self, app: &mut base::App, driven: &mut Vehicle, now: f64) -> io::Result<()> {
@@ -3864,8 +3864,8 @@ fn pack_wheel_scroll(speed: f32) -> u8 {
 #[cfg(test)]
 mod tests {
 
-    use crate::base::physics::fixtures::chieftain_mobility;
-    use crate::game::item_defs::GeneralWheel;
+    use crate::base::physics::fixture::chieftain_mobility;
+    use crate::game::item_def::GeneralWheel;
     use super::*;
 
     #[test]

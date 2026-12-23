@@ -29,7 +29,7 @@ use glam::{Quat, Vec3};
 
 use wgtk::space::Space;
 
-use crate::game::item_defs::{AimingDef, ShotDef};
+use crate::game::item_def::{AimingDef, ShotDef};
 
 use super::{wrap_angle, Hull, HullTilt, MovementFlags};
 
@@ -307,7 +307,7 @@ impl Turret {
     /// the real server holds it. None when it holds angles, which turn with the hull, and for a turret
     /// that turns all around.
     ///
-    /// [`HullAimingDef::yaw`]: crate::game::item_defs::HullAimingDef::yaw
+    /// [`HullAimingDef::yaw`]: crate::game::item_def::HullAimingDef::yaw
     pub fn hull_aim(&self, hull: &Hull) -> Option<f32> {
 
         let tracks = matches!(self.target, Aim::Point(_)) && self.fixed.is_none();
@@ -332,7 +332,7 @@ impl Turret {
     /// [`HULL_TILT_FACING`]; holding angles, which tilt with the hull, or locked, as it
     /// is. None for a gun its hull doesn't tilt for, its suspension levelling it back.
     ///
-    /// [`HullPitchDef`]: crate::game::item_defs::HullPitchDef
+    /// [`HullPitchDef`]: crate::game::item_def::HullPitchDef
     pub fn hull_tilt(&self, hull: &Hull) -> Option<HullTilt> {
 
         let pitch_def = self.aiming_def.hull_aiming.as_ref()?.pitch.as_ref()?;
@@ -504,10 +504,10 @@ fn under_surface(space: &Space, point: Vec3) -> bool {
 #[cfg(test)]
 mod tests {
 
-    use crate::base::ballistics::fixtures::shot;
-    use crate::game::item_defs::ShellKind;
+    use crate::base::ballistics::fixture::shot;
+    use crate::game::item_def::ShellKind;
 
-    use super::super::fixtures::{chieftain, chieftain_aiming, pond, GUN_HEIGHT};
+    use super::super::fixture::{chieftain, chieftain_aiming, pond, GUN_HEIGHT};
     use super::*;
 
     #[test]

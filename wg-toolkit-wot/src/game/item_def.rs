@@ -16,7 +16,7 @@ use wgtk::res::fs::ResFilesystem;
 use wgtk::pxml::{self, Element};
 
 use super::collision::{ArmorMaterial, CollisionModel, VehicleCollision};
-use super::items::{IntCompactDescr, ItemType, VehicleDescr};
+use super::item_descr::{IntCompactDescr, ItemType, VehicleDescr};
 
 
 /// `HP_TO_WATTS`: an engine's power is given in horsepower.

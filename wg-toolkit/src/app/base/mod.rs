@@ -38,11 +38,11 @@ use super::entity::{
     EntityComponents, EntityEncoder, EntityEvent, EntityId, EntityKey, EntitySchema, EntitySink, Methods, NrlNodeIds, RawComponent,
     RawEncoder, RawEntity, Registry, RemovedComponent, ScriptType,
 };
+use super::math::{PackedCreationYawPitchRoll, PackedXyz, PackedYawPitchRoll, calculate_reference_position};
 use super::dispatch::{EntityDispatch, ScriptDispatch, MethodCall, MethodDef};
 use super::client::element::{ChangedProperties, NrlBody, NrlStream};
 use super::outbox::{ClientOutbox, Outbox};
-use super::math::{PackedCreationYawPitchRoll, PackedXyz, PackedYawPitchRoll, calculate_reference_position};
-use super::slots::{SlotKey, Slots};
+use super::slot::{SlotKey, Slots};
 use super::io_invalid_data;
 use super::client;
 

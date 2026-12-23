@@ -41,7 +41,7 @@ use super::client::element::{
     SliceEntityProperty, UpdateEntity,
 };
 use super::dispatch::{EntityDispatch, MethodCall, MethodDef, ScriptDispatch};
-use super::slots::{SlotKey, Slots};
+use super::slot::{SlotKey, Slots};
 use super::outbox::ClientOutbox;
 use super::io_invalid_data;
 

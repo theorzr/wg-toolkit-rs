@@ -54,15 +54,15 @@ use std::f32::consts::TAU;
 use glam::Vec3;
 use rand::Rng;
 
-use crate::game::item_defs::{MagazineDef, SecondaryGunDef, ShotDef};
+use crate::game::item_def::{MagazineDef, SecondaryGunDef, ShotDef};
 use crate::base::physics::{GunAim, GunDispersion};
 
 use super::dual::{DualGun, DualGunBarrel, DualGunChargerAction, DualGunChargerStatus};
 use super::auto_reload_surge::{AutoReloadSurgeRestrictions, GunAutoReloadSurge};
 use super::stationary_reload::GunStationaryReload;
 use super::chargeable_burst::GunChargeableBurst;
-use super::overheat_stacks::GunOverheatStacks;
-use super::accuracy_stacks::GunAccuracyStacks;
+use super::overheat_stack::GunOverheatStacks;
+use super::accuracy_stack::GunAccuracyStacks;
 use super::low_charge_shot::GunLowChargeShot;
 use super::extra_shot_clip::GunExtraShotClip;
 use super::dual_accuracy::GunDualAccuracy;
@@ -1449,15 +1449,15 @@ mod tests {
     use rand::rngs::StdRng;
     use rand::SeedableRng;
 
-    use crate::game::items::{IntCompactDescr, ItemType};
-    use crate::game::item_defs::{
+    use crate::game::item_def::{
         AutoReloadDef, AutoShootDef, ChargeableBurstDef, DualGunDef, ExtraShotClipDef, ShellKind,
         LowChargeShotDef, StationaryReloadDef,
     };
+    use crate::game::item_descr::{IntCompactDescr, ItemType};
 
     use super::super::stationary_reload::StationaryReloadState;
     use super::super::extra_shot_clip::ExtraShotClipState;
-    use super::super::fixtures::shot;
+    use super::super::fixture::shot;
     use super::*;
 
     /// An AP shell of this id.

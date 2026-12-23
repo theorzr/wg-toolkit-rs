@@ -57,7 +57,7 @@
 //!   chargeable_burst  ChargeableBurstComponent: charges, shots, isBurstActive
 //!   charge_shot    ChargeShotComponent: publicState, privateState, tryCharge
 //!   auto_reload_surge  AutoreloaderSurgeController: abilityState, activate
-//!   accuracy_stacks  AccuracyStacksController.abilityState
+//!   accuracy_stack  AccuracyStacksController.abilityState
 //!   stationary_reload  StationaryReloadController.status, OwnVehicle.fixAngles and
 //!                  vehicleClipReloadTime
 //!   extra_shot_clip  ExtraShotClipComponent.reloadState, before its reload's time
@@ -67,7 +67,7 @@
 //!                  SecondaryGunComponent.onDiscreteShot
 //!   low_charge_shot  LowChargeShotController.stateStatus,
 //!                  LowChargeShotPublicController.stateStatus, Vehicle.siegeState
-//!   overheat_stacks  OverheatStacksController: gainState, curLevel,
+//!   overheat_stack  OverheatStacksController: gainState, curLevel,
 //!                  delayTimerElapsed, timeElapsed, timeNextGain
 //! ```
 //!
@@ -85,7 +85,7 @@
 //!                  once held too long
 //!   auto_reload_surge  a charge spent hurrying a magazine's shell loading, charges
 //!                  coming back over time
-//!   accuracy_stacks  a gun more accurate the longer its vehicle stays slow, until it
+//!   accuracy_stack  a gun more accurate the longer its vehicle stays slow, until it
 //!                  fires
 //!   stationary_reload  a magazine reloading only with its turret locked, stopped on
 //!                  demand
@@ -96,7 +96,7 @@
 //!   secondary_gun  a second gun firing a burst along the first on demand, then
 //!                  reloading: a rocket launcher, a support weapon
 //!   low_charge_shot  a gun firing early during its reload, a low-charge shot
-//!   overheat_stacks  a shot heating up while its vehicle stays slow, dealing more,
+//!   overheat_stack  a shot heating up while its vehicle stays slow, dealing more,
 //!                  decisive at its top level, until fired
 //!   shot           a shell's flight, step by step as the battle goes, until it lands
 //!   history        the vehicles as they were on the last ticks, which shells fly against
@@ -112,13 +112,13 @@ pub mod heat;
 pub mod dual_accuracy;
 pub mod auto_reload;
 pub mod auto_reload_surge;
-pub mod accuracy_stacks;
+pub mod accuracy_stack;
 pub mod stationary_reload;
 pub mod extra_shot_clip;
 pub mod propellant_gun;
 pub mod secondary_gun;
 pub mod low_charge_shot;
-pub mod overheat_stacks;
+pub mod overheat_stack;
 pub mod chargeable_burst;
 pub mod charge_shot;
 pub mod history;
@@ -128,4 +128,4 @@ pub mod impact;
 pub mod ricochet;
 
 #[cfg(test)]
-pub mod fixtures;
+pub mod fixture;

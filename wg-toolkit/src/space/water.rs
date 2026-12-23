@@ -23,7 +23,7 @@ use std::io;
 use glam::{Vec2, Vec3, Vec3Swizzles};
 
 use super::bin::{SpaceSection, Bwwa};
-use super::files::SpaceFiles;
+use super::file::SpaceFiles;
 use super::grid::SpaceGrid;
 
 

@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use crate::game::item_defs::VehicleDef;
+use crate::game::item_def::VehicleDef;
 
 use super::{BattleOptions, Team};
 

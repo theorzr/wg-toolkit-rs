@@ -15,7 +15,7 @@
 
 use wgtk::app::entity::EntityId;
 
-use crate::game::item_defs::TargetDesignatorDef;
+use crate::game::item_def::TargetDesignatorDef;
 use crate::game::schema;
 
 

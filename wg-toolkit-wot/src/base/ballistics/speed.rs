@@ -20,7 +20,7 @@
 //!
 //! [`Shot::impact`]: super::shot::Shot::impact
 
-use crate::game::item_defs::{ShellKind, ShotDef};
+use crate::game::item_def::{ShellKind, ShotDef};
 
 
 /// How a kinetic shell's penetration follows its speed, by De Marre's formula: as its
@@ -66,7 +66,7 @@ pub fn is_kinetic(shot_def: &ShotDef) -> bool {
 #[cfg(test)]
 mod tests {
 
-    use super::super::fixtures::shot;
+    use super::super::fixture::shot;
     use super::*;
 
     #[test]

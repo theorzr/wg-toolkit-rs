@@ -37,9 +37,9 @@ use glam::{Quat, Vec2, Vec3};
 use wgtk::res::fs::ResFilesystem;
 use wgtk::space::Space;
 
-use crate::game::item_defs::{self, AimingDef, MobilityDef, RechargeableNitroDef, VehicleDef};
-use crate::game::arena_defs::{self, ArenaGameplay};
-use crate::game::items::VehicleDescr;
+use crate::game::item_def::{self, AimingDef, MobilityDef, RechargeableNitroDef, VehicleDef};
+use crate::game::arena_def::{self, ArenaGameplay};
+use crate::game::item_descr::VehicleDescr;
 
 use crate::base::TICK;
 
@@ -562,8 +562,8 @@ impl<'a> CapturedReplay<'a> {
         };
         let bounds = match &drive.space {
             Some(space) => {
-                let arena = item_defs::read_xml(res, &format!("scripts/arena_defs/{space}.xml"))?;
-                Some(arena_defs::read_bounds(&arena, space)?)
+                let arena = item_def::read_xml(res, &format!("scripts/arena_defs/{space}.xml"))?;
+                Some(arena_def::read_bounds(&arena, space)?)
             }
             None => None,
         };

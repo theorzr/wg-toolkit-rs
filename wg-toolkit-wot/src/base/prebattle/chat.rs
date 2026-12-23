@@ -21,7 +21,7 @@
 //! server's messages, see [`ChatAction::unit_server_message`], the replies to commands
 //! say, go to some members only, kept out of the history. Its members are called by
 //! account id, wherever their accounts are, see [`AccountCourier`]. The client shows the
-//! messages once it has its contacts, see `garage::contacts`.
+//! messages once it has its contacts, see `garage::contact`.
 
 use std::collections::VecDeque;
 use std::io;

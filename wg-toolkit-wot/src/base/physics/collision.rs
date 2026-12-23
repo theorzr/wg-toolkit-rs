@@ -67,7 +67,7 @@
 use glam::{Mat3, Quat, Vec3, Vec4};
 use smallvec::SmallVec;
 
-use wgtk::app::slots::SlotKey;
+use wgtk::app::slot::SlotKey;
 
 use crate::base::debug::{self, DebugChannel};
 
@@ -82,7 +82,7 @@ use super::body::{
     STOP_RECOVERY,
     STOP_SPEED,
 };
-use super::contacts::HullContactShape;
+use super::contact::HullContactShape;
 use super::Hull;
 
 
@@ -311,7 +311,7 @@ impl Hull {
 
     /// Its boxes against other vehicles, in its own frame, each its lowest and its
     /// highest corners: its body's, around its models' bounds, its hull's and its
-    /// chassis', from as low as its hull's boxes against the space, see the `contacts`
+    /// chassis', from as low as its hull's boxes against the space, see the `contact`
     /// module, its tracks under it left to its springs; out to its general wheels' tyres'
     /// sides and ends, which its models leave out; and its turret's, as it faces ahead.
     pub fn vehicle_boxes(&self) -> [(Vec3, Vec3); 2] {
@@ -572,12 +572,12 @@ mod tests {
 
     use std::sync::Arc;
 
-    use wgtk::app::slots::Slots;
+    use wgtk::app::slot::Slots;
     use wgtk::space::Space;
 
-    use crate::game::item_defs::MobilityDef;
+    use crate::game::item_def::MobilityDef;
 
-    use super::super::fixtures::{chieftain, chieftain_aiming, chieftain_mobility, slope};
+    use super::super::fixture::{chieftain, chieftain_aiming, chieftain_mobility, slope};
     use super::super::{rotation_of, MovementFlags, Rubble, Vehicle, World};
     use super::*;
 

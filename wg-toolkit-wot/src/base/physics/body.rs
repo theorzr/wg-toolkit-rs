@@ -11,7 +11,7 @@
 //!   for each step:
 //!     1. its weight, at its centre of mass
 //!     2. where its contacts touch the space, its terrain and its static models alike
-//!          (see the contacts module), and its springs other vehicles' boxes: its
+//!          (see the contact module), and its springs other vehicles' boxes: its
 //!          springs and its tracks' ends push it up, those past their travel are
 //!          stopped; its boxes are held off what they touch
 //!     3. gravity and the springs accelerate it, against its mass and inertia
@@ -48,7 +48,7 @@
 //! as the track rides onto it, rather than the hull sinking into it until its belly
 //! meets it; a wall, facing across its hull, gets no give and stops it at once. The
 //! rest of it is rigid: its hull's boxes and its turret's, which stop it on what is
-//! higher than its tracks, and on the ground when it rolls over. See the `contacts`
+//! higher than its tracks, and on the ground when it rolls over. See the `contact`
 //! module for their shapes. The pushes' torques roll and pitch it, and its spin carries
 //! on from a step to the next: it bounces, rocks, and tips.
 //!
@@ -304,9 +304,9 @@ use wgtk::space::statics::{StaticBodyKind, StaticTriangle};
 use wgtk::space::Space;
 
 use crate::base::debug::{self, DebugChannel};
-use crate::game::item_defs::MobilityDef;
+use crate::game::item_def::MobilityDef;
 
-use super::contacts::{tyre_reach_toward, tyre_reach, tyre_edge, HullContact, HullContactShape, MAX_CONTACTS};
+use super::contact::{tyre_reach_toward, tyre_reach, tyre_edge, HullContact, HullContactShape, MAX_CONTACTS};
 use super::{approach, Hull, Rubble, GRAVITY};
 use super::drive::{DriveForces, TrackSide};
 use super::collision::HullSolid;
@@ -625,7 +625,7 @@ impl Hull {
     /// and its springs accelerating it, and how its contacts are to be held, into `step`,
     /// see [`HullStep`], then [`Self::solve_pass`] and [`Self::end_step`]. Its body is
     /// under its weight at its centre of mass and its suspension at its contacts, see the
-    /// `contacts` module: a spring and a damper under each road wheel, pushing it up from
+    /// `contact` module: a spring and a damper under each road wheel, pushing it up from
     /// what its ray down finds, as far as it sinks, or at each general wheel, from what
     /// its tyre touches, as far as its wheel rises. Its velocity and its spin carry on
     /// from a step to the next, changed only by those forces and their torques, against
@@ -2409,7 +2409,7 @@ mod tests {
     use wgtk::space::statics::Statics;
     use wgtk::space::Space;
 
-    use super::super::fixtures::{blocks, chieftain, ebr, ground_under, maus_mobility, quad};
+    use super::super::fixture::{blocks, chieftain, ebr, ground_under, maus_mobility, quad};
     use super::super::{MovementFlags, Rubble};
     use super::*;
 
