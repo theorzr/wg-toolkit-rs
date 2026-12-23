@@ -12,8 +12,8 @@
 //!   Listed, Closed        ->    Call         ->      its list kept up to date
 //! ```
 //!
-//! A draining base app keeps the global until the list is empty, then drops it, and
-//! the next call hosts it again.
+//! A draining base app moves the global to another one with its list, or drops it if the
+//! list is empty, the next call then hosting it again.
 
 mod call;
 mod request;
@@ -22,6 +22,7 @@ use std::collections::HashMap;
 use std::io;
 
 use rsa::rand_core::OsRng;
+use serde::{Deserialize, Serialize};
 use rand::Rng;
 
 use wgtk::pickle::Value as PickleValue;
@@ -29,6 +30,7 @@ use wgtk::app::entity::EntityId;
 
 use crate::base::garage::player::Player;
 use crate::base::garage::account;
+use crate::base::invalid_data;
 
 use super::prebattle::{PrebattleListing, PrebattleSettings, PrebattleSetup, PrebattleType};
 
@@ -44,7 +46,7 @@ const MAX_PREBATTLE_ID: u32 = 0x4000_0000;
 
 /// The training prebattles' list, on the base app hosting the global, see the module's
 /// documentation.
-#[derive(Debug)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Training {
     /// What the list shows of each prebattle, by id, as each tells it.
     listings: HashMap<EntityId, PrebattleListing>,
@@ -57,6 +59,21 @@ impl Training {
         Self {
             listings: HashMap::new(),
         }
+    }
+
+    /// Read the global from its state: empty when a call has it hosted, else its list,
+    /// moved from the draining base app that hosted it.
+    pub fn from_bytes(data: &[u8]) -> io::Result<Self> {
+        if data.is_empty() {
+            Ok(Self::new())
+        } else {
+            serde_json::from_slice(data).map_err(|e| invalid_data(&format!("Invalid training state: {e}")))
+        }
+    }
+
+    /// Its bytes, as its global's state.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        serde_json::to_vec(self).expect("a training state is always written")
     }
 
     /// Whether its list is empty.

@@ -12,8 +12,10 @@
 //!
 //! Each kind is a module of the base app, `training`, `prebattle` and `battle`, kept in a
 //! field of its own, a name only meeting the link.
+//! A draining base app moves its `training` and its prebattles to other ones, their state
+//! whole, see `BaseServer::move_globals`: found by name, they are called the same.
 //! A battle takes no calls: its fighters are switched to its base app, which they then
-//! talk to as avatars, see `Message::Place`.
+//! talk to as avatars, see `Message::Place`. It ends where it was placed.
 //!
 //! A global tells the base app of each of its players that it joined or left it, see
 //! [`AccountMail::Joined`], so that the base app knows which globals to tell when the

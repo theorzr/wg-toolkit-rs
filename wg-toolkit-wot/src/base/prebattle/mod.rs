@@ -12,9 +12,10 @@
 //! while shown. Each prebattle has its chat, see [`chat`], where its members also give
 //! the server's commands, adding bots say.
 //!
-//! Each prebattle is a global of its own, `prebattle:<id>`, on the base app the login
-//! app picks by load, see the `global` module: created from its setup, see
-//! [`PrebattleSetup`], and called by its players' base apps, see [`PrebattleCall`]. Its
+//! Each prebattle is a global of its own, `prebattle:<id>`, on the base app the hub
+//! picks by load, see the `global` module: created from its setup, see
+//! [`PrebattleSetup`], and called by its players' base apps, see [`PrebattleCall`]. When
+//! its base app drains, it moves whole to another one, see [`PrebattleState`]. Its
 //! players are known by their account id, and what they are told goes to their accounts
 //! wherever they are, see [`AccountCourier`]. It tells the `training` global what its
 //! kind's list shows of it, see [`PrebattleListing`].
@@ -40,7 +41,7 @@ use wgtk::pickle::{self, Value as PickleValue};
 use wgtk::app::entity::{Bytes, EntityId};
 use wgtk::res::fs::ResFilesystem;
 
-use crate::base::battle::{ArenaBonusType, ArenaGuiType, Lineup, LineupBot, Team};
+use crate::base::battle::{ArenaBonusType, ArenaGuiType, PlacedBot, PlacedLineup, Team};
 use crate::base::messenger::{ChatAction, BROADCAST_UNIT_MESSAGE};
 use crate::game::account_command::{RES_FAILURE, RES_SUCCESS};
 use crate::base::courier::{AccountCourier, AccountMail};
@@ -53,7 +54,7 @@ use super::global::GlobalName;
 
 use chat::PrebattleChat;
 
-pub use call::{PrebattleCall, PrebattleSetup};
+pub use call::{PrebattleCall, PrebattleSetup, PrebattleState};
 
 
 /// How many players a training room's team fights with at most. Our choice: the random
@@ -71,13 +72,9 @@ const COMMANDS_HELP: [&str; 3] = [
 ];
 /// How the `/bot` chat command is written, told to those writing it wrong.
 const BOT_COMMAND_USAGE: &str = "Usage: /bot add <team> [<nation>:<name>]";
-/// What the players of a prebattle are told when its battle would start on a draining
-/// base app. Our choice.
-const DRAINING_TEXT: &str = "This server is being replaced, its battles no longer start: \
-    leave the room to move to the new one";
 
 /// A prebattle.
-#[derive(Debug)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Prebattle {
     /// Its id, the client's prebattle id.
     pub id: EntityId,
@@ -238,7 +235,7 @@ pub enum PrebattleCommandOutcome {
 }
 
 /// A member of a prebattle, a player or a bot.
-#[derive(Debug)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PrebattleMember {
     /// Its id in the prebattle: its account's, or one spared for a bot.
     pub id: EntityId,
@@ -261,7 +258,7 @@ pub struct PrebattleMember {
 }
 
 /// Who plays a prebattle's member.
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PrebattleMemberControl {
     /// A player, on its account, wherever it is: the member's id is its account's
     /// entity id, see [`account_entity_id`].
@@ -270,10 +267,7 @@ pub enum PrebattleMemberControl {
     /// until it comes back, see [`Prebattle::rejoin`].
     InBattle,
     /// A bot of ours, ready in its vehicle.
-    Bot {
-        /// Its vehicle.
-        vehicle_def: VehicleDef,
-    },
+    Bot,
 }
 
 /// Where a member is in a prebattle: its team, and whether assigned to it or only
@@ -309,7 +303,7 @@ pub enum PrebattleUpdate {
 }
 
 /// A prebattle team's state, numbered as the client's `PREBATTLE_TEAM_STATE`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PrebattleTeamState {
     /// Not set ready.
     NotReady = 1,
@@ -341,7 +335,7 @@ bitflags! {
 
     /// A member's state in a prebattle, numbered as the client's
     /// `PREBATTLE_ACCOUNT_STATE`.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
     pub struct PrebattleAccountState: u8 {
         /// Not ready to fight.
         const NOT_READY = 1;
@@ -352,7 +346,7 @@ bitflags! {
     }
 
     /// What a member may do in a prebattle, numbered as the client's `PREBATTLE_ROLE`.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
     pub struct PrebattleRoles: u32 {
         /// Set team one ready, starting the battle once both are.
         const TEAM_READY_1 = 1;
@@ -523,19 +517,18 @@ impl Prebattle {
     }
 
     /// A call from the base app of one of its players, see [`PrebattleCall`], answered
-    /// here. A draining base app starts no battle. What follows it.
+    /// here. What follows it.
     pub fn call(
         &mut self,
         courier: &mut AccountCourier<'_>,
         fs: &ResFilesystem,
         call: PrebattleCall,
-        draining: bool,
     ) -> io::Result<PrebattleCallOutcome> {
         match call {
             PrebattleCall::Join { player } => self.join_call(courier, player),
             PrebattleCall::Leave { account_id } => self.leave_call(courier, account_id),
             PrebattleCall::Command { account_id, request_id, command } => {
-                self.command_call(courier, account_id, request_id, command, draining)
+                self.command_call(courier, account_id, request_id, command)
             }
             PrebattleCall::Chat { account_id, request_id, text } => {
                 self.chat(courier, fs, account_id, request_id, text)?;
@@ -583,15 +576,13 @@ impl Prebattle {
     }
 
     /// A command of the player of this account id, as its request of this id, answered
-    /// with whether it was done, see [`Self::command`]. A draining base app starts no
-    /// battle: the last team set ready would start it.
+    /// with whether it was done, see [`Self::command`].
     fn command_call(
         &mut self,
         courier: &mut AccountCourier<'_>,
         account_id: u64,
         request_id: i16,
         command: PrebattleCommand,
-        draining: bool,
     ) -> io::Result<PrebattleCallOutcome> {
 
         let changes_team_states = matches!(
@@ -599,13 +590,7 @@ impl Prebattle {
             PrebattleCommand::TeamReady { .. } |
             PrebattleCommand::TeamNotReady { .. }
         );
-        let outcome =
-            if draining && matches!(command, PrebattleCommand::TeamReady { .. }) {
-                self.tell_server_message(courier, DRAINING_TEXT, true)?;
-                PrebattleCommandOutcome::Refused("draining")
-            } else {
-                self.command(courier, account_id, command)?
-            };
+        let outcome = self.command(courier, account_id, command)?;
 
         let result = match outcome {
             PrebattleCommandOutcome::Done |
@@ -898,7 +883,7 @@ impl Prebattle {
                 Ok(PrebattleCommandOutcome::Kicked(account_id))
             }
             PrebattleMemberControl::InBattle |
-            PrebattleMemberControl::Bot { .. } => Ok(PrebattleCommandOutcome::Done),
+            PrebattleMemberControl::Bot => Ok(PrebattleCommandOutcome::Done),
         }
 
     }
@@ -1131,14 +1116,19 @@ impl Prebattle {
             Err(e) => return Ok(Err(e)),
         };
 
-        let id = courier.app().new_entity_id();
+        // A bot added on another base app may have the first ids given here.
+        let mut id = courier.app().new_entity_id();
+        while self.members.iter().any(|member| member.id == id) {
+            id = courier.app().new_entity_id();
+        }
+
         let name = format!("Bot {}", self.next_bot);
         self.next_bot += 1;
         let reply = format!("Added {name} to team {}: {}", team as u8, vehicle_def.name);
 
         let member = PrebattleMember {
             id,
-            control: PrebattleMemberControl::Bot { vehicle_def },
+            control: PrebattleMemberControl::Bot,
             player: Player {
                 id: id.0.into(),
                 name,
@@ -1196,7 +1186,7 @@ impl Prebattle {
     /// Who fights its battle, its members assigned and ready: its players' account ids,
     /// each with its vehicle's inventory id, and the battle's lineup with their teams
     /// and its bots.
-    pub fn lineup(&self) -> (Vec<(u64, i64)>, Lineup) {
+    pub fn lineup(&self) -> (Vec<(u64, i64)>, PlacedLineup) {
 
         let mut players = Vec::new();
         let mut teams = HashMap::new();
@@ -1206,7 +1196,7 @@ impl Prebattle {
             .iter()
             .filter(|member| member.roster.assigned && member.state == PrebattleAccountState::READY);
         for member in fighters {
-            match &member.control {
+            match member.control {
                 PrebattleMemberControl::Player => {
                     if let Some(vehicle_id) = member.vehicle_id {
                         players.push((member.player.id, vehicle_id));
@@ -1214,18 +1204,17 @@ impl Prebattle {
                     }
                 }
                 PrebattleMemberControl::InBattle => {}
-                PrebattleMemberControl::Bot { vehicle_def } => {
-                    bots.push(LineupBot {
+                PrebattleMemberControl::Bot => {
+                    bots.push(PlacedBot {
                         team: member.roster.team,
                         name: member.player.name.clone(),
-                        vehicle_def: vehicle_def.clone(),
                         vehicle_descr: member.vehicle_descr.clone(),
                     });
                 }
             }
         }
 
-        (players, Lineup::Prebattle { teams, bots })
+        (players, PlacedLineup::Prebattle { teams, bots })
 
     }
 
@@ -1460,7 +1449,7 @@ impl PrebattleMember {
         match self.control {
             PrebattleMemberControl::Player => Some(self.player.id),
             PrebattleMemberControl::InBattle |
-            PrebattleMemberControl::Bot { .. } => None,
+            PrebattleMemberControl::Bot => None,
         }
     }
 
@@ -1469,7 +1458,7 @@ impl PrebattleMember {
         match self.control {
             PrebattleMemberControl::Player |
             PrebattleMemberControl::InBattle => Some(self.player.id),
-            PrebattleMemberControl::Bot { .. } => None,
+            PrebattleMemberControl::Bot => None,
         }
     }
 
@@ -1572,4 +1561,70 @@ fn pickled(value: &PickleValue) -> Bytes {
 /// Now, in seconds since the Unix epoch.
 fn unix_now() -> f64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64()
+}
+
+
+#[cfg(test)]
+mod tests {
+
+    use super::*;
+
+    /// A member of a prebattle, of this id and name.
+    fn member(id: u64, name: &str, control: PrebattleMemberControl, state: PrebattleAccountState) -> PrebattleMember {
+        PrebattleMember {
+            id: account_entity_id(id),
+            control,
+            player: Player::new(id, name),
+            roster: PrebattleRoster { team: Team::Two, assigned: true },
+            state,
+            roles: PrebattleRoles::TRAINING_CREATOR,
+            joined: 1766533346.25,
+            vehicle_id: Some(37),
+            vehicle_descr: vec![1, 0, 255],
+        }
+    }
+
+    /// A prebattle moved to another base app is the same there: its members, one away in
+    /// the battle and a bot included, its teams' states and its chat.
+    #[test]
+    fn moved_prebattle() {
+
+        let prebattle = Prebattle {
+            id: EntityId(7),
+            prebattle_type: PrebattleType::Training,
+            settings: PrebattleSettings {
+                arena_type_id: 23,
+                round_length: 900,
+                opened: true,
+                comment: "Prokhorovka, à 21 h".to_string(),
+                arena_voip: PrebattleArenaVoip::Separate,
+            },
+            created: 1766533326.5,
+            creator: Player::new(4, "Creator"),
+            members: vec![
+                member(4, "Creator", PrebattleMemberControl::InBattle, PrebattleAccountState::IN_BATTLE),
+                member(5, "Other", PrebattleMemberControl::Player, PrebattleAccountState::READY),
+                member(6, "Bot 1", PrebattleMemberControl::Bot, PrebattleAccountState::READY),
+            ],
+            team_states: [PrebattleTeamState::Ready, PrebattleTeamState::NotReady],
+            next_bot: 2,
+            chat: PrebattleChat::default(),
+        };
+
+        let bytes = PrebattleState::Moved(prebattle).to_bytes();
+        let state = PrebattleState::from_bytes(&bytes).unwrap();
+        assert_eq!(state.id(), EntityId(7));
+        assert_eq!(state.to_bytes(), bytes);
+
+        let PrebattleState::Moved(moved) = state else { panic!("not moved") };
+        assert!(moved.is_away(4) && !moved.is_away(5));
+        assert_eq!(moved.members[0].roles, PrebattleRoles::TRAINING_CREATOR);
+        assert_eq!(moved.team_states, [PrebattleTeamState::Ready, PrebattleTeamState::NotReady]);
+
+        let (players, PlacedLineup::Prebattle { bots, .. }) = moved.lineup() else { panic!("no lineup") };
+        assert_eq!(players, [(5, 37)]);
+        assert_eq!(bots[0].vehicle_descr, [1, 0, 255]);
+
+    }
+
 }

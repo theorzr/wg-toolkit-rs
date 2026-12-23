@@ -26,6 +26,8 @@
 use std::collections::VecDeque;
 use std::io;
 
+use serde::{Deserialize, Serialize};
+
 use wgtk::pickle::Value as PickleValue;
 use wgtk::app::entity::Bytes;
 
@@ -46,14 +48,14 @@ const HISTORY_LEN: usize = 20;
 
 
 /// A prebattle's chat: its last messages.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PrebattleChat {
     /// Its last messages, oldest first.
     history: VecDeque<PrebattleChatMessage>,
 }
 
 /// A message in a prebattle's chat.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct PrebattleChatMessage {
     /// When it was sent, in seconds since the Unix epoch.
     sent: f64,

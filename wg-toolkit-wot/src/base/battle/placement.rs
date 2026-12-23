@@ -42,7 +42,7 @@ pub struct BattlePlacement {
 /// A battle's lineup as it is placed, see [`Lineup`], its bots by their vehicle's
 /// descriptor, their definitions read again by the base app hosting it.
 #[derive(Debug, Serialize, Deserialize)]
-enum PlacedLineup {
+pub enum PlacedLineup {
     /// A battle of the queue, see [`Lineup::Queue`].
     Queue,
     /// A battle of a prebattle, see [`Lineup::Prebattle`].
@@ -56,13 +56,13 @@ enum PlacedLineup {
 
 /// A bot of a placed battle, see [`LineupBot`].
 #[derive(Debug, Serialize, Deserialize)]
-struct PlacedBot {
+pub struct PlacedBot {
     /// Its team.
-    team: Team,
+    pub team: Team,
     /// Its name, which the others see.
-    name: String,
+    pub name: String,
     /// Its vehicle's descriptor, with its modules.
-    vehicle_descr: Vec<u8>,
+    pub vehicle_descr: Vec<u8>,
 }
 
 impl BattlePlacement {
@@ -73,26 +73,11 @@ impl BattlePlacement {
         id: u32,
         arena_type_id: i32,
         gameplay: ArenaGameplay,
-        lineup: &Lineup,
+        lineup: PlacedLineup,
         bonus_type: ArenaBonusType,
         gui_type: ArenaGuiType,
         fighters: usize,
     ) -> Self {
-
-        let lineup = match lineup {
-            Lineup::Queue => PlacedLineup::Queue,
-            Lineup::Prebattle { teams, bots } => PlacedLineup::Prebattle {
-                teams: teams.clone(),
-                bots: bots.iter()
-                    .map(|bot| PlacedBot {
-                        team: bot.team,
-                        name: bot.name.clone(),
-                        vehicle_descr: bot.vehicle_descr.clone(),
-                    })
-                    .collect(),
-            },
-        };
-
         Self {
             id,
             arena_type_id,
@@ -102,7 +87,6 @@ impl BattlePlacement {
             gui_type,
             fighters,
         }
-
     }
 
     /// Read a placement from the state of a `Host`.
@@ -190,12 +174,12 @@ mod tests {
     #[test]
     fn placements_round_trip() {
 
-        let lineup = Lineup::Prebattle { teams: HashMap::from([(7, Team::Two)]), bots: Vec::new() };
+        let lineup = PlacedLineup::Prebattle { teams: HashMap::from([(7, Team::Two)]), bots: Vec::new() };
         let placement = BattlePlacement::new(
             3,
             42,
             ArenaGameplay::Ctf,
-            &lineup,
+            lineup,
             ArenaBonusType::Training,
             ArenaGuiType::Training,
             1,

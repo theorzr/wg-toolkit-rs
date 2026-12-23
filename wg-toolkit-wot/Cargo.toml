@@ -13,7 +13,7 @@ readme.workspace = true
 wg-toolkit.workspace = true
 
 glam.workspace = true
-bitflags.workspace = true
+bitflags = { workspace = true, features = ["serde"] }
 rand.workspace = true
 smallvec.workspace = true
 tracing.workspace = true

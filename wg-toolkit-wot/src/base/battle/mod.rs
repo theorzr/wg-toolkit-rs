@@ -98,7 +98,7 @@ use area::{explosion_obstacle, DestructibleAreas};
 pub use arena::{ArenaBonusType, ArenaGuiType};
 use shell::{show_shot, show_tracer, Shells};
 pub use lineup::{Lineup, LineupBot};
-pub use placement::BattlePlacement;
+pub use placement::{BattlePlacement, PlacedBot, PlacedLineup};
 use spawn::{TeamSpawn, TeamStart};
 use participant::Participant;
 use team_info::TeamInfos;

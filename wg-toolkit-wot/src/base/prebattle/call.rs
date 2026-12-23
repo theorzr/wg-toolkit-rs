@@ -1,6 +1,6 @@
-//! What a prebattle's global, `prebattle:<id>`, is sent, as JSON: the setup it is
-//! hosted from, see [`PrebattleSetup`], placed by the `training` global, and the calls
-//! of its players' base apps, see [`PrebattleCall`].
+//! What a prebattle's global, `prebattle:<id>`, is sent, as JSON: the state it is hosted
+//! from, see [`PrebattleState`], and the calls of its players' base apps, see
+//! [`PrebattleCall`].
 
 use std::io;
 
@@ -11,10 +11,19 @@ use wgtk::app::entity::EntityId;
 use crate::base::garage::player::Player;
 use crate::base::invalid_data;
 
-use super::{PrebattleCommand, PrebattleSettings, PrebattleType};
+use super::{Prebattle, PrebattleCommand, PrebattleSettings, PrebattleType};
 
 
-/// What a prebattle is created from, as its global's state.
+/// What a prebattle's global is hosted from.
+#[derive(Debug, Serialize, Deserialize)]
+pub enum PrebattleState {
+    /// The setup of a new prebattle, placed by the `training` global.
+    Setup(PrebattleSetup),
+    /// A whole prebattle, moved from the draining base app that hosted it.
+    Moved(Prebattle),
+}
+
+/// What a prebattle is created from.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PrebattleSetup {
     /// Its id, the client's prebattle id.
@@ -71,6 +80,28 @@ pub enum PrebattleCall {
     },
 }
 
+impl PrebattleState {
+
+    /// The id of its prebattle.
+    pub fn id(&self) -> EntityId {
+        match self {
+            Self::Setup(setup) => setup.id,
+            Self::Moved(prebattle) => prebattle.id,
+        }
+    }
+
+    /// Read a prebattle's state from its global's.
+    pub fn from_bytes(data: &[u8]) -> io::Result<Self> {
+        serde_json::from_slice(data).map_err(|e| invalid_data(&format!("Invalid prebattle state: {e}")))
+    }
+
+    /// Its bytes, as its global's state.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        serde_json::to_vec(self).expect("a prebattle state is always written")
+    }
+
+}
+
 impl PrebattleSetup {
 
     /// The setup of a prebattle of this id and kind that a player creates, with the
@@ -97,16 +128,6 @@ impl PrebattleSetup {
     /// Its creator's player.
     pub fn creator(&self) -> &Player {
         &self.creator
-    }
-
-    /// Read a setup from a global's state.
-    pub fn from_bytes(data: &[u8]) -> io::Result<Self> {
-        serde_json::from_slice(data).map_err(|e| invalid_data(&format!("Invalid prebattle setup: {e}")))
-    }
-
-    /// Its bytes, as a global's state.
-    pub fn to_bytes(&self) -> Vec<u8> {
-        serde_json::to_vec(self).expect("a prebattle setup is always written")
     }
 
 }

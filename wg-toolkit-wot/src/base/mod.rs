@@ -81,11 +81,11 @@ use crate::game::schema;
 
 use prebattle::{
     Prebattle, PrebattleArenaVoip, PrebattleCall, PrebattleCallOutcome, PrebattleCommand, PrebattleJoinFailure,
-    PrebattleRoster, PrebattleSettingChange, PrebattleSettings, PrebattleSetup,
+    PrebattleRoster, PrebattleSettingChange, PrebattleSettings, PrebattleState,
 };
 use battle::{
-    ArenaBonusType, ArenaGuiType, Arrival, Battle, BattleOptions, BattlePlacement, BattleSetup, Gathering, Lineup,
-    Team,
+    ArenaBonusType, ArenaGuiType, Arrival, Battle, BattleOptions, BattlePlacement, BattleSetup, Gathering,
+    Lineup, PlacedLineup, Team,
 };
 use messenger::{BattleChannel, ChatAction, BROADCAST_UNIT_MESSAGE};
 use garage::contact::{self, REQUEST_USERS_ROSTER_COMMAND};
@@ -179,6 +179,11 @@ const GROUND_EFFECT_MATERIAL: u8 = 0;
 /// their own.
 const CONSUMABLES: [i64; 3] = [1531, 1019, 507];
 
+
+/// How often a draining base app tries to move its globals to other ones, those none took
+/// yet, see [`BaseServer::move_globals`]. Our choice: one replacing it may still be
+/// starting.
+const MOVE_PERIOD: Duration = Duration::from_secs(2);
 
 /// What a draining base app tells its players, in a notification in their garage, in
 /// their chat in a battle. Our choice.
@@ -288,6 +293,11 @@ pub struct BaseServer {
     training: Option<Training>,
     /// The prebattles' globals it hosts, by id.
     prebattles: HashMap<EntityId, Prebattle>,
+    /// The globals it is moving to other base apps, draining, until the hub answers, see
+    /// [`Self::move_globals`]: their calls are sent on to them.
+    moving_globals: HashSet<GlobalName>,
+    /// When it next moves its globals, once it drains.
+    next_move: Instant,
     /// The globals each of its players is in, on its account or away in a battle, by
     /// account id, as they tell it, see [`AccountMail::Joined`].
     globals_joined: HashMap<u64, Vec<GlobalName>>,
@@ -309,6 +319,8 @@ pub enum PendingPlacement {
     },
     /// A battle, whose fighters are switched there once placed.
     Battle(PendingBattle),
+    /// A global of its own, moved to another base app, and no longer here once placed.
+    Move(GlobalName),
 }
 
 /// A battle it asked the hub to place.
@@ -462,6 +474,8 @@ impl BaseServer {
             battles: HashMap::new(),
             training: None,
             prebattles: HashMap::new(),
+            moving_globals: HashSet::new(),
+            next_move: Instant::now(),
             globals_joined: HashMap::new(),
             training_requests: TrainingRequests::new(),
         })
@@ -509,6 +523,11 @@ impl BaseServer {
             if self.link.draining() {
                 self.kick_garage();
                 self.drop_empty_training();
+            }
+
+            if self.link.draining() && self.next_move <= now {
+                self.next_move = now + MOVE_PERIOD;
+                self.move_globals();
             }
 
             if self.link.draining() && self.drained() {
@@ -645,6 +664,7 @@ impl BaseServer {
                         PendingPlacement::Client(client) => self.client_placed(client, base_app),
                         PendingPlacement::Prebattle { creator_id } => self.prebattle_placed(creator_id, base_app.is_some()),
                         PendingPlacement::Battle(battle) => self.battle_placed(battle, base_app.is_some()),
+                        PendingPlacement::Move(name) => self.global_moved(name, base_app),
                     }
                 }
                 HubLinkEvent::Call { id, data } => {
@@ -806,8 +826,8 @@ impl BaseServer {
     fn prebattle_lost(&mut self, id: EntityId) {
 
         let name = GlobalName::Prebattle(id);
-        if let Some(training) = &mut self.training {
-            training.closed(id);
+        if self.training.is_some() {
+            self.training_call(TrainingCall::Closed { prebattle: id });
         }
 
         for login_client in self.login_clients.values_mut() {
@@ -883,8 +903,8 @@ impl BaseServer {
     /// Take no more clients, keeping those it has: it unregisters from the hub, which
     /// no longer hands it any. Those of its garage are then kicked, at once or as they
     /// leave their prebattle, see [`Self::kick_garage`], and those leaving their battle
-    /// placed on other base apps, see [`Self::place_client`]. It stops once they all left, see
-    /// [`Self::drained`].
+    /// placed on other base apps, see [`Self::place_client`], as are its globals, see
+    /// [`Self::move_globals`]. It stops once they all left, see [`Self::drained`].
     fn drain(&mut self) {
 
         self.link.drain();
@@ -947,18 +967,94 @@ impl BaseServer {
 
     }
 
-    /// Drop the training global once its list is empty, draining, see
-    /// [`Self::drained`]: the next call hosts it on another base app.
+    /// Drop the training global if its list is empty, draining, unless it is moving: the
+    /// next call hosts it on another base app.
     fn drop_empty_training(&mut self) {
 
         let training_empty = self.training.as_ref().is_some_and(Training::is_empty);
-        if !training_empty {
+        if !training_empty || self.moving_globals.contains(&GlobalName::Training) {
             return;
         }
 
         self.training = None;
         self.drop_global(GlobalName::Training);
         info!("Dropped the training global: draining, its list empty");
+
+    }
+
+    /// Move the training global and the prebattles to other base apps, draining, their
+    /// players staying where they are, see [`Self::global_moved`]: those moving already, and
+    /// the prebattles waiting for their battle to be placed, are left.
+    fn move_globals(&mut self) {
+
+        let training = self.training.as_ref()
+            .map(|_| GlobalName::Training);
+        let names = self.prebattles.keys()
+            .map(|&id| GlobalName::Prebattle(id))
+            .chain(training)
+            .filter(|name| !self.moving_globals.contains(name))
+            .collect::<Vec<_>>();
+
+        for name in names {
+            self.move_global(name);
+        }
+
+    }
+
+    /// Ask the hub to place this global on another base app, from its state here, see
+    /// [`Self::move_globals`].
+    fn move_global(&mut self, name: GlobalName) {
+
+        let app_state = match name {
+            GlobalName::Training => {
+                let Some(training) = &self.training else { return };
+                training.to_bytes()
+            }
+            GlobalName::Prebattle(id) => {
+
+                let starting = self.link.is_placing(|pending| {
+                    matches!(pending, PendingPlacement::Battle(battle) if battle.prebattle == Some(id))
+                });
+                if starting {
+                    return;
+                }
+
+                let Some(prebattle) = self.prebattles.get(&id) else { return };
+                PrebattleState::Moved(prebattle.clone()).to_bytes()
+
+            }
+            // Its fighters are here with it.
+            GlobalName::Battle(_) => return,
+        };
+
+        self.moving_globals.insert(name);
+        self.place_global(name, app_state, PendingPlacement::Move(name));
+
+    }
+
+    /// The hub answered the move of this global: it is no longer here if a base app hosts
+    /// it, and else stays, to be moved again later.
+    fn global_moved(&mut self, name: GlobalName, base_app: Option<SocketAddrV4>) {
+
+        self.moving_globals.remove(&name);
+
+        let Some(base_app) = base_app else {
+            debug!(name = name.hub_name(), "Failed to move a global: no other base app hosts it");
+            return;
+        };
+
+        match name {
+            GlobalName::Training => {
+                self.training = None;
+            }
+            GlobalName::Prebattle(id) => {
+                self.prebattles.remove(&id);
+            }
+            GlobalName::Battle(_) => {}
+        }
+
+        self.drop_global(name);
+        info!(name = name.hub_name(), %base_app, "Moved a global to another base app");
 
     }
 
@@ -969,7 +1065,7 @@ impl BaseServer {
 
     /// Whether it has no client left, nor any switching to it, those it switched to
     /// another base app have their switch, and it no longer hosts any global, see
-    /// [`Self::drop_empty_training`].
+    /// [`Self::move_globals`] and [`Self::drop_empty_training`].
     fn drained(&self) -> bool {
         self.players.is_empty()
             && self.gatherings.is_empty()
@@ -1503,7 +1599,7 @@ impl BaseServer {
             id,
             self.maps.def(map).type_id,
             ArenaGameplay::Ctf,
-            &Lineup::Queue,
+            PlacedLineup::Queue,
             ArenaBonusType::Regular,
             ArenaGuiType::Random,
             fighters.len(),
@@ -2099,9 +2195,7 @@ impl BaseServer {
     fn host_global(&mut self, global: &GlobalState) -> bool {
         match GlobalName::from_hub_name(&global.name) {
             Some(GlobalName::Training) => {
-                self.training.get_or_insert_with(Training::new);
-                info!(name = global.name, "Hosted a global");
-                true
+                self.host_training(&global.app_state)
             }
             Some(GlobalName::Prebattle(id)) => {
                 self.host_prebattle(id, &global.app_state)
@@ -2116,19 +2210,55 @@ impl BaseServer {
         }
     }
 
-    /// Host the prebattle of this id, from its setup as this state, see
-    /// [`Prebattle::create`], if not hosting it already. Whether it hosts it.
+    /// Host the training global from this state, see [`Training::from_bytes`], if not
+    /// hosting it already. Whether it hosts it.
+    fn host_training(&mut self, state: &[u8]) -> bool {
+
+        if self.training.is_some() {
+            return true;
+        }
+
+        match Training::from_bytes(state) {
+            Ok(training) => {
+                self.training = Some(training);
+                info!("Hosted the training global");
+                true
+            }
+            Err(e) => {
+                warn!("Failed to host the training global: {e}");
+                false
+            }
+        }
+
+    }
+
+    /// Host the prebattle of this id from this state, see [`PrebattleState`], if not
+    /// hosting it already: a new one is created, see [`Prebattle::create`], and one moved
+    /// from another base app goes on, its players told nothing. Whether it hosts it.
     fn host_prebattle(&mut self, id: EntityId, state: &[u8]) -> bool {
 
         if self.prebattles.contains_key(&id) {
             return true;
         }
 
-        let setup = match PrebattleSetup::from_bytes(state) {
-            Ok(setup) if setup.id() == id => setup,
-            Ok(_) |
-            Err(_) => {
-                debug!(prebattle = %id, "Refused to host a prebattle: no setup of its id");
+        if state.is_empty() {
+            debug!(prebattle = %id, "Refused to host a prebattle: a late call for it, closed");
+            return false;
+        }
+
+        let setup = match PrebattleState::from_bytes(state) {
+            Ok(PrebattleState::Setup(setup)) if setup.id() == id => setup,
+            Ok(PrebattleState::Moved(prebattle)) if prebattle.id == id => {
+                self.prebattles.insert(id, prebattle);
+                info!(prebattle = %id, "Hosted a prebattle moved here");
+                return true;
+            }
+            Ok(state) => {
+                warn!(prebattle = %id, "Refused to host a prebattle: its state is of {}", state.id());
+                return false;
+            }
+            Err(e) => {
+                warn!(prebattle = %id, "Failed to host a prebattle: {e}");
                 return false;
             }
         };
@@ -2227,8 +2357,14 @@ impl BaseServer {
 
     /// A call to the training global, if it hosts it, see [`Training`]: a prebattle
     /// created is placed by the hub, see [`Self::place_global`], and a join
-    /// forwarded to its prebattle, if listed.
+    /// forwarded to its prebattle, if listed. Moving to another base app, it gets the call
+    /// there.
     fn training_call(&mut self, call: TrainingCall) {
+
+        if self.moving_globals.contains(&GlobalName::Training) {
+            self.call_global(GlobalName::Training, call.to_bytes());
+            return;
+        }
 
         let Some(training) = &mut self.training else {
             debug!("Ignored a call to the training global: not hosted here");
@@ -2239,7 +2375,9 @@ impl BaseServer {
             TrainingCall::Create { player, settings } => {
                 let setup = training.create(player, settings);
                 let pending = PendingPlacement::Prebattle { creator_id: setup.creator().id };
-                self.place_global(GlobalName::Prebattle(setup.id()), setup.to_bytes(), pending);
+                let name = GlobalName::Prebattle(setup.id());
+                let app_state = PrebattleState::Setup(setup).to_bytes();
+                self.place_global(name, app_state, pending);
             }
             TrainingCall::Join { player, prebattle } => {
                 if training.is_listed(prebattle) {
@@ -2302,8 +2440,13 @@ impl BaseServer {
     /// A call to the prebattle of this id, if it hosts it, see [`Prebattle::call`]: the
     /// training global is told what changed, its battle due starts here, see
     /// [`Self::start_prebattle_battle`], and it closes once its creator is gone, see
-    /// [`Self::close_prebattle`].
+    /// [`Self::close_prebattle`]. Moving to another base app, it gets the call there.
     fn prebattle_call(&mut self, id: EntityId, call: PrebattleCall) {
+
+        if self.moving_globals.contains(&GlobalName::Prebattle(id)) {
+            self.call_global(GlobalName::Prebattle(id), call.to_bytes());
+            return;
+        }
 
         let Some(prebattle) = self.prebattles.get_mut(&id) else {
             debug!(prebattle = %id, "Ignored a call to a prebattle: not hosted here");
@@ -2311,7 +2454,7 @@ impl BaseServer {
         };
 
         let mut courier = AccountCourier::new(&mut self.app, &self.link);
-        match prebattle.call(&mut courier, &self.fs, call, self.link.draining()) {
+        match prebattle.call(&mut courier, &self.fs, call) {
             Ok(PrebattleCallOutcome::Done) => {
                 self.list_prebattle(id);
             }
@@ -2369,7 +2512,7 @@ impl BaseServer {
             battle,
             self.maps.def(map).type_id,
             ArenaGameplay::Ctf,
-            &lineup,
+            lineup,
             prebattle_type.arena_bonus_type(),
             prebattle_type.arena_gui_type(),
             players.len(),
