@@ -6,13 +6,15 @@
 //! give `prevRev` and `rev` in the `onCmdResponseExt` answer instead.
 //!
 //! Only the sections the client needs are given: the inventory, the stats with the
-//! money, the personal missions and the cache allowing to spend it.
+//! money, the account's rights, the personal missions and the cache allowing to spend
+//! the money.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
 
 use flate2::write::ZlibEncoder;
 use flate2::Compression;
+use bitflags::bitflags;
 
 use wgtk::res::fs::ResFilesystem;
 use wgtk::pickle::{self, Value};
@@ -31,6 +33,20 @@ const SLOTS: i64 = 100;
 const BERTHS: i64 = 100;
 /// `VEHICLE_SETTINGS_FLAG`: auto repair, auto load, auto equip.
 const VEHICLE_SETTINGS: i64 = 14;
+/// The rights of every account.
+const ACCOUNT_ATTRS: AccountAttrs = AccountAttrs::RANDOM_BATTLES;
+
+bitflags! {
+
+    /// What an account may do, numbered as the client's `ACCOUNT_ATTR`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct AccountAttrs: i64 {
+        /// Play random battles: without it the client shows the mode as unavailable, and
+        /// doesn't let the player go back to it from another one.
+        const RANDOM_BATTLES = 1;
+    }
+
+}
 
 /// A player's account, standing in for its stored one.
 #[derive(Debug, Clone)]
@@ -103,6 +119,7 @@ impl Garage {
             "rev": revision,
             "inventory": (self.inventory()),
             "stats": (self.stats()),
+            "account": {"attrs": (ACCOUNT_ATTRS.bits())},
             "potapovQuests": (potapov_quests()),
             "cache": (cache()),
         })
