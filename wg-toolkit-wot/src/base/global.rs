@@ -18,13 +18,12 @@
 //! A global tells the base app of each of its players that it joined or left it, see
 //! [`AccountMail::Joined`], so that the base app knows which globals to tell when the
 //! player goes, and whom to keep while draining.
+//!
+//! [`AccountMail::Joined`]: super::courier::AccountMail::Joined
 
 use serde::{Deserialize, Serialize};
 
 use wgtk::app::entity::EntityId;
-
-#[cfg(doc)]
-use super::{courier::AccountMail, prebattle::Prebattle, training::Training};
 
 
 /// What separates the kind of a global from its id in its name, as the hub knows
@@ -42,8 +41,12 @@ const BATTLE_KIND: &str = "battle";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum GlobalName {
     /// The training prebattles' list, and their ids, see [`Training`].
+    ///
+    /// [`Training`]: super::training::Training
     Training,
     /// The prebattle of this id, see [`Prebattle`].
+    ///
+    /// [`Prebattle`]: super::prebattle::Prebattle
     Prebattle(EntityId),
     /// The battle of this id.
     Battle(u32),

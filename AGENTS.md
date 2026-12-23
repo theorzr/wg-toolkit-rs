@@ -36,6 +36,8 @@ use super::CLOSE_RANGE;
 
 - Import the types you use, `glam` ones included: `Vec3`, not `glam::Vec3`. The same goes
   for types in signatures: `use crate::pxml::{self, Element};`, then `&Element`.
+- Never import a name only for the docs, with `#[cfg(doc)]`: give the link its path, at the
+  end of the doc comment, ``[`AccountMail`]: super::courier::AccountMail``.
 - Don't import names that are ambiguous outside their module, like a free function
   `read_xml`: import the module and call `item_defs::read_xml`.
 
