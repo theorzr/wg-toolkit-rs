@@ -1,8 +1,7 @@
--- The database's tables, a section for each of its versions, see `SCHEMA` in `database.rs`:
--- a new database runs them all, an older one those after its own version. A section never
--- changes once released: another one after it does what is needed, `ALTER TABLE` say.
-
--- Version 1
+-- The database's tables, beside those of the cluster itself, as statements run in order,
+-- each once: a new database runs them all, an older one those added since. A statement never
+-- changes once released, its comments aside: another one, at the end, does what is needed,
+-- `ALTER TABLE` say.
 
 -- The players' accounts.
 CREATE TABLE accounts (

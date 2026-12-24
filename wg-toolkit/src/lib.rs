@@ -23,3 +23,4 @@ pub mod net;
 
 pub mod app;
 pub mod hub;
+pub mod db;

@@ -19,7 +19,7 @@ use wgtk::util::load::LoadMeter;
 use wgtk::app::login;
 
 use crate::base::{AccountMail, ClientHandover, Player};
-use crate::database::Database;
+use crate::database::WotDatabase;
 use crate::CliResult;
 
 use super::account::{AccountChecker, AccountLogin, CheckedLogin};
@@ -70,7 +70,7 @@ impl LoginThread {
         socket: PacketSocket,
         encryption_key: Option<Arc<RsaPrivateKey>>,
         mut link: LoginLink,
-        database: Database,
+        database: WotDatabase,
     ) -> CliResult<Self> {
 
         let mut app = login::App::new(socket)

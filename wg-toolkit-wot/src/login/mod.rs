@@ -9,7 +9,7 @@ mod proxy;
 use wgtk::hub::{ClientState, HubLink, Role};
 
 use crate::{app_addr, bind_app, init_tracing, AppLoginArgs, CliResult};
-use crate::database::Database;
+use crate::database::WotDatabase;
 
 pub use server::LoginThread;
 pub use proxy::LoginProxy;
@@ -34,7 +34,7 @@ pub fn run(args: AppLoginArgs) -> CliResult<()> {
         let real_encryption_key = args.real.encryption_key()?;
         LoginProxy::new(socket, encryption_key, real_login_app, real_encryption_key, link)?.run();
     } else {
-        let database = Database::open(&args.database)
+        let database = WotDatabase::open(&args.database)
             .map_err(|e| format!("Failed to open the database {}: {e}", args.database.display()))?;
 
         LoginThread::new(socket, encryption_key, link, database)?.run();

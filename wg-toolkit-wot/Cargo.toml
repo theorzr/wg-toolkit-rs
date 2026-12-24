@@ -10,7 +10,7 @@ license.workspace = true
 readme.workspace = true
 
 [dependencies]
-wg-toolkit.workspace = true
+wg-toolkit = { workspace = true, features = ["sqlite"] }
 
 glam.workspace = true
 bitflags = { workspace = true, features = ["serde"] }
@@ -25,7 +25,7 @@ rsa.workspace = true
 crc32fast.workspace = true
 argon2 = "0.5"
 
-rusqlite = { version = "0.37", features = ["bundled"] }
+rusqlite.workspace = true
 
 flate2.workspace = true
 serde.workspace = true

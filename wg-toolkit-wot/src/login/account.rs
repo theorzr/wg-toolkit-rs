@@ -16,8 +16,8 @@ use mio::Waker;
 
 use wgtk::app::login::element::LoginError;
 
+use crate::database::{Account, WotDatabase};
 use crate::base::{ClientSettings, Garage};
-use crate::database::{Account, Database};
 use crate::CliResult;
 
 
@@ -67,13 +67,13 @@ pub struct CheckedLogin {
 #[derive(Debug)]
 struct Accounts {
     /// The database they are in.
-    database: Database,
+    database: WotDatabase,
 }
 
 impl AccountChecker {
 
     /// Start the thread, on this database, waking the login app after each login checked.
-    pub fn start(database: Database, waker: Arc<Waker>) -> CliResult<Self> {
+    pub fn start(database: WotDatabase, waker: Arc<Waker>) -> CliResult<Self> {
 
         let accounts = Accounts { database };
         let (logins, logins_receiver) = crossbeam_channel::unbounded::<AccountLogin>();
@@ -225,7 +225,7 @@ mod tests {
 
     /// The accounts of an empty database.
     fn accounts() -> Accounts {
-        Accounts { database: Database::open(Path::new(":memory:")).unwrap() }
+        Accounts { database: WotDatabase::open(Path::new(":memory:")).unwrap() }
     }
 
     /// The account this name and password log into.

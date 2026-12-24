@@ -37,8 +37,8 @@ mod ballistics;
 mod debug;
 
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::net::{SocketAddr, SocketAddrV4};
 use std::collections::{HashMap, HashSet};
 use std::ops::RangeInclusive;
 use std::path::Path;
@@ -56,6 +56,7 @@ use glam::Vec2;
 use wgtk::hub::{ClientState, GlobalState, HostedId, HostedState, HubLink, HubLinkEvent, Role};
 use wgtk::app::entity::{AnyComponent, AnyEntity, ComponentKey, EntityId, EntityKey, Pickle};
 use wgtk::pickle::{self, Value as PickleValue};
+use wgtk::db::{BaseLease, BaseStatus};
 use wgtk::app::dispatch::MethodCall;
 use wgtk::net::socket::PacketSocket;
 use wgtk::res::fs::ResFilesystem;
@@ -80,10 +81,10 @@ use crate::game::item_def::{
 };
 use crate::{app_addr, bind_app, init_tracing, load_script, AppBaseArgs, BaseArgs, CliResult};
 use crate::game::item_descr::{IntCompactDescr, TankmanDescr};
+use crate::database::{DatabaseWriter, WotDatabase};
 use crate::game::collision::VehicleCollision;
 use crate::game::arena_def::ArenaGameplay;
 use crate::game::item_price::ItemPrices;
-use crate::database::{Database, DatabaseWriter};
 use crate::game::schema;
 
 use prebattle::{
@@ -98,14 +99,14 @@ use random_queue::{RandomQueue, RandomQueueCall, RandomQueueOptions, RANDOM_QUEU
 use messenger::{BattleChannel, ChatAction, BROADCAST_UNIT_MESSAGE};
 use garage::contact::{self, REQUEST_USERS_ROSTER_COMMAND};
 use training::{Training, TrainingCall, TrainingRequests};
+use garage::shop::{Shop, VehiclePurchase};
+use map::{MapId, MapModes, MapRegistry};
 use handover::BattleFighter;
 use courier::AccountCourier;
-use map::{MapId, MapModes, MapRegistry};
-use garage::account;
 use ballistics::gun::Gun;
 use debug::DebugChannels;
 use global::GlobalName;
-use garage::shop::{Shop, VehiclePurchase};
+use garage::account;
 
 pub use garage::account::{DeliveredVehicle, Garage, GarageVehicle, Money};
 pub use garage::setting::{ClientSettingChanges, ClientSettings};
@@ -257,18 +258,29 @@ pub fn run(args: AppBaseArgs, game_dir: &Path) -> CliResult<()> {
     let port = app_addr(&socket)?.port().to_string();
     init_tracing(&format!("base-{port}-trace.jsonl"), Some(&port))?;
 
-    let database = Database::open(&args.database)
+    let database = WotDatabase::open(&args.database)
         .map_err(|e| format!("Failed to open the database {}: {e}", args.database.display()))?;
+    let base_lease = BaseLease::start(database.sqlite_database().clone(), peer_addr(&socket)?)
+        .map_err(|e| format!("Failed to start the thread renewing the lease: {e}"))?;
     let database_writer = DatabaseWriter::start(database)
         .map_err(|e| format!("Failed to start the thread writing in the database: {e}"))?;
 
     let script = load_script(game_dir)?;
     let link = HubLink::connect(args.hub, Role::Base, app_addr(&socket)?)
         .map_err(|e| format!("Failed to link with the hub: {e}"))?;
-    BaseServer::new(socket, script, game_dir, &args.base, link, database_writer)?.run();
+    BaseServer::new(socket, script, game_dir, &args.base, link, base_lease, database_writer)?.run();
 
     Ok(())
 
+}
+
+
+/// Where the other bases of its computer reach a base app on this socket: through the
+/// loopback if it is bound to every address.
+fn peer_addr(socket: &PacketSocket) -> CliResult<SocketAddrV4> {
+    let addr = app_addr(socket)?;
+    let ip = if addr.ip().is_unspecified() { Ipv4Addr::LOCALHOST } else { *addr.ip() };
+    Ok(SocketAddrV4::new(ip, addr.port()))
 }
 
 
@@ -289,7 +301,9 @@ pub struct BaseServer {
     advertise: Vec<AdvertiseRule>,
     /// Its link with the hub, which hands it clients and globals, and places its own.
     link: HubLink<PendingPlacement>,
-    /// How busy it is, as the hub is told.
+    /// Its lease in the database, by which the other bases know it.
+    base_lease: BaseLease,
+    /// How busy it is, as the hub and the database are told.
     load_meter: LoadMeter,
     /// Set on SIGTERM, which has it drain, see [`Self::drain`].
     drain_requested: Arc<AtomicBool>,
@@ -494,6 +508,7 @@ impl BaseServer {
         game_dir: &Path,
         args: &BaseArgs,
         mut link: HubLink<PendingPlacement>,
+        base_lease: BaseLease,
         database_writer: DatabaseWriter,
     ) -> CliResult<Self> {
 
@@ -578,6 +593,7 @@ impl BaseServer {
             addr,
             advertise: args.advertise.clone(),
             link,
+            base_lease,
             load_meter: LoadMeter::new(),
             drain_requested,
             next_move: Instant::now(),
@@ -633,7 +649,7 @@ impl BaseServer {
             }
 
             self.hub_events();
-            self.hub_status();
+            self.tell_status();
 
             if self.next_forget <= now {
                 self.next_forget = now + FORGET_PERIOD;
@@ -1078,9 +1094,20 @@ impl BaseServer {
 
     }
 
-    /// Tell the hub its status, if it changed, see [`HubLink::tell_status`].
-    fn hub_status(&mut self) {
-        self.link.tell_status(self.players.len() as u32, self.load_meter.load());
+    /// Tell the hub and the database its status, if it changed, see
+    /// [`HubLink::tell_status`] and [`BaseLease::tell_status`].
+    fn tell_status(&mut self) {
+
+        let load = self.load_meter.load();
+        let players = self.players.len() as u32;
+
+        self.link.tell_status(players, load);
+        self.base_lease.tell_status(BaseStatus {
+            load,
+            players,
+            draining: self.link.draining(),
+        });
+
     }
 
     // -- Draining --

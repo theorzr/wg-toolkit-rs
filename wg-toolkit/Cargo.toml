@@ -34,8 +34,12 @@ sha1.workspace = true
 rand.workspace = true
 rsa.workspace = true
 
+rusqlite = { workspace = true, optional = true }
+
 [features]
 default = []
+# The database of a cluster in an SQLite file, `SqliteDatabase`.
+sqlite = ["dep:rusqlite"]
 
 [lib]
 name = "wgtk"

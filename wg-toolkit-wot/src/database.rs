@@ -1,14 +1,13 @@
 //! The server's database, an SQLite file that the apps of a cluster share, all on one
-//! computer: the players' accounts, settings and garages. All of its SQL is here.
+//! computer: the players' accounts, settings and garages. All of its SQL is here, but that of
+//! the cluster's own tables, in the same file, see [`SqliteDatabase`].
 //!
 //! The login app reads all of a player's as it logs in, and hands it over with its client.
 //! Base apps only write what changes, see [`DatabaseWriter`].
 
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::thread::{self, JoinHandle};
 use std::collections::{BTreeMap, HashMap};
-use std::time::Duration;
-use std::error::Error;
+use std::thread::{self, JoinHandle};
+use std::sync::MutexGuard;
 use std::path::Path;
 use std::io;
 
@@ -18,25 +17,22 @@ use rusqlite::types::{FromSql, Type};
 use clap::ValueEnum;
 use tracing::warn;
 
+use wgtk::db::{SqliteDatabase, SqliteOpenError};
+
 use crate::base::{ClientSettingChanges, ClientSettings, DeliveredVehicle, Garage, GarageVehicle, Money, PlayerRole};
 use crate::game::item_descr::DescrError;
 
 
-/// What makes the tables, a section for each version from 1: a file runs those after its own
-/// version, its `user_version`, 0 for a new one.
+/// The statements making its tables, only ever added to, see [`SqliteDatabase::open`].
 const SCHEMA: &str = include_str!("../data/database/schema.sql");
-/// What starts the line before each section of [`SCHEMA`], then its version.
-const SCHEMA_VERSION_HEADER: &str = "\n-- Version ";
-/// How long an app waits for another one writing in the file before it fails. Our choice.
-const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 
 /// The database, opened once by an app: its clones, for the parts and threads of the app that
 /// need it, share the same open file, which one uses at a time.
 #[derive(Debug, Clone)]
-pub struct Database {
-    /// The file, open.
-    connection: Arc<Mutex<Connection>>,
+pub struct WotDatabase {
+    /// The database of the cluster, which these tables are in too.
+    sqlite_database: SqliteDatabase,
 }
 
 /// A player's account.
@@ -86,37 +82,18 @@ enum DatabaseWrite {
     },
 }
 
-impl Database {
+impl WotDatabase {
 
     /// Open the database in this file, made if missing and its tables brought to the last
-    /// version, or in memory only if `:memory:`. It fails if a newer version of the server made it.
-    pub fn open(path: &Path) -> Result<Self, Box<dyn Error>> {
+    /// version, or in memory only if `:memory:`, see [`SqliteDatabase::open`].
+    pub fn open(path: &Path) -> Result<Self, SqliteOpenError> {
+        SqliteDatabase::open(path, SCHEMA)
+            .map(|sqlite_database| Self { sqlite_database })
+    }
 
-        // A write-ahead log lets the others read while one writes.
-        let mut connection = Connection::open(path)?;
-        connection.busy_timeout(BUSY_TIMEOUT)?;
-        connection.pragma_update(None, "journal_mode", "WAL")?;
-
-        // Several apps may open an old file at once: one updates it, the others wait.
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let version = transaction.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))?;
-
-        let mut last_version = 0;
-        for section in schema_sections(SCHEMA) {
-            last_version += 1;
-            if last_version > version {
-                transaction.execute_batch(section)?;
-            }
-        }
-
-        if version > last_version {
-            return Err(format!("its version is {version}, this server knows up to {last_version}").into());
-        }
-
-        transaction.pragma_update(None, "user_version", last_version)?;
-        transaction.commit()?;
-        Ok(Self { connection: Arc::new(Mutex::new(connection)) })
-
+    /// The database of the cluster, which these tables are in too.
+    pub fn sqlite_database(&self) -> &SqliteDatabase {
+        &self.sqlite_database
     }
 
     /// The account of this name, whatever its case, if there is one.
@@ -128,10 +105,9 @@ impl Database {
             .optional()
     }
 
-    /// The open file, once no other thread uses it. One that panicked using it left nothing
-    /// half written: SQLite undoes what isn't committed.
+    /// The open file, once no other thread uses it.
     fn connection(&self) -> MutexGuard<'_, Connection> {
-        self.connection.lock().unwrap_or_else(PoisonError::into_inner)
+        self.sqlite_database.connection()
     }
 
     /// The account of a row, its id, name, password's hash and role.
@@ -301,7 +277,7 @@ impl Database {
 impl DatabaseWriter {
 
     /// Start the thread, writing in this database.
-    pub fn start(database: Database) -> io::Result<Self> {
+    pub fn start(database: WotDatabase) -> io::Result<Self> {
 
         let (writes, writes_receiver) = crossbeam_channel::unbounded();
         let thread = thread::Builder::new()
@@ -313,7 +289,7 @@ impl DatabaseWriter {
     }
 
     /// Write what is asked, in order, until the writer is dropped.
-    fn run(database: Database, writes: Receiver<DatabaseWrite>) {
+    fn run(database: WotDatabase, writes: Receiver<DatabaseWrite>) {
         for write in writes {
             match write {
                 DatabaseWrite::Settings { account_id, changes } => {
@@ -336,7 +312,7 @@ impl DatabaseWriter {
     }
 
     /// Have this vehicle added to the garage of this account, which bought it at this price,
-    /// see [`Database::buy_vehicle`].
+    /// see [`WotDatabase::buy_vehicle`].
     pub fn buy_vehicle(&self, account_id: u64, vehicle_id: i64, delivered: DeliveredVehicle, price: Money) {
         self.write(DatabaseWrite::BoughtVehicle {
             account_id,
@@ -367,13 +343,6 @@ impl Drop for DatabaseWriter {
     }
 }
 
-/// The statements of each version's section of this schema, from version 1.
-fn schema_sections(schema: &str) -> impl Iterator<Item = &str> {
-    schema.split(SCHEMA_VERSION_HEADER)
-        .skip(1)
-        .map(|section| section.split_once('\n').map_or("", |(_, statements)| statements))
-}
-
 
 #[cfg(test)]
 mod tests {
@@ -386,7 +355,7 @@ mod tests {
     #[test]
     fn accounts() {
 
-        let database = Database::open(Path::new(":memory:")).unwrap();
+        let database = WotDatabase::open(Path::new(":memory:")).unwrap();
         assert_eq!(database.account_of_name("Theo").unwrap(), None);
         assert!(database.create_account("Theo", "hash").unwrap());
         assert!(!database.create_account("THEO", "other").unwrap());
@@ -405,7 +374,7 @@ mod tests {
     #[test]
     fn changed_role() {
 
-        let database = Database::open(Path::new(":memory:")).unwrap();
+        let database = WotDatabase::open(Path::new(":memory:")).unwrap();
         database.create_account("Theo", "hash").unwrap();
         database.connection().execute("UPDATE accounts SET role = 'dev' WHERE name = 'theo'", []).unwrap();
 
@@ -418,7 +387,7 @@ mod tests {
     #[test]
     fn written_settings() {
 
-        let database = Database::open(Path::new(":memory:")).unwrap();
+        let database = WotDatabase::open(Path::new(":memory:")).unwrap();
         database.create_account("Theo", "hash").unwrap();
         database.create_account("Other", "hash").unwrap();
 
@@ -439,7 +408,7 @@ mod tests {
     #[test]
     fn bought_vehicle() {
 
-        let database = Database::open(Path::new(":memory:")).unwrap();
+        let database = WotDatabase::open(Path::new(":memory:")).unwrap();
         database.create_account("Theo", "hash").unwrap();
         let mut garage = database.garage(1).unwrap();
         assert_eq!(garage, Garage { money: garage.money, ..Garage::default() });
@@ -462,7 +431,7 @@ mod tests {
     #[test]
     fn barracks_and_depot() {
 
-        let database = Database::open(Path::new(":memory:")).unwrap();
+        let database = WotDatabase::open(Path::new(":memory:")).unwrap();
         database.create_account("Theo", "hash").unwrap();
         let mut garage = database.garage(1).unwrap();
         let delivered = DeliveredVehicle::sample(1);
@@ -482,24 +451,11 @@ mod tests {
 
     }
 
-    /// The schema has a section for each version, in order from 1.
-    #[test]
-    fn schema_versions() {
-
-        let schema = "-- Tables.\n\n-- Version 1\nA;\n\n-- Version 2\nB;\n";
-        assert_eq!(schema_sections(schema).collect::<Vec<_>>(), ["A;\n", "B;\n"]);
-
-        for (header, version) in SCHEMA.split(SCHEMA_VERSION_HEADER).skip(1).zip(1..) {
-            assert_eq!(header.lines().next(), Some(version.to_string().as_str()));
-        }
-
-    }
-
     /// A clone, used by another thread, has the same accounts.
     #[test]
     fn shared_by_threads() {
 
-        let database = Database::open(Path::new(":memory:")).unwrap();
+        let database = WotDatabase::open(Path::new(":memory:")).unwrap();
         let shared = database.clone();
         std::thread::spawn(move || shared.create_account("Theo", "hash").unwrap())
             .join()
@@ -509,19 +465,15 @@ mod tests {
 
     }
 
-    /// A file opened again, by another app say, has the same accounts, and one of a newer
-    /// version is refused.
+    /// A file opened again, by another app say, has the same accounts.
     #[test]
     fn shared_file() {
 
         let path = std::env::temp_dir().join(format!("wot-database-{}.sqlite", std::process::id()));
-        let first = Database::open(&path).unwrap();
-        let second = Database::open(&path).unwrap();
+        let first = WotDatabase::open(&path).unwrap();
+        let second = WotDatabase::open(&path).unwrap();
         first.create_account("Theo", "hash").unwrap();
         assert!(second.account_of_name("Theo").unwrap().is_some());
-
-        first.connection().pragma_update(None, "user_version", 1000).unwrap();
-        assert!(Database::open(&path).is_err());
 
         drop((first, second));
         std::fs::remove_file(&path).unwrap();
