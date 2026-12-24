@@ -1,10 +1,28 @@
-//! Proxy login and base app used for debugging exchanged messages.
+//! The proxy of the real server, to debug what a client and its apps exchange: a login app and
+//! a base app in a single program, each on its own port, forwarding to the real ones.
+//!
+//! ```text
+//!  client          login side          real login app           base side           real base app
+//!     ├─ log in ───────▶│                     │                     │                     │
+//!     │                 ├─ log in ───────────▶│                     │                     │
+//!     │                 │◀ accepted ──────────┤                     │                     │
+//!     │                 ├╌ add the login, by its key ╌╌╌╌╌╌╌╌╌╌╌╌╌╌▶│                     │
+//!     │◀ go to base side┤                     │                     │                     │
+//!     ├─ log in with its key ──────────────────────────────────────▶│                     │
+//!     │                 │                     │                     │ take the login      │
+//!     │                 │                     │                     ├─ all it sends ─────▶│
+//!     │                 │                     │                     │◀ all it gets ───────┤
+//!     │◀ all it gets ───────────────────────────────────────────────┤                     │
+//! ```
+//!
+//! The two sides share a [`MemoryDatabase`], where the login side adds each client that the real
+//! login app accepted, with its real base app, for the base side to take as it comes: `╌╌▶`.
 
 mod python;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr, SocketAddrV4};
-use std::time::Instant;
+use std::time::Duration;
 use std::path::Path;
 use std::sync::Arc;
 use std::io;
@@ -17,17 +35,17 @@ use blowfish::Blowfish;
 use glam::Vec3;
 
 use wgtk::net::element::{DebugElementUndefined, DebugElementVariable16, DebugElementVariable32, SimpleElement, REPLY_ID};
-use wgtk::hub::{ClientState, HostedState, HubLink, HubLinkEvent, Role};
 use wgtk::app::dispatch::{ScriptDispatch, MethodCall, MethodDef, PropertyDef};
 use wgtk::app::math::{PackedXyz, PackedXz, calculate_reference_position};
 use wgtk::app::base::element::{CellMethodTables, BaseAppLoginReply};
 use wgtk::net::bundle::{Bundle, NextElementReader, ElementReader};
 use wgtk::app::proxy::capture::CaptureWriter;
-use wgtk::app::{proxy, base, client};
-use wgtk::net::codec::WgSocketAddrV4;
+use wgtk::net::codec::{SimpleCodec, WgSocketAddrV4};
+use wgtk::db::{Database, LoginRecord, MemoryDatabase};
+use wgtk::app::login_proxy::element::LoginError;
+use wgtk::app::{proxy, base, client, login_proxy};
 use wgtk::net::socket::PacketSocket;
 use wgtk::script::{Script, Value};
-use wgtk::util::load::LoadMeter;
 use wgtk::app::nrl::NrlTree;
 use wgtk::pickle;
 
@@ -38,25 +56,35 @@ use crate::{app_addr, bind_app, init_tracing, load_script, AppProxyArgs, CliResu
 /// filtered on their own: `RUST_LOG=wot::python=info`.
 const PYTHON_TARGET: &str = "wot::python";
 
-/// The token of its app's sockets on its poll. All it waits on is looked at each time it
-/// wakes, whichever woke it.
-const APP_TOKEN: Token = Token(0);
-/// The token of its link with the hub on its poll.
-const HUB_TOKEN: Token = Token(1);
+/// The token of its login app's sockets on its poll. Both apps work each time it wakes,
+/// whichever woke it.
+const LOGIN_TOKEN: Token = Token(0);
+/// The token of its base app's sockets on its poll.
+const BASE_TOKEN: Token = Token(1);
 /// How many events its poll gives at most each time, the others left for the next. Our
 /// choice.
 const POLL_EVENTS: usize = 64;
+/// How long it waits for packets at most, its apps having to work now and then anyway, for the
+/// capture to be written say. Our choice.
+const WORK_PERIOD: Duration = Duration::from_secs(1);
 
 
 pub fn run(args: AppProxyArgs, game_dir: &Path) -> CliResult<()> {
 
-    let socket = bind_app(args.bind)?;
-    init_tracing("proxy-trace.jsonl", Some(&app_addr(&socket)?.port().to_string()))?;
+    init_tracing("proxy-trace.jsonl", None)?;
 
+    let login_socket = bind_app(args.login_bind)?;
+    let base_socket = bind_app(args.bind)?;
+    let encryption_key = args.login.encryption_key()?;
+    let real_encryption_key = args.real.encryption_key()?;
     let script = load_script(game_dir)?;
-    let link = HubLink::connect(args.hub, Role::BaseProxy, app_addr(&socket)?)
-        .map_err(|e| format!("Failed to link with the hub: {e}"))?;
-    BaseProxy::new(socket, args.real_login_app, script, args.capture.capture.as_deref(), link)?.run();
+
+    let mut login_app = login_proxy::App::start(login_socket, args.real_login_app.into(), real_encryption_key);
+    if let Some(encryption_key) = encryption_key {
+        login_app.set_encryption(encryption_key);
+    }
+
+    Proxy::new(login_app, base_socket, args.real_login_app, script, args.capture.capture.as_deref())?.run();
 
     Ok(())
 
@@ -231,140 +259,163 @@ macro_rules! trace_dbg_alias {
 }
 
 
-/// The base app of the proxy, forwarding the clients of the login proxy to their real
-/// base app.
+/// The proxy, forwarding the clients to the real login app, then to their real base app, see the
+/// module's documentation.
 #[derive(Debug)]
-pub struct BaseProxy {
+pub struct Proxy {
     /// What its loop waits on.
     poll: Poll,
     /// What woke it last, which it doesn't look at.
     poll_events: Events,
-    app: proxy::App,
+    /// The clients that logged in, on their way to the base app, shared with the handler.
+    database: MemoryDatabase,
+    /// The app forwarding the clients logging in.
+    login_app: login_proxy::App,
+    /// The app forwarding the clients to their real base app.
+    base_app: proxy::App,
+    /// Where the base app is bound, which the clients are told.
+    base_addr: SocketAddrV4,
+    /// What decodes and logs what goes through the base app.
     handler: BaseHandler,
-    addr: SocketAddrV4,
-    /// Its link with the hub, which hands it clients. It places none itself.
-    link: HubLink<()>,
-    /// How busy it is, as the hub is told.
-    load_meter: LoadMeter,
 }
 
-impl BaseProxy {
+impl Proxy {
 
-    /// The base proxy, on this socket, taking the clients the hub it is
-    /// linked with hands over. The real login app only serves to check `SwitchBaseApp` addresses.
+    /// The proxy, with this login app, its base app on this socket, recording every packet of the
+    /// base app to this file if any. The real login app only serves to check `SwitchBaseApp`
+    /// addresses.
     pub fn new(
-        socket: PacketSocket,
+        mut login_app: login_proxy::App,
+        base_socket: PacketSocket,
         real_login_app: SocketAddrV4,
         script: Script,
         capture_path: Option<&Path>,
-        mut link: HubLink<()>,
     ) -> CliResult<Self> {
 
-        let addr = app_addr(&socket)?;
-        let mut app = proxy::App::start(socket);
+        let base_addr = app_addr(&base_socket)?;
+        let mut base_app = proxy::App::start(base_socket);
 
         let poll = Poll::new()
             .and_then(|poll| {
-                poll.registry().register(&mut app, APP_TOKEN, Interest::READABLE)?;
-                poll.registry().register(&mut link, HUB_TOKEN, Interest::READABLE)?;
+                poll.registry().register(&mut login_app, LOGIN_TOKEN, Interest::READABLE)?;
+                poll.registry().register(&mut base_app, BASE_TOKEN, Interest::READABLE)?;
                 Ok(poll)
             })
-            .map_err(|e| format!("Failed to wait on the base proxy and its link: {e}"))?;
+            .map_err(|e| format!("Failed to wait on the login and base apps: {e}"))?;
 
         if let Some(capture_path) = capture_path {
             let capture = CaptureWriter::create(capture_path)
                 .map_err(|e| format!("Failed to create packet capture at {}: {e}", capture_path.display()))?;
-            app.set_capture(capture);
+            base_app.set_capture(capture);
             info!("Capturing to: {}", capture_path.display());
         }
 
+        let database = MemoryDatabase::new();
         let handler = BaseHandler::new(Shared {
-            base_app: addr,
+            base_app: base_addr,
             real_login_app,
+            database: database.clone(),
             dispatch: ScriptDispatch::new(script),
         });
 
         Ok(Self {
             poll,
             poll_events: Events::with_capacity(POLL_EVENTS),
-            app,
+            database,
+            login_app,
+            base_app,
+            base_addr,
             handler,
-            addr,
-            link,
-            load_meter: LoadMeter::new(),
         })
 
     }
 
     pub fn run(mut self) {
 
-        let _span = info_span!("base").entered();
-        info!("Running on: {}", self.addr);
-
-        let mut work_start = Instant::now();
+        info!("Running on: {}, logging in on: {}", self.base_addr, self.login_app.addr().unwrap());
 
         loop {
 
-            self.hub_events();
-            self.link.tell_status(0, self.load_meter.load());
-
-            let Some(event) = self.app.work() else {
-
-                // The time it has is all of it: its load is how much of it it works.
-                let wait_start = Instant::now();
-                let timeout = self.link.next_deadline().saturating_duration_since(Instant::now());
-                match self.poll.poll(&mut self.poll_events, Some(timeout)) {
-                    Err(e) if e.kind() != io::ErrorKind::Interrupted => {
-                        error!("Stopped: failed to wait for packets: {e}");
-                        return;
-                    }
-                    _ => {}
-                }
-
-                let wait_end = Instant::now();
-                self.load_meter.update(wait_start - work_start, wait_end - work_start);
-                work_start = wait_end;
+            // Both until they have nothing left: the poll only tells of packets coming.
+            let login_worked = self.work_login();
+            let base_worked = self.work_base();
+            if login_worked || base_worked {
                 continue;
+            }
 
-            };
-
-            self.handler.handle_event(&mut self.app, event);
+            match self.poll.poll(&mut self.poll_events, Some(WORK_PERIOD)) {
+                Err(e) if e.kind() != io::ErrorKind::Interrupted => {
+                    error!("Stopped: failed to wait for packets: {e}");
+                    return;
+                }
+                _ => {}
+            }
 
         }
 
     }
 
-    /// Handle the events of its link with the hub, keeping the clients it hands over
-    /// until they connect.
-    fn hub_events(&mut self) {
+    /// Handle the next event of its login app, false if none.
+    fn work_login(&mut self) -> bool {
 
-        while let Some(event) = self.link.next_event() {
-            match event {
-                HubLinkEvent::Host { request_id, state } => {
+        let _span = info_span!("login").entered();
+        let Some(event) = self.login_app.work() else { return false };
 
-                    let id = state.id();
-                    let hosted = match &state {
-                        HostedState::Client(client) => {
-                            pending_client(client)
-                                .map(|pending_client| self.handler.pending_clients.insert(client.addr, pending_client))
-                                .is_some()
-                        }
-                        HostedState::Global(global) => {
-                            debug!(name = global.name, "Refused to host a global: a proxy hosts none");
-                            false
-                        }
-                    };
-
-                    if let Err(e) = self.link.hosted(request_id, id, hosted.then_some(self.addr)) {
-                        warn!("Failed to answer the hub: {e}");
-                    }
-
-                }
-                event => {
-                    warn!("Ignored an event of the hub: {event:?}");
+        match event {
+            login_proxy::Event::IoError(error) => {
+                if let Some(addr) = error.addr {
+                    warn!(%addr, "Failed to talk with a client: {}", error.error);
+                } else {
+                    warn!("Failed to use the socket: {}", error.error);
                 }
             }
+            login_proxy::Event::Ping(ping) => {
+                info!(addr = %ping.addr, latency = ?ping.latency, "Answered a ping");
+            }
+            login_proxy::Event::LoginSuccess(success) => {
+                self.logged_in(success);
+            }
+            login_proxy::Event::LoginError(error) => {
+                warn!(addr = %error.addr, data = ?error.data, "Failed to log in on the real login app: {:?}", error.error);
+            }
         }
+
+        true
+
+    }
+
+    /// The real login app accepted a client: it is told to go to the base app here, which is to
+    /// take its login.
+    fn logged_in(&mut self, success: login_proxy::LoginSuccessEvent) {
+
+        let added = self.database.login_add(&LoginRecord {
+            login_key: success.login_key,
+            client_ip: success.addr.ip(),
+            blowfish_key: success.blowfish_key,
+            data: WgSocketAddrV4::from(success.base_app).to_bytes().to_vec(),
+        });
+
+        match added {
+            Ok(()) => {
+                info!(addr = %success.addr, real_base_app = %success.base_app, "Logged in on the real login app");
+                self.login_app.answer_login_success(success.addr, self.base_addr);
+            }
+            Err(e) => {
+                warn!(addr = %success.addr, "Refused a login: failed to keep it: {e}");
+                self.login_app.answer_login_error(success.addr, LoginError::NoBaseApp, String::new());
+            }
+        }
+
+    }
+
+    /// Handle the next event of its base app, false if none.
+    fn work_base(&mut self) -> bool {
+
+        let _span = info_span!("base").entered();
+        let Some(event) = self.base_app.work() else { return false };
+
+        self.handler.handle_event(&mut self.base_app, event);
+        true
 
     }
 
@@ -561,13 +612,10 @@ impl PositionTracker {
 #[derive(Debug)]
 pub struct BaseHandler {
     shared: Shared,
-    /// Clients the login proxy handed over, by their address.
-    pending_clients: HashMap<SocketAddr, PendingClient>,
-    /// Same idea as `pending_clients`, but keyed by IP only: after a SwitchBaseApp, the
+    /// The clients switched to another real base app, by IP: after a SwitchBaseApp, the
     /// client tears down its whole connection and reconnects with a fresh, unpredictable
     /// local port (the real BigWorld client's disconnect + reconnect behaviour on this
-    /// message), so we can't know the exact address to expect in advance the way a
-    /// normal post-login connection lets us.
+    /// message), so we can't know the exact address to expect in advance.
     pending_switches: HashMap<IpAddr, PendingClient>,
     next_tick: Option<u8>,
     /// Every entity created so far, keyed by its id, holding its wire type id and its
@@ -665,33 +713,20 @@ pub struct Shared {
     /// The real login app this proxy forwards to. Used to sanity-check a `SwitchBaseApp`
     /// address against the operator's own network -- see that element's handling.
     pub real_login_app: SocketAddrV4,
+    /// The clients that logged in, on their way here.
+    pub database: MemoryDatabase,
     /// The script model's dynamic dispatch tables, resolved once at startup -- see
     /// `wgtk::app::script::ScriptDispatch`.
     pub dispatch: ScriptDispatch,
 }
 
+/// A client awaited, to be forwarded to its real base app.
 #[derive(Debug)]
 struct PendingClient {
+    /// Its real base app.
     base_app: SocketAddrV4,
+    /// What its channel is encrypted with.
     blowfish: Arc<Blowfish>,
-}
-
-/// The client of the login proxy to forward to its real base app, if valid.
-fn pending_client(client: &ClientState) -> Option<PendingClient> {
-    let Some(real_base_app) = client.real_base_app else {
-        warn!(addr = %client.addr, "Refused a client handed without its real base app");
-        return None;
-    };
-    match Blowfish::new_from_slice(&client.blowfish_key) {
-        Ok(blowfish) => Some(PendingClient {
-            base_app: real_base_app,
-            blowfish: Arc::new(blowfish),
-        }),
-        Err(_) => {
-            warn!(addr = %client.addr, "Refused a client with an invalid blowfish key: {:?}", client.blowfish_key);
-            None
-        }
-    }
 }
 
 /// Describe a partial resource being download, a header must have been sent.
@@ -722,7 +757,7 @@ impl BaseHandler {
                 }
             }
             proxy::Event::UnknownPeer(unknown) => {
-                if let Some(config) = self.accept_peer(unknown.addr) {
+                if let Some(config) = self.accept_peer(unknown.addr, unknown.login_key) {
                     if let Err(e) = app.accept_peer(unknown.addr, config) {
                         warn!(addr = %unknown.addr, "Failed to accept a peer: {e}");
                     }
@@ -741,9 +776,11 @@ impl BaseHandler {
         }
     }
 
-    fn accept_peer(&mut self, addr: SocketAddr) -> Option<proxy::PeerConfig> {
+    /// How to forward this unknown peer, logging in with this key if it does, if it is awaited:
+    /// a client that just logged in, or one switched to another base app.
+    fn accept_peer(&mut self, addr: SocketAddr, login_key: Option<u32>) -> Option<proxy::PeerConfig> {
 
-        if let Some(pending_client) = self.pending_clients.remove(&addr) {
+        if let Some(pending_client) = login_key.and_then(|login_key| self.take_login(addr, login_key)) {
             info!(%addr, real_base_app = %pending_client.base_app, "Forwarding a new peer");
             return Some(proxy::PeerConfig {
                 real_addr: SocketAddr::V4(pending_client.base_app),
@@ -765,6 +802,35 @@ impl BaseHandler {
 
         warn!(%addr, "Refused an unknown peer");
         None
+
+    }
+
+    /// The client that logged in from this IP and was given this key, if still awaited.
+    fn take_login(&mut self, addr: SocketAddr, login_key: u32) -> Option<PendingClient> {
+
+        let login = match self.shared.database.login_take(login_key, addr.ip()) {
+            Ok(login) => login?,
+            Err(e) => {
+                warn!(%addr, "Failed to look for a login: {e}");
+                return None;
+            }
+        };
+
+        let Ok(blowfish) = Blowfish::new_from_slice(&login.blowfish_key) else {
+            warn!(%addr, "Refused a client with an invalid blowfish key: {:?}", login.blowfish_key);
+            return None;
+        };
+
+        match WgSocketAddrV4::read(&mut &login.data[..]) {
+            Ok(base_app) => Some(PendingClient {
+                base_app: base_app.into(),
+                blowfish: Arc::new(blowfish),
+            }),
+            Err(e) => {
+                warn!(%addr, "Refused a client: failed to read its real base app: {e}");
+                None
+            }
+        }
 
     }
 
@@ -818,7 +884,6 @@ impl BaseHandler {
     pub fn new(shared: Shared) -> Self {
         Self {
             shared,
-            pending_clients: HashMap::new(),
             pending_switches: HashMap::new(),
             next_tick: None,
             entities: HashMap::new(),

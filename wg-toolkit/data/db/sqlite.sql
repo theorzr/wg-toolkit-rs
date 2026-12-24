@@ -47,3 +47,17 @@ CREATE INDEX globals_base ON globals (base_id);
 
 -- Deleting a base looks for its clients.
 CREATE INDEX clients_base ON clients (base_id);
+
+-- The clients on their way from the login app to a base.
+CREATE TABLE logins (
+    -- The key the client logs in to its base with.
+    login_key INTEGER PRIMARY KEY,
+    -- The IP it is to come from.
+    client_ip TEXT NOT NULL,
+    -- The key its channel with its base is encrypted with.
+    blowfish_key BLOB NOT NULL,
+    -- What the program needs to know of it, as it encodes it.
+    data BLOB NOT NULL,
+    -- When it is no longer awaited, in milliseconds since 1970.
+    expires_at INTEGER NOT NULL
+);

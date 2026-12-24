@@ -1,5 +1,6 @@
 //! The database the apps of a cluster share, a cluster being the bases of one database: which
-//! bases are running, where they are, and which one hosts each global and each client. Every
+//! bases are running, where they are, and which one hosts each global and each client. It also
+//! has the clients on their way from the login app to a base. Every
 //! app uses it by itself, no other process being between them. A game may keep its own data
 //! in it too, see [`SqliteDatabase`].
 //!
@@ -32,7 +33,7 @@ mod memory;
 mod sqlite;
 
 use std::io::{self, Read, Write};
-use std::net::SocketAddrV4;
+use std::net::{IpAddr, SocketAddrV4};
 use std::fmt::{self, Debug};
 use std::time::Duration;
 
@@ -51,6 +52,10 @@ pub const LEASE_DURATION: Duration = Duration::from_secs(10);
 
 /// How often a base renews its lease. Our choice: a few renewals may fail before it ends.
 pub const RENEW_PERIOD: Duration = Duration::from_secs(2);
+
+/// How long a login waits for its client to reach its base before it is dropped. Our choice,
+/// far above the few seconds that a client takes.
+pub const LOGIN_DURATION: Duration = Duration::from_secs(60);
 
 /// How long a dead base is kept once its lease ended, before one joining deletes it. Our
 /// choice: long enough for every other base to have seen what it hosted.
@@ -117,6 +122,19 @@ pub struct GlobalRecord {
     pub name: String,
     /// The base hosting it.
     pub base: BaseId,
+}
+
+/// A client that passed the login app, awaited by a base app, as its database knows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoginRecord {
+    /// The key it logs in to the base app with.
+    pub login_key: u32,
+    /// Its IP, its port maybe changing until then.
+    pub client_ip: IpAddr,
+    /// The key its channel with the base app is encrypted with.
+    pub blowfish_key: Vec<u8>,
+    /// What the program needs to know of it, encoded, the database not looking into it.
+    pub data: Vec<u8>,
 }
 
 /// What a cluster's bases share to know each other, and what each hosts, see the module's
@@ -192,6 +210,16 @@ pub trait Database: Debug + Send + 'static {
     /// The client of this account is gone, if still on this base.
     fn client_remove(&mut self, account_id: AccountId, base: BaseId) -> io::Result<()>;
 
+    // -- Logins --
+
+    /// Keep a login for [`LOGIN_DURATION`] at most, until its client reaches its base app. It
+    /// replaces any of the same key.
+    fn login_add(&mut self, login: &LoginRecord) -> io::Result<()>;
+
+    /// Take the login of this key out, for its client to be accepted once. None if there is none
+    /// left, or if it is of another IP, which leaves it there.
+    fn login_take(&mut self, login_key: u32, client_ip: IpAddr) -> io::Result<Option<LoginRecord>>;
+
 }
 
 impl fmt::Display for BaseId {
@@ -257,13 +285,15 @@ mod tests {
         database.base_join(&publication(port)).unwrap().id
     }
 
-    /// What every database does, this one being empty, its leases being [`TEST_LEASE`].
+    /// What every database does, this one being empty, its leases and
+    /// logins lasting [`TEST_LEASE`].
     pub fn check(mut database: impl Database) {
         check_versions(&mut database);
         check_bases(&mut database);
         check_globals(&mut database);
         check_clients(&mut database);
         check_dead(&mut database);
+        check_logins(&mut database);
     }
 
     /// Bases of a single version are alive at once.
@@ -369,6 +399,30 @@ mod tests {
         assert_eq!(database.client_base(AccountId(7)).unwrap(), Some(second));
         database.client_remove(AccountId(7), second).unwrap();
         assert_eq!(database.client_base(AccountId(7)).unwrap(), None);
+
+    }
+
+    /// A login is taken once, from its IP, before it expires.
+    fn check_logins(database: &mut impl Database) {
+
+        let login = LoginRecord {
+            login_key: u32::MAX,
+            client_ip: Ipv4Addr::new(10, 0, 0, 7).into(),
+            blowfish_key: vec![1; 16],
+            data: vec![2, 3],
+        };
+        let other_ip = Ipv4Addr::new(10, 0, 0, 8).into();
+
+        database.login_add(&LoginRecord { data: vec![], ..login.clone() }).unwrap();
+        database.login_add(&login).unwrap();
+        assert_eq!(database.login_take(1, login.client_ip).unwrap(), None);
+        assert_eq!(database.login_take(login.login_key, other_ip).unwrap(), None);
+        assert_eq!(database.login_take(login.login_key, login.client_ip).unwrap(), Some(login.clone()));
+        assert_eq!(database.login_take(login.login_key, login.client_ip).unwrap(), None);
+
+        database.login_add(&login).unwrap();
+        thread::sleep(TEST_LEASE + Duration::from_millis(50));
+        assert_eq!(database.login_take(login.login_key, login.client_ip).unwrap(), None);
 
     }
 

@@ -38,9 +38,9 @@ use crate::base::DebugChannel;
 
 /// World of Tanks server tools.
 ///
-/// `app` runs an app of a server, or of a proxy of the real one, which links with a hub:
-/// `wgtk hub run` runs one, and the apps with it. `tool` works on files offline, without
-/// running any app. A server:
+/// `app` runs an app of a server, which links with a hub: `wgtk hub run` runs one, and the
+/// apps with it. It also runs a proxy of the real server, which needs none. `tool` works on
+/// files offline, without running any app. A server:
 ///
 ///   $ wgtk hub run -s 'wot app login' -s 'wot app base --bind 127.0.0.1:20017-20020'
 ///
@@ -83,9 +83,7 @@ pub enum AppCommand {
 
 /// Run a login app.
 ///
-/// It logs clients in and hands them over to the base apps its hub places them on. With
-/// `--real-login-app`, it forwards them to the real login app instead, and hands them
-/// over to a base proxy (`app proxy`).
+/// It logs clients in and hands them over to the base apps its hub places them on.
 #[derive(Debug, Args)]
 pub struct AppLoginArgs {
     /// The address where the login app should be bound. Given a range of
@@ -97,16 +95,11 @@ pub struct AppLoginArgs {
     /// The hub to link with, `wgtk hub run`'s `--bind`.
     #[arg(long, default_value = "127.0.0.1:20019", env = "WGTK_HUB")]
     pub hub: SocketAddr,
-    /// Forward login requests to this real login app, instead of logging clients in.
-    #[arg(long)]
-    pub real_login_app: Option<SocketAddrV4>,
-    #[command(flatten)]
-    pub real: RealLoginArgs,
     /// The file of the database the accounts are in, made if missing, the same for every
     /// login and base app of the cluster. A player's first login creates its account, with the
     /// password it gives. Its role there, `player` until changed to `dev`, says the chat
-    /// commands it may use. Not with `--real-login-app`.
-    #[arg(long, default_value = "wot.sqlite", env = "WGTK_DATABASE", conflicts_with = "real_login_app")]
+    /// commands it may use.
+    #[arg(long, default_value = "wot.sqlite", env = "WGTK_DATABASE")]
     pub database: PathBuf,
 }
 
@@ -136,24 +129,30 @@ pub struct AppBaseArgs {
     pub base: BaseArgs,
 }
 
-/// Run a base proxy.
+/// Run a proxy of the real server.
 ///
-/// It takes the clients a login proxy (`app login --real-login-app`) logs in, which the
-/// hub it links with hands over, and forwards them to their real base app, logging
-/// everything they exchange.
+/// It takes the place of a login app and of a base app, on two addresses: a client logging in
+/// is forwarded to the real login app, then to its real base app, everything it exchanges
+/// with the latter being logged.
+///
+///   $ wot app proxy --real-login-app 193.138.111.17:20015
 #[derive(Debug, Args)]
 pub struct AppProxyArgs {
-    /// The address where the base proxy should be bound. Given a range of
+    /// The address where the clients log in. Given a range of
     /// ports, as 127.0.0.1:20017-20020, it takes a free one at random.
+    #[arg(long, default_value = "127.0.0.1:20016")]
+    pub login_bind: RangeSocketAddr,
+    /// Same as `--login-bind`, where they are then told to go, as to a base app.
     #[arg(long, default_value = "127.0.0.1:20017")]
     pub bind: RangeSocketAddr,
-    /// The hub to link with, `wgtk hub run`'s `--bind`.
-    #[arg(long, default_value = "127.0.0.1:20019", env = "WGTK_HUB")]
-    pub hub: SocketAddr,
-    /// The real login app the login proxies forward to, only to check the base apps
-    /// clients are switched to are on its network.
+    #[command(flatten)]
+    pub login: LoginArgs,
+    /// The real login app to forward login requests to. The base apps clients are switched to
+    /// are also checked to be on its network.
     #[arg(long)]
     pub real_login_app: SocketAddrV4,
+    #[command(flatten)]
+    pub real: RealLoginArgs,
     #[command(flatten)]
     pub capture: CaptureArgs,
 }
@@ -175,7 +174,7 @@ pub enum ToolCommand {
     Spawns(ToolSpawnsArgs),
 }
 
-/// Decode a base proxy capture, logging exactly what the base proxy logged live.
+/// Decode a proxy capture, logging exactly what the proxy logged live.
 ///
 /// The capture is the file `app proxy --capture` records: every
 /// base app packet, decrypted, then gzip-compressed.
@@ -386,7 +385,7 @@ pub struct LoginArgs {
 #[derive(Debug, Args)]
 pub struct RealLoginArgs {
     /// The public key of the real login app, its requests are not encrypted without.
-    #[arg(long, requires = "real_login_app")]
+    #[arg(long)]
     pub real_pub_key_path: Option<PathBuf>,
 }
 

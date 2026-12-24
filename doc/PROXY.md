@@ -71,14 +71,13 @@ and flagged as such. The login app is not captured: its traffic is only the RSA 
 exchange.
 
 ```sh
-wgtk hub run \
-  -s 'wot app login --real-login-app <addr> --real-pub-key-path <key>' \
-  -s 'wot --game-dir <game-dir> app proxy --real-login-app <addr> --capture session.wgcap'
+wot --game-dir <game-dir> app proxy --real-login-app <addr> --real-pub-key-path <key> \
+  --capture session.wgcap
 wot --game-dir <game-dir> tool replay session.wgcap
 ```
 
-Here the hub, `wgtk hub run`, runs both the login proxy and the base proxy. They link with
-it, and it hands each client over from the first to the second.
+Here `wot app proxy` is both the login app and the base app of the client, on two ports,
+20016 and 20017 by default: the first one logs it in, then sends it to the second one.
 
 `wot tool replay` feeds the capture through `app::proxy::replay` to the same `BaseHandler`
 the live proxy uses, so it logs the same lines, to the console and to `replay-trace.jsonl`.

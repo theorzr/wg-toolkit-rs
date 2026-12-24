@@ -13,6 +13,7 @@ use tracing::{info, info_span, warn};
 use wgtk::app::proxy::capture::CaptureReader;
 use wgtk::net::bundle::{self, RoundTrip};
 use wgtk::app::dispatch::ScriptDispatch;
+use wgtk::db::MemoryDatabase;
 use wgtk::script::Script;
 use wgtk::app::proxy;
 use wgtk::pickle;
@@ -31,12 +32,14 @@ pub fn run(args: ToolReplayArgs, game_dir: &Path) -> CliResult<()> {
 
 }
 
-/// Decode a packet capture written by [`BaseProxy`] offline, through the same handler, so it
+/// Decode a packet capture written by a [`Proxy`] offline, through the same handler, so it
 /// logs exactly what the live proxy would have.
 ///
 /// The real login app address only serves the sanity check on `SwitchBaseApp`
 /// addresses; when not given, the real address of the first captured packet stands in
 /// for it, being a base app of the same network.
+///
+/// [`Proxy`]: crate::proxy::Proxy
 pub fn replay(
     capture_path: &Path,
     real_login_app: Option<SocketAddrV4>,
@@ -63,6 +66,7 @@ pub fn replay(
     let mut handler = BaseHandler::new(Shared {
         base_app: SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0),
         real_login_app,
+        database: MemoryDatabase::new(),
         dispatch: ScriptDispatch::new(script),
     });
 

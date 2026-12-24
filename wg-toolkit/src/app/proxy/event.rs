@@ -41,6 +41,8 @@ pub struct IoErrorEvent {
 pub struct UnknownPeerEvent {
     /// The address of the peer.
     pub addr: SocketAddr,
+    /// The key it logs in to the base app with, if its packet is such a login.
+    pub login_key: Option<u32>,
 }
 
 /// The given peer has received or sent a packet with invalid encryption, and so it

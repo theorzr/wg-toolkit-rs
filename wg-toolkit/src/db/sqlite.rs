@@ -1,7 +1,7 @@
 //! A database in an SQLite file, beside a game's own tables, see [`SqliteDatabase`].
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::net::SocketAddrV4;
+use std::net::{IpAddr, SocketAddrV4};
 use std::time::Duration;
 use std::path::Path;
 use std::{io, mem};
@@ -11,8 +11,8 @@ use sha2::{Digest, Sha256};
 use rusqlite::types::Type;
 
 use super::{
-    dead_base, other_version, AccountId, BaseId, BasePublication, BaseRecord, BaseStatus, Database, GlobalId, GlobalRecord, PublishAddr,
-    DEAD_BASE_WAIT, LEASE_DURATION,
+    dead_base, other_version, AccountId, BaseId, BasePublication, BaseRecord, BaseStatus, Database, GlobalId, GlobalRecord, LoginRecord,
+    PublishAddr, DEAD_BASE_WAIT, LEASE_DURATION, LOGIN_DURATION,
 };
 
 
@@ -54,6 +54,8 @@ pub struct SqliteDatabase {
     cluster_connection: Arc<Mutex<Connection>>,
     /// How long a base is alive once renewed.
     lease: Duration,
+    /// How long a login is kept.
+    login_duration: Duration,
 }
 
 /// Why a database's file couldn't be opened.
@@ -118,6 +120,7 @@ impl SqliteDatabase {
             connection,
             cluster_connection,
             lease: LEASE_DURATION,
+            login_duration: LOGIN_DURATION,
         })
 
     }
@@ -492,6 +495,49 @@ impl Database for SqliteDatabase {
             .map_err(database_error)
     }
 
+    fn login_add(&mut self, login: &LoginRecord) -> io::Result<()> {
+        self.write(|transaction| {
+
+            transaction
+                .execute("DELETE FROM logins WHERE expires_at <= unixepoch('subsec') * 1000", [])
+                .map_err(database_error)?;
+
+            transaction
+                .execute(
+                    "INSERT OR REPLACE INTO logins (login_key, client_ip, blowfish_key, data, expires_at)
+                    VALUES (?1, ?2, ?3, ?4, CAST(unixepoch('subsec') * 1000 AS INTEGER) + ?5)",
+                    params![
+                        login.login_key,
+                        login.client_ip.to_string(),
+                        login.blowfish_key,
+                        login.data,
+                        self.login_duration.as_millis() as i64,
+                    ],
+                )
+                .map(|_| ())
+                .map_err(database_error)
+
+        })
+    }
+
+    fn login_take(&mut self, login_key: u32, client_ip: IpAddr) -> io::Result<Option<LoginRecord>> {
+        self.cluster_connection()
+            .query_row(
+                "DELETE FROM logins
+                WHERE login_key = ?1 AND client_ip = ?2 AND expires_at > unixepoch('subsec') * 1000
+                RETURNING blowfish_key, data",
+                params![login_key, client_ip.to_string()],
+                |row| Ok(LoginRecord {
+                    login_key,
+                    client_ip,
+                    blowfish_key: row.get(0)?,
+                    data: row.get(1)?,
+                }),
+            )
+            .optional()
+            .map_err(database_error)
+    }
+
 }
 
 /// The error of a method of [`Database`], another process writing too long said as such.
@@ -568,7 +614,7 @@ mod tests {
     #[test]
     fn as_reference() {
         let database = SqliteDatabase::open(Path::new(":memory:"), "").unwrap();
-        check(SqliteDatabase { lease: TEST_LEASE, ..database });
+        check(SqliteDatabase { lease: TEST_LEASE, login_duration: TEST_LEASE, ..database });
     }
 
     /// Statements are the same whatever their comments and spaces, but in quotes.

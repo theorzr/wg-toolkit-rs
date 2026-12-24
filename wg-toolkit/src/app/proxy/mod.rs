@@ -21,8 +21,11 @@ use blowfish::Blowfish;
 use crate::net::socket::{PacketSocket, decrypt_packet, encrypt_packet};
 use crate::net::proto::{Channel, ChannelIndex, Protocol};
 use crate::util::mio::DeferredRegistration;
+use crate::net::bundle::{Bundle, NextElementReader};
+use crate::net::element::SimpleElement;
 use crate::net::packet::Packet;
-use crate::net::bundle::Bundle;
+
+use super::base::element::LoginKey;
 
 use capture::{CaptureReader, CaptureWriter};
 
@@ -264,8 +267,9 @@ impl App {
                             if self.peers.contains_key(&addr) {
                                 self.receive(cipher_packet, addr, PacketDirection::Out);
                             } else {
+                                let login_key = packet_login_key(cipher_packet.clone(), addr);
                                 self.unknown = Some((cipher_packet, addr));
-                                return Some(Event::UnknownPeer(UnknownPeerEvent { addr }));
+                                return Some(Event::UnknownPeer(UnknownPeerEvent { addr, login_key }));
                             }
                         }
                     }
@@ -702,6 +706,19 @@ pub struct PacketChannel {
     pub index: Option<ChannelIndex>,
 }
 
+/// The key with which a client logs in to its base app in this packet from an unknown peer, if it
+/// does: not encrypted, it is the first one of a client.
+fn packet_login_key(packet: Packet, addr: SocketAddr) -> Option<u32> {
+    let mut protocol = Protocol::new();
+    let bundle = protocol.accept(packet, addr).ok()?.next_bundle()?;
+    match bundle.element_reader().next()? {
+        NextElementReader::Element(element) if element.id() == LoginKey::ID => {
+            element.read_simple::<LoginKey>().ok().map(|login| login.element.login_key)
+        }
+        _ => None,
+    }
+}
+
 
 #[cfg(test)]
 mod tests {
@@ -755,7 +772,7 @@ mod tests {
         client.send(&packet, app.addr().unwrap()).unwrap();
 
         match settle(&mut poll, &mut app, &real) {
-            Ok(Event::UnknownPeer(unknown)) => assert_eq!(unknown.addr, client_addr),
+            Ok(Event::UnknownPeer(unknown)) => assert_eq!((unknown.addr, unknown.login_key), (client_addr, None)),
             other => panic!("not an unknown peer: {other:?}"),
         }
         app.accept_peer(client_addr, PeerConfig { real_addr: real.addr().unwrap(), blowfish: None }).unwrap();
@@ -770,6 +787,20 @@ mod tests {
         poll.poll(&mut Events::with_capacity(8), Some(SETTLE)).unwrap();
         assert!(start.elapsed() < SETTLE / 2);
         assert_eq!(settle(&mut poll, &mut app, &client).unwrap_err(), app.addr().unwrap());
+
+    }
+
+    /// The key an unknown peer logs in with is read from its packet.
+    #[test]
+    fn login_key() {
+
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 1));
+        let mut bundle = Bundle::new();
+        bundle.element_writer().write_simple_request(LoginKey { login_key: 42, attempt_num: 0, unk: 0 }, 1).unwrap();
+        Protocol::new().off_channel(addr).prepare(&mut bundle, false);
+
+        let packet = bundle.iter().next().unwrap().clone();
+        assert_eq!(packet_login_key(packet, addr), Some(42));
 
     }
 

@@ -70,12 +70,12 @@ own resources at startup.
   - The client's settings, kept with the account from any computer
   - A garage for each account, starting with money to buy the tech tree's vehicles
   - Battles against bots on a configurable map (`--map`)
-- `app login --real-login-app` and `app proxy`: a proxy of the real server, that
+- `app proxy`: a proxy of the real server, that
   forwards and decodes the traffic to/from the real login and base apps, for
   debugging and protocol analysis
   - Optional recording of every decrypted base app packet (`--capture`)
 - `tool`: work on files offline, `--help` describing each one's output format
-  - `tool replay`: decode a recorded capture, logging exactly what the base proxy
+  - `tool replay`: decode a recorded capture, logging exactly what the proxy
     logged live, optionally checking that every decoded element encodes back to the
     captured bytes
   - `tool drive`: extract a vehicle's drive from a game battle replay (`.wotreplay`),
@@ -83,7 +83,7 @@ own resources at startup.
   - `tool spawns`: extract each map's spawn slots from game battle replays, as
     `data/map/spawn_slots.csv` holds them
 
-The apps link with a hub, `wgtk hub run`, which can run them too, and `wgtk hub gui`
+The server's apps link with a hub, `wgtk hub run`, which can run them too, and `wgtk hub gui`
 shows them in a window:
 
 ```sh

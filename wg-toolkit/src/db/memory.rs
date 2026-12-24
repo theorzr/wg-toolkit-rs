@@ -3,16 +3,16 @@
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, Instant};
-use std::net::SocketAddrV4;
+use std::net::{IpAddr, SocketAddrV4};
 use std::io;
 
 use super::{
     dead_base, other_version, AccountId, BaseId, BasePublication, BaseRecord, BaseStatus, Database, GlobalId, GlobalRecord,
-    DEAD_BASE_WAIT, LEASE_DURATION,
+    LoginRecord, DEAD_BASE_WAIT, LEASE_DURATION, LOGIN_DURATION,
 };
 
 
-/// A database in memory, for bases in a single process, each with a clone of it. It is the
+/// A database in memory, for apps in a single process, each with a clone of it. It is the
 /// reference of what a [`Database`] does.
 #[derive(Debug, Clone)]
 pub struct MemoryDatabase {
@@ -20,6 +20,8 @@ pub struct MemoryDatabase {
     state: Arc<Mutex<MemoryState>>,
     /// How long a base is alive once renewed.
     lease: Duration,
+    /// How long a login is kept.
+    login_duration: Duration,
 }
 
 /// What a database in memory holds.
@@ -35,6 +37,8 @@ struct MemoryState {
     globals: BTreeMap<GlobalId, GlobalRecord>,
     /// The base each client is on, maybe dead, by account id.
     clients: HashMap<AccountId, BaseId>,
+    /// The logins, each with when it expires, by login key.
+    logins: HashMap<u32, (LoginRecord, Instant)>,
 }
 
 /// A base in a database in memory.
@@ -55,6 +59,7 @@ impl MemoryDatabase {
         Self {
             state: Arc::default(),
             lease: LEASE_DURATION,
+            login_duration: LOGIN_DURATION,
         }
     }
 
@@ -228,6 +233,29 @@ impl Database for MemoryDatabase {
         Ok(())
     }
 
+    fn login_add(&mut self, login: &LoginRecord) -> io::Result<()> {
+
+        let now = Instant::now();
+        let mut state = self.state();
+        state.logins.retain(|_, (_, expires_at)| *expires_at > now);
+        state.logins.insert(login.login_key, (login.clone(), now + self.login_duration));
+
+        Ok(())
+
+    }
+
+    fn login_take(&mut self, login_key: u32, client_ip: IpAddr) -> io::Result<Option<LoginRecord>> {
+
+        let now = Instant::now();
+        let mut state = self.state();
+        let taken = state.logins
+            .get(&login_key)
+            .is_some_and(|(login, expires_at)| login.client_ip == client_ip && *expires_at > now);
+
+        Ok(if taken { state.logins.remove(&login_key).map(|(login, _)| login) } else { None })
+
+    }
+
 }
 
 impl MemoryState {
@@ -262,7 +290,11 @@ mod tests {
     /// It does all a database does.
     #[test]
     fn reference() {
-        check(MemoryDatabase { lease: TEST_LEASE, ..MemoryDatabase::new() });
+        check(MemoryDatabase {
+            lease: TEST_LEASE,
+            login_duration: TEST_LEASE,
+            ..MemoryDatabase::new()
+        });
     }
 
 }
