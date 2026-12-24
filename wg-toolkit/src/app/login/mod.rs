@@ -2,10 +2,11 @@
 //! to the base application afterward.
 
 pub mod element;
+mod event;
 
 use std::collections::{HashMap, VecDeque};
 use std::net::{SocketAddr, SocketAddrV4};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 use std::sync::Arc;
 use std::io;
 
@@ -33,6 +34,8 @@ use element::{
     ChallengeResponse, CuckooCycleResponse,
 };
 
+pub use event::{Event, IoErrorEvent, PingEvent, LoginEvent, ChallengeEvent};
+
 
 /// The login application.
 #[derive(Debug)]
@@ -58,9 +61,11 @@ pub struct App {
     /// Used for benchmarking performance.
     received_instant: Option<Instant>,
 }
+
 impl App {
 
-    pub fn new(socket: PacketSocket) -> io::Result<Self> {
+    /// Start a login app on this bound socket, where its clients reach it.
+    pub fn start(socket: PacketSocket) -> io::Result<Self> {
         Ok(Self {
             socket,
             protocol: Protocol::new(),
@@ -102,7 +107,7 @@ impl App {
     /// It reads and sends on the app's socket without ever blocking. It must be called until it
     /// gives none before waiting on the [`mio::Poll`] the app is registered with, which only
     /// tells of packets coming, not of those left unread.
-    pub fn next_event(&mut self) -> Option<Event> {
+    pub fn work(&mut self) -> Option<Event> {
         loop {
 
             // Empty the events before.
@@ -400,57 +405,11 @@ struct PendingChallenge {
 //    EVENTS    //
 // ============ //
 
-/// An event that happened in the login app regarding the login process.
-#[derive(Debug)]
-pub enum Event {
-    IoError(IoErrorEvent),
-    Ping(PingEvent),
-    Login(LoginEvent),
-    Challenge(ChallengeEvent),
-}
-
-/// Some IO error happened internally and optionally related to a client.
-#[derive(Debug)]
-pub struct IoErrorEvent {
-    /// The IO error.
-    pub error: io::Error,
-    /// An optional client address related to the error.
-    pub addr: Option<SocketAddr>,
-}
-
-/// A client has pinged the login app.
-#[derive(Debug)]
-pub struct PingEvent {
-    /// The address of the client that pinged the login app.
-    pub addr: SocketAddr,
-    /// Duration between reception of the ping packet to it being fully sent, this is
-    /// the internal latency, not representing the real latency to the client.
-    pub latency: Duration,
-}
-
-/// A client has made a request to login, this request can be answered with the app using:
-/// - [`App::answer_login_success`]
-/// - [`App::answer_login_error`]
-/// - [`App::answer_login_challenge`]
-#[derive(Debug)]
-pub struct LoginEvent {
-    /// The address of the client that request a login.
-    pub addr: SocketAddr,
-    /// The request received.
-    pub request: LoginRequest,
-}
-
-/// A challenge has been answered by the client, this will usually followed by another
-/// [`LoginEvent`] to request again.
-#[derive(Debug)]
-pub struct ChallengeEvent {
-    /// The address of the client that request a login.
-    pub addr: SocketAddr,
-}
-
 
 #[cfg(test)]
 mod tests {
+
+    use std::time::Duration;
 
     use mio::{Events, Poll};
 
@@ -462,9 +421,9 @@ mod tests {
 
         let mut poll = Poll::new().unwrap();
         let mut poll_events = Events::with_capacity(8);
-        let mut app = App::new(PacketSocket::bind("127.0.0.1:0").unwrap()).unwrap();
+        let mut app = App::start(PacketSocket::bind("127.0.0.1:0").unwrap()).unwrap();
         poll.registry().register(&mut app, Token(0), Interest::READABLE).unwrap();
-        assert!(app.next_event().is_none());
+        assert!(app.work().is_none());
 
         let mut client = PacketSocket::bind("127.0.0.1:0").unwrap();
         poll.registry().register(&mut client, Token(1), Interest::READABLE).unwrap();
@@ -476,8 +435,8 @@ mod tests {
         poll.poll(&mut poll_events, Some(Duration::from_secs(5))).unwrap();
         assert!(poll_events.iter().any(|event| event.token() == Token(0)));
 
-        assert!(matches!(app.next_event(), Some(Event::Ping(ping)) if ping.addr == client.addr().unwrap()));
-        assert!(app.next_event().is_none());
+        assert!(matches!(app.work(), Some(Event::Ping(ping)) if ping.addr == client.addr().unwrap()));
+        assert!(app.work().is_none());
         while !poll_events.iter().any(|event| event.token() == Token(1)) {
             poll.poll(&mut poll_events, Some(Duration::from_secs(5))).unwrap();
             assert!(!poll_events.is_empty(), "no answer");

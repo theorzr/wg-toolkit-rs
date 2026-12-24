@@ -71,7 +71,7 @@ pub fn replay(
     let _span = info_span!("base").entered();
     let mut app = proxy::App::replay(capture);
     let truncated = loop {
-        let Some(event) = app.next_event() else { continue };
+        let Some(event) = app.work() else { continue };
         match event {
             proxy::Event::CaptureEnd(end) => break end.truncated,
             proxy::Event::IoError(error) => return Err(format!("Failed to replay packet capture: {}", error.error)),

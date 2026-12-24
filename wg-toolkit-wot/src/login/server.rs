@@ -73,7 +73,7 @@ impl LoginThread {
         database: WotDatabase,
     ) -> CliResult<Self> {
 
-        let mut app = login::App::new(socket)
+        let mut app = login::App::start(socket)
             .map_err(|e| format!("Failed to create the login app: {e}"))?;
 
         let poll = Poll::new()
@@ -145,7 +145,7 @@ impl LoginThread {
             let logging_in = self.checking.len() + self.link.placing_count();
             self.link.tell_status(logging_in as u32, self.load_meter.load());
 
-            let Some(event) = self.app.next_event() else {
+            let Some(event) = self.app.work() else {
 
                 // The time it has is all of it: its load is how much of it it works.
                 let wait_start = Instant::now();

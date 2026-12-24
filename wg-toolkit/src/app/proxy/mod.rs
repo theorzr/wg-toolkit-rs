@@ -3,6 +3,7 @@
 //! without being blocking by blowfish cipher.
 
 pub mod capture;
+mod event;
 
 use std::collections::{HashMap, VecDeque};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
@@ -24,6 +25,8 @@ use crate::net::packet::Packet;
 use crate::net::bundle::Bundle;
 
 use capture::{CaptureReader, CaptureWriter};
+
+pub use event::{Event, IoErrorEvent, UnknownPeerEvent, InvalidPacketEncryptionEvent, BundleEvent, CaptureEndEvent};
 
 
 /// The unspecified address used to let the socket allocate its own address.
@@ -122,8 +125,8 @@ struct Held {
 
 impl App {
 
-    /// Create a new proxy application on this bound socket, where its clients reach it.
-    pub fn new(socket: PacketSocket) -> Self {
+    /// Start a proxy application on this bound socket, where its clients reach it.
+    pub fn start(socket: PacketSocket) -> Self {
         Self::with_source(Some(socket), PacketSource::Live)
     }
 
@@ -213,7 +216,7 @@ impl App {
     /// It reads and sends on the app's sockets without ever blocking. It must be called until it
     /// gives none before waiting on the [`mio::Poll`] the app is registered with, which only
     /// tells of packets coming, not of those left unread.
-    pub fn next_event(&mut self) -> Option<Event> {
+    pub fn work(&mut self) -> Option<Event> {
         loop {
 
             if let Some(event) = self.events.pop_front() {
@@ -532,54 +535,6 @@ impl Source for App {
 
 }
 
-/// An event of the proxy app.
-#[derive(Debug)]
-pub enum Event {
-    IoError(IoErrorEvent),
-    UnknownPeer(UnknownPeerEvent),
-    InvalidPacketEncryption(InvalidPacketEncryptionEvent),
-    Bundle(BundleEvent),
-    CaptureEnd(CaptureEndEvent),
-}
-
-/// Some IO error happened internally and optionally related to a peer.
-#[derive(Debug)]
-pub struct IoErrorEvent {
-    pub error: io::Error,
-    pub addr: Option<SocketAddr>,
-}
-
-/// A packet came from an unknown peer: it is forwarded if the peer is accepted with
-/// [`App::accept_peer`] before the next poll, dropped otherwise.
-#[derive(Debug)]
-pub struct UnknownPeerEvent {
-    pub addr: SocketAddr,
-}
-
-/// The given peer has received or sent a packet with invalid encryption, and so it
-/// cannot be handled by protocol to be made into a bundle.
-#[derive(Debug)]
-pub struct InvalidPacketEncryptionEvent {
-    pub addr: SocketAddr,
-    pub packet: Packet,
-    pub direction: PacketDirection,
-}
-
-/// A bundle of elements has been transferred to or from the given peer.
-#[derive(Debug)]
-pub struct BundleEvent {
-    pub addr: SocketAddr,
-    pub bundle: Bundle,
-    pub direction: PacketDirection,
-    pub channel: Option<PacketChannel>,
-}
-
-/// The capture replayed ended, see [`App::replay`], truncated if it ends on an
-/// incomplete record, see [`CaptureReader::truncated`].
-#[derive(Debug)]
-pub struct CaptureEndEvent {
-    pub truncated: bool,
-}
 
 /// The configuration of an accepted peer, see [`App::accept_peer`].
 #[derive(Debug)]
@@ -766,7 +721,7 @@ mod tests {
 
         let deadline = Instant::now() + SETTLE;
         while Instant::now() < deadline {
-            match app.next_event() {
+            match app.work() {
                 Some(Event::Bundle(_)) => continue,
                 Some(event) => return Ok(event),
                 None => {}
@@ -792,7 +747,7 @@ mod tests {
         let client_addr = client.addr().unwrap();
 
         let mut poll = Poll::new().unwrap();
-        let mut app = App::new(PacketSocket::bind(localhost).unwrap());
+        let mut app = App::start(PacketSocket::bind(localhost).unwrap());
         poll.registry().register(&mut app, Token(0), Interest::READABLE).unwrap();
 
         let mut packet = Packet::new();
@@ -807,7 +762,7 @@ mod tests {
         let peer_addr = settle(&mut poll, &mut app, &real).unwrap_err();
 
         // Nothing is left but the real app's answer, which ends the wait.
-        assert!(app.next_event().is_none());
+        assert!(app.work().is_none());
         poll.poll(&mut Events::with_capacity(8), Some(Duration::ZERO)).unwrap();
         let peer_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, peer_addr.port()));
         real.send(&packet, peer_addr).unwrap();

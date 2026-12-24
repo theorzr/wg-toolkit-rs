@@ -261,7 +261,7 @@ impl BaseProxy {
     ) -> CliResult<Self> {
 
         let addr = app_addr(&socket)?;
-        let mut app = proxy::App::new(socket);
+        let mut app = proxy::App::start(socket);
 
         let poll = Poll::new()
             .and_then(|poll| {
@@ -308,7 +308,7 @@ impl BaseProxy {
             self.hub_events();
             self.link.tell_status(0, self.load_meter.load());
 
-            let Some(event) = self.app.next_event() else {
+            let Some(event) = self.app.work() else {
 
                 // The time it has is all of it: its load is how much of it it works.
                 let wait_start = Instant::now();

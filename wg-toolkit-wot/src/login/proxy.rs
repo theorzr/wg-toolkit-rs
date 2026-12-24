@@ -57,7 +57,7 @@ impl LoginProxy {
         mut link: LoginLink,
     ) -> CliResult<Self> {
 
-        let mut app = login_proxy::App::new(socket, real_login_app.into(), real_encryption_key);
+        let mut app = login_proxy::App::start(socket, real_login_app.into(), real_encryption_key);
 
         let poll = Poll::new()
             .and_then(|poll| {
@@ -113,7 +113,7 @@ impl LoginProxy {
 
             self.link.tell_status(self.link.placing_count() as u32, self.load_meter.load());
 
-            let Some(event) = self.app.next_event() else {
+            let Some(event) = self.app.work() else {
 
                 // The time it has is all of it: its load is how much of it it works.
                 let wait_start = Instant::now();

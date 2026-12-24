@@ -9,6 +9,7 @@
 //! games scale by running on apps of their own, which their clients are switched to.
 
 pub mod element;
+mod event;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{SocketAddr, SocketAddrV4};
@@ -50,9 +51,14 @@ use super::client;
 
 use element::{LoginKey, SessionKey};
 
+pub use event::{
+    Event, IoErrorEvent, LoginEvent, DisconnectedEvent, Disconnection, EnableEntitiesEvent, BaseMethodEvent,
+    CellMethodEvent, AvatarUpdateEvent, EnteredEvent, ComponentMethodEvent, NrlToCellEvent,
+};
+
 
 /// How long a reliable packet waits for its acknowledgment before being sent again. A
-/// call of [`App::next_event`] now and then lets resends go out while no packet comes in.
+/// call of [`App::work`] now and then lets resends go out while no packet comes in.
 /// Our choice.
 const RESEND_TIMEOUT: Duration = Duration::from_millis(400);
 /// How long a reliable packet is sent again before its client is assumed gone. Our
@@ -139,10 +145,12 @@ pub struct App {
     game_time: u32,
 }
 
+/// How it starts, and the script model its entities follow, with the schemas giving typed access
+/// to them.
 impl App {
 
-    /// An app on this bound socket, its entities following this script model.
-    pub fn new(socket: PacketSocket, script: Script) -> io::Result<Self> {
+    /// Start an app on this bound socket, its entities following this script model.
+    pub fn start(socket: PacketSocket, script: Script) -> io::Result<Self> {
         Ok(Self {
             dispatch: ScriptDispatch::new(script),
             entity_schemas: Registry::default(),
@@ -203,6 +211,12 @@ impl App {
 
     }
 
+}
+
+/// Its work: what goes with time, then what its clients send, each element handled here, giving
+/// the events.
+impl App {
+
     /// The next event of this app, none once every packet received is read. To be called
     /// now and then anyway, for what goes with time: the packets to send again, the clients
     /// gone quiet.
@@ -212,7 +226,7 @@ impl App {
     /// It reads and sends on the app's socket without ever blocking. It must be called until
     /// it gives none before waiting on the [`mio::Poll`] the app is registered with, which
     /// only tells of packets coming, not of those left unread.
-    pub fn next_event(&mut self) -> Option<Event> {
+    pub fn work(&mut self) -> Option<Event> {
 
         for (addr, error) in self.outbox.flush_all(&mut self.protocol, &self.socket) {
             self.events.push_back(Event::IoError(IoErrorEvent { error, addr: Some(addr) }));
@@ -592,6 +606,8 @@ impl Element<()> for SkippedEntityMethod {
 //    CLIENTS    //
 // ============= //
 
+/// Its clients: their login, the resources they are sent, their switch to another base app, and how
+/// they go, their entities with them.
 impl App {
 
     /// Accept the login of the given user, in response to [`Event::Login`], registering
@@ -882,9 +898,8 @@ struct ClientState {
 //    ENTITIES    //
 // ============== //
 
+/// The ids of its entities.
 impl App {
-
-    // -- Entity ids --
 
     /// Keep the entity ids from this one up to the client's own for the caller to give,
     /// see [`Self::create_base_player_with_id`]: the entities the app creates itself get
@@ -907,7 +922,10 @@ impl App {
         }
     }
 
-    // -- Entities and components --
+}
+
+/// Its entities and their components, seen through their schemas, and the calls they get decoded.
+impl App {
 
     /// View an entity through its schema. What its client methods and properties give
     /// goes to its client right away, or once in a space, to the clients knowing it at
@@ -1041,7 +1059,10 @@ impl App {
         Some((component.cast(), call))
     }
 
-    // -- Base players --
+}
+
+/// The base players: the entity each client owns, in a space or not.
+impl App {
 
     /// Create a new base-player entity of the given schema for a client. This becomes
     /// that client's current base-player entity, replacing any previous one (real
@@ -1135,7 +1156,11 @@ impl App {
 
     }
 
-    // -- Client calls --
+}
+
+/// The calls of entities' client methods other than through their schema: by name, or encoded once
+/// for clients of any app.
+impl App {
 
     /// Call a method, resolved by name against the target entity's client-method table,
     /// on the client owning the given entity, selecting it first if needed: for calls a
@@ -1228,7 +1253,10 @@ impl App {
 
     }
 
-    // -- Their states --
+}
+
+/// The states of its entities, kept until they are removed.
+impl App {
 
     /// An entity, if not gone.
     fn entity_state<T>(&self, key: EntityKey<T>) -> io::Result<&EntityState> {
@@ -1393,6 +1421,7 @@ fn visible_properties(state: &EntityState, dispatch: &EntityDispatch, own: bool,
 //    SPACES    //
 // ============ //
 
+/// Its spaces, and what the clients in them are told of each.
 impl App {
 
     /// Create a space, of a new id.
@@ -1445,6 +1474,31 @@ impl App {
             path: path.to_string(),
         })
     }
+
+    /// Keep some data of a space for every client getting into it, and give it to those
+    /// already in it.
+    fn add_space_data(&mut self, key: SpaceKey, data: SpaceData) -> io::Result<()> {
+
+        let space = self.spaces.get_mut(key.slot)
+            .ok_or_else(|| io_invalid_data(format_args!("no such space: {key}")))?;
+
+        let clients = space.entities.iter()
+            .filter_map(|entity| self.entities.get(entity.slot)?.client)
+            .filter(|client| self.clients.get(client.slot).is_some_and(|c| c.witness.is_some()));
+
+        for client in clients {
+            data.write(self.outbox.client(client.addr, &mut self.protocol, &self.socket)?, key)?;
+        }
+
+        space.data.push(data);
+        Ok(())
+
+    }
+
+}
+
+/// The entities in its spaces: how they get in and out, and where they are.
+impl App {
 
     /// Get a client's base-player entity into a space, with a cell part: the client gets
     /// its cell player, the space's data and the server's control of its player right
@@ -1620,26 +1674,6 @@ impl App {
 
     }
 
-    /// Keep some data of a space for every client getting into it, and give it to those
-    /// already in it.
-    fn add_space_data(&mut self, key: SpaceKey, data: SpaceData) -> io::Result<()> {
-
-        let space = self.spaces.get_mut(key.slot)
-            .ok_or_else(|| io_invalid_data(format_args!("no such space: {key}")))?;
-
-        let clients = space.entities.iter()
-            .filter_map(|entity| self.entities.get(entity.slot)?.client)
-            .filter(|client| self.clients.get(client.slot).is_some_and(|c| c.witness.is_some()));
-
-        for client in clients {
-            data.write(self.outbox.client(client.addr, &mut self.protocol, &self.socket)?, key)?;
-        }
-
-        space.data.push(data);
-        Ok(())
-
-    }
-
 }
 
 /// A space of the app: its id and its place among the app's spaces.
@@ -1766,6 +1800,7 @@ pub struct CellPlayerInit<D, C> {
 //    WITNESSES    //
 // =============== //
 
+/// What each client knows of the space its player entity is in, told at the end of each tick.
 impl App {
 
     /// Set what of its space a client knows, from the next tick on: [`Interest::WholeSpace`]
@@ -2343,156 +2378,6 @@ const NO_ALIAS: u8 = 255;
 /// What entity creations carry before their position, always this in captures, see
 /// [`client::element::CreateEntity::resource_name`].
 const RESOURCE_NAME: &str = "bw.default";
-
-
-// ============ //
-//    EVENTS    //
-// ============ //
-
-/// An event that happened in the base app.
-#[derive(Debug)]
-pub enum Event {
-    /// An IO error happened, maybe of a client.
-    IoError(IoErrorEvent),
-    /// A client logs in with the key the login app gave it.
-    Login(LoginEvent),
-    /// A logged in client is ready for entities.
-    EnableEntities(EnableEntitiesEvent),
-    /// A client called a method of its base player entity.
-    BaseMethod(BaseMethodEvent),
-    /// A client called a cell method.
-    CellMethod(CellMethodEvent),
-    /// A client reports where its player entity is.
-    AvatarUpdate(AvatarUpdateEvent),
-    /// An entity was created on a client.
-    Entered(EnteredEvent),
-    /// A client called a cell method of one of its own components.
-    ComponentMethod(ComponentMethodEvent),
-    /// A client sent its NRL tree something besides its clock that the app doesn't
-    /// decode, see [`NrlToCellEvent`].
-    NrlToCell(NrlToCellEvent),
-    /// A logged in client is gone.
-    Disconnected(DisconnectedEvent),
-}
-
-/// Some IO error happened internally and optionally related to a client.
-#[derive(Debug)]
-pub struct IoErrorEvent {
-    /// The IO error.
-    pub error: io::Error,
-    /// An optional client address related to the error.
-    pub addr: Option<SocketAddr>,
-}
-
-/// A client is trying to connect.
-#[derive(Debug)]
-pub struct LoginEvent {
-    /// The address the client logs in from.
-    pub addr: SocketAddr,
-    /// The key the login app gave the client, with this app's address.
-    pub login_key: u32,
-    /// Which attempt of the client's this is.
-    pub attempt_num: u8,
-}
-
-/// A logged in client is gone, forgotten with its entities: its key is stale.
-#[derive(Debug)]
-pub struct DisconnectedEvent {
-    /// The client gone, its key stale.
-    pub client: ClientKey,
-    /// Why it is gone.
-    pub reason: Disconnection,
-}
-
-/// Why a client is gone.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Disconnection {
-    /// It said so, with its reason, logging off or quitting the game.
-    Client(u8),
-    /// It wasn't heard from for [`CLIENT_TIMEOUT`].
-    Timeout,
-}
-
-/// A logged in client is ready for entities: the server may now create its player. The
-/// client sends this once its logon is complete, and anything sent to it before is not
-/// handled as it would be: a player created earlier is never read.
-#[derive(Debug)]
-pub struct EnableEntitiesEvent {
-    /// The client ready.
-    pub client: ClientKey,
-}
-
-/// A client called a method on its current base-player entity.
-#[derive(Debug)]
-pub struct BaseMethodEvent {
-    /// The client calling.
-    pub client: ClientKey,
-    /// Its base player entity, which the call is for.
-    pub entity: EntityKey<AnyEntity>,
-    /// The decoded call, resolved dynamically against the entity's own base-method
-    /// table, see [`App::decode`] to decode it further.
-    pub call: MethodCall,
-}
-
-/// A client called a cell method, on its own cell entity or on another one it targets.
-#[derive(Debug)]
-pub struct CellMethodEvent {
-    /// The client calling.
-    pub client: ClientKey,
-    /// The target entity, with the wire's `0` already resolved to the client's own.
-    pub entity: EntityKey<AnyEntity>,
-    /// The decoded call, resolved dynamically against the entity's own cell-method
-    /// table, see [`App::decode`] to decode it further.
-    pub call: MethodCall,
-}
-
-/// A client reports where its player entity is, see
-/// [`element::AvatarUpdateImplicit`] and [`element::AvatarUpdateExplicit`].
-#[derive(Debug)]
-pub struct AvatarUpdateEvent {
-    /// The client reporting.
-    pub client: ClientKey,
-    /// The vehicle it says it is on, when explicit.
-    pub vehicle_id: Option<EntityId>,
-    /// Where it says its player entity is.
-    pub position: Vec3,
-    /// Roll, pitch and yaw.
-    pub direction: Vec3,
-}
-
-/// An entity in its space was created on a client, which from now on gets what it gives:
-/// its properties set after its creation, say.
-#[derive(Debug)]
-pub struct EnteredEvent {
-    /// The client the entity was created on.
-    pub client: ClientKey,
-    /// The entity created.
-    pub entity: EntityKey<AnyEntity>,
-}
-
-/// A client called a cell method of one of its own components, those of its player
-/// entity and of the entities it controls, over NRL.
-#[derive(Debug)]
-pub struct ComponentMethodEvent {
-    /// The client calling.
-    pub client: ClientKey,
-    /// The component called, of its player entity or of an entity it controls.
-    pub component: ComponentKey<AnyComponent>,
-    /// The decoded call, resolved dynamically against the component's own cell-method
-    /// table, see [`App::decode_component`] to decode it further.
-    pub call: MethodCall,
-}
-
-/// A client sent its NRL tree messages besides its clock that the app doesn't decode,
-/// neither the call of a component's cell method. They are framed only, see
-/// [`element::NrlMsgToCell`].
-#[derive(Debug)]
-pub struct NrlToCellEvent {
-    /// The client sending.
-    pub client: ClientKey,
-    /// The messages it sent, framed only.
-    pub stream: NrlStream,
-}
 
 
 #[cfg(test)]

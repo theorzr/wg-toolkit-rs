@@ -1,0 +1,169 @@
+//! What happens in a base app, given by its work, see [`Event`].
+
+use std::net::SocketAddr;
+use std::io;
+
+use glam::Vec3;
+
+use crate::app::entity::{AnyComponent, AnyEntity, ComponentKey, EntityId, EntityKey};
+use crate::app::client::element::NrlStream;
+use crate::app::dispatch::MethodCall;
+
+use super::ClientKey;
+
+
+/// An event that happened in the base app.
+#[derive(Debug)]
+pub enum Event {
+    /// An IO error happened, maybe of a client.
+    IoError(IoErrorEvent),
+    /// A client logs in with the key the login app gave it.
+    Login(LoginEvent),
+    /// A logged in client is ready for entities.
+    EnableEntities(EnableEntitiesEvent),
+    /// A client called a method of its base player entity.
+    BaseMethod(BaseMethodEvent),
+    /// A client called a cell method.
+    CellMethod(CellMethodEvent),
+    /// A client reports where its player entity is.
+    AvatarUpdate(AvatarUpdateEvent),
+    /// An entity was created on a client.
+    Entered(EnteredEvent),
+    /// A client called a cell method of one of its own components.
+    ComponentMethod(ComponentMethodEvent),
+    /// A client sent its NRL tree something besides its clock that the app doesn't
+    /// decode, see [`NrlToCellEvent`].
+    NrlToCell(NrlToCellEvent),
+    /// A logged in client is gone.
+    Disconnected(DisconnectedEvent),
+}
+
+/// Some IO error happened internally and optionally related to a client.
+#[derive(Debug)]
+pub struct IoErrorEvent {
+    /// The IO error.
+    pub error: io::Error,
+    /// An optional client address related to the error.
+    pub addr: Option<SocketAddr>,
+}
+
+/// A client is trying to connect.
+#[derive(Debug)]
+pub struct LoginEvent {
+    /// The address the client logs in from.
+    pub addr: SocketAddr,
+    /// The key the login app gave the client, with this app's address.
+    pub login_key: u32,
+    /// Which attempt of the client's this is.
+    pub attempt_num: u8,
+}
+
+/// A logged in client is gone, forgotten with its entities: its key is stale.
+#[derive(Debug)]
+pub struct DisconnectedEvent {
+    /// The client gone, its key stale.
+    pub client: ClientKey,
+    /// Why it is gone.
+    pub reason: Disconnection,
+}
+
+/// Why a client is gone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Disconnection {
+    /// It said so, with its reason, logging off or quitting the game.
+    Client(u8),
+    /// It wasn't heard from for a minute.
+    Timeout,
+}
+
+/// A logged in client is ready for entities: the server may now create its player. The
+/// client sends this once its logon is complete, and anything sent to it before is not
+/// handled as it would be: a player created earlier is never read.
+#[derive(Debug)]
+pub struct EnableEntitiesEvent {
+    /// The client ready.
+    pub client: ClientKey,
+}
+
+/// A client called a method on its current base-player entity.
+#[derive(Debug)]
+pub struct BaseMethodEvent {
+    /// The client calling.
+    pub client: ClientKey,
+    /// Its base player entity, which the call is for.
+    pub entity: EntityKey<AnyEntity>,
+    /// The decoded call, resolved dynamically against the entity's own base-method
+    /// table, see [`App::decode`] to decode it further.
+    ///
+    /// [`App::decode`]: super::App::decode
+    pub call: MethodCall,
+}
+
+/// A client called a cell method, on its own cell entity or on another one it targets.
+#[derive(Debug)]
+pub struct CellMethodEvent {
+    /// The client calling.
+    pub client: ClientKey,
+    /// The target entity, with the wire's `0` already resolved to the client's own.
+    pub entity: EntityKey<AnyEntity>,
+    /// The decoded call, resolved dynamically against the entity's own cell-method
+    /// table, see [`App::decode`] to decode it further.
+    ///
+    /// [`App::decode`]: super::App::decode
+    pub call: MethodCall,
+}
+
+/// A client reports where its player entity is, see
+/// [`element::AvatarUpdateImplicit`] and [`element::AvatarUpdateExplicit`].
+///
+/// [`element::AvatarUpdateImplicit`]: super::element::AvatarUpdateImplicit
+/// [`element::AvatarUpdateExplicit`]: super::element::AvatarUpdateExplicit
+#[derive(Debug)]
+pub struct AvatarUpdateEvent {
+    /// The client reporting.
+    pub client: ClientKey,
+    /// The vehicle it says it is on, when explicit.
+    pub vehicle_id: Option<EntityId>,
+    /// Where it says its player entity is.
+    pub position: Vec3,
+    /// Roll, pitch and yaw.
+    pub direction: Vec3,
+}
+
+/// An entity in its space was created on a client, which from now on gets what it gives:
+/// its properties set after its creation, say.
+#[derive(Debug)]
+pub struct EnteredEvent {
+    /// The client the entity was created on.
+    pub client: ClientKey,
+    /// The entity created.
+    pub entity: EntityKey<AnyEntity>,
+}
+
+/// A client called a cell method of one of its own components, those of its player
+/// entity and of the entities it controls, over NRL.
+#[derive(Debug)]
+pub struct ComponentMethodEvent {
+    /// The client calling.
+    pub client: ClientKey,
+    /// The component called, of its player entity or of an entity it controls.
+    pub component: ComponentKey<AnyComponent>,
+    /// The decoded call, resolved dynamically against the component's own cell-method
+    /// table, see [`App::decode_component`] to decode it further.
+    ///
+    /// [`App::decode_component`]: super::App::decode_component
+    pub call: MethodCall,
+}
+
+/// A client sent its NRL tree messages besides its clock that the app doesn't decode,
+/// neither the call of a component's cell method. They are framed only, see
+/// [`element::NrlMsgToCell`].
+///
+/// [`element::NrlMsgToCell`]: super::element::NrlMsgToCell
+#[derive(Debug)]
+pub struct NrlToCellEvent {
+    /// The client sending.
+    pub client: ClientKey,
+    /// The messages it sent, framed only.
+    pub stream: NrlStream,
+}

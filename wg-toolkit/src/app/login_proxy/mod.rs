@@ -1,5 +1,7 @@
 //! The login proxy application for intercepting and forwarding login requests.
 
+mod event;
+
 use std::collections::{hash_map, HashMap, VecDeque};
 use std::net::{SocketAddr, SocketAddrV4};
 use std::time::{Duration, Instant};
@@ -24,6 +26,7 @@ use super::proxy::UNSPECIFIED_ADDR;
 use super::io_invalid_data;
 
 pub use super::login::element;  // Re-export the login elements.
+pub use event::{Event, IoErrorEvent, PingEvent, LoginSuccessEvent, LoginErrorEvent};
 
 
 const DEAD_PEER_TIMEOUT: Duration = Duration::from_secs(10);
@@ -113,9 +116,9 @@ struct Received {
 
 impl App {
 
-    /// A login proxy on this bound socket, where its clients reach it, forwarding to the
+    /// Start a login proxy on this bound socket, where its clients reach it, forwarding to the
     /// real login app there, with its public key if it has one.
-    pub fn new(socket: PacketSocket, real_addr: SocketAddr, real_encryption_key: Option<Arc<RsaPublicKey>>) -> Self {
+    pub fn start(socket: PacketSocket, real_addr: SocketAddr, real_encryption_key: Option<Arc<RsaPublicKey>>) -> Self {
         Self {
             inner: Inner {
                 socket,
@@ -160,7 +163,7 @@ impl App {
     /// It reads and sends on the app's sockets without ever blocking. It must be called until it
     /// gives none before waiting on the [`mio::Poll`] the app is registered with, which only
     /// tells of packets coming, not of those left unread.
-    pub fn next_event(&mut self) -> Option<Event> {
+    pub fn work(&mut self) -> Option<Event> {
         loop {
 
             if let Some(event) = self.inner.events.pop_front() {
@@ -556,54 +559,4 @@ impl Inner {
 
     }
 
-}
-
-/// An event of the login proxy.
-#[derive(Debug)]
-pub enum Event {
-    IoError(IoErrorEvent),
-    Ping(PingEvent),
-    LoginSuccess(LoginSuccessEvent),
-    LoginError(LoginErrorEvent),
-}
-
-/// Some IO error happened internally and optionally related to a peer.
-#[derive(Debug)]
-pub struct IoErrorEvent {
-    pub error: io::Error,
-    pub addr: Option<SocketAddr>,
-}
-
-/// A peer was answered its ping, after this latency from the real login app.
-#[derive(Debug)]
-pub struct PingEvent {
-    pub addr: SocketAddr,
-    pub latency: Duration,
-}
-
-/// A peer successfully logged into the real login app, with everything intercepted.
-///
-/// The blowfish key is negotiated and must be used on the base app that this peer is
-/// expected to connect to, whose address is also given. The first element sent to the
-/// base app is not encrypted with the blowfish key and contains the login key. The
-/// server message is usually a JSON string.
-///
-/// The peer is answered once the app is given the base app address to return to it,
-/// with [`App::answer_login_success`]: this can be a proxy base app that will forward
-/// to the real one.
-#[derive(Debug)]
-pub struct LoginSuccessEvent {
-    pub addr: SocketAddr,
-    pub blowfish_key: Vec<u8>,
-    pub base_app: SocketAddrV4,
-    pub login_key: u32,
-    pub server_message: String,
-}
-
-/// A peer failed to log into the real login app.
-#[derive(Debug)]
-pub struct LoginErrorEvent {
-    pub addr: SocketAddr,
-    pub error: LoginError,
-    pub data: String,
 }

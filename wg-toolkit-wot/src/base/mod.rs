@@ -513,7 +513,7 @@ impl BaseServer {
     ) -> CliResult<Self> {
 
         let addr = app_addr(&socket)?;
-        let mut app = base::App::new(socket, script)
+        let mut app = base::App::start(socket, script)
             .map_err(|e| format!("Failed to create the base app: {e}"))?;
 
         let poll = Poll::new()
@@ -680,7 +680,7 @@ impl BaseServer {
             work_start = work_end;
 
             // Wait for packets or for the hub until the next tick is due, no longer.
-            let Some(event) = self.app.next_event() else {
+            let Some(event) = self.app.work() else {
 
                 let timeout = next_tick.saturating_duration_since(Instant::now());
                 match self.poll.poll(&mut self.poll_events, Some(timeout)) {
