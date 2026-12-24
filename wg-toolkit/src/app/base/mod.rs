@@ -7,6 +7,95 @@
 //! area of interest, where the entities it knows moved, and what changed of them. An
 //! app holds any number of spaces, a game in each say, which never see each other, and
 //! games scale by running on apps of their own, which their clients are switched to.
+//!
+//! # Globals
+//!
+//! A global is an entity living once in the cluster, by name, such as a queue or a room. One base
+//! hosts it, and any calls it with [`App::call_global`]. Which base hosts it is only said by the
+//! database, asked at each call. There is no central process: the bases tell each other the rest,
+//! directly. A name hosted nowhere is claimed for the least loaded base, maybe the caller itself.
+//! That base learns that it hosts it from the first call it gets.
+//!
+//! In the diagrams below:
+//!
+//! - `──▶` is a message from a base to another, an element sent over UDP on their peer sockets:
+//!   `ClusterCall`, `ClusterMove` or `ClusterMoveAnswer`.
+//! - `╌╌▶` is a query to the database, with its answer.
+//! - `event …` is an [`Event`] that [`App::work`] gives the program on that base. Nothing is sent.
+//! - `call_global(…)` and `move_global(…)` are the program calling its [`App`].
+//!
+//! A program calls a global that no base hosts yet:
+//!
+//! ```text
+//!   ┌────────┐                           ┌────────┐                           ┌──────────┐
+//!   │ Base A │                           │ Base B │                           │ Database │
+//!   └────┬───┘                           └────┬───┘                           └─────┬────┘
+//!        │ call_global("queue", call)         │                                     │
+//!        ├╌ where is "queue"? nowhere ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌▶│
+//!        ├╌ claim "queue" for B, the least loaded ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌▶│
+//!        ├─ ClusterCall {"queue", call} ─────▶│                                     │
+//!        │                                    ├╌ where is "queue"? here ╌╌╌╌╌╌╌╌╌╌╌▶│
+//!        │                                    │ event GlobalHosted {"queue"}        │
+//!        │                                    │ event GlobalCall {"queue", call}    │
+//! ```
+//!
+//! What is inside a global is in the memory of the program on its base: the database never has it,
+//! and the app doesn't look into it. So to move a global, when its base drains say, the program
+//! gives its state to [`App::move_global`]. It is encoded and sent whole to the least loaded of
+//! the other bases, in a single message. The database is what decides: the global is on B from
+//! the moment B has changed its row there. Until B answers, A holds the calls it gets, as they
+//! would change a state already sent. Here C calls the global twice, during the move then after it:
+//!
+//! ```text
+//!   ┌────────┐                           ┌────────┐                            ┌────────┐                             ┌──────────┐
+//!   │ Base C │                           │ Base A │                            │ Base B │                             │ Database │
+//!   └────┬───┘                           └────┬───┘                            └────┬───┘                             └─────┬────┘
+//!        │                                    │ move_global("queue", state)         │                                       │
+//!        │                                    ├╌ who is the least loaded? B ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌▶│
+//!        │                                    ├─ ClusterMove {"queue", state} ─────▶│                                       │
+//!        │ call_global("queue", 1)            │                                     │                                       │
+//!        ├╌ where is "queue"? on A ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌▶│
+//!        ├─ ClusterCall {"queue", 1} ────────▶│                                     │                                       │
+//!        │                                    │ (holds the call)                    │                                       │
+//!        │                                    │                                     ├╌ move "queue" from A to B ╌╌╌╌╌╌╌╌╌╌╌▶│
+//!        │                                    │                                     │ event GlobalHosted {"queue", state}   │
+//!        │                                    │◀─ ClusterMoveAnswer {"queue", yes} ─┤                                       │
+//!        │                                    ├─ ClusterCall {"queue", 1} ─────────▶│                                       │
+//!        │                                    │ event GlobalMoved {"queue", B}      │                                       │
+//!        │                                    │                                     │ event GlobalCall {"queue", 1}         │
+//!        │ call_global("queue", 2)            │                                     │                                       │
+//!        ├╌ where is "queue"? on B ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌▶│
+//!        ├─ ClusterCall {"queue", 2} ──────────────────────────────────────────────▶│                                       │
+//!        │                                    │                                     │ event GlobalCall {"queue", 2}         │
+//! ```
+//!
+//! The players of a global aren't moved: it calls them by their account id, wherever they are, and
+//! they call it by its name. No caller is told of the move either, as each asks the database. A call
+//! already on its way to A when it stops hosting the global is sent on to B, once.
+//!
+//! The move may also fail, and the global is then still on A, which gives itself the calls it held:
+//!
+//! - B refuses, if it is draining since, and answers so.
+//! - B dies before it answers. A then reads in the database which of them hosts the global: if B had
+//!   taken it, it is lost with B.
+//! - No other base takes anything: [`App::move_global`] returns false, nothing being sent.
+//!
+//! A global is lost with its base. Those that called it, or asked to know with
+//! [`App::follow_global`], find out as they renew their lease, every 2 s. Its id tells it apart
+//! from one started again under the same name, and a move keeps that id:
+//!
+//! ```text
+//!   ┌────────┐                           ┌────────┐                           ┌──────────┐
+//!   │ Base A │                           │ Base B │                           │ Database │
+//!   └────┬───┘                           └────┬───┘                           └─────┬────┘
+//!        │ call_global("queue", call)         │                                     │
+//!        ├╌ where is "queue"? on B ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌▶│
+//!        ├─ ClusterCall {"queue", call} ─────▶│                                     │
+//!        │                                    │ (crashes)                           │
+//!        │                                    │                                     │ (B is dead, 10 s later)
+//!        ├╌ is "queue", of this id, still there? no ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌▶│
+//!        │ event GlobalLost {"queue"}         │                                     │
+//! ```
 
 pub mod element;
 mod cluster;
@@ -2954,20 +3043,8 @@ impl App {
 }
 
 /// The globals: entities living once in the cluster, by name, each hosted by a base and called from
-/// any, see the `cluster` section of [`entity_schema!`]. The database says which base hosts
-/// each.
-///
-/// ```text
-///   base A                       base B                    database
-///     │ call "queue" ──────────────────────────────────────▶│ hosted nowhere: claimed for B,
-///     │                            │                        │ the least loaded
-///     ├── ClusterCall ────────────▶│ hosts it, empty
-///     │                            │
-///     │ (B drains)                 │
-///     │◀──────────── ClusterMove ──┤ keeps its calls waiting
-///     │ hosts it ──────────────────────────────────────────▶│ moved to A
-///     ├── ClusterMoveAnswer ──────▶│ no longer hosts it, sends its calls on
-/// ```
+/// any, see the `cluster` section of [`entity_schema!`]. How they are found and moved is in the
+/// module's documentation.
 ///
 /// [`entity_schema!`]: crate::entity_schema
 impl App {
