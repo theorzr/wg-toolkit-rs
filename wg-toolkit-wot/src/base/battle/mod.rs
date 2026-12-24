@@ -85,9 +85,9 @@ use crate::base::messenger::{self, BattleChannel, ChatAction};
 use crate::base::ballistics::impact::{self, ShellOutcome};
 use crate::base::ballistics::dual::DualGunChargerAction;
 use crate::base::ballistics::history::ShotTargetHistory;
-use crate::game::item_def::{ShellKind, VehicleDef};
 use crate::game::arena_def::ArenaGameplay;
 use crate::base::garage::player::Player;
+use crate::game::item_def::ShellKind;
 use crate::base::map::{Map, MapId};
 use crate::game::schema;
 
@@ -213,17 +213,9 @@ pub struct Battle {
     bonus_type: ArenaBonusType,
 }
 
-/// How big a battle's teams are, and what it draws to be debugged, as the server is
-/// launched with.
+/// How a battle starts, and what it draws to be debugged, as the server is launched with.
 #[derive(Debug, Clone)]
 pub struct BattleOptions {
-    /// How many vehicles each team has, its clients' then bots.
-    pub team_size: u32,
-    /// Whether its clients fill the first team, the second only once it is full, instead
-    /// of going on either team in turn.
-    pub same_team: bool,
-    /// The vehicles bots drive, each the next, round: the first client's own when none.
-    pub bot_vehicle_defs: Vec<VehicleDef>,
     /// What it draws to be debugged in its clients' world as it starts, see
     /// [`DebugFrame`]: its clients' `/debug` changes it, see [`Battle::command`].
     pub debug_draw: DebugChannels,
@@ -243,10 +235,8 @@ pub struct BattleSetup<'a> {
     pub map: &'a Map,
     /// The map's space, which its vehicles move in: its terrain and static models.
     pub space: Arc<Space>,
-    /// How big its teams are, and what it draws to be debugged.
+    /// How it starts, and what it draws to be debugged.
     pub options: BattleOptions,
-    /// The vehicle bots drive when the options give none: the first client's.
-    pub own_def: Option<VehicleDef>,
     /// Who fights it besides its clients, and on which team.
     pub lineup: Lineup,
     /// Its bonus type, as its clients know it.
@@ -324,11 +314,10 @@ impl Gathering {
 impl Battle {
 
     /// A battle in its own space, with its map, made for these clients entering it with
-    /// their avatars: their vehicles, on either team in turn, or on the first until full
-    /// if its options say so, in rows from their team's
-    /// start, their avatars' cell sides on them, then the bots filling each team, and each
-    /// client's arena info entity, which each client gets in that order. Each sees its
-    /// allies and the enemies its team spots, see [`Participant::spot`].
+    /// their avatars: their vehicles, on their lineup's teams, their avatars' cell sides on
+    /// them, then the lineup's bots, and each client's arena info entity, which each client
+    /// gets in that order. Each sees its allies and the enemies its team spots, see
+    /// [`Participant::spot`].
     pub fn new(app: &mut base::App, setup: BattleSetup, space: SpaceKey, id: u32, arrivals: Vec<Arrival>) -> io::Result<Self> {
 
         let terrain = &setup.space.terrain;
@@ -348,7 +337,7 @@ impl Battle {
         let mut vehicles = Vec::new();
         for (index, arrival) in arrivals.iter().enumerate() {
 
-            let team = setup.lineup.team(index, arrival.player.id, &setup.options);
+            let team = setup.lineup.team(index, arrival.player.id);
             let side = team.index();
             let at = spawns[side].next_start(arrival.loadout.class, terrain);
             let info_index = vehicles.len() as u32;
@@ -385,11 +374,7 @@ impl Battle {
         }
 
         // The lineup's bots, on their team's next spawn slots after its clients.
-        let own = setup.own_def.as_ref()
-            .zip(arrivals.first())
-            .map(|(own_def, first)| (own_def, first.loadout.descr.as_slice()));
-        let bots = setup.lineup.into_bots(team_sizes, &setup.options, own);
-        for (index, lineup_bot) in bots.into_iter().enumerate() {
+        for (index, lineup_bot) in setup.lineup.into_bots().into_iter().enumerate() {
             let at = spawns[lineup_bot.team.index()].next_start(lineup_bot.vehicle_def.class, terrain);
             let info_index = vehicles.len() as u32;
             let bot = BattleVehicle::bot(

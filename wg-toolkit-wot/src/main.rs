@@ -398,18 +398,6 @@ pub struct BaseArgs {
     /// maps. Training rooms' battles are on their own map, whichever this says.
     #[arg(long)]
     pub map: Vec<String>,
-    /// How many vehicles each of the two teams has: the players split between them, one
-    /// each in turn, and bots fill the rest.
-    #[arg(long, default_value_t = 1)]
-    pub team_size: u32,
-    /// Put the players in the first team instead of splitting them, the second only
-    /// once the first is full.
-    #[arg(long)]
-    pub same_team: bool,
-    /// A vehicle bots drive, as `--give-vehicle` takes it: each bot drives the next,
-    /// round, else the player's own. Can be repeated.
-    #[arg(long)]
-    pub bot_vehicle: Vec<String>,
     /// What battles draw to be debugged in their clients' world, as a list of channels,
     /// `spotting,points`: how each vehicle is spotted, under it, and its checkpoints
     /// and its enemies' best line of sight to them. Alone, `spotting`.
@@ -435,11 +423,19 @@ pub struct BaseArgs {
     /// address: the one its traffic comes in on, bound to `0.0.0.0`. Can be repeated.
     #[arg(long, value_name = "NETWORK/PREFIX=HOST[:PORT]")]
     pub advertise: Vec<AdvertiseRule>,
-    /// How long the first client in the random queue waits, in seconds, before everyone
-    /// then queued goes into one battle. The queue is the cluster's: that of the base app
-    /// hosting it counts.
+    /// How long the players in the random queue wait, in seconds, for others to fill their
+    /// battle, which starts before if full. The queue is the cluster's: the options of the
+    /// base app hosting it count.
     #[arg(long, default_value_t = 10)]
     pub random_queue_wait: u64,
+    /// How many players a random battle needs to start: they wait longer for them. They
+    /// split between the two teams, one each in turn.
+    #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u32).range(2..))]
+    pub random_queue_min_players: u32,
+    /// How many players each of the two teams of a random battle has at most, the others
+    /// going into another battle.
+    #[arg(long, default_value_t = 15, value_parser = clap::value_parser!(u32).range(1..))]
+    pub random_queue_team_size: u32,
 }
 
 /// Parse a `--spawn` value, `<x>,<z>,<yaw>`.

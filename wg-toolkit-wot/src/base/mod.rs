@@ -75,7 +75,7 @@ use crate::game::item_def::{
     VisionDef,
 };
 use crate::{app_addr, bind_app, init_tracing, load_script, AppBaseArgs, BaseArgs, CliResult};
-use crate::game::item_descr::{IntCompactDescr, TankmanDescr, VehicleDescr};
+use crate::game::item_descr::{IntCompactDescr, TankmanDescr};
 use crate::game::collision::VehicleCollision;
 use crate::game::arena_def::ArenaGameplay;
 use crate::game::item_price::ItemPrices;
@@ -89,7 +89,7 @@ use battle::{
     ArenaBonusType, ArenaGuiType, Arrival, Battle, BattleOptions, BattlePlacement, BattleSetup, Gathering,
     Lineup, PlacedLineup, Team,
 };
-use random_queue::{RandomQueue, RandomQueueCall, RANDOM_QUEUE_TYPE};
+use random_queue::{RandomQueue, RandomQueueCall, RandomQueueOptions, RANDOM_QUEUE_TYPE};
 use messenger::{BattleChannel, ChatAction, BROADCAST_UNIT_MESSAGE};
 use garage::contact::{self, REQUEST_USERS_ROSTER_COMMAND};
 use training::{Training, TrainingCall, TrainingRequests};
@@ -287,9 +287,8 @@ pub struct BaseServer {
 
     /// The random queue global, if it hosts it, see the `global` module.
     random_queue: Option<RandomQueue>,
-    /// How long that queue waits for more players after the first, as
-    /// `--random-queue-wait` says.
-    random_queue_wait: Duration,
+    /// When that queue starts battles, and how big.
+    random_queue_options: RandomQueueOptions,
     /// The training global, if it hosts it.
     training: Option<Training>,
     /// The prebattles' globals it hosts, by id.
@@ -431,14 +430,27 @@ impl BaseServer {
         let vehicles = args.give_vehicle.iter()
             .map(|vehicle| load_vehicle(&fs, vehicle))
             .collect::<CliResult<Vec<_>>>()?;
-        let bot_vehicle_defs = args.bot_vehicle.iter()
-            .map(|vehicle| load_vehicle(&fs, vehicle))
-            .collect::<CliResult<Vec<_>>>()?;
+
+        let random_queue_options = RandomQueueOptions {
+            wait: Duration::from_secs(args.random_queue_wait),
+            min_players: args.random_queue_min_players as usize,
+            max_players: 2 * args.random_queue_team_size as usize,
+        };
+        if random_queue_options.min_players > random_queue_options.max_players {
+            return Err(format!(
+                "Expected at most {} players for a random battle to start, its two teams full, got {}",
+                random_queue_options.max_players, random_queue_options.min_players,
+            ).into());
+        }
+
+        info!(
+            wait = ?random_queue_options.wait,
+            min_players = random_queue_options.min_players,
+            max_players = random_queue_options.max_players,
+            "Set up the random queue",
+        );
 
         let battle_options = BattleOptions {
-            team_size: args.team_size,
-            same_team: args.same_team,
-            bot_vehicle_defs,
             debug_draw: DebugChannels::of(&args.debug_draw),
             enemy_distance: args.enemy_distance,
             spawn: args.spawn.map(|(x, z, yaw)| (Vec2::new(x, z), yaw.to_radians())),
@@ -446,9 +458,6 @@ impl BaseServer {
         };
 
         info!(
-            team_size = args.team_size,
-            same_team = args.same_team,
-            bot_vehicles = ?args.bot_vehicle,
             debug_draw = ?args.debug_draw,
             enemy_distance = ?args.enemy_distance,
             spawn = ?args.spawn,
@@ -499,7 +508,7 @@ impl BaseServer {
             gatherings: HashMap::new(),
             battles: HashMap::new(),
             random_queue: None,
-            random_queue_wait: Duration::from_secs(args.random_queue_wait),
+            random_queue_options,
             training: None,
             prebattles: HashMap::new(),
             next_move: Instant::now(),
@@ -1669,9 +1678,9 @@ impl BaseServer {
 
     // -- The random queue --
 
-    /// Launch a battle for the players in the random queue once due, if hosting it:
-    /// [`Self::random_queue_wait`] after the first entered it, everyone waiting then goes
-    /// into one battle, placed on the least loaded base app, see [`Self::place_global`].
+    /// Launch the next battle due for the players in the random queue, if hosting it, placed
+    /// on the least loaded base app, see [`RandomQueue::is_battle_due`]: one a tick, those
+    /// left waiting getting theirs the next ones.
     fn tick_random_queue(&mut self) {
 
         // Draining, it moves instead, its players launched from there.
@@ -1680,12 +1689,12 @@ impl BaseServer {
         }
 
         let Some(queue) = &mut self.random_queue else { return };
-        if !queue.is_battle_due(self.random_queue_wait) {
+        if !queue.is_battle_due(&self.random_queue_options) {
             return;
         }
 
         let id = OsRng.next_u32();
-        let fighters = queue.launch(id);
+        let fighters = queue.launch(id, &self.random_queue_options);
         let map = self.maps.draw(MapModes::RANDOM);
         let placement = BattlePlacement::new(
             id,
@@ -1879,19 +1888,10 @@ impl BaseServer {
 
         self.app.add_space_geometry_mapping(space, entry_id, &map_def.geometry)?;
 
-        let own_def = match (self.battle_options.bot_vehicle_defs.is_empty(), arrivals.first()) {
-            (true, Some(first)) => {
-                let decoded = VehicleDescr::decode(&first.loadout.descr).map_err(|e| invalid_data(&e.to_string()))?;
-                Some(VehicleDef::load_by_id(&self.fs, decoded.nation, decoded.type_id)?)
-            }
-            _ => None,
-        };
-
         let setup = BattleSetup {
             map: self.maps.map(map),
             space: map_space,
             options: self.battle_options.clone(),
-            own_def,
             lineup,
             bonus_type,
         };

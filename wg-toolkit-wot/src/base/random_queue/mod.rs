@@ -1,9 +1,9 @@
 //! The `random_queue` global: the players of the cluster waiting for a random battle,
 //! whichever base app they are on. What they ask of it goes to it as a
 //! [`RandomQueueCall`], through the hub, which hosts it on its least loaded base app at
-//! the first call. Once the first player has waited long enough, everyone queued goes
-//! into one battle, which the queue has the hub place, and each player's base app is told
-//! to switch it there:
+//! the first call. It places each battle once full, or once its first player has waited
+//! long enough and enough players are there, see [`RandomQueueOptions`], and each player's
+//! base app is told to switch it there:
 //!
 //! ```text
 //!   player's base app           hub                queue's base app
@@ -23,7 +23,6 @@
 mod call;
 
 use std::time::{Duration, Instant};
-use std::collections::HashMap;
 use std::io;
 
 use serde::{Deserialize, Serialize};
@@ -42,24 +41,44 @@ pub use call::RandomQueueCall;
 pub const RANDOM_QUEUE_TYPE: u8 = 1;
 
 
+/// How long after no base app would host a battle the next one is launched. Our choice.
+const REFUSED_BATTLE_DELAY: Duration = Duration::from_secs(5);
+
+
+/// When the random queue starts battles, and how big, as the server is launched with.
+#[derive(Debug)]
+pub struct RandomQueueOptions {
+    /// How long its first player waits for a battle to fill.
+    pub wait: Duration,
+    /// How many players a battle needs to start.
+    pub min_players: usize,
+    /// How many players a battle has at most, starting at once then.
+    pub max_players: usize,
+}
+
 /// The random battle queue, on the base app hosting the global, see the module's
 /// documentation.
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct RandomQueue {
-    /// The players in it, by account id.
-    players: HashMap<u64, QueuedPlayer>,
-    /// Since when the first player without a battle waits, none without any.
+    /// The players in it, the first to enter it first.
+    players: Vec<QueuedPlayer>,
+    /// When no base app would host its last refused battle, if any was.
     #[serde(skip)]
-    waiting_since: Option<Instant>,
+    battle_refused_at: Option<Instant>,
 }
 
 /// A player in the queue.
 #[derive(Debug, Serialize, Deserialize)]
 struct QueuedPlayer {
+    /// The player's account id.
+    account_id: u64,
     /// The inventory id of the vehicle it is to fight in.
     vehicle_id: i64,
     /// The class of that vehicle.
     vehicle_class: VehicleClass,
+    /// Since when it waits for a battle.
+    #[serde(skip, default = "Instant::now")]
+    waiting_since: Instant,
     /// The id of its battle while the hub places it, none while it waits for one.
     #[serde(skip)]
     battle: Option<u32>,
@@ -70,25 +89,10 @@ impl RandomQueue {
     /// Read the global from its state: empty when a call has it hosted, else its players,
     /// moved from the draining base app that hosted it.
     pub fn from_bytes(data: &[u8]) -> io::Result<Self> {
-
         if data.is_empty() {
-            return Ok(Self::default());
-        }
-
-        let mut queue = serde_json::from_slice::<Self>(data)
-            .map_err(|e| invalid_data(&format!("Invalid random queue state: {e}")))?;
-
-        queue.update_waiting();
-        Ok(queue)
-
-    }
-
-    /// Start the wait if a player waits for a battle, unless it has, or else end it.
-    fn update_waiting(&mut self) {
-        if self.players.values().any(|player| player.battle.is_none()) {
-            self.waiting_since.get_or_insert_with(Instant::now);
+            Ok(Self::default())
         } else {
-            self.waiting_since = None;
+            serde_json::from_slice(data).map_err(|e| invalid_data(&format!("Invalid random queue state: {e}")))
         }
     }
 
@@ -109,64 +113,74 @@ impl RandomQueue {
 
     /// Whether the player of this account id is in it.
     pub fn has_player(&self, account_id: u64) -> bool {
-        self.players.contains_key(&account_id)
+        self.players.iter().any(|player| player.account_id == account_id)
     }
 
     /// The player of this account id enters it, to fight in its vehicle of this inventory
-    /// id and this class. In it already, it only changes its vehicle.
+    /// id and this class. In it already, it enters it again, last.
     pub fn enqueue(&mut self, account_id: u64, vehicle_id: i64, vehicle_class: VehicleClass) {
-        self.players.insert(account_id, QueuedPlayer { vehicle_id, vehicle_class, battle: None });
-        self.update_waiting();
+        self.dequeue(account_id);
+        self.players.push(QueuedPlayer {
+            account_id,
+            vehicle_id,
+            vehicle_class,
+            waiting_since: Instant::now(),
+            battle: None,
+        });
     }
 
     /// The player of this account id leaves it, if in it.
     pub fn dequeue(&mut self, account_id: u64) {
-        self.players.remove(&account_id);
-        self.update_waiting();
+        self.players.retain(|player| player.account_id != account_id);
     }
 
-    /// Whether its first player has waited this long for a battle.
-    pub fn is_battle_due(&self, wait: Duration) -> bool {
-        self.waiting_since.is_some_and(|since| since.elapsed() >= wait)
-    }
+    /// Whether a battle is to start for its first players waiting: enough for a full one, or
+    /// for one to start, the first having waited long enough. None is for a while after one
+    /// was refused, see [`REFUSED_BATTLE_DELAY`].
+    pub fn is_battle_due(&self, options: &RandomQueueOptions) -> bool {
 
-    /// The hub is asked to place the battle of this id, for every player waiting. How
-    /// many they are.
-    pub fn launch(&mut self, battle: u32) -> usize {
-
-        let mut fighters = 0;
-        for player in self.players.values_mut() {
-            if player.battle.is_none() {
-                player.battle = Some(battle);
-                fighters += 1;
-            }
+        if self.battle_refused_at.is_some_and(|at| at.elapsed() < REFUSED_BATTLE_DELAY) {
+            return false;
         }
 
-        self.update_waiting();
-        fighters
+        let waiting = self.players.iter()
+            .filter(|player| player.battle.is_none())
+            .count();
+        let waited = self.players.iter()
+            .find(|player| player.battle.is_none())
+            .is_some_and(|first| first.waiting_since.elapsed() >= options.wait);
 
+        waiting >= options.max_players || (waited && waiting >= options.min_players)
+
+    }
+
+    /// The hub is asked to place the battle of this id, for its first players waiting, as
+    /// many as a battle has at most. How many they are.
+    pub fn launch(&mut self, battle: u32, options: &RandomQueueOptions) -> usize {
+        self.players.iter_mut()
+            .filter(|player| player.battle.is_none())
+            .take(options.max_players)
+            .map(|player| player.battle = Some(battle))
+            .count()
     }
 
     /// The battle of this id is placed: take its players out, each as its account id and
     /// the inventory id of its vehicle.
     pub fn take_fighters(&mut self, battle: u32) -> Vec<(u64, i64)> {
         self.players
-            .extract_if(|_, player| player.battle == Some(battle))
-            .map(|(account_id, player)| (account_id, player.vehicle_id))
+            .extract_if(.., |player| player.battle == Some(battle))
+            .map(|player| (player.account_id, player.vehicle_id))
             .collect()
     }
 
-    /// No base app hosts the battle of this id: its players wait for another one.
+    /// No base app hosts the battle of this id: its players wait again for another one.
     pub fn battle_refused(&mut self, battle: u32) {
-
-        for player in self.players.values_mut() {
+        for player in &mut self.players {
             if player.battle == Some(battle) {
                 player.battle = None;
             }
         }
-
-        self.update_waiting();
-
+        self.battle_refused_at = Some(Instant::now());
     }
 
     /// What a player sees of it: how many players are in it, and how many vehicles of each
@@ -175,7 +189,7 @@ impl RandomQueue {
     pub fn info(&self) -> Pickle {
 
         let mut class_counts = [0i64; 5];
-        for player in self.players.values() {
+        for player in &self.players {
             class_counts[player.vehicle_class as usize] += 1;
         }
 
@@ -194,62 +208,92 @@ mod tests {
 
     use super::*;
 
-    /// Everyone waiting goes into a battle once due, but the one leaving before it is
-    /// placed, and the one entering meanwhile, who waits for the next.
-    #[test]
-    fn launched_battle() {
+    /// Battles of two to four players, started without waiting.
+    const AT_ONCE: RandomQueueOptions = RandomQueueOptions {
+        wait: Duration::ZERO,
+        min_players: 2,
+        max_players: 4,
+    };
+    /// Battles of two to four players, started after a minute unless full.
+    const ONCE_FULL: RandomQueueOptions = RandomQueueOptions { wait: Duration::from_secs(60), ..AT_ONCE };
 
+    /// A queue the players of these account ids entered, in this order, each in its vehicle
+    /// of ten times its account id.
+    fn queue(account_ids: impl IntoIterator<Item = u64>) -> RandomQueue {
         let mut queue = RandomQueue::default();
-        assert!(!queue.is_battle_due(Duration::ZERO));
+        for account_id in account_ids {
+            queue.enqueue(account_id, 10 * account_id as i64, VehicleClass::HeavyTank);
+        }
+        queue
+    }
 
-        queue.enqueue(1, 11, VehicleClass::HeavyTank);
-        queue.enqueue(2, 12, VehicleClass::LightTank);
-        assert!(queue.is_battle_due(Duration::ZERO));
-        assert!(!queue.is_battle_due(Duration::from_secs(60)));
+    /// A battle waits for enough players, however long, then for more unless it is full.
+    #[test]
+    fn due_battle() {
+        assert!(!queue([]).is_battle_due(&AT_ONCE));
+        assert!(!queue([1]).is_battle_due(&AT_ONCE));
+        assert!(queue([1, 2]).is_battle_due(&AT_ONCE));
+        assert!(!queue([1, 2, 3]).is_battle_due(&ONCE_FULL));
+        assert!(queue([1, 2, 3, 4]).is_battle_due(&ONCE_FULL));
+    }
 
-        assert_eq!(queue.launch(5), 2);
-        assert!(!queue.is_battle_due(Duration::ZERO));
+    /// Too many players for a battle go into several, the first to enter first, those too
+    /// few for one waiting.
+    #[test]
+    fn several_battles() {
 
-        queue.dequeue(2);
-        queue.enqueue(3, 13, VehicleClass::MediumTank);
-        assert_eq!(queue.take_fighters(5), [(1, 11)]);
+        let mut queue = queue(1..=9);
+        assert_eq!(queue.launch(5, &AT_ONCE), 4);
+        assert!(queue.is_battle_due(&AT_ONCE));
+        assert_eq!(queue.launch(6, &AT_ONCE), 4);
+        assert!(!queue.is_battle_due(&AT_ONCE));
+
+        assert_eq!(queue.take_fighters(6), [(5, 50), (6, 60), (7, 70), (8, 80)]);
+        assert_eq!(queue.take_fighters(5), [(1, 10), (2, 20), (3, 30), (4, 40)]);
         assert_eq!(queue.len(), 1);
-        assert!(queue.is_battle_due(Duration::ZERO));
-
-        queue.dequeue(3);
-        assert!(queue.is_empty());
-        assert!(!queue.is_battle_due(Duration::ZERO));
+        assert!(queue.has_player(9));
 
     }
 
-    /// The players of a battle no base app hosts wait again.
+    /// A player leaving before its battle is placed isn't sent to it, nor one entering
+    /// meanwhile, who waits for the next.
+    #[test]
+    fn left_before_battle() {
+
+        let mut queue = queue([1, 2]);
+        queue.launch(5, &AT_ONCE);
+        queue.dequeue(2);
+        queue.enqueue(3, 30, VehicleClass::MediumTank);
+
+        assert_eq!(queue.take_fighters(5), [(1, 10)]);
+        assert!(queue.has_player(3));
+
+    }
+
+    /// The players of a battle no base app hosts wait again, for a while.
     #[test]
     fn refused_battle() {
 
-        let mut queue = RandomQueue::default();
-        queue.enqueue(1, 11, VehicleClass::HeavyTank);
-        queue.launch(5);
+        let mut queue = queue([1, 2]);
+        queue.launch(5, &AT_ONCE);
+        assert!(!queue.is_battle_due(&AT_ONCE));
         queue.battle_refused(5);
 
-        assert!(queue.is_battle_due(Duration::ZERO));
         assert!(queue.take_fighters(5).is_empty());
-        assert_eq!(queue.launch(6), 1);
-        assert_eq!(queue.take_fighters(6), [(1, 11)]);
+        assert!(!queue.is_battle_due(&AT_ONCE));
+
+        queue.battle_refused_at = Instant::now().checked_sub(REFUSED_BATTLE_DELAY);
+        assert!(queue.is_battle_due(&AT_ONCE));
 
     }
 
-    /// A queue moved to another base app has the same players, waiting there.
+    /// A queue moved to another base app has the same players, in the same order.
     #[test]
     fn moved_queue() {
 
-        let mut queue = RandomQueue::default();
-        queue.enqueue(1, 11, VehicleClass::TankDestroyer);
-
-        let mut moved = RandomQueue::from_bytes(&queue.to_bytes()).unwrap();
-        assert!(moved.has_player(1));
-        assert!(moved.is_battle_due(Duration::ZERO));
-        assert_eq!(moved.launch(5), 1);
-        assert_eq!(moved.take_fighters(5), [(1, 11)]);
+        let mut moved = RandomQueue::from_bytes(&queue([2, 1]).to_bytes()).unwrap();
+        assert_eq!(moved.launch(5, &AT_ONCE), 2);
+        assert_eq!(moved.take_fighters(5), [(2, 20), (1, 10)]);
 
         assert!(RandomQueue::from_bytes(&[]).unwrap().is_empty());
         assert!(RandomQueue::from_bytes(b"{").is_err());
