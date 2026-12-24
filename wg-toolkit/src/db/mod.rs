@@ -31,10 +31,15 @@ mod memory;
 #[cfg(feature = "sqlite")]
 mod sqlite;
 
+use std::io::{self, Read, Write};
 use std::net::SocketAddrV4;
+use std::fmt::{self, Debug};
 use std::time::Duration;
-use std::fmt::Debug;
-use std::{fmt, io};
+
+use serde::{Deserialize, Serialize};
+
+use crate::util::io::{WgReadExt, WgWriteExt};
+use crate::net::codec::SimpleCodec;
 
 pub use publish::PublishAddr;
 pub use memory::MemoryDatabase;
@@ -62,6 +67,12 @@ pub struct BaseId(pub u32);
 /// base, whereas one claimed again, once lost with its base, has another.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct GlobalId(pub u32);
+
+/// The id of an account, given by the game, `wgtk` only carrying it. Written as its number by
+/// serde.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct AccountId(pub u64);
 
 /// How a base is doing, by which the others choose where to host something.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -176,14 +187,14 @@ pub trait Database: Debug + Send + 'static {
     // -- Clients --
 
     /// The base the client of this account is on, if any.
-    fn client_base(&mut self, account_id: u64) -> io::Result<Option<BaseId>>;
+    fn client_base(&mut self, account_id: AccountId) -> io::Result<Option<BaseId>>;
 
     /// The client of this account is now on this base. The one it was on before, if any,
     /// maybe the same. It fails if this base is dead.
-    fn client_move(&mut self, account_id: u64, to: BaseId) -> io::Result<Option<BaseId>>;
+    fn client_move(&mut self, account_id: AccountId, to: BaseId) -> io::Result<Option<BaseId>>;
 
     /// The client of this account is gone, if still on this base.
-    fn client_remove(&mut self, account_id: u64, base: BaseId) -> io::Result<()>;
+    fn client_remove(&mut self, account_id: AccountId, base: BaseId) -> io::Result<()>;
 
 }
 
@@ -191,6 +202,24 @@ impl fmt::Display for BaseId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Display::fmt(&self.0, f)
     }
+}
+
+impl fmt::Display for AccountId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.0, f)
+    }
+}
+
+impl SimpleCodec for AccountId {
+
+    fn write(&self, write: &mut dyn Write) -> io::Result<()> {
+        write.write_u64(self.0)
+    }
+
+    fn read(read: &mut dyn Read) -> io::Result<Self> {
+        read.read_u64().map(Self)
+    }
+
 }
 
 /// The error of joining a database whose bases alive have another version.
@@ -336,14 +365,14 @@ mod tests {
         let first = join(database, 1);
         let second = join(database, 2);
 
-        assert_eq!(database.client_base(7).unwrap(), None);
-        assert_eq!(database.client_move(7, first).unwrap(), None);
-        assert_eq!(database.client_move(7, second).unwrap(), Some(first));
+        assert_eq!(database.client_base(AccountId(7)).unwrap(), None);
+        assert_eq!(database.client_move(AccountId(7), first).unwrap(), None);
+        assert_eq!(database.client_move(AccountId(7), second).unwrap(), Some(first));
 
-        database.client_remove(7, first).unwrap();
-        assert_eq!(database.client_base(7).unwrap(), Some(second));
-        database.client_remove(7, second).unwrap();
-        assert_eq!(database.client_base(7).unwrap(), None);
+        database.client_remove(AccountId(7), first).unwrap();
+        assert_eq!(database.client_base(AccountId(7)).unwrap(), Some(second));
+        database.client_remove(AccountId(7), second).unwrap();
+        assert_eq!(database.client_base(AccountId(7)).unwrap(), None);
 
     }
 
@@ -353,7 +382,7 @@ mod tests {
         let dead = join(database, 1);
         let alive = join(database, 2);
         let lost = database.global_claim("queue", dead).unwrap();
-        database.client_move(7, dead).unwrap();
+        database.client_move(AccountId(7), dead).unwrap();
 
         for _ in 0..4 {
             thread::sleep(TEST_LEASE / 3);
@@ -366,14 +395,14 @@ mod tests {
         assert_eq!(database.global_records().unwrap(), []);
         assert_eq!(database.base_records_of(&[dead]).unwrap(), []);
         assert_eq!(database.global_records_of(&[lost.id]).unwrap(), []);
-        assert_eq!(database.client_base(7).unwrap(), None);
+        assert_eq!(database.client_base(AccountId(7)).unwrap(), None);
         assert!(database.global_claim("queue", dead).is_err());
-        assert!(database.client_move(7, dead).is_err());
+        assert!(database.client_move(AccountId(7), dead).is_err());
 
         let queue = database.global_claim("queue", alive).unwrap();
         assert_eq!(queue.base, alive);
         assert_ne!(queue.id, lost.id);
-        assert_eq!(database.client_move(7, alive).unwrap(), None);
+        assert_eq!(database.client_move(AccountId(7), alive).unwrap(), None);
         assert!(!database.global_move("queue", alive, dead).unwrap());
         assert_eq!(database.global_record("queue").unwrap(), Some(queue));
 

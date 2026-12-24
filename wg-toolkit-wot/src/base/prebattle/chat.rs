@@ -30,6 +30,7 @@ use serde::{Deserialize, Serialize};
 
 use wgtk::pickle::Value as PickleValue;
 use wgtk::app::entity::Bytes;
+use wgtk::db::AccountId;
 
 use crate::base::messenger::{
     self, ChatAction, BROADCAST_UNIT_MESSAGE, DEINIT_UNIT_CHAT, INIT_UNIT_CHAT,
@@ -60,7 +61,7 @@ struct PrebattleChatMessage {
     /// When it was sent, in seconds since the Unix epoch.
     sent: f64,
     /// The account id of who sent it.
-    sender_id: u64,
+    sender_id: AccountId,
     /// The name of who sent it.
     sender_name: String,
     /// Its text.
@@ -71,7 +72,7 @@ impl PrebattleChat {
 
     /// Set up the chat of a prebattle of this type for the account of this account id
     /// joining it, with the chat's history.
-    pub fn init(&self, courier: &mut AccountCourier<'_>, account_id: u64, prebattle_type: PrebattleType) -> io::Result<()> {
+    pub fn init(&self, courier: &mut AccountCourier<'_>, account_id: AccountId, prebattle_type: PrebattleType) -> io::Result<()> {
 
         let history = self.history.iter().map(PrebattleChatMessage::history_entry).collect();
         let args = schema::ChatArgs {
@@ -85,7 +86,7 @@ impl PrebattleChat {
     }
 
     /// Take down the chat for the accounts of these account ids leaving the prebattle.
-    pub fn deinit(courier: &mut AccountCourier<'_>, account_ids: impl IntoIterator<Item = u64>) -> io::Result<()> {
+    pub fn deinit(courier: &mut AccountCourier<'_>, account_ids: impl IntoIterator<Item = AccountId>) -> io::Result<()> {
         ChatAction::new(DEINIT_UNIT_CHAT, 0, schema::ChatArgs::default()).send_to_accounts(courier, account_ids)
     }
 
@@ -97,7 +98,7 @@ impl PrebattleChat {
         sender: &Player,
         request_id: u16,
         text: String,
-        account_ids: impl IntoIterator<Item = u64>,
+        account_ids: impl IntoIterator<Item = AccountId>,
     ) -> io::Result<()> {
 
         ChatAction::answer(request_id, BROADCAST_UNIT_MESSAGE).send_to_accounts(courier, [sender.id])?;
@@ -128,7 +129,7 @@ impl PrebattleChatMessage {
     fn history_entry(&self) -> PickleValue {
         PickleValue::Tuple(vec![
             PickleValue::F64(self.sent),
-            PickleValue::I64(self.sender_id as i64),
+            PickleValue::I64(self.sender_id.0 as i64),
             PickleValue::from(self.sender_name.as_str()),
             PickleValue::from(self.text.as_str()),
         ])
@@ -138,7 +139,7 @@ impl PrebattleChatMessage {
     fn broadcast_args(&self) -> schema::ChatArgs {
         schema::ChatArgs {
             floatArg1: self.sent,
-            int64Arg1: self.sender_id as i64,
+            int64Arg1: self.sender_id.0 as i64,
             strArg1: Bytes(self.text.as_bytes().to_vec()),
             strArg2: Bytes(self.sender_name.as_bytes().to_vec()),
             ..schema::ChatArgs::default()

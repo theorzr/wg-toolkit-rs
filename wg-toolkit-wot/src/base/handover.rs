@@ -134,6 +134,8 @@ mod tests {
 
     use std::collections::BTreeMap;
 
+    use wgtk::db::AccountId;
+
     use crate::base::garage::account::{DeliveredVehicle, Money};
     use crate::base::garage::role::PlayerRole;
 
@@ -149,7 +151,7 @@ mod tests {
         garage.buy(delivered, Money::default());
 
         let handover = ClientHandover::new(
-            Player::new(7, "Player", PlayerRole::Dev),
+            Player::new(AccountId(7), "Player", PlayerRole::Dev),
             ClientSettings::new(BTreeMap::from([(59, -7)])),
             garage,
             vec![GlobalName::Battle(3)],
@@ -158,7 +160,7 @@ mod tests {
         );
 
         let read = ClientHandover::from_bytes(&handover.to_bytes()).unwrap();
-        assert_eq!(read.player().id, 7);
+        assert_eq!(read.player().id, AccountId(7));
         assert_eq!(read.player().role, PlayerRole::Dev);
         assert_eq!(read.settings(), handover.settings());
         assert_eq!(read.garage(), handover.garage());

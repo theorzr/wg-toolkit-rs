@@ -7,7 +7,7 @@ use std::net::SocketAddrV4;
 use std::io;
 
 use super::{
-    dead_base, other_version, BaseId, BasePublication, BaseRecord, BaseStatus, Database, GlobalId, GlobalRecord,
+    dead_base, other_version, AccountId, BaseId, BasePublication, BaseRecord, BaseStatus, Database, GlobalId, GlobalRecord,
     DEAD_BASE_WAIT, LEASE_DURATION,
 };
 
@@ -34,7 +34,7 @@ struct MemoryState {
     /// The globals, their base maybe dead, by id.
     globals: BTreeMap<GlobalId, GlobalRecord>,
     /// The base each client is on, maybe dead, by account id.
-    clients: HashMap<u64, BaseId>,
+    clients: HashMap<AccountId, BaseId>,
 }
 
 /// A base in a database in memory.
@@ -206,12 +206,12 @@ impl Database for MemoryDatabase {
         Ok(())
     }
 
-    fn client_base(&mut self, account_id: u64) -> io::Result<Option<BaseId>> {
+    fn client_base(&mut self, account_id: AccountId) -> io::Result<Option<BaseId>> {
         let state = self.state();
         Ok(state.clients.get(&account_id).copied().filter(|&base| state.is_alive(base)))
     }
 
-    fn client_move(&mut self, account_id: u64, to: BaseId) -> io::Result<Option<BaseId>> {
+    fn client_move(&mut self, account_id: AccountId, to: BaseId) -> io::Result<Option<BaseId>> {
 
         let mut state = self.state();
         if !state.is_alive(to) {
@@ -223,7 +223,7 @@ impl Database for MemoryDatabase {
 
     }
 
-    fn client_remove(&mut self, account_id: u64, base: BaseId) -> io::Result<()> {
+    fn client_remove(&mut self, account_id: AccountId, base: BaseId) -> io::Result<()> {
         self.state().clients.retain(|&other, &mut host| other != account_id || host != base);
         Ok(())
     }

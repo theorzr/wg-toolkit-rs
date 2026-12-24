@@ -19,20 +19,20 @@
 //! by `Value`'s own codec, the one decoding live traffic: a Rust type only has to
 //! convert, never to encode.
 
+use std::io::{self, Read, Write};
 use std::ops::{Deref, DerefMut};
 use std::collections::HashMap;
 use std::marker::PhantomData;
 use std::any::TypeId;
 use std::sync::Arc;
 use std::fmt;
-use std::io;
 
 use serde::{Deserialize, Serialize};
 use glam::{Vec2, Vec3, Vec4};
 
 use crate::script::{PropertyFlags, PythonValue, StringValue, Ty, TyKind, Value};
 use crate::util::io::{WgReadExt, WgWriteExt};
-use crate::net::codec::Codec;
+use crate::net::codec::{self, Codec};
 use crate::pickle;
 
 use super::client::element::{
@@ -1234,7 +1234,7 @@ impl EntityComponents<'_> {
 /// ids little-endian:
 ///
 /// ```text
-/// | type id: u16 | exposed id: u16 | arguments… |
+/// | type id: u16 | exposed id: u16 | arguments: Vec<u8> |
 /// ```
 ///
 /// Both ids are the game's, from its definition files, so they hold between apps
@@ -1252,29 +1252,6 @@ pub struct EncodedCall {
 
 impl EncodedCall {
 
-    /// The call that bytes given by [`Self::to_bytes`] hold.
-    pub fn from_bytes(bytes: &[u8]) -> io::Result<Self> {
-
-        let mut read = bytes;
-        let type_id = read.read_u16()?;
-        let exposed_id = read.read_u16()?;
-
-        Ok(Self { type_id, exposed_id, args: read.to_vec() })
-
-    }
-
-    /// The call as bytes, to send.
-    pub fn to_bytes(&self) -> Vec<u8> {
-
-        let mut bytes = Vec::with_capacity(4 + self.args.len());
-        bytes.extend_from_slice(&self.type_id.to_le_bytes());
-        bytes.extend_from_slice(&self.exposed_id.to_le_bytes());
-        bytes.extend_from_slice(&self.args);
-
-        bytes
-
-    }
-
     /// The type of the entity it is for.
     pub fn type_id(&self) -> u16 {
         self.type_id
@@ -1288,6 +1265,24 @@ impl EncodedCall {
     /// Its arguments, encoded.
     pub fn args(&self) -> &[u8] {
         &self.args
+    }
+
+}
+
+impl codec::SimpleCodec for EncodedCall {
+
+    fn write(&self, write: &mut dyn Write) -> io::Result<()> {
+        write.write_u16(self.type_id)?;
+        write.write_u16(self.exposed_id)?;
+        Codec::write(&self.args, write, &())
+    }
+
+    fn read(read: &mut dyn Read) -> io::Result<Self> {
+        Ok(Self {
+            type_id: read.read_u16()?,
+            exposed_id: read.read_u16()?,
+            args: Codec::read(read, &())?,
+        })
     }
 
 }
@@ -1666,52 +1661,6 @@ macro_rules! script_dict {
     };
 }
 
-/// Declare a struct of ours that the bases tell each other, in a `cluster` section, see
-/// [`entity_schema!`](crate::entity_schema): a [`SimpleCodec`], its fields being encoded in order.
-///
-/// ```ignore
-/// cluster_dict! {
-///     #[derive(Debug)]
-///     pub struct QueuedPlayer {
-///         pub account_id: u64,
-///         pub vehicle_id: i64,
-///     }
-/// }
-/// ```
-///
-/// [`SimpleCodec`]: crate::net::codec::SimpleCodec
-#[macro_export]
-macro_rules! cluster_dict {
-    (
-        $(#[$meta:meta])*
-        $vis:vis struct $name:ident {
-            $( $(#[$field_meta:meta])* $field_vis:vis $field:ident : $ty:ty ),* $(,)?
-        }
-    ) => {
-
-        $(#[$meta])*
-        $vis struct $name {
-            $( $(#[$field_meta])* $field_vis $field: $ty ),*
-        }
-
-        impl $crate::net::codec::SimpleCodec for $name {
-
-            fn write(&self, write: &mut dyn ::std::io::Write) -> ::std::io::Result<()> {
-                $( $crate::net::codec::Codec::write(&self.$field, write, &())?; )*
-                Ok(())
-            }
-
-            fn read(read: &mut dyn ::std::io::Read) -> ::std::io::Result<Self> {
-                Ok(Self {
-                    $( $field: $crate::net::codec::Codec::read(read, &())? ),*
-                })
-            }
-
-        }
-
-    };
-}
-
 /// Declare the members of an entity type that a server uses, each with Rust types:
 /// generates the schema, the view its [`Entity`] derefs to, with a method per client
 /// method and a getter and a setter per property, an encoder of its client calls for
@@ -1747,7 +1696,7 @@ macro_rules! cluster_dict {
 ///
 /// A last section, `cluster`, declares members of ours, which the game doesn't know:
 /// nothing is checked against the script, and clients neither call nor see them. Its types
-/// are [`SimpleCodec`]s, structs being declared with [`cluster_dict!`]. Its methods make an
+/// are [`SimpleCodec`]s, structs being declared with [`__struct_simple_codec!`]. Its methods make an
 /// enum, `RandomQueueCluster`, sent whole from a base to another, see
 /// `base::App::call_global`, and its properties a struct, `RandomQueueState`, what the
 /// entity is moved with from a base to another. Unlike the other sections, it is named after
@@ -1759,7 +1708,7 @@ macro_rules! cluster_dict {
 /// entity_schema! {
 ///     pub RandomQueue {
 ///         cluster {
-///             fn enqueue(account_id: u64, vehicle_id: i64);
+///             fn enqueue(account_id: AccountId, vehicle_id: i64);
 ///             players: Vec<QueuedPlayer>,
 ///         }
 ///     }
@@ -1768,6 +1717,7 @@ macro_rules! cluster_dict {
 /// app.call_global("random_queue", &RandomQueueCluster::Enqueue { account_id, vehicle_id })?;
 /// ```
 ///
+/// [`__struct_simple_codec!`]: crate::__struct_simple_codec
 /// [`SimpleCodec`]: crate::net::codec::SimpleCodec
 #[macro_export]
 macro_rules! entity_schema {
@@ -2047,7 +1997,7 @@ macro_rules! entity_schema {
     (@cluster_state [ $vis:vis $name:ident ]
         [ $( { $(#[$prop_meta:meta])* $prop:ident : $ty:ty } )+ ]
     ) => { $crate::app::entity::__paste! {
-        $crate::cluster_dict! {
+        $crate::__struct_simple_codec! {
             #[doc = concat!("The cluster properties of `", stringify!($name), "`, moved with it.")]
             #[derive(Debug, Default)]
             $vis struct [<$name State>] {
@@ -2469,8 +2419,10 @@ mod tests {
         let encoder = TankEncoder(RawEncoder { type_id: 7, dispatch: &dispatch, bound: &bound });
 
         let call = encoder.showShooting(3, -1).unwrap();
-        assert_eq!(call.to_bytes(), [7, 0, 1, 0, 3, 0xFF]);
-        assert_eq!(EncodedCall::from_bytes(&call.to_bytes()).unwrap(), call);
+        let mut data = Vec::new();
+        call.write(&mut data, &()).unwrap();
+        assert_eq!(data, [7, 0, 1, 0, 2, 3, 0xFF]);
+        assert_eq!(EncodedCall::read(&mut &data[..], &()).unwrap(), call);
 
         let def = &dispatch.client_methods[usize::from(call.exposed_id())];
         let mut read = call.args();

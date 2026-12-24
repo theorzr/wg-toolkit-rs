@@ -7,6 +7,7 @@ use std::io;
 use serde::{Deserialize, Serialize};
 
 use wgtk::app::entity::EntityId;
+use wgtk::db::AccountId;
 
 use crate::base::garage::player::Player;
 use crate::base::invalid_data;
@@ -47,12 +48,12 @@ pub enum PrebattleCall {
     /// The player of this account id leaves it.
     Leave {
         /// The player's account id.
-        account_id: u64,
+        account_id: AccountId,
     },
     /// A command of the player of this account id on it.
     Command {
         /// The player's account id.
-        account_id: u64,
+        account_id: AccountId,
         /// The id of the request it answers.
         request_id: i16,
         /// The command.
@@ -61,7 +62,7 @@ pub enum PrebattleCall {
     /// A message of the player of this account id in its chat.
     Chat {
         /// The player's account id.
-        account_id: u64,
+        account_id: AccountId,
         /// The id of the chat request it answers.
         request_id: u16,
         /// The message's text.
@@ -70,13 +71,13 @@ pub enum PrebattleCall {
     /// The player of this account id came back from its battle, on its account.
     Back {
         /// The player's account id.
-        account_id: u64,
+        account_id: AccountId,
     },
     /// The client of the player of this account id is gone, from its garage or the
     /// prebattle's battle.
     Gone {
         /// The player's account id.
-        account_id: u64,
+        account_id: AccountId,
     },
 }
 
@@ -159,18 +160,18 @@ mod tests {
     fn calls_round_trip() {
 
         let call = PrebattleCall::Command {
-            account_id: 4,
+            account_id: AccountId(4),
             request_id: 9,
             command: PrebattleCommand::Kick { member: EntityId(0x4000_0004) },
         };
         let read = PrebattleCall::from_bytes(&call.to_bytes()).unwrap();
         assert!(matches!(
             read,
-            PrebattleCall::Command { account_id: 4, request_id: 9, command: PrebattleCommand::Kick { member: EntityId(0x4000_0004) } }
+            PrebattleCall::Command { account_id: AccountId(4), request_id: 9, command: PrebattleCommand::Kick { member: EntityId(0x4000_0004) } }
         ));
 
         let call = PrebattleCall::Command {
-            account_id: 4,
+            account_id: AccountId(4),
             request_id: 10,
             command: PrebattleCommand::TeamReady { team: Team::Two },
         };

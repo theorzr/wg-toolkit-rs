@@ -2,6 +2,8 @@
 
 use std::collections::HashMap;
 
+use wgtk::db::AccountId;
+
 use crate::game::item_def::VehicleDef;
 
 use super::Team;
@@ -16,7 +18,7 @@ pub enum Lineup {
     /// only.
     Prebattle {
         /// Each player's team, by its account id.
-        teams: HashMap<u64, Team>,
+        teams: HashMap<AccountId, Team>,
         /// Its bots.
         bots: Vec<LineupBot>,
     },
@@ -39,7 +41,7 @@ impl Lineup {
 
     /// The team of a client entering the battle, the given one to enter, of this
     /// player's account id.
-    pub fn team(&self, index: usize, player_id: u64) -> Team {
+    pub fn team(&self, index: usize, player_id: AccountId) -> Team {
         match self {
             Self::Queue => Team::ALL[index % 2],
             Self::Prebattle { teams, .. } => teams.get(&player_id).copied().unwrap_or(Team::One),

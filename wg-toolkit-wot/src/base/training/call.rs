@@ -6,6 +6,7 @@ use std::io;
 use serde::{Deserialize, Serialize};
 
 use wgtk::app::entity::EntityId;
+use wgtk::db::AccountId;
 
 use crate::base::prebattle::{PrebattleListing, PrebattleSettings};
 use crate::base::garage::player::Player;
@@ -34,7 +35,7 @@ pub enum TrainingCall {
     /// The player of this account id asks the list, from its base app.
     List {
         /// The player's account id.
-        account_id: u64,
+        account_id: AccountId,
         /// The id of the request the list answers, streamed.
         request_id: i16,
         /// What it asks, `[prebattle type, sort key, idle only, first, last]`.

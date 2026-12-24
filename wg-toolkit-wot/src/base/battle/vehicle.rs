@@ -12,6 +12,7 @@ use glam::Vec3;
 use wgtk::app::entity::{Audience, Bytes, Component, ComponentKey, Entity, EntityId, EntityKey, PathStep, Pickle};
 use wgtk::app::base::{self, ClientKey, EntityInit, SpaceKey, Visibility};
 use wgtk::pickle::Value as PickleValue;
+use wgtk::db::AccountId;
 
 use crate::base::{
     ammo_list, gun_reload_time, targeting_info, vehicle_health_info, vehicle_settings, VehicleLoadout,
@@ -797,7 +798,7 @@ impl BattleVehicle {
             ..EntityInit::default()
         })?;
         info!(entity_id = %vehicle.id(), ?team, "Created a bot: {}, at {:?}", def.name, start.position);
-        let info = vehicle_info(vehicle.id(), &public, 0);
+        let info = vehicle_info(vehicle.id(), &public, AccountId(0));
         let mut entity = app.entity(vehicle)?;
         init_vehicle(&mut entity, EntityId(0), public, gun_angles)?;
 
@@ -3250,7 +3251,7 @@ pub fn hold_gun(client: ClientKey, vehicle: &mut Vehicle, yaw: f32, pitch: f32) 
 
 /// The `vehiclesInfo` entry of a vehicle of the given id and public info, alive, as in
 /// a random battle: no clan, badges nor missions.
-fn vehicle_info(id: EntityId, public: &schema::PublicVehicleInfo, account_dbid: u64) -> schema::VehicleInfo {
+fn vehicle_info(id: EntityId, public: &schema::PublicVehicleInfo, account_id: AccountId) -> schema::VehicleInfo {
     schema::VehicleInfo {
         vehicleID: id,
         isAlive: true,
@@ -3261,7 +3262,7 @@ fn vehicle_info(id: EntityId, public: &schema::PublicVehicleInfo, account_dbid: 
         team: public.team as i8,
         isAvatarReady: false,
         isTeamKiller: false,
-        accountDBID: account_dbid,
+        accountDBID: account_id.0,
         clanAbbrev: String::new(),
         clanDBID: 0,
         prebattleID: public.prebattleID,

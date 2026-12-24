@@ -17,7 +17,7 @@ use rusqlite::types::{FromSql, Type};
 use clap::ValueEnum;
 use tracing::warn;
 
-use wgtk::db::{SqliteDatabase, SqliteOpenError};
+use wgtk::db::{AccountId, SqliteDatabase, SqliteOpenError};
 
 use crate::base::{ClientSettingChanges, ClientSettings, DeliveredVehicle, Garage, GarageVehicle, Money, PlayerRole};
 use crate::game::item_descr::DescrError;
@@ -39,7 +39,7 @@ pub struct WotDatabase {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Account {
     /// Its id, the client's `databaseID`, from 1.
-    pub id: u64,
+    pub id: AccountId,
     /// Its name, as it was first written.
     pub name: String,
     /// The hash of its password, with its salt and how it was made, in PHC format.
@@ -65,14 +65,14 @@ enum DatabaseWrite {
     /// A player changed some of its client's settings.
     Settings {
         /// The player's account id.
-        account_id: u64,
+        account_id: AccountId,
         /// The changes.
         changes: ClientSettingChanges,
     },
     /// A player bought a vehicle.
     BoughtVehicle {
         /// The player's account id.
-        account_id: u64,
+        account_id: AccountId,
         /// The vehicle's inventory id.
         vehicle_id: i64,
         /// The vehicle, with its shells, and its crew.
@@ -118,7 +118,7 @@ impl WotDatabase {
             .map_err(|e| rusqlite::Error::FromSqlConversionFailure(3, Type::Text, e.into()))?;
 
         Ok(Account {
-            id: row.get::<_, i64>(0)? as u64,
+            id: AccountId(row.get::<_, i64>(0)? as u64),
             name: row.get(1)?,
             password_hash: row.get(2)?,
             role,
@@ -137,17 +137,17 @@ impl WotDatabase {
     }
 
     /// The settings of the client of this account.
-    pub fn settings(&self, account_id: u64) -> rusqlite::Result<ClientSettings> {
+    pub fn settings(&self, account_id: AccountId) -> rusqlite::Result<ClientSettings> {
         let connection = self.connection();
         let values = connection
             .prepare_cached("SELECT key, value FROM settings WHERE account_id = ?1")?
-            .query_map([account_id as i64], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .query_map([account_id.0 as i64], |row| Ok((row.get(0)?, row.get(1)?)))?
             .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
         Ok(ClientSettings::new(values))
     }
 
     /// Make these changes to the settings of the client of this account, all or none.
-    pub fn change_settings(&self, account_id: u64, changes: &ClientSettingChanges) -> rusqlite::Result<()> {
+    pub fn change_settings(&self, account_id: AccountId, changes: &ClientSettingChanges) -> rusqlite::Result<()> {
 
         let mut connection = self.connection();
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -156,11 +156,11 @@ impl WotDatabase {
             if let Some(value) = value {
                 transaction
                     .prepare_cached("INSERT OR REPLACE INTO settings (account_id, key, value) VALUES (?1, ?2, ?3)")?
-                    .execute(params![account_id as i64, key, value])?;
+                    .execute(params![account_id.0 as i64, key, value])?;
             } else {
                 transaction
                     .prepare_cached("DELETE FROM settings WHERE account_id = ?1 AND key = ?2")?
-                    .execute(params![account_id as i64, key])?;
+                    .execute(params![account_id.0 as i64, key])?;
             }
         }
 
@@ -169,10 +169,10 @@ impl WotDatabase {
     }
 
     /// The garage of this account.
-    pub fn garage(&self, account_id: u64) -> rusqlite::Result<Garage> {
+    pub fn garage(&self, account_id: AccountId) -> rusqlite::Result<Garage> {
 
         let connection = self.connection();
-        let account_id = account_id as i64;
+        let account_id = account_id.0 as i64;
 
         let money = connection
             .prepare_cached("SELECT credits, gold FROM accounts WHERE id = ?1")?
@@ -237,10 +237,10 @@ impl WotDatabase {
 
     /// Add a vehicle this account bought to its garage, with its crew and its shells, and
     /// take its price from its money: all or none.
-    pub fn buy_vehicle(&self, account_id: u64, vehicle_id: i64, delivered: &DeliveredVehicle, price: Money) -> rusqlite::Result<()> {
+    pub fn buy_vehicle(&self, account_id: AccountId, vehicle_id: i64, delivered: &DeliveredVehicle, price: Money) -> rusqlite::Result<()> {
 
         let vehicle = &delivered.vehicle;
-        let account_id = account_id as i64;
+        let account_id = account_id.0 as i64;
         let mut connection = self.connection();
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
@@ -294,12 +294,12 @@ impl DatabaseWriter {
             match write {
                 DatabaseWrite::Settings { account_id, changes } => {
                     if let Err(e) = database.change_settings(account_id, &changes) {
-                        warn!(account_id, "Failed to save a player's settings: {e}");
+                        warn!(%account_id, "Failed to save a player's settings: {e}");
                     }
                 }
                 DatabaseWrite::BoughtVehicle { account_id, vehicle_id, delivered, price } => {
                     if let Err(e) = database.buy_vehicle(account_id, vehicle_id, &delivered, price) {
-                        warn!(account_id, vehicle_id, "Failed to save a vehicle bought: {e}");
+                        warn!(%account_id, vehicle_id, "Failed to save a vehicle bought: {e}");
                     }
                 }
             }
@@ -307,13 +307,13 @@ impl DatabaseWriter {
     }
 
     /// Have these changes made to the settings of the client of this account.
-    pub fn change_settings(&self, account_id: u64, changes: ClientSettingChanges) {
+    pub fn change_settings(&self, account_id: AccountId, changes: ClientSettingChanges) {
         self.write(DatabaseWrite::Settings { account_id, changes });
     }
 
     /// Have this vehicle added to the garage of this account, which bought it at this price,
     /// see [`WotDatabase::buy_vehicle`].
-    pub fn buy_vehicle(&self, account_id: u64, vehicle_id: i64, delivered: DeliveredVehicle, price: Money) {
+    pub fn buy_vehicle(&self, account_id: AccountId, vehicle_id: i64, delivered: DeliveredVehicle, price: Money) {
         self.write(DatabaseWrite::BoughtVehicle {
             account_id,
             vehicle_id,
@@ -362,7 +362,7 @@ mod tests {
 
         let account = database.account_of_name("theo").unwrap().unwrap();
         assert_eq!(account, Account {
-            id: 1,
+            id: AccountId(1),
             name: "Theo".to_string(),
             password_hash: "hash".to_string(),
             role: PlayerRole::Player,
@@ -393,13 +393,13 @@ mod tests {
 
         let writer = DatabaseWriter::start(database.clone()).unwrap();
         let added = ClientSettingChanges::of_command(CMD_ADD_INT_USER_SETTINGS, &[1, 10, 2, i32::MIN, 1, 11]).unwrap();
-        writer.change_settings(1, added.clone());
-        writer.change_settings(1, ClientSettingChanges::of_command(CMD_DEL_INT_USER_SETTINGS, &[1, 9]).unwrap());
+        writer.change_settings(AccountId(1), added.clone());
+        writer.change_settings(AccountId(1), ClientSettingChanges::of_command(CMD_DEL_INT_USER_SETTINGS, &[1, 9]).unwrap());
         drop(writer);
 
-        assert_eq!(database.settings(1).unwrap(), ClientSettings::new(BTreeMap::from([(2, i32::MIN)])));
-        assert_eq!(database.settings(2).unwrap(), ClientSettings::default());
-        assert!(database.change_settings(3, &added).is_err());
+        assert_eq!(database.settings(AccountId(1)).unwrap(), ClientSettings::new(BTreeMap::from([(2, i32::MIN)])));
+        assert_eq!(database.settings(AccountId(2)).unwrap(), ClientSettings::default());
+        assert!(database.change_settings(AccountId(3), &added).is_err());
 
     }
 
@@ -410,20 +410,20 @@ mod tests {
 
         let database = WotDatabase::open(Path::new(":memory:")).unwrap();
         database.create_account("Theo", "hash").unwrap();
-        let mut garage = database.garage(1).unwrap();
+        let mut garage = database.garage(AccountId(1)).unwrap();
         assert_eq!(garage, Garage { money: garage.money, ..Garage::default() });
 
         let price = Money { credits: 6_100_000, gold: 200 };
         let first = DeliveredVehicle::sample(1);
-        database.buy_vehicle(1, garage.buy(first.clone(), price), &first, price).unwrap();
+        database.buy_vehicle(AccountId(1), garage.buy(first.clone(), price), &first, price).unwrap();
         let second = DeliveredVehicle::sample(garage.next_tankman_id());
-        database.buy_vehicle(1, garage.buy(second.clone(), Money::default()), &second, Money::default()).unwrap();
-        assert_eq!(database.garage(1).unwrap(), garage);
+        database.buy_vehicle(AccountId(1), garage.buy(second.clone(), Money::default()), &second, Money::default()).unwrap();
+        assert_eq!(database.garage(AccountId(1)).unwrap(), garage);
 
         let too_much = Money { credits: 0, gold: garage.money.gold + 1 };
         let third = DeliveredVehicle::sample(100);
-        assert!(database.buy_vehicle(1, 3, &third, too_much).is_err());
-        assert_eq!(database.garage(1).unwrap(), garage);
+        assert!(database.buy_vehicle(AccountId(1), 3, &third, too_much).is_err());
+        assert_eq!(database.garage(AccountId(1)).unwrap(), garage);
 
     }
 
@@ -433,10 +433,10 @@ mod tests {
 
         let database = WotDatabase::open(Path::new(":memory:")).unwrap();
         database.create_account("Theo", "hash").unwrap();
-        let mut garage = database.garage(1).unwrap();
+        let mut garage = database.garage(AccountId(1)).unwrap();
         let delivered = DeliveredVehicle::sample(1);
         let vehicle_id = garage.buy(delivered.clone(), Money::default());
-        database.buy_vehicle(1, vehicle_id, &delivered, Money::default()).unwrap();
+        database.buy_vehicle(AccountId(1), vehicle_id, &delivered, Money::default()).unwrap();
 
         let shell_descr = delivered.vehicle.shells[0].0;
         database.connection().execute_batch(&format!(
@@ -447,7 +447,7 @@ mod tests {
 
         garage.vehicles.get_mut(&vehicle_id).unwrap().crew[0] = None;
         garage.depot_shells.insert(shell_descr, 30);
-        assert_eq!(database.garage(1).unwrap(), garage);
+        assert_eq!(database.garage(AccountId(1)).unwrap(), garage);
 
     }
 

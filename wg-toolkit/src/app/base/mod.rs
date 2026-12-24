@@ -9,6 +9,7 @@
 //! games scale by running on apps of their own, which their clients are switched to.
 
 pub mod element;
+mod cluster;
 mod event;
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -30,7 +31,7 @@ use mio::Token;
 use glam::Vec3;
 
 use crate::db::{
-    BaseId, BasePublication, BaseRecord, BaseStatus, Database, GlobalId, GlobalRecord, PublishAddr, LEASE_DURATION,
+    AccountId, BaseId, BasePublication, BaseRecord, BaseStatus, Database, GlobalId, GlobalRecord, PublishAddr, LEASE_DURATION,
     RENEW_PERIOD,
 };
 use crate::net::bundle::{Bundle, NextElementReader, ElementReader};
@@ -40,7 +41,6 @@ use crate::net::socket::PacketSocket;
 use crate::net::packet::PacketConfig;
 use crate::script::{Script, Value};
 use crate::net::proto::Protocol;
-use crate::cluster_dict;
 
 use super::entity::{
     self, AnyComponent, AnyEntity, BindError, Component, ComponentKey, ComponentSchema, ComponentState, EncodedCall, Entity,
@@ -55,12 +55,13 @@ use super::slot::{SlotKey, Slots};
 use super::io_invalid_data;
 use super::client;
 
+use cluster::{ClusterAccountCall, ClusterCall, ClusterMove, ClusterMoveAnswer};
 use element::{LoginKey, SessionKey};
 
 pub use event::{
     Event, IoErrorEvent, LoginEvent, DisconnectedEvent, Disconnection, EnableEntitiesEvent, BaseMethodEvent,
     CellMethodEvent, AvatarUpdateEvent, EnteredEvent, ComponentMethodEvent, NrlToCellEvent, GlobalHostedEvent,
-    GlobalCallEvent, GlobalMovedEvent, GlobalLostEvent, BaseLostEvent,
+    GlobalCallEvent, GlobalMovedEvent, GlobalLostEvent, AccountCallEvent, BaseLostEvent,
 };
 
 
@@ -86,7 +87,7 @@ const FIRST_LOCAL_ENTITY_ID: u32 = 0x7F00_0000;
 /// [`App::push_resource`]. Like the captured server's, whose fragments go up to 9.8 KB.
 const RESOURCE_FRAGMENT_SIZE: usize = 8192;
 
-/// The most bytes a call of a global or its state may take, a bundle being sent at once with no
+/// The most bytes a call, or the state of a global, may take, a bundle being sent at once with no
 /// flow control. Our choice.
 const CLUSTER_DATA_MAX_LEN: usize = 1 << 20;
 
@@ -178,6 +179,9 @@ pub struct App {
     cluster_globals: HashMap<GlobalId, String>,
     /// The globals it hosts, by name.
     cluster_hosted: HashMap<String, HostedGlobal>,
+    /// The accounts whose client is here or on its way, by id, each with how many times it was
+    /// hosted without leaving since.
+    cluster_accounts: HashMap<AccountId, u32>,
     /// The other bases that it told something, or that did, by their address.
     cluster_peers: HashMap<SocketAddr, ClusterPeer>,
     /// The socket the bases talk on.
@@ -272,6 +276,7 @@ impl App {
             cluster_lease_end: Instant::now() + LEASE_DURATION,
             cluster_globals: HashMap::new(),
             cluster_hosted: HashMap::new(),
+            cluster_accounts: HashMap::new(),
             cluster_peers: HashMap::new(),
             cluster_socket: peer_socket,
             cluster_protocol: Protocol::new(),
@@ -937,14 +942,17 @@ impl App {
     /// Forget the clients unheard for [`CLIENT_TIMEOUT`], each with an
     /// [`Event::Disconnected`].
     fn time_out_clients(&mut self) {
+
         let now = Instant::now();
         let gone = self.client_keys.values()
             .copied()
             .filter(|key| self.clients.get(key.slot).is_some_and(|state| now.duration_since(state.heard) >= CLIENT_TIMEOUT))
             .collect::<Vec<_>>();
+
         for client in gone {
             self.disconnected(client, Disconnection::Timeout);
         }
+
     }
 
     /// Forget a client gone, telling it with an [`Event::Disconnected`].
@@ -1228,7 +1236,7 @@ impl App {
 
         let dispatch = self.dispatch.entity_from_id(entity_type_id)
             .ok_or_else(|| io_invalid_data(format_args!("unknown entity type: {entity_type_id}")))?;
-        
+
         self.outbox.client(client.addr, &mut self.protocol, &self.socket)?.write(
             client::element::CreateBasePlayer {
                 entity_id: entity_id.0,
@@ -1249,7 +1257,7 @@ impl App {
 
         let dispatch = self.dispatch.entity_from_id(entity_type_id)
             .ok_or_else(|| io_invalid_data(format_args!("unknown entity type: {entity_type_id}")))?;
-        
+
         if !D::check(&dispatch.data_ty) {
             return Err(io_invalid_data(format_args!("{} is not the data of a {}", std::any::type_name_of_val(&entity_data), T::NAME)));
         }
@@ -2556,41 +2564,6 @@ struct GlobalMove {
     calls: Vec<ClusterCall>,
 }
 
-cluster_dict! {
-    /// A base calls a global hosted by the one it tells.
-    #[derive(Debug)]
-    struct ClusterCall {
-        /// The name of the global.
-        name: String,
-        /// Whether it comes from a base that no longer hosts it, and is not to be sent on again.
-        forwarded: bool,
-        /// The call, encoded.
-        data: Vec<u8>,
-    }
-}
-
-cluster_dict! {
-    /// A base asks the one it tells to host a global of its own, which keeps it until answered.
-    #[derive(Debug)]
-    struct ClusterMove {
-        /// The name of the global.
-        name: String,
-        /// Its state, encoded.
-        state: Vec<u8>,
-    }
-}
-
-cluster_dict! {
-    /// The answer to a [`ClusterMove`].
-    #[derive(Debug, Clone)]
-    struct ClusterMoveAnswer {
-        /// The name of the global.
-        name: String,
-        /// Whether the base answering now hosts it.
-        moved: bool,
-    }
-}
-
 /// The cluster it is in: its lease in the database, renewed as it works, and what its bases tell
 /// each other.
 impl App {
@@ -2677,10 +2650,26 @@ impl App {
                     warn!(%base, "Failed to tell the database the status: {e}");
                     self.cluster_next_renewal = Instant::now() + CLUSTER_RENEW_RETRY;
                 }
+                self.cluster_tell_accounts(base);
             }
             Err(e) => {
                 warn!("Failed to join the database again: {e}");
                 self.cluster_next_renewal = Instant::now() + CLUSTER_RENEW_RETRY;
+            }
+        }
+    }
+
+    /// Tell the database that the accounts here are on this base, joined again, but those whose
+    /// client went to another one meanwhile.
+    fn cluster_tell_accounts(&mut self, base: BaseId) {
+        for &account_id in self.cluster_accounts.keys() {
+            let told = match self.database.client_base(account_id) {
+                Ok(None) => self.database.client_move(account_id, base).map(|_| ()),
+                Ok(Some(_)) => Ok(()),
+                Err(e) => Err(e),
+            };
+            if let Err(e) = told {
+                warn!(%account_id, "Failed to tell the database where an account is: {e}");
             }
         }
     }
@@ -2887,6 +2876,10 @@ impl App {
                     if let Some(host) = if answer.moved { Some(base) } else { self.cluster_id } {
                         self.cluster_end_move(&answer.name, host);
                     }
+                }
+                NextElementReader::Element(element) if element.id() == ClusterAccountCall::ID => {
+                    let call = element.read_simple::<ClusterAccountCall>()?.element;
+                    self.cluster_receive_account_call(call)?;
                 }
                 NextElementReader::Element(element) => {
                     return Err(io_invalid_data(format_args!("unexpected element #{} from the base {base}", element.id())));
@@ -3140,7 +3133,100 @@ impl App {
 
 }
 
-/// Encode a call of a global or its state, unless too large, see [`CLUSTER_DATA_MAX_LEN`].
+/// The accounts of the cluster, each called by its id on the base its client is on, as the
+/// database tells: see the `cluster` section of [`entity_schema!`]. It is up to the caller to tell
+/// which accounts are here.
+///
+/// ```text
+///   base A                       base B                    database
+///     │                            │ host_account(7) ──────▶│ 7 is on B
+///     │ call_account(7) ───────────────────────────────────▶│ where is 7?
+///     ├── ClusterAccountCall ─────▶│ Event::AccountCall     │
+/// ```
+///
+/// [`entity_schema!`]: crate::entity_schema
+impl App {
+
+    /// The client of this account is here, or on its way: the calls to the account come here from
+    /// now on. It is to be told gone as many times, see [`Self::leave_account`], as one may come
+    /// here again before the former left.
+    pub fn host_account(&mut self, account_id: AccountId) -> io::Result<()> {
+        if let Some(base) = self.cluster_id {
+            self.database.client_move(account_id, base)?;
+        }
+        *self.cluster_accounts.entry(account_id).or_default() += 1;
+        Ok(())
+    }
+
+    /// A client of this account is no longer here, see [`Self::host_account`]: gone, or on another
+    /// base, which already told so.
+    pub fn leave_account(&mut self, account_id: AccountId) {
+
+        let Some(times) = self.cluster_accounts.get_mut(&account_id) else { return };
+        *times -= 1;
+        if *times != 0 {
+            return;
+        }
+
+        self.cluster_accounts.remove(&account_id);
+        if let Some(base) = self.cluster_id {
+            if let Err(e) = self.database.client_remove(account_id, base) {
+                warn!(%account_id, "Failed to tell the database that an account left: {e}");
+            }
+        }
+
+    }
+
+    /// Call the account of this id on the base its client is on, maybe this one, which gets an
+    /// [`Event::AccountCall`]. The call is dropped if it has no client.
+    ///
+    /// The calls from a base to another arrive in order, each at most once. One made as the
+    /// client moves may arrive after later ones.
+    pub fn call_account(&mut self, account_id: AccountId, call: &impl SimpleCodec) -> io::Result<()> {
+        let data = encode_cluster_data(call)?;
+        self.cluster_send_account_call(ClusterAccountCall { account_id, forwarded: false, data })
+    }
+
+    /// A base calls an account it believes here: it is, or its client went to another base, to
+    /// which the call is sent on, once.
+    fn cluster_receive_account_call(&mut self, call: ClusterAccountCall) -> io::Result<()> {
+        if self.cluster_accounts.contains_key(&call.account_id) {
+            self.cluster_take_account_call(call);
+            Ok(())
+        } else if call.forwarded {
+            debug!(account_id = %call.account_id, "Ignored a call to an account: not here");
+            Ok(())
+        } else {
+            self.cluster_send_account_call(ClusterAccountCall { forwarded: true, ..call })
+        }
+    }
+
+    /// Send a call to the base of its account, maybe this one.
+    fn cluster_send_account_call(&mut self, call: ClusterAccountCall) -> io::Result<()> {
+        match self.database.client_base(call.account_id)? {
+            Some(base) if Some(base) != self.cluster_id => self.cluster_send(base, call),
+            None if !self.cluster_accounts.contains_key(&call.account_id) => {
+                debug!(account_id = %call.account_id, "Ignored a call to an account: it has no client");
+                Ok(())
+            }
+            _ => {
+                self.cluster_take_account_call(call);
+                Ok(())
+            }
+        }
+    }
+
+    /// Give a call to an account here.
+    fn cluster_take_account_call(&mut self, call: ClusterAccountCall) {
+        self.events.push_back(Event::AccountCall(AccountCallEvent {
+            account_id: call.account_id,
+            data: call.data,
+        }));
+    }
+
+}
+
+/// Encode a call or the state of a global, unless too large, see [`CLUSTER_DATA_MAX_LEN`].
 fn encode_cluster_data(value: &impl SimpleCodec) -> io::Result<Vec<u8>> {
 
     let mut data = Vec::new();
@@ -3167,21 +3253,6 @@ impl Drop for App {
             }
         }
     }
-}
-
-impl SimpleElement for ClusterCall {
-    const ID: u8 = 0x00;
-    const LEN: ElementLength = ElementLength::Variable32;
-}
-
-impl SimpleElement for ClusterMove {
-    const ID: u8 = 0x01;
-    const LEN: ElementLength = ElementLength::Variable32;
-}
-
-impl SimpleElement for ClusterMoveAnswer {
-    const ID: u8 = 0x02;
-    const LEN: ElementLength = ElementLength::Variable16;
 }
 
 #[cfg(test)]
@@ -3263,6 +3334,13 @@ mod tests {
     fn next_call(others: &mut [&mut App], app: &mut App) -> String {
         let Event::GlobalCall(event) = next_event(others, app) else { panic!("not a call") };
         assert_eq!(event.name, "queue");
+        SimpleCodec::read(&mut &event.data[..]).unwrap()
+    }
+
+    /// The next call the last app gets for the account 7, whose calls are strings here.
+    fn next_account_call(others: &mut [&mut App], app: &mut App) -> String {
+        let Event::AccountCall(event) = next_event(others, app) else { panic!("not a call") };
+        assert_eq!(event.account_id, AccountId(7));
         SimpleCodec::read(&mut &event.data[..]).unwrap()
     }
 
@@ -3426,6 +3504,46 @@ mod tests {
         assert!(matches!(next_event(&mut [&mut first], &mut second), Event::GlobalMoved(_)));
         second.cluster_next_renewal = Instant::now();
         assert!(second.work().is_none());
+
+    }
+
+    /// An account is called wherever its client is, the last base hosting it, from any base, even
+    /// one that believes it elsewhere. It stays with a base joining again.
+    #[test]
+    fn called_account() {
+
+        let mut database = MemoryDatabase::new();
+        let mut first = start(&database, 0);
+        let mut second = start(&database, 0);
+        let mut third = start(&database, 0);
+        let second_base = base_at(&database, port(&second));
+        let third_base = base_at(&database, port(&third));
+
+        first.call_account(AccountId(7), &"a".to_string()).unwrap();
+        assert!(first.work().is_none());
+
+        second.host_account(AccountId(7)).unwrap();
+        first.call_account(AccountId(7), &"b".to_string()).unwrap();
+        assert_eq!(next_account_call(&mut [&mut first], &mut second), "b");
+        second.call_account(AccountId(7), &"c".to_string()).unwrap();
+        assert_eq!(next_account_call(&mut [], &mut second), "c");
+
+        third.host_account(AccountId(7)).unwrap();
+        third.host_account(AccountId(7)).unwrap();
+        second.leave_account(AccountId(7));
+        third.leave_account(AccountId(7));
+        assert_eq!(database.client_base(AccountId(7)).unwrap(), Some(third_base));
+
+        let data = encode_cluster_data(&"d".to_string()).unwrap();
+        first.cluster_send(second_base, ClusterAccountCall { account_id: AccountId(7), forwarded: false, data }).unwrap();
+        assert_eq!(next_account_call(&mut [&mut first, &mut second], &mut third), "d");
+
+        database.base_leave(third_base).unwrap();
+        third.cluster_next_renewal = Instant::now();
+        assert!(matches!(next_event(&mut [], &mut third), Event::BaseLost(_)));
+        assert_eq!(database.client_base(AccountId(7)).unwrap(), Some(base_at(&database, port(&third))));
+        third.leave_account(AccountId(7));
+        assert_eq!(database.client_base(AccountId(7)).unwrap(), None);
 
     }
 

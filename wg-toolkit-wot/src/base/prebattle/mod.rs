@@ -40,17 +40,19 @@ use tracing::info;
 use wgtk::pickle::{self, Value as PickleValue};
 use wgtk::app::entity::{Bytes, EntityId};
 use wgtk::res::fs::ResFilesystem;
+use wgtk::db::AccountId;
 
 use crate::base::battle::{ArenaBonusType, ArenaGuiType, PlacedBot, PlacedLineup, Team};
 use crate::base::messenger::{ChatAction, BROADCAST_UNIT_MESSAGE};
 use crate::base::chat_command::{ChatCommand, ChatCommandLine};
 use crate::game::account_command::{RES_FAILURE, RES_SUCCESS};
-use crate::base::courier::{AccountCourier, AccountMail};
+use crate::base::courier::AccountCourier;
 use crate::game::item_descr::VehicleDescr;
 use crate::base::garage::role::PlayerRole;
 use crate::base::garage::player::Player;
 use crate::game::item_def::VehicleDef;
 use crate::base::account_entity_id;
+use crate::game::schema;
 
 use super::global::GlobalName;
 
@@ -204,7 +206,7 @@ pub struct PrebattleListing {
     /// Its creator's name.
     creator_name: String,
     /// Its creator's account id.
-    creator_id: u64,
+    creator_id: AccountId,
     /// When it was created, in seconds since the Unix epoch.
     created: f64,
     /// Its creator's comment.
@@ -232,7 +234,7 @@ pub enum PrebattleCommandOutcome {
     /// It was done.
     Done,
     /// It was done, kicking out the player of this account id.
-    Kicked(u64),
+    Kicked(AccountId),
     /// It was done, both teams now ready: its battle is to start.
     BattleDue,
     /// It was refused, for this reason.
@@ -434,7 +436,7 @@ impl Prebattle {
             vehicle_descr: Vec::new(),
         });
         prebattle.show(courier, prebattle.creator.id)?;
-        courier.mail(prebattle.creator.id, &AccountMail::Joined(prebattle.global_name()));
+        courier.tell(prebattle.creator.id, schema::AccountCluster::Joined { global: prebattle.global_name() });
 
         Ok(prebattle)
 
@@ -447,7 +449,7 @@ impl Prebattle {
 
     /// Show the prebattle to the account of one of its members, of this account id:
     /// joined, then its settings, members and teams' states, and its chat.
-    fn show(&self, courier: &mut AccountCourier<'_>, account_id: u64) -> io::Result<()> {
+    fn show(&self, courier: &mut AccountCourier<'_>, account_id: AccountId) -> io::Result<()> {
 
         let settings = pickled(&self.settings_entry());
         let roster = pickled(&self.roster_entry());
@@ -486,7 +488,7 @@ impl Prebattle {
             ("comment", PickleValue::from(self.settings.comment.as_str())),
             ("arenaVoipChannels", PickleValue::I64(self.settings.arena_voip as i64)),
             ("creator", PickleValue::from(self.creator.name.as_str())),
-            ("creatorDBID", PickleValue::I64(self.creator.id as i64)),
+            ("creatorDBID", PickleValue::I64(self.creator.id.0 as i64)),
             ("limits", self.limits_entry()),
             ("extraData", wgtk::pickle!({})),
         ])
@@ -544,7 +546,7 @@ impl Prebattle {
         }
     }
 
-    /// The player joins it, see [`Self::join`], told so by mail, or told why it can't.
+    /// The player joins it, see [`Self::join`], its base app told so, or told why it can't.
     fn join_call(&mut self, courier: &mut AccountCourier<'_>, player: Player) -> io::Result<PrebattleCallOutcome> {
 
         let account_id = player.id;
@@ -554,11 +556,11 @@ impl Prebattle {
 
         match self.join(courier, player)? {
             Ok(()) => {
-                courier.mail(account_id, &AccountMail::Joined(self.global_name()));
-                info!(account_id, prebattle = %self.id, "Joined a prebattle");
+                courier.tell(account_id, schema::AccountCluster::Joined { global: self.global_name() });
+                info!(%account_id, prebattle = %self.id, "Joined a prebattle");
             }
             Err(failure) => {
-                info!(account_id, prebattle = %self.id, "Refused a prebattle join: {failure:?}");
+                info!(%account_id, prebattle = %self.id, "Refused a prebattle join: {failure:?}");
                 courier.call([account_id], |account| account.onPrebattleJoinFailure(failure as u8))?;
             }
         }
@@ -567,14 +569,14 @@ impl Prebattle {
 
     }
 
-    /// The player of this account id leaves it, see [`Self::leave`], told so by mail: it
+    /// The player of this account id leaves it, see [`Self::leave`], its base app told so: it
     /// closes if it was its creator. A player not in it is told so too, only its base app
     /// believing it is: it was taken out while that one was lost, say.
-    fn leave_call(&mut self, courier: &mut AccountCourier<'_>, account_id: u64) -> io::Result<PrebattleCallOutcome> {
+    fn leave_call(&mut self, courier: &mut AccountCourier<'_>, account_id: AccountId) -> io::Result<PrebattleCallOutcome> {
 
         let creator_left = self.leave(courier, account_id)?;
-        courier.mail(account_id, &AccountMail::Left(self.global_name()));
-        info!(account_id, prebattle = %self.id, "Left a prebattle");
+        courier.tell(account_id, schema::AccountCluster::Left { global: self.global_name() });
+        info!(%account_id, prebattle = %self.id, "Left a prebattle");
 
         Ok(if creator_left { PrebattleCallOutcome::Closing } else { PrebattleCallOutcome::Done })
 
@@ -585,7 +587,7 @@ impl Prebattle {
     fn command_call(
         &mut self,
         courier: &mut AccountCourier<'_>,
-        account_id: u64,
+        account_id: AccountId,
         request_id: i16,
         command: PrebattleCommand,
     ) -> io::Result<PrebattleCallOutcome> {
@@ -601,12 +603,12 @@ impl Prebattle {
             PrebattleCommandOutcome::Done |
             PrebattleCommandOutcome::BattleDue => RES_SUCCESS,
             PrebattleCommandOutcome::Kicked(kicked) => {
-                info!(account_id, kicked, prebattle = %self.id, "Kicked a member out of a prebattle");
-                courier.mail(kicked, &AccountMail::Left(self.global_name()));
+                info!(%account_id, %kicked, prebattle = %self.id, "Kicked a member out of a prebattle");
+                courier.tell(kicked, schema::AccountCluster::Left { global: self.global_name() });
                 RES_SUCCESS
             }
             PrebattleCommandOutcome::Refused(why) => {
-                info!(account_id, prebattle = %self.id, "Refused a prebattle command: {why}");
+                info!(%account_id, prebattle = %self.id, "Refused a prebattle command: {why}");
                 RES_FAILURE
             }
         };
@@ -624,13 +626,13 @@ impl Prebattle {
     }
 
     /// The player of this account id came back from its battle, on its account: back
-    /// in it, if still in it, see [`Self::rejoin`], and else told by mail it left it.
-    fn back_call(&mut self, courier: &mut AccountCourier<'_>, account_id: u64) -> io::Result<PrebattleCallOutcome> {
+    /// in it, if still in it, see [`Self::rejoin`], and else its base app told it left it.
+    fn back_call(&mut self, courier: &mut AccountCourier<'_>, account_id: AccountId) -> io::Result<PrebattleCallOutcome> {
 
         if self.rejoin(courier, account_id)? {
-            info!(account_id, prebattle = %self.id, "Rejoined a prebattle after its battle");
+            info!(%account_id, prebattle = %self.id, "Rejoined a prebattle after its battle");
         } else {
-            courier.mail(account_id, &AccountMail::Left(self.global_name()));
+            courier.tell(account_id, schema::AccountCluster::Left { global: self.global_name() });
         }
 
         Ok(PrebattleCallOutcome::Done)
@@ -640,7 +642,7 @@ impl Prebattle {
     /// The client of the player of this account id is gone: it is taken out, from its
     /// account, see [`Self::remove`], or away in the battle, see [`Self::remove_away`],
     /// and it closes if it was its creator.
-    fn gone_call(&mut self, courier: &mut AccountCourier<'_>, account_id: u64) -> io::Result<PrebattleCallOutcome> {
+    fn gone_call(&mut self, courier: &mut AccountCourier<'_>, account_id: AccountId) -> io::Result<PrebattleCallOutcome> {
 
         let creator_left =
             if self.is_away(account_id) {
@@ -648,7 +650,7 @@ impl Prebattle {
             } else {
                 self.remove(courier, account_id)?
             };
-        info!(account_id, prebattle = %self.id, "Took a gone player out of a prebattle");
+        info!(%account_id, prebattle = %self.id, "Took a gone player out of a prebattle");
 
         Ok(if creator_left { PrebattleCallOutcome::Closing } else { PrebattleCallOutcome::Done })
 
@@ -688,7 +690,7 @@ impl Prebattle {
     pub fn command(
         &mut self,
         courier: &mut AccountCourier<'_>,
-        account_id: u64,
+        account_id: AccountId,
         command: PrebattleCommand,
     ) -> io::Result<PrebattleCommandOutcome> {
 
@@ -710,12 +712,12 @@ impl Prebattle {
     }
 
     /// The member of this account id, if in the prebattle on its account.
-    fn member(&self, account_id: u64) -> Option<&PrebattleMember> {
+    fn member(&self, account_id: AccountId) -> Option<&PrebattleMember> {
         self.members.iter().find(|member| member.account_id() == Some(account_id))
     }
 
     /// Whether the player of this account id is in it, on its account or away in its battle.
-    pub fn has_player(&self, account_id: u64) -> bool {
+    pub fn has_player(&self, account_id: AccountId) -> bool {
         self.members.iter().any(|member| member.player_id() == Some(account_id))
     }
 
@@ -723,7 +725,7 @@ impl Prebattle {
     fn ready(
         &mut self,
         courier: &mut AccountCourier<'_>,
-        account_id: u64,
+        account_id: AccountId,
         vehicle_id: i64,
         vehicle_descr: Vec<u8>,
     ) -> io::Result<PrebattleCommandOutcome> {
@@ -740,12 +742,12 @@ impl Prebattle {
     }
 
     /// The member of this account id, if in the prebattle on its account.
-    fn member_mut(&mut self, account_id: u64) -> Option<&mut PrebattleMember> {
+    fn member_mut(&mut self, account_id: AccountId) -> Option<&mut PrebattleMember> {
         self.members.iter_mut().find(|member| member.account_id() == Some(account_id))
     }
 
     /// Tell every member the state of the member of this account id.
-    fn tell_state(&self, courier: &mut AccountCourier<'_>, account_id: u64) -> io::Result<()> {
+    fn tell_state(&self, courier: &mut AccountCourier<'_>, account_id: AccountId) -> io::Result<()> {
         let Some(member) = self.member(account_id) else { return Ok(()) };
         self.tell(courier, PrebattleUpdate::PlayerState, &member.state_entry())
     }
@@ -757,12 +759,12 @@ impl Prebattle {
     }
 
     /// The account ids of its players on their accounts.
-    fn account_ids(&self) -> impl Iterator<Item = u64> + '_ {
+    fn account_ids(&self) -> impl Iterator<Item = AccountId> + '_ {
         self.members.iter().filter_map(PrebattleMember::account_id)
     }
 
     /// The member of this account id is no longer ready, keeping its vehicle.
-    fn not_ready(&mut self, courier: &mut AccountCourier<'_>, account_id: u64) -> io::Result<PrebattleCommandOutcome> {
+    fn not_ready(&mut self, courier: &mut AccountCourier<'_>, account_id: AccountId) -> io::Result<PrebattleCommandOutcome> {
 
         if let Some(member) = self.member_mut(account_id) {
             member.state = PrebattleAccountState::NOT_READY;
@@ -779,7 +781,7 @@ impl Prebattle {
     fn assign(
         &mut self,
         courier: &mut AccountCourier<'_>,
-        actor_id: u64,
+        actor_id: AccountId,
         roles: PrebattleRoles,
         member_id: EntityId,
         roster: PrebattleRoster,
@@ -857,7 +859,7 @@ impl Prebattle {
     fn kick(
         &mut self,
         courier: &mut AccountCourier<'_>,
-        actor_id: u64,
+        actor_id: AccountId,
         roles: PrebattleRoles,
         member_id: EntityId,
     ) -> io::Result<PrebattleCommandOutcome> {
@@ -919,7 +921,7 @@ impl Prebattle {
     /// Take the player of this account id out of the prebattle, if in it on its account,
     /// the others being told it left, see [`Self::remove_member`]. Whether it was its
     /// creator, the prebattle then to be closed, see [`Self::close`].
-    pub fn remove(&mut self, courier: &mut AccountCourier<'_>, account_id: u64) -> io::Result<bool> {
+    pub fn remove(&mut self, courier: &mut AccountCourier<'_>, account_id: AccountId) -> io::Result<bool> {
 
         if self.member(account_id).is_none() {
             return Ok(false);
@@ -1017,7 +1019,7 @@ impl Prebattle {
         &mut self,
         courier: &mut AccountCourier<'_>,
         fs: &ResFilesystem,
-        account_id: u64,
+        account_id: AccountId,
         request_id: u16,
         text: String,
     ) -> io::Result<()> {
@@ -1050,7 +1052,7 @@ impl Prebattle {
         &mut self,
         courier: &mut AccountCourier<'_>,
         fs: &ResFilesystem,
-        account_id: u64,
+        account_id: AccountId,
         request_id: u16,
         line: &str,
     ) -> io::Result<()> {
@@ -1081,7 +1083,7 @@ impl Prebattle {
         &mut self,
         courier: &mut AccountCourier<'_>,
         fs: &ResFilesystem,
-        account_id: u64,
+        account_id: AccountId,
         mut words: impl Iterator<Item = &'a str>,
     ) -> io::Result<Result<String, String>> {
 
@@ -1135,7 +1137,7 @@ impl Prebattle {
             id,
             control: PrebattleMemberControl::Bot,
             player: Player {
-                id: id.0.into(),
+                id: AccountId(id.0.into()),
                 name,
                 revision: 1,
                 role: PlayerRole::Player,
@@ -1157,7 +1159,7 @@ impl Prebattle {
     /// Take the player of this account id out of the prebattle, if in it on its account,
     /// telling it it left, the others too, see [`Self::remove_member`]. Whether it was
     /// its creator, the prebattle then to be closed, see [`Self::close`].
-    pub fn leave(&mut self, courier: &mut AccountCourier<'_>, account_id: u64) -> io::Result<bool> {
+    pub fn leave(&mut self, courier: &mut AccountCourier<'_>, account_id: AccountId) -> io::Result<bool> {
 
         let creator_left = self.remove(courier, account_id)?;
         courier.call([account_id], |account| account.onPrebattleLeft())?;
@@ -1168,12 +1170,12 @@ impl Prebattle {
     }
 
     /// Close the prebattle, its creator gone: the players left in it on their accounts
-    /// are kicked out, told why, and every player is told by mail it left it, those
+    /// are kicked out, told why, and every player's base app is told it left it, those
     /// away in its battle too.
     pub fn close(self, courier: &mut AccountCourier<'_>) -> io::Result<()> {
 
         for player_id in self.members.iter().filter_map(PrebattleMember::player_id) {
-            courier.mail(player_id, &AccountMail::Left(self.global_name()));
+            courier.tell(player_id, schema::AccountCluster::Left { global: self.global_name() });
         }
 
         courier.call(self.account_ids(), |account| account.onKickedFromPrebattle(PrebattleKickReason::CreatorLeft as u8))?;
@@ -1183,7 +1185,7 @@ impl Prebattle {
 
     /// Kick out the player of this account id, on its account, from a prebattle gone with
     /// its base app, as one closed: the client knows no better reason.
-    pub fn kick_from_lost(courier: &mut AccountCourier<'_>, account_id: u64) -> io::Result<()> {
+    pub fn kick_from_lost(courier: &mut AccountCourier<'_>, account_id: AccountId) -> io::Result<()> {
         courier.call([account_id], |account| account.onKickedFromPrebattle(PrebattleKickReason::CreatorLeft as u8))?;
         PrebattleChat::deinit(courier, [account_id])
     }
@@ -1191,7 +1193,7 @@ impl Prebattle {
     /// Who fights its battle, its members assigned and ready: its players' account ids,
     /// each with its vehicle's inventory id, and the battle's lineup with their teams
     /// and its bots.
-    pub fn lineup(&self) -> (Vec<(u64, i64)>, PlacedLineup) {
+    pub fn lineup(&self) -> (Vec<(AccountId, i64)>, PlacedLineup) {
 
         let mut players = Vec::new();
         let mut teams = HashMap::new();
@@ -1232,7 +1234,7 @@ impl Prebattle {
     /// tells, switched into it: they
     /// are away in it, their accounts gone, which the others are told, until they come
     /// back, see [`Self::rejoin`]. Both teams are not ready again.
-    pub fn battle_started(&mut self, courier: &mut AccountCourier<'_>, fights: impl Fn(u64) -> bool) -> io::Result<()> {
+    pub fn battle_started(&mut self, courier: &mut AccountCourier<'_>, fights: impl Fn(AccountId) -> bool) -> io::Result<()> {
 
         for member in &mut self.members {
             let fighting = member.account_id().is_some_and(&fights);
@@ -1256,7 +1258,7 @@ impl Prebattle {
     }
 
     /// Whether the player of this account id is away in its battle.
-    pub fn is_away(&self, player_id: u64) -> bool {
+    pub fn is_away(&self, player_id: AccountId) -> bool {
         self.members
             .iter()
             .any(|member| member.player.id == player_id && matches!(member.control, PrebattleMemberControl::InBattle))
@@ -1265,7 +1267,7 @@ impl Prebattle {
     /// The player of this account id, away in its battle, comes back to its account: it
     /// is a player of it again, not ready, its vehicle kept, which every member is told,
     /// and it is shown the prebattle. Whether it was away.
-    pub fn rejoin(&mut self, courier: &mut AccountCourier<'_>, player_id: u64) -> io::Result<bool> {
+    pub fn rejoin(&mut self, courier: &mut AccountCourier<'_>, player_id: AccountId) -> io::Result<bool> {
 
         let away = self.members
             .iter_mut()
@@ -1283,7 +1285,7 @@ impl Prebattle {
     /// The player of this account id, away in its battle, quit: it is taken out of the
     /// prebattle, see [`Self::remove_member`]. Whether it was its creator, the prebattle
     /// then to be closed, see [`Self::close`].
-    pub fn remove_away(&mut self, courier: &mut AccountCourier<'_>, player_id: u64) -> io::Result<bool> {
+    pub fn remove_away(&mut self, courier: &mut AccountCourier<'_>, player_id: AccountId) -> io::Result<bool> {
 
         let away = self.members
             .iter()
@@ -1436,7 +1438,7 @@ impl PrebattleListing {
             (9, PickleValue::from(self.comment.as_str())),
             (11, PickleValue::from(self.arena_type_id)),
             (12, PickleValue::from(self.round_length)),
-            (18, PickleValue::I64(self.creator_id as i64)),
+            (18, PickleValue::I64(self.creator_id.0 as i64)),
         ].into_iter().map(|(key, value)| (PickleValue::I64(key), value)).collect());
         PickleValue::Tuple(vec![
             PickleValue::F64(self.created),
@@ -1450,7 +1452,7 @@ impl PrebattleListing {
 impl PrebattleMember {
 
     /// Its player's account id, if a player on its account.
-    pub fn account_id(&self) -> Option<u64> {
+    pub fn account_id(&self) -> Option<AccountId> {
         match self.control {
             PrebattleMemberControl::Player => Some(self.player.id),
             PrebattleMemberControl::InBattle |
@@ -1459,7 +1461,7 @@ impl PrebattleMember {
     }
 
     /// Its player's account id, if a player, on its account or away in the battle.
-    pub fn player_id(&self) -> Option<u64> {
+    pub fn player_id(&self) -> Option<AccountId> {
         match self.control {
             PrebattleMemberControl::Player |
             PrebattleMemberControl::InBattle => Some(self.player.id),
@@ -1474,7 +1476,7 @@ impl PrebattleMember {
         PickleValue::Tuple(vec![
             PickleValue::I64(self.id.0.into()),
             PickleValue::from(self.player.name.as_str()),
-            PickleValue::I64(self.player.id as i64),
+            PickleValue::I64(self.player.id.0 as i64),
             wgtk::pickle!(([], [])),
             PickleValue::I64(self.roster.to_wire()),
             PickleValue::I64(self.state.bits().into()),
@@ -1575,7 +1577,7 @@ mod tests {
     use super::*;
 
     /// A member of a prebattle, of this id and name.
-    fn member(id: u64, name: &str, control: PrebattleMemberControl, state: PrebattleAccountState) -> PrebattleMember {
+    fn member(id: AccountId, name: &str, control: PrebattleMemberControl, state: PrebattleAccountState) -> PrebattleMember {
         PrebattleMember {
             id: account_entity_id(id),
             control,
@@ -1605,11 +1607,11 @@ mod tests {
                 arena_voip: PrebattleArenaVoip::Separate,
             },
             created: 1766533326.5,
-            creator: Player::new(4, "Creator", PlayerRole::Dev),
+            creator: Player::new(AccountId(4), "Creator", PlayerRole::Dev),
             members: vec![
-                member(4, "Creator", PrebattleMemberControl::InBattle, PrebattleAccountState::IN_BATTLE),
-                member(5, "Other", PrebattleMemberControl::Player, PrebattleAccountState::READY),
-                member(6, "Bot 1", PrebattleMemberControl::Bot, PrebattleAccountState::READY),
+                member(AccountId(4), "Creator", PrebattleMemberControl::InBattle, PrebattleAccountState::IN_BATTLE),
+                member(AccountId(5), "Other", PrebattleMemberControl::Player, PrebattleAccountState::READY),
+                member(AccountId(6), "Bot 1", PrebattleMemberControl::Bot, PrebattleAccountState::READY),
             ],
             team_states: [PrebattleTeamState::Ready, PrebattleTeamState::NotReady],
             next_bot: 2,
@@ -1622,12 +1624,12 @@ mod tests {
         assert_eq!(state.to_bytes(), bytes);
 
         let PrebattleState::Moved(moved) = state else { panic!("not moved") };
-        assert!(moved.is_away(4) && !moved.is_away(5));
+        assert!(moved.is_away(AccountId(4)) && !moved.is_away(AccountId(5)));
         assert_eq!(moved.members[0].roles, PrebattleRoles::TRAINING_CREATOR);
         assert_eq!(moved.team_states, [PrebattleTeamState::Ready, PrebattleTeamState::NotReady]);
 
         let (players, PlacedLineup::Prebattle { bots, .. }) = moved.lineup() else { panic!("no lineup") };
-        assert_eq!(players, [(5, 37)]);
+        assert_eq!(players, [(AccountId(5), 37)]);
         assert_eq!(bots[0].vehicle_descr, [1, 0, 255]);
 
     }

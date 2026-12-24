@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 use rusqlite::types::Type;
 
 use super::{
-    dead_base, other_version, BaseId, BasePublication, BaseRecord, BaseStatus, Database, GlobalId, GlobalRecord, PublishAddr,
+    dead_base, other_version, AccountId, BaseId, BasePublication, BaseRecord, BaseStatus, Database, GlobalId, GlobalRecord, PublishAddr,
     DEAD_BASE_WAIT, LEASE_DURATION,
 };
 
@@ -254,13 +254,13 @@ impl SqliteDatabase {
     }
 
     /// The base alive the client of this account is on, if any.
-    fn alive_client_base(connection: &Connection, account_id: u64) -> io::Result<Option<BaseId>> {
+    fn alive_client_base(connection: &Connection, account_id: AccountId) -> io::Result<Option<BaseId>> {
         connection
             .prepare_cached(
                 "SELECT base_id FROM clients JOIN bases ON bases.id = base_id
                 WHERE account_id = ?1 AND alive_until > unixepoch('subsec') * 1000",
             )
-            .and_then(|mut statement| statement.query_row([account_id as i64], |row| row.get(0).map(BaseId)).optional())
+            .and_then(|mut statement| statement.query_row([account_id.0 as i64], |row| row.get(0).map(BaseId)).optional())
             .map_err(database_error)
     }
 
@@ -464,11 +464,11 @@ impl Database for SqliteDatabase {
             .map_err(database_error)
     }
 
-    fn client_base(&mut self, account_id: u64) -> io::Result<Option<BaseId>> {
+    fn client_base(&mut self, account_id: AccountId) -> io::Result<Option<BaseId>> {
         Self::alive_client_base(&self.cluster_connection(), account_id)
     }
 
-    fn client_move(&mut self, account_id: u64, to: BaseId) -> io::Result<Option<BaseId>> {
+    fn client_move(&mut self, account_id: AccountId, to: BaseId) -> io::Result<Option<BaseId>> {
         self.write(|transaction| {
 
             Self::check_alive(transaction, to)?;
@@ -477,7 +477,7 @@ impl Database for SqliteDatabase {
             transaction
                 .execute(
                     "INSERT OR REPLACE INTO clients (account_id, base_id) VALUES (?1, ?2)",
-                    params![account_id as i64, to.0],
+                    params![account_id.0 as i64, to.0],
                 )
                 .map(|_| before)
                 .map_err(database_error)
@@ -485,9 +485,9 @@ impl Database for SqliteDatabase {
         })
     }
 
-    fn client_remove(&mut self, account_id: u64, base: BaseId) -> io::Result<()> {
+    fn client_remove(&mut self, account_id: AccountId, base: BaseId) -> io::Result<()> {
         self.cluster_connection()
-            .execute("DELETE FROM clients WHERE account_id = ?1 AND base_id = ?2", params![account_id as i64, base.0])
+            .execute("DELETE FROM clients WHERE account_id = ?1 AND base_id = ?2", params![account_id.0 as i64, base.0])
             .map(|_| ())
             .map_err(database_error)
     }

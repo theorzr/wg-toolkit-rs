@@ -21,8 +21,9 @@ use std::io;
 use flate2::write::ZlibEncoder;
 use flate2::Compression;
 
-use wgtk::app::entity::{Bytes, EntityKey};
 use wgtk::pickle::{self, Value as PickleValue};
+use wgtk::app::entity::{Bytes, EntityKey};
+use wgtk::db::AccountId;
 use wgtk::app::base;
 
 use crate::game::schema;
@@ -114,7 +115,7 @@ impl ChatAction {
     pub fn send_to_accounts(
         self,
         courier: &mut AccountCourier<'_>,
-        account_ids: impl IntoIterator<Item = u64>,
+        account_ids: impl IntoIterator<Item = AccountId>,
     ) -> io::Result<()> {
         courier.call(account_ids, |account| {
             account.messenger_onActionByServer_chat2(self.action_id, self.request_id, self.args)

@@ -15,11 +15,13 @@ use rsa::RsaPrivateKey;
 use wgtk::hub::{ClientState, HostedId, HostedState, HubLinkEvent};
 use wgtk::app::login::element::LoginError;
 use wgtk::net::socket::PacketSocket;
+use wgtk::net::codec::SimpleCodec;
 use wgtk::util::load::LoadMeter;
 use wgtk::app::login;
 
-use crate::base::{AccountMail, ClientHandover, Player};
+use crate::base::{ClientHandover, Player};
 use crate::database::WotDatabase;
+use crate::game::schema;
 use crate::CliResult;
 
 use super::account::{AccountChecker, AccountLogin, CheckedLogin};
@@ -241,9 +243,11 @@ impl LoginThread {
             }
         };
 
-        let again = AccountMail::LoggedInAgain.to_bytes();
-        if let Err(e) = self.link.call(HostedId::Client(account.id), again) {
-            warn!(account_id = account.id, "Failed to have the player's other client kicked: {e}");
+        let mut again = Vec::new();
+        let called = schema::AccountCluster::LoggedInAgain {}.write(&mut again)
+            .and_then(|()| self.link.call(HostedId::Client(account.id.0), again));
+        if let Err(e) = called {
+            warn!(account_id = %account.id, "Failed to have the player's other client kicked: {e}");
         }
 
         let player = Player::new(account.id, &account.name, account.role);
@@ -251,13 +255,13 @@ impl LoginThread {
             login_key: OsRng.next_u32(),
             addr: checked.addr,
             blowfish_key: checked.blowfish_key,
-            account_id: account.id,
+            account_id: account.id.0,
             name: account.name,
             real_base_app: None,
             app_state: ClientHandover::logged_in(player, settings, garage).to_bytes(),
         };
 
-        info!(addr = %client.addr, name = %client.name, account_id = client.account_id, "Accepted a login, handing the client to a base app");
+        info!(addr = %client.addr, name = %client.name, account_id = %client.account_id, "Accepted a login, handing the client to a base app");
         self.link.place(HostedState::Client(client.clone()), None, client);
 
     }

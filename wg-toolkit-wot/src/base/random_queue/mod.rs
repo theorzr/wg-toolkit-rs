@@ -3,14 +3,14 @@
 //! [`schema::RandomQueueCluster`], from base app to base app, the least loaded one
 //! hosting it at the first call, see [`App::call_global`]. It places each battle once full,
 //! or once its first player has waited long enough and enough players are there, see
-//! [`RandomQueueOptions`], and each player's base app is told to switch it there, through
-//! the hub, as are the answers to its players:
+//! [`RandomQueueOptions`], and each player's base app is told to switch it there, as it is
+//! told the answers to its player, see [`App::call_account`]:
 //!
 //! ```text
 //!   player's base app                              queue's base app
 //!   Enqueue, Dequeue      ->    call_global  ->    RandomQueue
 //!                                 "random_queue"     places a battle once due
-//!   switches the player   <-    hub          <-    AccountMail::Fight
+//!   switches the player   <-    call_account  <-    AccountCluster::Fight
 //!   to its battle                 account id
 //! ```
 //!
@@ -21,6 +21,7 @@
 //! starts again. If no other one takes it, it keeps it, or drops it once empty, the next
 //! call then hosting it again.
 //!
+//! [`App::call_account`]: wgtk::app::base::App::call_account
 //! [`App::call_global`]: wgtk::app::base::App::call_global
 
 pub mod schema;
@@ -29,6 +30,7 @@ use std::time::{Duration, Instant};
 
 use wgtk::pickle::Value as PickleValue;
 use wgtk::app::entity::Pickle;
+use wgtk::db::AccountId;
 
 use crate::game::item_def::VehicleClass;
 
@@ -68,7 +70,7 @@ pub struct RandomQueue {
 #[derive(Debug)]
 struct QueuedPlayer {
     /// The player's account id.
-    account_id: u64,
+    account_id: AccountId,
     /// The inventory id of the vehicle it is to fight in.
     vehicle_id: i64,
     /// The class of that vehicle.
@@ -114,13 +116,13 @@ impl RandomQueue {
     }
 
     /// Whether the player of this account id is in it.
-    pub fn has_player(&self, account_id: u64) -> bool {
+    pub fn has_player(&self, account_id: AccountId) -> bool {
         self.players.iter().any(|player| player.account_id == account_id)
     }
 
     /// The player of this account id enters it, to fight in its vehicle of this inventory
     /// id and this class. In it already, it enters it again, last.
-    pub fn enqueue(&mut self, account_id: u64, vehicle_id: i64, vehicle_class: VehicleClass) {
+    pub fn enqueue(&mut self, account_id: AccountId, vehicle_id: i64, vehicle_class: VehicleClass) {
         self.dequeue(account_id);
         self.players.push(QueuedPlayer {
             account_id,
@@ -132,7 +134,7 @@ impl RandomQueue {
     }
 
     /// The player of this account id leaves it, if in it.
-    pub fn dequeue(&mut self, account_id: u64) {
+    pub fn dequeue(&mut self, account_id: AccountId) {
         self.players.retain(|player| player.account_id != account_id);
     }
 
@@ -168,7 +170,7 @@ impl RandomQueue {
 
     /// The battle of this id is placed: take its players out, each as its account id and
     /// the inventory id of its vehicle.
-    pub fn take_fighters(&mut self, battle: u32) -> Vec<(u64, i64)> {
+    pub fn take_fighters(&mut self, battle: u32) -> Vec<(AccountId, i64)> {
         self.players
             .extract_if(.., |player| player.battle == Some(battle))
             .map(|player| (player.account_id, player.vehicle_id))
@@ -226,9 +228,14 @@ mod tests {
     fn queue(account_ids: impl IntoIterator<Item = u64>) -> RandomQueue {
         let mut queue = RandomQueue::default();
         for account_id in account_ids {
-            queue.enqueue(account_id, 10 * account_id as i64, VehicleClass::HeavyTank);
+            queue.enqueue(AccountId(account_id), 10 * account_id as i64, VehicleClass::HeavyTank);
         }
         queue
+    }
+
+    /// These players of [`queue`], as given for a battle.
+    fn fighters<const LEN: usize>(account_ids: [u64; LEN]) -> [(AccountId, i64); LEN] {
+        account_ids.map(|account_id| (AccountId(account_id), 10 * account_id as i64))
     }
 
     /// A battle waits for enough players, however long, then for more unless it is full.
@@ -252,10 +259,10 @@ mod tests {
         assert_eq!(queue.launch(6, &AT_ONCE), 4);
         assert!(!queue.is_battle_due(&AT_ONCE));
 
-        assert_eq!(queue.take_fighters(6), [(5, 50), (6, 60), (7, 70), (8, 80)]);
-        assert_eq!(queue.take_fighters(5), [(1, 10), (2, 20), (3, 30), (4, 40)]);
+        assert_eq!(queue.take_fighters(6), fighters([5, 6, 7, 8]));
+        assert_eq!(queue.take_fighters(5), fighters([1, 2, 3, 4]));
         assert_eq!(queue.len(), 1);
-        assert!(queue.has_player(9));
+        assert!(queue.has_player(AccountId(9)));
 
     }
 
@@ -266,11 +273,11 @@ mod tests {
 
         let mut queue = queue([1, 2]);
         queue.launch(5, &AT_ONCE);
-        queue.dequeue(2);
-        queue.enqueue(3, 30, VehicleClass::MediumTank);
+        queue.dequeue(AccountId(2));
+        queue.enqueue(AccountId(3), 30, VehicleClass::MediumTank);
 
-        assert_eq!(queue.take_fighters(5), [(1, 10)]);
-        assert!(queue.has_player(3));
+        assert_eq!(queue.take_fighters(5), fighters([1]));
+        assert!(queue.has_player(AccountId(3)));
 
     }
 
@@ -301,7 +308,7 @@ mod tests {
         let mut moved = RandomQueue::from_state(schema::RandomQueueState::read(&mut &data[..]).unwrap());
         assert!(moved.players.iter().all(|player| player.vehicle_class == VehicleClass::HeavyTank));
         assert_eq!(moved.launch(5, &AT_ONCE), 2);
-        assert_eq!(moved.take_fighters(5), [(2, 20), (1, 10)]);
+        assert_eq!(moved.take_fighters(5), fighters([2, 1]));
 
     }
 

@@ -3,6 +3,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use wgtk::db::AccountId;
+
 use super::role::PlayerRole;
 
 
@@ -10,7 +12,7 @@ use super::role::PlayerRole;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Player {
     /// Its account's id, its `databaseID`.
-    pub id: u64,
+    pub id: AccountId,
     /// Its account's name, which it logs in with.
     pub name: String,
     /// The revision of the account's data, which each update brings to the next.
@@ -23,7 +25,7 @@ impl Player {
 
     /// The player of this account id, name and role, its account's data at its first
     /// revision.
-    pub fn new(id: u64, name: &str, role: PlayerRole) -> Self {
+    pub fn new(id: AccountId, name: &str, role: PlayerRole) -> Self {
         Self {
             id,
             name: name.to_string(),

@@ -11,6 +11,7 @@ use std::io;
 use serde::{Deserialize, Serialize};
 
 use wgtk::res::fs::ResFilesystem;
+use wgtk::db::AccountId;
 
 use crate::game::arena_def::ArenaGameplay;
 use crate::game::item_descr::VehicleDescr;
@@ -48,7 +49,7 @@ pub enum PlacedLineup {
     /// A battle of a prebattle, see [`Lineup::Prebattle`].
     Prebattle {
         /// Each player's team, by its account id.
-        teams: HashMap<u64, Team>,
+        teams: HashMap<AccountId, Team>,
         /// Its bots.
         bots: Vec<PlacedBot>,
     },
@@ -174,7 +175,7 @@ mod tests {
     #[test]
     fn placements_round_trip() {
 
-        let lineup = PlacedLineup::Prebattle { teams: HashMap::from([(7, Team::Two)]), bots: Vec::new() };
+        let lineup = PlacedLineup::Prebattle { teams: HashMap::from([(AccountId(7), Team::Two)]), bots: Vec::new() };
         let placement = BattlePlacement::new(
             3,
             42,
@@ -189,7 +190,7 @@ mod tests {
         assert_eq!(read.id(), 3);
         assert_eq!(read.arena_type_id(), 42);
         assert_eq!(read.fighters(), 1);
-        assert!(matches!(read.lineup, PlacedLineup::Prebattle { ref teams, .. } if teams[&7] == Team::Two));
+        assert!(matches!(read.lineup, PlacedLineup::Prebattle { ref teams, .. } if teams[&AccountId(7)] == Team::Two));
 
     }
 

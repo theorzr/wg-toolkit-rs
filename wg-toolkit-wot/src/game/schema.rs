@@ -4,9 +4,11 @@
 use glam::{Vec3, Vec4};
 
 use wgtk::{component_schema, entity_schema, script_dict};
-use wgtk::app::entity::{BindError, Bytes, EntityId, Pickle};
+use wgtk::app::entity::{BindError, Bytes, EncodedCall, EntityId, Pickle};
 use wgtk::script::Value;
 use wgtk::app::base;
+
+use crate::base::GlobalName;
 
 
 /// Register every schema of this module with the given app.
@@ -116,6 +118,23 @@ entity_schema! {
             /// A chat action of the client, `MESSENGER_ACTION_IDS`, as its request of
             /// this id, see the prebattle's `chat` module.
             fn messenger_onActionByClient_chat2(action_id: i16, request_id: u16, args: ChatArgs);
+        }
+        cluster {
+            /// A call of one of its client's methods.
+            fn call(call: EncodedCall);
+            /// The data answering its command request of this id, compressed as the client
+            /// reads it, to stream to the client.
+            fn stream(request_id: i16, data: Vec<u8>);
+            /// Its player joined the global of this name, see the base app's `global` module.
+            fn joined(global: GlobalName);
+            /// Its player left the global of this name.
+            fn left(global: GlobalName);
+            /// Its player fights the battle of this id, placed on a base app, in its vehicle of
+            /// this inventory id: the base app of the account switches it there.
+            fn fight(battle: u32, vehicle_id: i64);
+            /// Its player logs in again, from another client, as the login app tells once it
+            /// checked its account: the client it has here is kicked.
+            fn logged_in_again();
         }
     }
 }

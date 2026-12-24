@@ -177,12 +177,12 @@ impl Accounts {
         if !created {
             return Ok(Self::verified(account, password));
         }
-        if account.id >= ACCOUNT_IDS {
-            warn!(name, account_id = account.id, "Refused an account: no account id left");
+        if account.id.0 >= ACCOUNT_IDS {
+            warn!(name, account_id = %account.id, "Refused an account: no account id left");
             return Ok(Err(LoginError::DatabaseGeneralFailure));
         }
 
-        info!(name, account_id = account.id, role = %account.role, "Created an account");
+        info!(name, account_id = %account.id, role = %account.role, "Created an account");
         Ok(Ok(account))
 
     }
@@ -197,7 +197,7 @@ impl Accounts {
             Ok(()) => Ok(account),
             Err(argon2::password_hash::Error::Password) => Err(LoginError::InvalidPassword),
             Err(e) => {
-                warn!(account_id = account.id, "Failed to check a password: {e}");
+                warn!(account_id = %account.id, "Failed to check a password: {e}");
                 Err(LoginError::DatabaseGeneralFailure)
             }
         }

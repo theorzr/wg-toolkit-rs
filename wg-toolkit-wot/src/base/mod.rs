@@ -54,7 +54,7 @@ use glam::Vec2;
 use wgtk::hub::{ClientState, GlobalState, HostedId, HostedState, HubLink, HubLinkEvent, Role};
 use wgtk::app::entity::{AnyComponent, AnyEntity, ComponentKey, EntityId, EntityKey, Pickle};
 use wgtk::pickle::{self, Value as PickleValue};
-use wgtk::db::{BaseStatus, PublishAddr};
+use wgtk::db::{AccountId, BaseStatus, PublishAddr};
 use wgtk::app::dispatch::MethodCall;
 use wgtk::net::socket::PacketSocket;
 use wgtk::res::fs::ResFilesystem;
@@ -105,16 +105,15 @@ use handover::BattleFighter;
 use courier::AccountCourier;
 use ballistics::gun::Gun;
 use debug::DebugChannels;
-use global::GlobalName;
 use garage::account;
 
 pub use garage::account::{DeliveredVehicle, Garage, GarageVehicle, Money};
 pub use garage::setting::{ClientSettingChanges, ClientSettings};
 pub use garage::role::PlayerRole;
 pub use handover::ClientHandover;
-pub use courier::AccountMail;
 pub use garage::player::Player;
 pub use debug::DebugChannel;
+pub use global::GlobalName;
 
 
 /// The version of what base apps tell each other: those of a cluster all have the same, a
@@ -324,12 +323,12 @@ pub struct BaseServer {
     accounts: HashMap<ClientKey, EntityKey<schema::Account>>,
     /// What the players not on their account yet are told once there, by account id: why
     /// they are back from a battle, say.
-    notices: HashMap<u64, String>,
+    notices: HashMap<AccountId, String>,
     /// The globals each of its players is in, on its account or away in a battle, by
-    /// account id, as they tell it, see [`AccountMail::Joined`].
-    globals_joined: HashMap<u64, Vec<GlobalName>>,
+    /// account id, as they tell it, see [`schema::AccountCluster::Joined`].
+    globals_joined: HashMap<AccountId, Vec<GlobalName>>,
     /// Since when each player entering the random queue waits for its answer, by account id.
-    enqueuing: HashMap<u64, Instant>,
+    enqueuing: HashMap<AccountId, Instant>,
     /// What it keeps of its players' requests to the training global: the calls made
     /// once out of their prebattle, see [`Self::leave_then_call_training`], and the
     /// lists sent, see [`Self::list_prebattles`].
@@ -362,7 +361,7 @@ pub enum PendingPlacement {
     /// A prebattle the training global created, whose creator is told if none hosts it.
     Prebattle {
         /// Its creator's account id.
-        creator_id: u64,
+        creator_id: AccountId,
     },
     /// A battle, whose fighters are switched there once placed.
     Battle(PendingBattle),
@@ -391,7 +390,7 @@ enum BattleStarter {
         id: EntityId,
         /// The inventory id of the vehicle each of its fighters fights in, by its account
         /// id.
-        fighters: HashMap<u64, i64>,
+        fighters: HashMap<AccountId, i64>,
     },
 }
 
@@ -814,6 +813,9 @@ impl BaseServer {
                         self.random_queue_lost();
                     }
                 }
+                base::Event::AccountCall(event) => {
+                    self.account_call(event.account_id, &event.data);
+                }
                 base::Event::BaseLost(event) => {
                     info!(base = %event.base, "Lost another base app");
                 }
@@ -843,13 +845,14 @@ impl BaseServer {
                 }
                 HubLinkEvent::Call { id, data } => {
                     match id {
-                        HostedId::Client(account_id) => self.receive_mail(account_id, &data),
+                        // From the login app, which is not in the cluster.
+                        HostedId::Client(account_id) => self.account_call(AccountId(account_id), &data),
                         HostedId::Global(name) => self.global_call(&name, &data),
                     }
                 }
                 HubLinkEvent::Lost { id } => {
                     match id {
-                        HostedId::Client(account_id) => self.client_lost(account_id),
+                        HostedId::Client(account_id) => self.client_lost(AccountId(account_id)),
                         HostedId::Global(name) => self.global_lost(&name),
                     }
                 }
@@ -867,18 +870,7 @@ impl BaseServer {
 
         let id = state.id();
         let base_app = match state {
-            HostedState::Client(client) => {
-
-                let told_addr = PublishAddr::told_addr(self.app.publish_addrs(), client.addr);
-                login_client(&client)
-                    .filter(|login_client| self.takes_client(login_client))
-                    .zip(told_addr)
-                    .map(|(login_client, told_addr)| {
-                        self.login_clients.insert(client.login_key, login_client);
-                        told_addr
-                    })
-
-            }
+            HostedState::Client(client) => self.host_client(&client),
             HostedState::Global(global) => {
                 self.host_global(&global).then_some(self.addr)
             }
@@ -890,30 +882,47 @@ impl BaseServer {
 
     }
 
-    /// A mail to the account of this account id, from another base app or from itself
-    /// through the hub, see [`AccountMail`]. A player said in a global but gone
+    /// Host a client the hub hands over, its account called here from now on. The address it is
+    /// to come to, or none if refused.
+    fn host_client(&mut self, client: &ClientState) -> Option<SocketAddrV4> {
+
+        let told_addr = PublishAddr::told_addr(self.app.publish_addrs(), client.addr)?;
+        let login_client = login_client(client).filter(|login_client| self.takes_client(login_client))?;
+
+        if let Err(e) = self.app.host_account(login_client.player.id) {
+            warn!(account_id = %login_client.player.id, "Refused a client: failed to tell the database it is here: {e}");
+            return None;
+        }
+
+        self.login_clients.insert(client.login_key, login_client);
+        Some(told_addr)
+
+    }
+
+    /// A call to the account of this account id, from another base app or from itself, see
+    /// [`schema::AccountCluster`]. A player said in a global but gone
     /// from here meanwhile is said gone to it. One out of its prebattle makes the call to
     /// the training global it left it for, see [`Self::leave_then_call_training`].
-    fn receive_mail(&mut self, account_id: u64, data: &[u8]) {
+    fn account_call(&mut self, account_id: AccountId, mut data: &[u8]) {
 
-        let mail = match AccountMail::from_bytes(data) {
-            Ok(mail) => mail,
+        let call = match schema::AccountCluster::read(&mut data) {
+            Ok(call) => call,
             Err(e) => {
-                warn!(account_id, "Failed to read a mail to an account: {e}");
+                warn!(%account_id, "Failed to read a call to an account: {e}");
                 return;
             }
         };
 
-        match mail {
-            AccountMail::Call(call) => {
-                let mut courier = AccountCourier::new(&mut self.app, &mut self.link);
+        match call {
+            schema::AccountCluster::Call { call } => {
+                let mut courier = AccountCourier::new(&mut self.app);
                 if let Err(e) = courier.deliver(account_id, &call) {
-                    warn!(account_id, "Failed to make a call of another base app: {e}");
+                    warn!(%account_id, "Failed to make a call of another base app: {e}");
                 }
             }
-            AccountMail::Stream { request_id, data } => {
+            schema::AccountCluster::Stream { request_id, data } => {
                 let Some(client) = self.account_client(account_id) else {
-                    debug!(account_id, "Ignored a stream to an account not here");
+                    debug!(%account_id, "Ignored a stream to an account not here");
                     return;
                 };
                 let Some(&account) = self.accounts.get(&client) else { return };
@@ -921,7 +930,7 @@ impl BaseServer {
                     warn!(%client, "Failed to stream to an account: {e}");
                 }
             }
-            AccountMail::Joined(name) => {
+            schema::AccountCluster::Joined { global: name } => {
                 if name == GlobalName::RandomQueue {
                     self.enqueuing.remove(&account_id);
                 }
@@ -934,13 +943,13 @@ impl BaseServer {
                     self.global_gone(name, account_id);
                 }
             }
-            AccountMail::Left(name) => {
+            schema::AccountCluster::Left { global: name } => {
                 self.left_global(account_id, name);
             }
-            AccountMail::Fight { battle, vehicle_id } => {
+            schema::AccountCluster::Fight { battle, vehicle_id } => {
                 self.fight(account_id, battle, vehicle_id);
             }
-            AccountMail::LoggedInAgain => {
+            schema::AccountCluster::LoggedInAgain {} => {
                 self.logged_in_again(account_id);
             }
         }
@@ -949,7 +958,7 @@ impl BaseServer {
 
     /// The player of this account id is no longer in the global of this name: out of its
     /// prebattle, it makes the call it left it for, if any.
-    fn left_global(&mut self, account_id: u64, name: GlobalName) {
+    fn left_global(&mut self, account_id: AccountId, name: GlobalName) {
 
         if let Some(joined) = self.globals_joined.get_mut(&account_id) {
             joined.retain(|joined_name| *joined_name != name);
@@ -968,7 +977,7 @@ impl BaseServer {
 
     /// The client of the player of this account id is gone with its base app: it is taken
     /// out of the queue and of the prebattle it is in here, if any, no one else telling them.
-    fn client_lost(&mut self, account_id: u64) {
+    fn client_lost(&mut self, account_id: AccountId) {
 
         if self.random_queue.as_ref().is_some_and(|queue| queue.has_player(account_id)) {
             self.call_random_queue(RandomQueueCluster::Gone { account_id });
@@ -1046,7 +1055,7 @@ impl BaseServer {
     /// clients showing it, and may enter it again.
     fn random_queue_lost(&mut self) {
         for account_id in self.players_in(GlobalName::RandomQueue) {
-            info!(account_id, "Took a player out of the lost random queue");
+            info!(%account_id, "Took a player out of the lost random queue");
             self.left_global(account_id, GlobalName::RandomQueue);
             self.kick_from_random_queue(account_id);
         }
@@ -1054,7 +1063,7 @@ impl BaseServer {
 
     /// The account ids of the players here in the global of this name, or away from it in a
     /// battle.
-    fn players_in(&self, name: GlobalName) -> Vec<u64> {
+    fn players_in(&self, name: GlobalName) -> Vec<AccountId> {
         self.globals_joined.iter()
             .filter(|(_, joined)| joined.contains(&name))
             .map(|(&account_id, _)| account_id)
@@ -1063,7 +1072,7 @@ impl BaseServer {
 
     /// Show the player of this account id, if on its account here, that it is no longer in
     /// the queue.
-    fn kick_from_random_queue(&mut self, account_id: u64) {
+    fn kick_from_random_queue(&mut self, account_id: AccountId) {
 
         let account = self.account_client(account_id).and_then(|client| self.accounts.get(&client).copied());
         let Some(account) = account else { return };
@@ -1071,7 +1080,7 @@ impl BaseServer {
         let kicked = self.app.entity(account)
             .and_then(|mut account| account.onKickedFromQueue(RANDOM_QUEUE_TYPE));
         if let Err(e) = kicked {
-            warn!(account_id, "Failed to kick a player from the random queue: {e}");
+            warn!(%account_id, "Failed to kick a player from the random queue: {e}");
         }
 
     }
@@ -1090,9 +1099,9 @@ impl BaseServer {
         }
 
         for account_id in self.players_in(name) {
-            info!(account_id, prebattle = %id, "Took a player out of a lost prebattle");
+            info!(%account_id, prebattle = %id, "Took a player out of a lost prebattle");
             if let Err(e) = self.tell_prebattle_lost(account_id) {
-                warn!(account_id, "Failed to tell a player its prebattle is lost: {e}");
+                warn!(%account_id, "Failed to tell a player its prebattle is lost: {e}");
             }
             self.left_global(account_id, name);
         }
@@ -1138,12 +1147,12 @@ impl BaseServer {
 
     /// Kick the player of this account id out of its prebattle, gone, on its client, if on
     /// its account, and tell it why, see [`PREBATTLE_LOST_TEXT`].
-    fn tell_prebattle_lost(&mut self, account_id: u64) -> io::Result<()> {
+    fn tell_prebattle_lost(&mut self, account_id: AccountId) -> io::Result<()> {
 
         let Some(client) = self.account_client(account_id) else { return Ok(()) };
         let Some(&account) = self.accounts.get(&client) else { return Ok(()) };
 
-        let mut courier = AccountCourier::new(&mut self.app, &mut self.link);
+        let mut courier = AccountCourier::new(&mut self.app);
         Prebattle::kick_from_lost(&mut courier, account_id)?;
 
         let notification = popup_notification("Training room lost", PREBATTLE_LOST_TEXT);
@@ -1422,7 +1431,7 @@ impl BaseServer {
             blowfish_key: blowfish_key.to_vec(),
             name: player.name.clone(),
             real_base_app: None,
-            account_id: player.id,
+            account_id: player.id.0,
             app_state: handover.to_bytes(),
         })
 
@@ -1468,7 +1477,7 @@ impl BaseServer {
     fn switch_handed_over(&mut self, client: ClientKey, base_app: SocketAddrV4) {
 
         if let Some(player) = self.players.remove(&client) {
-            self.link.gone(HostedId::Client(player.id));
+            self.client_gone(player.id);
             self.globals_joined.remove(&player.id);
             self.notices.remove(&player.id);
             self.training_requests.take_after_leave(player.id);
@@ -1573,16 +1582,22 @@ impl BaseServer {
     /// Forget a client handed over that isn't to log in anymore, already out of those
     /// awaited: it is no longer here, nor in its globals.
     fn forget_login_client(&mut self, login_client: LoginClient) {
-        self.link.gone(HostedId::Client(login_client.player.id));
+        self.client_gone(login_client.player.id);
         for name in login_client.globals_joined {
             self.global_gone(name, login_client.player.id);
         }
     }
 
+    /// A client of this account is no longer here, which the hub and the database are told.
+    fn client_gone(&mut self, account_id: AccountId) {
+        self.link.gone(HostedId::Client(account_id.0));
+        self.app.leave_account(account_id);
+    }
+
     /// The player of this account id logs in again from another client, on any base app of
     /// the cluster: the client it has here is kicked, or refused if it hasn't logged in to
     /// this base app yet.
-    fn logged_in_again(&mut self, account_id: u64) {
+    fn logged_in_again(&mut self, account_id: AccountId) {
 
         let replaced = self.login_clients
             .extract_if(|_, login_client| login_client.player.id == account_id)
@@ -1590,7 +1605,7 @@ impl BaseServer {
             .collect::<Vec<_>>();
 
         for login_client in replaced {
-            info!(addr = %login_client.addr, account_id, "Forgot a client: its player logged in again");
+            info!(addr = %login_client.addr, %account_id, "Forgot a client: its player logged in again");
             self.forget_login_client(login_client);
         }
 
@@ -1600,14 +1615,14 @@ impl BaseServer {
 
     /// Kick the clients of the player of this account id, logging in again from another:
     /// told why, then forgotten.
-    fn kick(&mut self, account_id: u64) {
+    fn kick(&mut self, account_id: AccountId) {
         let kicked = self.players.iter()
             .filter(|(_, player)| player.id == account_id)
             .map(|(&client, _)| client)
             .collect::<Vec<_>>();
         for client in kicked {
             self.kick_client(client, KICKED_LOGGED_IN_AGAIN);
-            info!(%client, account_id, "Kicked a client: its player logged in again");
+            info!(%client, %account_id, "Kicked a client: its player logged in again");
         }
     }
 
@@ -1645,7 +1660,7 @@ impl BaseServer {
 
         if let Some(player) = self.players.remove(&client) {
 
-            self.link.gone(HostedId::Client(player.id));
+            self.client_gone(player.id);
             self.training_requests.take_after_leave(player.id);
             self.enqueuing.remove(&player.id);
             self.notices.remove(&player.id);
@@ -1665,7 +1680,7 @@ impl BaseServer {
     }
 
     /// The client of the player of this account id, on its account here.
-    fn account_client(&self, account_id: u64) -> Option<ClientKey> {
+    fn account_client(&self, account_id: AccountId) -> Option<ClientKey> {
         self.accounts.keys()
             .copied()
             .find(|client| self.players.get(client).is_some_and(|player| player.id == account_id))
@@ -2024,7 +2039,7 @@ impl BaseServer {
         let diff = garage.bought_value(vehicle_id);
 
         self.database_writer.buy_vehicle(account_id, vehicle_id, delivered, price);
-        info!(%client, account_id, vehicle_id, ?price, "Sold a vehicle: {}", vehicle_def.name);
+        info!(%client, %account_id, vehicle_id, ?price, "Sold a vehicle: {}", vehicle_def.name);
 
         self.update(client, account, diff)?;
         if command.request_id != REQUEST_ID_NO_RESPONSE {
@@ -2175,13 +2190,13 @@ impl BaseServer {
 
         for account_id in unanswered {
 
-            info!(account_id, "Refused to enqueue a player: the random queue didn't answer");
+            info!(%account_id, "Refused to enqueue a player: the random queue didn't answer");
             self.call_random_queue(RandomQueueCluster::Gone { account_id });
 
             let failure = QueueJoinFailure::QueueFailure as u8;
-            let mut courier = AccountCourier::new(&mut self.app, &mut self.link);
+            let mut courier = AccountCourier::new(&mut self.app);
             if let Err(e) = courier.call([account_id], |account| account.onEnqueueFailure(RANDOM_QUEUE_TYPE, failure, String::new())) {
-                warn!(account_id, "Failed to refuse to enqueue a player: {e}");
+                warn!(%account_id, "Failed to refuse to enqueue a player: {e}");
             }
 
         }
@@ -2197,7 +2212,7 @@ impl BaseServer {
 
     /// A call to the random queue global, if it hosts it, see [`RandomQueue`]: the player
     /// is answered, and its base app told it entered or left it, see
-    /// [`AccountMail::Joined`].
+    /// [`schema::AccountCluster::Joined`].
     fn random_queue_call(&mut self, call: RandomQueueCluster) {
 
         let Some(queue) = &mut self.random_queue else {
@@ -2205,18 +2220,18 @@ impl BaseServer {
             return;
         };
 
-        let mut courier = AccountCourier::new(&mut self.app, &mut self.link);
+        let mut courier = AccountCourier::new(&mut self.app);
         let answered = match call {
             RandomQueueCluster::Enqueue { account_id, vehicle_id, vehicle_class } => {
                 queue.enqueue(account_id, vehicle_id, vehicle_class);
-                info!(account_id, vehicle_id, queued = queue.len(), "Enqueued a player");
-                courier.mail(account_id, &AccountMail::Joined(GlobalName::RandomQueue));
+                info!(%account_id, vehicle_id, queued = queue.len(), "Enqueued a player");
+                courier.tell(account_id, schema::AccountCluster::Joined { global: GlobalName::RandomQueue });
                 courier.call([account_id], |account| account.onEnqueued(RANDOM_QUEUE_TYPE))
             }
             RandomQueueCluster::Dequeue { account_id } => {
                 queue.dequeue(account_id);
-                info!(account_id, queued = queue.len(), "Dequeued a player");
-                courier.mail(account_id, &AccountMail::Left(GlobalName::RandomQueue));
+                info!(%account_id, queued = queue.len(), "Dequeued a player");
+                courier.tell(account_id, schema::AccountCluster::Left { global: GlobalName::RandomQueue });
                 courier.call([account_id], |account| account.onDequeued(RANDOM_QUEUE_TYPE))
             }
             RandomQueueCluster::Info { account_id } => {
@@ -2224,7 +2239,7 @@ impl BaseServer {
             }
             RandomQueueCluster::Gone { account_id } => {
                 queue.dequeue(account_id);
-                info!(account_id, queued = queue.len(), "Dequeued a player gone");
+                info!(%account_id, queued = queue.len(), "Dequeued a player gone");
                 Ok(())
             }
         };
@@ -2487,7 +2502,7 @@ impl BaseServer {
     }
 
     /// The hub answered the placement of this battle: each fighter's base app is
-    /// told to switch it there, see [`AccountMail::Fight`], its prebattle that they are
+    /// told to switch it there, see [`schema::AccountCluster::Fight`], its prebattle that they are
     /// away in it. Placed nowhere, the queue's fighters wait for another one, a prebattle's
     /// teams are not ready.
     fn battle_placed(&mut self, pending: PendingBattle, placed: bool) {
@@ -2515,7 +2530,7 @@ impl BaseServer {
                 }
 
                 let Some(prebattle) = self.prebattles.get_mut(&id) else { return };
-                let mut courier = AccountCourier::new(&mut self.app, &mut self.link);
+                let mut courier = AccountCourier::new(&mut self.app);
                 let told =
                     if placed {
                         prebattle.battle_started(&mut courier, |account_id| fighters.contains_key(&account_id))
@@ -2535,12 +2550,12 @@ impl BaseServer {
 
     /// Have the base apps of these players switch them to the battle of this id, placed,
     /// each given as its account id and the inventory id of its vehicle.
-    fn send_fighters(&mut self, battle: u32, fighters: impl IntoIterator<Item = (u64, i64)>) {
+    fn send_fighters(&mut self, battle: u32, fighters: impl IntoIterator<Item = (AccountId, i64)>) {
 
-        let mut courier = AccountCourier::new(&mut self.app, &mut self.link);
+        let mut courier = AccountCourier::new(&mut self.app);
         let mut sent = 0;
         for (account_id, vehicle_id) in fighters {
-            courier.mail(account_id, &AccountMail::Fight { battle, vehicle_id });
+            courier.tell(account_id, schema::AccountCluster::Fight { battle, vehicle_id });
             sent += 1;
         }
 
@@ -2551,12 +2566,12 @@ impl BaseServer {
     /// The player of this account id fights the battle of this id in its vehicle of this
     /// inventory id, if on its account here: placed on the battle's base app, see
     /// [`Self::place_client`]. It is out of the queue, if it comes from it.
-    fn fight(&mut self, account_id: u64, battle: u32, vehicle_id: i64) {
+    fn fight(&mut self, account_id: AccountId, battle: u32, vehicle_id: i64) {
         self.left_global(account_id, GlobalName::RandomQueue);
         if let Some(client) = self.account_client(account_id) {
             self.place_client(client, Some(BattleFighter::new(battle, vehicle_id)));
         } else {
-            debug!(account_id, battle, "Ignored a fight: its player isn't on its account here");
+            debug!(%account_id, battle, "Ignored a fight: its player isn't on its account here");
         }
     }
 
@@ -2694,7 +2709,7 @@ impl BaseServer {
     }
 
     /// The prebattle the player of this account id is in, as its global told it.
-    fn prebattle_of(&self, account_id: u64) -> Option<EntityId> {
+    fn prebattle_of(&self, account_id: AccountId) -> Option<EntityId> {
         self.globals_joined.get(&account_id)?
             .iter()
             .find_map(|name| match name {
@@ -2722,7 +2737,7 @@ impl BaseServer {
     /// Make this call to the training global for the player of this account id, once it
     /// left its prebattle, if in one: the prebattle's global then tells the player it
     /// left before another tells it it joined, see [`Self::receive_mail`].
-    fn leave_then_call_training(&mut self, account_id: u64, call: TrainingCall) {
+    fn leave_then_call_training(&mut self, account_id: AccountId, call: TrainingCall) {
         match self.prebattle_of(account_id) {
             Some(prebattle) => {
                 self.call_global(GlobalName::Prebattle(prebattle), PrebattleCall::Leave { account_id }.to_bytes());
@@ -2802,7 +2817,7 @@ impl BaseServer {
 
     /// The player of this account id came back from a battle, on its account: the
     /// globals it is in are told, see [`Self::global_back`].
-    fn back_to_globals(&mut self, account_id: u64) {
+    fn back_to_globals(&mut self, account_id: AccountId) {
         let joined = self.globals_joined.get(&account_id).cloned().unwrap_or_default();
         for name in joined {
             self.global_back(name, account_id);
@@ -2811,7 +2826,7 @@ impl BaseServer {
 
     /// Tell the global of this name that the player of this account id came back from
     /// a battle, on its account, for the kinds that care.
-    fn global_back(&mut self, name: GlobalName, account_id: u64) {
+    fn global_back(&mut self, name: GlobalName, account_id: AccountId) {
         match name {
             GlobalName::RandomQueue |
             GlobalName::Training |
@@ -2824,7 +2839,7 @@ impl BaseServer {
 
     /// Tell the global of this name that the client of the player of this account id is
     /// gone, for the kinds that care.
-    fn global_gone(&mut self, name: GlobalName, account_id: u64) {
+    fn global_gone(&mut self, name: GlobalName, account_id: AccountId) {
         match name {
             GlobalName::Training |
             GlobalName::Battle(_) => {}
@@ -2911,12 +2926,12 @@ impl BaseServer {
             }
         };
 
-        let mut courier = AccountCourier::new(&mut self.app, &mut self.link);
+        let mut courier = AccountCourier::new(&mut self.app);
         match Prebattle::create(&mut courier, &setup) {
             Ok(prebattle) => {
                 self.prebattles.insert(id, prebattle);
                 self.list_prebattle(id);
-                info!(prebattle = %id, creator = setup.creator().id, "Created a prebattle");
+                info!(prebattle = %id, creator = %setup.creator().id, "Created a prebattle");
                 true
             }
             Err(e) => {
@@ -3026,22 +3041,22 @@ impl BaseServer {
                 if training.is_listed(prebattle) {
                     self.call_global(GlobalName::Prebattle(prebattle), PrebattleCall::Join { player }.to_bytes());
                 } else {
-                    info!(account_id = player.id, %prebattle, "Refused a prebattle join: not listed");
+                    info!(account_id = %player.id, %prebattle, "Refused a prebattle join: not listed");
                     let failure = PrebattleJoinFailure::NotFound as u8;
-                    let mut courier = AccountCourier::new(&mut self.app, &mut self.link);
+                    let mut courier = AccountCourier::new(&mut self.app);
                     if let Err(e) = courier.call([player.id], |account| account.onPrebattleJoinFailure(failure)) {
-                        warn!(account_id = player.id, "Failed to refuse a prebattle join: {e}");
+                        warn!(account_id = %player.id, "Failed to refuse a prebattle join: {e}");
                     }
                 }
             }
             TrainingCall::List { account_id, request_id, args } => {
                 match training.list(&args) {
                     Ok(data) => {
-                        let mut courier = AccountCourier::new(&mut self.app, &mut self.link);
-                        courier.mail(account_id, &AccountMail::Stream { request_id, data });
+                        let mut courier = AccountCourier::new(&mut self.app);
+                        courier.tell(account_id, schema::AccountCluster::Stream { request_id, data });
                     }
                     Err(e) => {
-                        warn!(account_id, "Failed to list the prebattles: {e}");
+                        warn!(%account_id, "Failed to list the prebattles: {e}");
                     }
                 }
             }
@@ -3065,17 +3080,17 @@ impl BaseServer {
 
     /// The hub answered the placement of the prebattle of this creator's account
     /// id: its creator is told if none hosts it.
-    fn prebattle_placed(&mut self, creator_id: u64, placed: bool) {
+    fn prebattle_placed(&mut self, creator_id: AccountId, placed: bool) {
 
         if placed {
             return;
         }
 
-        info!(creator_id, "Refused a prebattle creation: no base app hosts it");
+        info!(%creator_id, "Refused a prebattle creation: no base app hosts it");
         let failure = PrebattleJoinFailure::CannotCreate as u8;
-        let mut courier = AccountCourier::new(&mut self.app, &mut self.link);
+        let mut courier = AccountCourier::new(&mut self.app);
         if let Err(e) = courier.call([creator_id], |account| account.onPrebattleJoinFailure(failure)) {
-            warn!(creator_id, "Failed to refuse a prebattle creation: {e}");
+            warn!(%creator_id, "Failed to refuse a prebattle creation: {e}");
         }
 
     }
@@ -3091,7 +3106,7 @@ impl BaseServer {
             return;
         };
 
-        let mut courier = AccountCourier::new(&mut self.app, &mut self.link);
+        let mut courier = AccountCourier::new(&mut self.app);
         match prebattle.call(&mut courier, &self.fs, call) {
             Ok(PrebattleCallOutcome::Done) => {
                 self.list_prebattle(id);
@@ -3125,7 +3140,7 @@ impl BaseServer {
         if players.is_empty() {
             info!(prebattle = %id, "Refused a prebattle's battle: no player ready");
             if let Some(prebattle) = self.prebattles.get_mut(&id) {
-                let mut courier = AccountCourier::new(&mut self.app, &mut self.link);
+                let mut courier = AccountCourier::new(&mut self.app);
                 if let Err(e) = prebattle.battle_refused(&mut courier) {
                     warn!(prebattle = %id, "Failed to tell a prebattle its battle was refused: {e}");
                 }
@@ -3137,7 +3152,7 @@ impl BaseServer {
         let map = played.unwrap_or_else(|| self.maps.draw(MapModes::TRAINING));
         if played.is_none() {
             let text = format!("The room's map or gameplay isn't played in training rooms here: the battle is on {}", self.maps.def(map).name);
-            let mut courier = AccountCourier::new(&mut self.app, &mut self.link);
+            let mut courier = AccountCourier::new(&mut self.app);
             if let Some(prebattle) = self.prebattles.get(&id) {
                 if let Err(e) = prebattle.tell_server_message(&mut courier, &text, true) {
                     warn!(prebattle = %id, "Failed to tell a prebattle its map: {e}");
@@ -3174,7 +3189,7 @@ impl BaseServer {
 
         let Some(prebattle) = self.prebattles.remove(&id) else { return };
 
-        let mut courier = AccountCourier::new(&mut self.app, &mut self.link);
+        let mut courier = AccountCourier::new(&mut self.app);
         if let Err(e) = prebattle.close(&mut courier) {
             warn!(prebattle = %id, "Failed to close a prebattle: {e}");
         }
@@ -3287,8 +3302,8 @@ fn invalid_data(message: &str) -> io::Error {
 }
 
 /// The entity id of the account of this id, see [`FIRST_ACCOUNT_ENTITY_ID`].
-fn account_entity_id(account_id: u64) -> EntityId {
-    EntityId(FIRST_ACCOUNT_ENTITY_ID.wrapping_add(account_id as u32))
+fn account_entity_id(account_id: AccountId) -> EntityId {
+    EntityId(FIRST_ACCOUNT_ENTITY_ID.wrapping_add(account_id.0 as u32))
 }
 
 /// The client the hub handed over, by a login app or a base app, if its blowfish key is
@@ -3483,12 +3498,12 @@ fn server_settings() -> Pickle {
 
 /// The `showGUI` context of a player's account, of this id: the server's time and the
 /// session's start, now, and no play time limits nor UI statistics.
-fn show_gui_ctx(account_id: u64) -> Pickle {
+fn show_gui_ctx(account_id: AccountId) -> Pickle {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
     Pickle(pickle_dict([
         ("aogasStartedAt", PickleValue::F64(now.as_secs_f64())),
         ("collectUiStats", PickleValue::Bool(false)),
-        ("databaseID", PickleValue::I64(account_id as i64)),
+        ("databaseID", PickleValue::I64(account_id.0 as i64)),
         ("isAogasEnabled", PickleValue::Bool(false)),
         ("logUXEvents", PickleValue::Bool(false)),
         ("serverUTC", PickleValue::F64(now.as_secs_f64())),
@@ -3524,13 +3539,13 @@ fn popup_notification(topic: &str, body: &str) -> String {
 /// A token of the given type for the player of this account id, to log into a web
 /// service: there are none, so it is empty, of the type the client expects, an int for
 /// the chat's.
-fn token_data(token_type: u8, account_id: u64) -> Pickle {
+fn token_data(token_type: u8, account_id: AccountId) -> Pickle {
     let token = match token_type {
         token_type::XMPPCS => PickleValue::I64(0),
         _ => PickleValue::Bytes(Vec::new()),
     };
     Pickle(pickle_dict([
-        ("databaseID", PickleValue::I64(account_id as i64)),
+        ("databaseID", PickleValue::I64(account_id.0 as i64)),
         ("token", token),
     ]))
 }

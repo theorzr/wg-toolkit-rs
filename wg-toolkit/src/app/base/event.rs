@@ -8,7 +8,7 @@ use glam::Vec3;
 use crate::app::entity::{AnyComponent, AnyEntity, ComponentKey, EntityId, EntityKey};
 use crate::app::client::element::NrlStream;
 use crate::app::dispatch::MethodCall;
-use crate::db::BaseId;
+use crate::db::{AccountId, BaseId};
 
 use super::ClientKey;
 
@@ -45,6 +45,8 @@ pub enum Event {
     GlobalMoved(GlobalMovedEvent),
     /// A global that this base called or hosted is lost.
     GlobalLost(GlobalLostEvent),
+    /// A base of the cluster, maybe this one, called an account whose client is here.
+    AccountCall(AccountCallEvent),
     /// Another base that this one talked with is gone, or can no longer be talked with.
     BaseLost(BaseLostEvent),
 }
@@ -219,6 +221,17 @@ pub struct GlobalMovedEvent {
 pub struct GlobalLostEvent {
     /// Its name.
     pub name: String,
+}
+
+/// An account whose client is here is called, see [`App::call_account`].
+///
+/// [`App::call_account`]: super::App::call_account
+#[derive(Debug)]
+pub struct AccountCallEvent {
+    /// The account's id.
+    pub account_id: AccountId,
+    /// The call, encoded.
+    pub data: Vec<u8>,
 }
 
 /// Another base that this one talked with is gone: its lease ended, or that of this base, which is then

@@ -21,15 +21,20 @@
 //! talk to as avatars, see `Message::Place`. It ends where it was placed.
 //!
 //! A global tells the base app of each of its players that it joined or left it, see
-//! [`AccountMail::Joined`], so that the base app knows which globals to tell when the
+//! [`AccountCluster::Joined`], so that the base app knows which globals to tell when the
 //! player goes, and whom to keep while draining.
 //!
-//! [`AccountMail::Joined`]: super::courier::AccountMail::Joined
+//! [`AccountCluster::Joined`]: crate::game::schema::AccountCluster::Joined
 //! [`App::call_global`]: wgtk::app::base::App::call_global
+
+use std::io::{self, Read, Write};
 
 use serde::{Deserialize, Serialize};
 
 use wgtk::app::entity::EntityId;
+use wgtk::net::codec::SimpleCodec;
+
+use super::invalid_data;
 
 
 /// What separates the kind of a global from its id in its name, as the hub and the app know
@@ -117,12 +122,44 @@ impl GlobalName {
 
 }
 
+/// As its name, see [`GlobalName::hub_name`].
+impl SimpleCodec for GlobalName {
+
+    fn write(&self, write: &mut dyn Write) -> io::Result<()> {
+        SimpleCodec::write(&self.hub_name(), write)
+    }
+
+    fn read(read: &mut dyn Read) -> io::Result<Self> {
+        Self::from_hub_name(&<String as SimpleCodec>::read(read)?).ok_or_else(|| invalid_data("Not the name of a global of ours"))
+    }
+
+}
+
 
 
 #[cfg(test)]
 mod tests {
 
+    use crate::game::schema;
+
     use super::*;
+
+    /// The names in calls to accounts read back as written, and no other name is.
+    #[test]
+    fn names_in_calls_round_trip() {
+
+        let mut data = Vec::new();
+        for global in [GlobalName::RandomQueue, GlobalName::Prebattle(EntityId(7))] {
+            schema::AccountCluster::Joined { global }.write(&mut data).unwrap();
+            let read = schema::AccountCluster::read(&mut &data[..]).unwrap();
+            assert!(matches!(read, schema::AccountCluster::Joined { global: read } if read == global));
+            data.clear();
+        }
+
+        SimpleCodec::write(&"other:7".to_string(), &mut data).unwrap();
+        assert!(GlobalName::read(&mut &data[..]).is_err());
+
+    }
 
     /// A name reads back as it was written, and others aren't ours.
     #[test]
