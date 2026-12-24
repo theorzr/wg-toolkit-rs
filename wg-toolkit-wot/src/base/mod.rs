@@ -58,6 +58,7 @@ use wgtk::db::{BaseStatus, PublishAddr};
 use wgtk::app::dispatch::MethodCall;
 use wgtk::net::socket::PacketSocket;
 use wgtk::res::fs::ResFilesystem;
+use wgtk::net::codec::SimpleCodec;
 use wgtk::util::load::LoadMeter;
 use wgtk::app::base::ClientKey;
 use wgtk::script::Script;
@@ -93,7 +94,8 @@ use battle::{
     ArenaBonusType, ArenaGuiType, Arrival, Battle, BattleOptions, BattlePlacement, BattleSetup, Gathering,
     Lineup, PlacedLineup, Team,
 };
-use random_queue::{RandomQueue, RandomQueueCall, RandomQueueOptions, RANDOM_QUEUE_TYPE};
+use random_queue::schema::{RandomQueueCluster, RandomQueueState};
+use random_queue::{RandomQueue, RandomQueueOptions, RANDOM_QUEUE_TYPE};
 use messenger::{BattleChannel, ChatAction, BROADCAST_UNIT_MESSAGE};
 use garage::contact::{self, REQUEST_USERS_ROSTER_COMMAND};
 use training::{Training, TrainingCall, TrainingRequests};
@@ -793,8 +795,24 @@ impl BaseServer {
                     info!(client = %event.client, reason = ?event.reason, ?name, "Disconnected a client");
                     self.forget(event.client);
                 }
-                base::Event::BaseCall(event) => {
-                    warn!(base = %event.base, entity = event.call.entity, method_id = event.call.method_id, "Ignored a call from another base app: unknown entity");
+                base::Event::GlobalHosted(event) => {
+                    self.global_hosted(&event.name, event.state.as_deref());
+                }
+                base::Event::GlobalCall(event) => {
+                    self.cluster_global_call(&event.name, &event.data);
+                }
+                base::Event::GlobalMoved(event) => {
+                    info!(name = event.name, base = %event.base, "Moved a global to another base app");
+                    if GlobalName::from_hub_name(&event.name) == Some(GlobalName::RandomQueue) {
+                        self.random_queue = None;
+                    }
+                }
+                base::Event::GlobalLost(event) => {
+                    info!(name = event.name, "Lost a global");
+                    if GlobalName::from_hub_name(&event.name) == Some(GlobalName::RandomQueue) {
+                        self.random_queue = None;
+                        self.random_queue_lost();
+                    }
                 }
                 base::Event::BaseLost(event) => {
                     info!(base = %event.base, "Lost another base app");
@@ -953,7 +971,7 @@ impl BaseServer {
     fn client_lost(&mut self, account_id: u64) {
 
         if self.random_queue.as_ref().is_some_and(|queue| queue.has_player(account_id)) {
-            self.call_global(GlobalName::RandomQueue, RandomQueueCall::Gone { account_id }.to_bytes());
+            self.call_random_queue(RandomQueueCluster::Gone { account_id });
         }
 
         let prebattle = self.prebattles.iter()
@@ -970,9 +988,6 @@ impl BaseServer {
     /// empty on another one, so it is told of the prebattles here.
     fn global_lost(&mut self, name: &str) {
         match GlobalName::from_hub_name(name) {
-            Some(GlobalName::RandomQueue) => {
-                self.random_queue_lost();
-            }
             Some(GlobalName::Training) => {
                 let ids = self.prebattles.keys().copied().collect::<Vec<_>>();
                 for id in ids {
@@ -982,10 +997,49 @@ impl BaseServer {
             Some(GlobalName::Prebattle(id)) => {
                 self.prebattle_lost(id);
             }
+            // Not the hub's.
+            Some(GlobalName::RandomQueue) |
             // Its fighters were on its base app, gone too.
             Some(GlobalName::Battle(_)) |
             None => {}
         }
+    }
+
+    /// This base app now hosts a global off the hub: moved here from this state, else started
+    /// empty.
+    fn global_hosted(&mut self, name: &str, state: Option<&[u8]>) {
+
+        if GlobalName::from_hub_name(name) != Some(GlobalName::RandomQueue) {
+            warn!(name, "Ignored a global to host: unknown");
+            return;
+        }
+
+        let queue = match state.map(|mut state| RandomQueueState::read(&mut state)).transpose() {
+            Ok(state) => state.map(RandomQueue::from_state).unwrap_or_default(),
+            Err(e) => {
+                warn!("Failed to read the random queue moved here, hosted empty: {e}");
+                RandomQueue::default()
+            }
+        };
+
+        info!(queued = queue.len(), "Hosted the random queue global");
+        self.random_queue = Some(queue);
+
+    }
+
+    /// A call to a global hosted here, off the hub.
+    fn cluster_global_call(&mut self, name: &str, mut data: &[u8]) {
+
+        if GlobalName::from_hub_name(name) != Some(GlobalName::RandomQueue) {
+            warn!(name, "Ignored a call to a global: unknown");
+            return;
+        }
+
+        match RandomQueueCluster::read(&mut data) {
+            Ok(call) => self.random_queue_call(call),
+            Err(e) => warn!("Failed to read a call to the random queue global: {e}"),
+        }
+
     }
 
     /// The random queue is gone with its base app: its players here are out of it, their
@@ -1046,16 +1100,12 @@ impl BaseServer {
     }
 
     /// The hub dropped this base app for a while, the others told that all here is lost: the
-    /// queue, the training list and the prebattles here are dropped, their players elsewhere
-    /// out of them already, and the players here are out of the queue and of every
+    /// training list and the prebattles here are dropped, their players elsewhere out of them
+    /// already, and the players here are out of the queue, wherever it is, and of every
     /// prebattle. Its battles go on, their fighters being here.
     fn given_up(&mut self) {
 
         warn!(prebattles = self.prebattles.len(), "Gave up every prebattle: the hub had dropped this base app");
-
-        if self.random_queue.take().is_some() {
-            self.drop_global(GlobalName::RandomQueue);
-        }
 
         if self.training.take().is_some() {
             self.drop_global(GlobalName::Training);
@@ -1072,7 +1122,12 @@ impl BaseServer {
             .collect::<HashSet<_>>();
         for name in joined {
             match name {
-                GlobalName::RandomQueue => self.random_queue_lost(),
+                GlobalName::RandomQueue => {
+                    for account_id in self.players_in(name) {
+                        self.call_random_queue(RandomQueueCluster::Gone { account_id });
+                    }
+                    self.random_queue_lost();
+                }
                 GlobalName::Prebattle(id) => self.prebattle_lost(id),
                 GlobalName::Training |
                 GlobalName::Battle(_) => {}
@@ -1189,17 +1244,17 @@ impl BaseServer {
     }
 
     /// Move the random queue, the training global and the prebattles to other base apps,
-    /// draining, their players staying where they are, see [`Self::global_moved`]: those
-    /// moving already, and those waiting for a battle of theirs to be placed, are left.
+    /// draining, their players staying where they are, see [`Self::move_random_queue`] and
+    /// [`Self::global_moved`]: those moving already, and those waiting for a battle of theirs
+    /// to be placed, are left.
     fn move_globals(&mut self) {
 
-        let queue = self.random_queue.as_ref()
-            .map(|_| GlobalName::RandomQueue);
+        self.move_random_queue();
+
         let training = self.training.as_ref()
             .map(|_| GlobalName::Training);
         let names = self.prebattles.keys()
             .map(|&id| GlobalName::Prebattle(id))
-            .chain(queue)
             .chain(training)
             .filter(|name| !self.link.is_moving(&name.hub_name()))
             .collect::<Vec<_>>();
@@ -1210,24 +1265,41 @@ impl BaseServer {
 
     }
 
+    /// Ask another base app to host the random queue, if it is here, unless one of its battles is
+    /// being placed. With no other to ask, it stays, to be moved again later, or is dropped if
+    /// empty.
+    fn move_random_queue(&mut self) {
+
+        let name = GlobalName::RandomQueue.hub_name();
+        let launching = self.link.is_placing(|pending| {
+            matches!(pending, PendingPlacement::Battle(battle) if battle.is_of_random_queue())
+        });
+        let Some(queue) = &self.random_queue else { return };
+        if launching || self.app.is_moving_global(&name) {
+            return;
+        }
+
+        let empty = queue.is_empty();
+        match self.app.move_global(&name, &queue.state()) {
+            Ok(true) => {}
+            Ok(false) if empty => {
+                self.random_queue = None;
+                match self.app.remove_global(&name) {
+                    Ok(()) => info!("Dropped the empty random queue: no other base app to host it"),
+                    Err(e) => warn!("Failed to remove the random queue: {e}"),
+                }
+            }
+            Ok(false) => debug!("Kept the random queue: no other base app to host it"),
+            Err(e) => warn!("Failed to move the random queue: {e}"),
+        }
+
+    }
+
     /// Ask the hub to place this global on another base app, from its state here, see
     /// [`Self::move_globals`].
     fn move_global(&mut self, name: GlobalName) {
 
         let app_state = match name {
-            GlobalName::RandomQueue => {
-
-                let launching = self.link.is_placing(|pending| {
-                    matches!(pending, PendingPlacement::Battle(battle) if battle.is_of_random_queue())
-                });
-                if launching {
-                    return;
-                }
-
-                let Some(queue) = &self.random_queue else { return };
-                queue.to_bytes()
-
-            }
             GlobalName::Training => {
                 let Some(training) = &self.training else { return };
                 training.to_bytes()
@@ -1245,6 +1317,8 @@ impl BaseServer {
                 PrebattleState::Moved(prebattle.clone()).to_bytes()
 
             }
+            // Moved off the hub, see `move_random_queue`.
+            GlobalName::RandomQueue |
             // Its fighters are here with it.
             GlobalName::Battle(_) => return,
         };
@@ -1264,15 +1338,13 @@ impl BaseServer {
         }
 
         match name {
-            GlobalName::RandomQueue => {
-                self.random_queue = None;
-            }
             GlobalName::Training => {
                 self.training = None;
             }
             GlobalName::Prebattle(id) => {
                 self.prebattles.remove(&id);
             }
+            GlobalName::RandomQueue |
             GlobalName::Battle(_) => {}
         }
 
@@ -1289,8 +1361,8 @@ impl BaseServer {
     /// it would be the same.
     fn is_global_empty(&self, name: GlobalName) -> bool {
         match name {
-            GlobalName::RandomQueue => self.random_queue.as_ref().is_none_or(RandomQueue::is_empty),
             GlobalName::Training => self.training.as_ref().is_none_or(Training::is_empty),
+            GlobalName::RandomQueue |
             GlobalName::Prebattle(_) |
             GlobalName::Battle(_) => false,
         }
@@ -1303,7 +1375,7 @@ impl BaseServer {
 
     /// Whether it has no client left, nor any switching to it, those it switched to
     /// another base app have their switch, and it no longer hosts any global, see
-    /// [`Self::move_globals`].
+    /// [`Self::move_globals`], the other base apps having all it told them.
     fn drained(&self) -> bool {
         self.players.is_empty()
             && self.gatherings.is_empty()
@@ -1311,6 +1383,7 @@ impl BaseServer {
             && self.training.is_none()
             && self.prebattles.is_empty()
             && !self.app.switches_unacknowledged()
+            && !self.app.calls_unacknowledged()
     }
 
     /// Ask the hub to place a client, handing it over, see [`Self::client_placed`]:
@@ -1734,7 +1807,7 @@ impl BaseServer {
                 let account_id = self.players.get(&client)
                     .ok_or_else(|| invalid_data("Asking the queue for no player"))?
                     .id;
-                self.call_global(GlobalName::RandomQueue, RandomQueueCall::Info { account_id }.to_bytes());
+                self.call_random_queue(RandomQueueCluster::Info { account_id });
             }
             // `[queue type, vehicle inventory id, ...]`.
             schema::AccountBase::DoCmdIntArr { cmd: CMD_ENQUEUE_IN_BATTLE_QUEUE, args: queue_args, .. } => {
@@ -1755,7 +1828,7 @@ impl BaseServer {
                 let account_id = self.players.get(&client)
                     .ok_or_else(|| invalid_data("Dequeuing no player"))?
                     .id;
-                self.call_global(GlobalName::RandomQueue, RandomQueueCall::Dequeue { account_id }.to_bytes());
+                self.call_random_queue(RandomQueueCluster::Dequeue { account_id });
             }
             // Only logged by the real server, but answered when asked.
             schema::AccountBase::DoCmdIntArrStrArr { request_id, cmd: CMD_LOG_CLIENT_XMPP_EVENTS, .. } => {
@@ -2085,9 +2158,8 @@ impl BaseServer {
             return self.app.entity(account)?.onEnqueueFailure(RANDOM_QUEUE_TYPE, failure, "No such vehicle".to_string());
         };
 
-        let call = RandomQueueCall::Enqueue { account_id, vehicle_id, vehicle_class };
         self.enqueuing.insert(account_id, Instant::now());
-        self.call_global(GlobalName::RandomQueue, call.to_bytes());
+        self.call_random_queue(RandomQueueCluster::Enqueue { account_id, vehicle_id, vehicle_class });
         Ok(())
 
     }
@@ -2104,7 +2176,7 @@ impl BaseServer {
         for account_id in unanswered {
 
             info!(account_id, "Refused to enqueue a player: the random queue didn't answer");
-            self.call_global(GlobalName::RandomQueue, RandomQueueCall::Gone { account_id }.to_bytes());
+            self.call_random_queue(RandomQueueCluster::Gone { account_id });
 
             let failure = QueueJoinFailure::QueueFailure as u8;
             let mut courier = AccountCourier::new(&mut self.app, &mut self.link);
@@ -2116,10 +2188,17 @@ impl BaseServer {
 
     }
 
+    /// Call the random queue global, wherever it is.
+    fn call_random_queue(&mut self, call: RandomQueueCluster) {
+        if let Err(e) = self.app.call_global(&GlobalName::RandomQueue.hub_name(), &call) {
+            warn!(?call, "Failed to call the random queue: {e}");
+        }
+    }
+
     /// A call to the random queue global, if it hosts it, see [`RandomQueue`]: the player
     /// is answered, and its base app told it entered or left it, see
     /// [`AccountMail::Joined`].
-    fn random_queue_call(&mut self, call: RandomQueueCall) {
+    fn random_queue_call(&mut self, call: RandomQueueCluster) {
 
         let Some(queue) = &mut self.random_queue else {
             debug!("Ignored a call to the random queue global: not hosted here");
@@ -2128,22 +2207,22 @@ impl BaseServer {
 
         let mut courier = AccountCourier::new(&mut self.app, &mut self.link);
         let answered = match call {
-            RandomQueueCall::Enqueue { account_id, vehicle_id, vehicle_class } => {
+            RandomQueueCluster::Enqueue { account_id, vehicle_id, vehicle_class } => {
                 queue.enqueue(account_id, vehicle_id, vehicle_class);
                 info!(account_id, vehicle_id, queued = queue.len(), "Enqueued a player");
                 courier.mail(account_id, &AccountMail::Joined(GlobalName::RandomQueue));
                 courier.call([account_id], |account| account.onEnqueued(RANDOM_QUEUE_TYPE))
             }
-            RandomQueueCall::Dequeue { account_id } => {
+            RandomQueueCluster::Dequeue { account_id } => {
                 queue.dequeue(account_id);
                 info!(account_id, queued = queue.len(), "Dequeued a player");
                 courier.mail(account_id, &AccountMail::Left(GlobalName::RandomQueue));
                 courier.call([account_id], |account| account.onDequeued(RANDOM_QUEUE_TYPE))
             }
-            RandomQueueCall::Info { account_id } => {
+            RandomQueueCluster::Info { account_id } => {
                 courier.call([account_id], |account| account.receiveQueueInfo(queue.info()))
             }
-            RandomQueueCall::Gone { account_id } => {
+            RandomQueueCluster::Gone { account_id } => {
                 queue.dequeue(account_id);
                 info!(account_id, queued = queue.len(), "Dequeued a player gone");
                 Ok(())
@@ -2589,7 +2668,8 @@ impl BaseServer {
         self.call_global(GlobalName::Training, call.to_bytes());
     }
 
-    /// Send a call to the global of this name, wherever it is.
+    /// Send a call to the global of this name, wherever the hub placed it. The random queue is
+    /// called with [`Self::call_random_queue`].
     fn call_global(&mut self, name: GlobalName, data: Vec<u8>) {
         if let Err(e) = self.link.call(HostedId::Global(name.hub_name()), data) {
             warn!(?name, "Failed to call a global: {e}");
@@ -2749,7 +2829,7 @@ impl BaseServer {
             GlobalName::Training |
             GlobalName::Battle(_) => {}
             GlobalName::RandomQueue => {
-                self.call_global(name, RandomQueueCall::Gone { account_id }.to_bytes());
+                self.call_random_queue(RandomQueueCluster::Gone { account_id });
             }
             GlobalName::Prebattle(_) => {
                 self.call_global(name, PrebattleCall::Gone { account_id }.to_bytes());
@@ -2761,9 +2841,6 @@ impl BaseServer {
     /// keeps it: the hub forgets its globals when their link is lost.
     fn host_global(&mut self, global: &GlobalState) -> bool {
         match GlobalName::from_hub_name(&global.name) {
-            Some(GlobalName::RandomQueue) => {
-                self.host_random_queue(&global.app_state)
-            }
             Some(GlobalName::Training) => {
                 self.host_training(&global.app_state)
             }
@@ -2773,33 +2850,12 @@ impl BaseServer {
             Some(GlobalName::Battle(id)) => {
                 self.host_battle(id, &global.app_state)
             }
+            Some(GlobalName::RandomQueue) |
             None => {
-                debug!(name = global.name, "Refused to host a global: unknown");
+                debug!(name = global.name, "Refused to host a global: not one the hub places");
                 false
             }
         }
-    }
-
-    /// Host the random queue global from this state, see [`RandomQueue::from_bytes`], if
-    /// not hosting it already. Whether it hosts it.
-    fn host_random_queue(&mut self, state: &[u8]) -> bool {
-
-        if self.random_queue.is_some() {
-            return true;
-        }
-
-        match RandomQueue::from_bytes(state) {
-            Ok(queue) => {
-                info!(queued = queue.len(), "Hosted the random queue global");
-                self.random_queue = Some(queue);
-                true
-            }
-            Err(e) => {
-                warn!("Failed to host the random queue global: {e}");
-                false
-            }
-        }
-
     }
 
     /// Host the training global from this state, see [`Training::from_bytes`], if not
@@ -2922,17 +2978,10 @@ impl BaseServer {
         self.call_global(GlobalName::Training, TrainingCall::Listed(prebattle.listing()).to_bytes());
     }
 
-    /// A call to a global, by its name: read for its kind, see
-    /// [`Self::random_queue_call`], [`Self::training_call`] and [`Self::prebattle_call`],
-    /// and else ignored.
+    /// A call to a global of the hub, by its name: read for its kind, see
+    /// [`Self::training_call`] and [`Self::prebattle_call`], and else ignored.
     fn global_call(&mut self, name: &str, data: &[u8]) {
         match GlobalName::from_hub_name(name) {
-            Some(GlobalName::RandomQueue) => {
-                match RandomQueueCall::from_bytes(data) {
-                    Ok(call) => self.random_queue_call(call),
-                    Err(e) => warn!("Failed to read a call to the random queue global: {e}"),
-                }
-            }
             Some(GlobalName::Training) => {
                 match TrainingCall::from_bytes(data) {
                     Ok(call) => self.training_call(call),
@@ -2948,8 +2997,9 @@ impl BaseServer {
             Some(GlobalName::Battle(id)) => {
                 debug!(battle = id, "Ignored a call to a battle: battles take none");
             }
+            Some(GlobalName::RandomQueue) |
             None => {
-                debug!(name, "Ignored a call to a global: unknown");
+                debug!(name, "Ignored a call to a global: not one of the hub's");
             }
         }
     }

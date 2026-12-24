@@ -1,6 +1,7 @@
 //! A database in an SQLite file, beside a game's own tables, see [`SqliteDatabase`].
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::net::SocketAddrV4;
 use std::time::Duration;
 use std::path::Path;
 use std::{io, mem};
@@ -10,8 +11,8 @@ use sha2::{Digest, Sha256};
 use rusqlite::types::Type;
 
 use super::{
-    dead_base, other_version, BaseId, BasePublication, BaseRecord, BaseStatus, Database, PublishAddr, DEAD_BASE_WAIT,
-    LEASE_DURATION,
+    dead_base, other_version, BaseId, BasePublication, BaseRecord, BaseStatus, Database, GlobalId, GlobalRecord, PublishAddr,
+    DEAD_BASE_WAIT, LEASE_DURATION,
 };
 
 
@@ -232,19 +233,28 @@ impl SqliteDatabase {
 
     }
 
-    /// The base alive hosting the global of this name, if any.
-    fn global_host(connection: &Connection, name: &str) -> io::Result<Option<BaseId>> {
+    /// The global of this name, if a base alive hosts it.
+    fn alive_global(connection: &Connection, name: &str) -> io::Result<Option<GlobalRecord>> {
         connection
             .prepare_cached(
-                "SELECT base_id FROM globals JOIN bases ON bases.id = base_id
+                "SELECT globals.id, name, base_id FROM globals JOIN bases ON bases.id = base_id
                 WHERE name = ?1 AND alive_until > unixepoch('subsec') * 1000",
             )
-            .and_then(|mut statement| statement.query_row([name], |row| row.get(0).map(BaseId)).optional())
+            .and_then(|mut statement| statement.query_row([name], Self::global_of_row).optional())
             .map_err(database_error)
     }
 
+    /// The global of a row, its id, name and base.
+    fn global_of_row(row: &Row<'_>) -> rusqlite::Result<GlobalRecord> {
+        Ok(GlobalRecord {
+            id: GlobalId(row.get(0)?),
+            name: row.get(1)?,
+            base: BaseId(row.get(2)?),
+        })
+    }
+
     /// The base alive the client of this account is on, if any.
-    fn client_base(connection: &Connection, account_id: u64) -> io::Result<Option<BaseId>> {
+    fn alive_client_base(connection: &Connection, account_id: u64) -> io::Result<Option<BaseId>> {
         connection
             .prepare_cached(
                 "SELECT base_id FROM clients JOIN bases ON bases.id = base_id
@@ -256,7 +266,7 @@ impl SqliteDatabase {
 
     /// The base of a row, its id, addresses for clients, address for the other bases, load,
     /// number of players and whether it drains.
-    fn base(row: &Row<'_>) -> rusqlite::Result<BaseRecord> {
+    fn base_of_row(row: &Row<'_>) -> rusqlite::Result<BaseRecord> {
 
         let publish_addrs = row.get::<_, String>(1)?
             .split_whitespace()
@@ -285,7 +295,7 @@ impl SqliteDatabase {
 
 impl Database for SqliteDatabase {
 
-    fn join(&mut self, publication: &BasePublication) -> io::Result<BaseId> {
+    fn base_join(&mut self, publication: &BasePublication) -> io::Result<BaseRecord> {
 
         let publish_addrs = publication.publish_addrs.iter()
             .map(PublishAddr::to_string)
@@ -306,14 +316,14 @@ impl Database for SqliteDatabase {
                 .query_row(
                     "INSERT INTO bases (publish_addrs, peer_addr, version, alive_until)
                     VALUES (?1, ?2, ?3, CAST(unixepoch('subsec') * 1000 AS INTEGER) + ?4)
-                    RETURNING id",
+                    RETURNING id, publish_addrs, peer_addr, load, players, draining",
                     params![
                         publish_addrs,
                         publication.peer_addr.to_string(),
                         publication.version,
                         self.lease.as_millis() as i64,
                     ],
-                    |row| row.get(0).map(BaseId),
+                    Self::base_of_row,
                 )
                 .map_err(database_error)
 
@@ -321,7 +331,7 @@ impl Database for SqliteDatabase {
 
     }
 
-    fn renew(&mut self, base: BaseId, status: &BaseStatus) -> io::Result<bool> {
+    fn base_renew(&mut self, base: BaseId, status: &BaseStatus) -> io::Result<bool> {
         self.cluster_connection()
             .prepare_cached(
                 "UPDATE bases SET load = ?2, players = ?3, draining = ?4,
@@ -335,44 +345,108 @@ impl Database for SqliteDatabase {
             .map_err(database_error)
     }
 
-    fn leave(&mut self, base: BaseId) -> io::Result<()> {
+    fn base_leave(&mut self, base: BaseId) -> io::Result<()> {
         self.cluster_connection()
             .execute("DELETE FROM bases WHERE id = ?1", [base.0])
             .map(|_| ())
             .map_err(database_error)
     }
 
-    fn bases(&mut self) -> io::Result<Vec<BaseRecord>> {
+    fn base_records(&mut self) -> io::Result<Vec<BaseRecord>> {
         self.cluster_connection()
             .prepare_cached(
                 "SELECT id, publish_addrs, peer_addr, load, players, draining FROM bases
                 WHERE alive_until > unixepoch('subsec') * 1000 ORDER BY id",
             )
-            .and_then(|mut statement| statement.query_map([], Self::base)?.collect())
+            .and_then(|mut statement| statement.query_map([], Self::base_of_row)?.collect())
             .map_err(database_error)
     }
 
-    fn global(&mut self, name: &str) -> io::Result<Option<BaseId>> {
-        Self::global_host(&self.cluster_connection(), name)
+    fn base_records_of(&mut self, bases: &[BaseId]) -> io::Result<Vec<BaseRecord>> {
+        let connection = self.cluster_connection();
+        let mut statement = connection
+            .prepare_cached(
+                "SELECT id, publish_addrs, peer_addr, load, players, draining FROM bases
+                WHERE id = ?1 AND alive_until > unixepoch('subsec') * 1000",
+            )
+            .map_err(database_error)?;
+
+        bases.iter()
+            .filter_map(|base| statement.query_row([base.0], Self::base_of_row).optional().transpose())
+            .collect::<rusqlite::Result<_>>()
+            .map_err(database_error)
     }
 
-    fn claim_global(&mut self, name: &str, base: BaseId) -> io::Result<BaseId> {
+    fn base_record_at(&mut self, peer_addr: SocketAddrV4) -> io::Result<Option<BaseRecord>> {
+        self.cluster_connection()
+            .prepare_cached(
+                "SELECT id, publish_addrs, peer_addr, load, players, draining FROM bases
+                WHERE peer_addr = ?1 AND alive_until > unixepoch('subsec') * 1000 ORDER BY id DESC LIMIT 1",
+            )
+            .and_then(|mut statement| statement.query_row([peer_addr.to_string()], Self::base_of_row).optional())
+            .map_err(database_error)
+    }
+
+    fn base_least_loaded(&mut self, except: Option<BaseId>) -> io::Result<Option<BaseRecord>> {
+        self.cluster_connection()
+            .prepare_cached(
+                "SELECT id, publish_addrs, peer_addr, load, players, draining FROM bases
+                WHERE id IS NOT ?1 AND NOT draining AND alive_until > unixepoch('subsec') * 1000
+                ORDER BY load, id LIMIT 1",
+            )
+            .and_then(|mut statement| statement.query_row([except.map(|base| base.0)], Self::base_of_row).optional())
+            .map_err(database_error)
+    }
+
+    fn global_record(&mut self, name: &str) -> io::Result<Option<GlobalRecord>> {
+        Self::alive_global(&self.cluster_connection(), name)
+    }
+
+    fn global_records(&mut self) -> io::Result<Vec<GlobalRecord>> {
+        self.cluster_connection()
+            .prepare_cached(
+                "SELECT globals.id, name, base_id FROM globals JOIN bases ON bases.id = base_id
+                WHERE alive_until > unixepoch('subsec') * 1000 ORDER BY globals.id",
+            )
+            .and_then(|mut statement| statement.query_map([], Self::global_of_row)?.collect())
+            .map_err(database_error)
+    }
+
+    fn global_records_of(&mut self, globals: &[GlobalId]) -> io::Result<Vec<GlobalRecord>> {
+        let connection = self.cluster_connection();
+        let mut statement = connection
+            .prepare_cached(
+                "SELECT globals.id, name, base_id FROM globals JOIN bases ON bases.id = base_id
+                WHERE globals.id = ?1 AND alive_until > unixepoch('subsec') * 1000",
+            )
+            .map_err(database_error)?;
+
+        globals.iter()
+            .filter_map(|global| statement.query_row([global.0], Self::global_of_row).optional().transpose())
+            .collect::<rusqlite::Result<_>>()
+            .map_err(database_error)
+    }
+
+    fn global_claim(&mut self, name: &str, base: BaseId) -> io::Result<GlobalRecord> {
         self.write(|transaction| {
 
             Self::check_alive(transaction, base)?;
-            if let Some(host) = Self::global_host(transaction, name)? {
-                return Ok(host);
+            if let Some(global) = Self::alive_global(transaction, name)? {
+                return Ok(global);
             }
 
             transaction
-                .execute("INSERT OR REPLACE INTO globals (name, base_id) VALUES (?1, ?2)", params![name, base.0])
-                .map(|_| base)
+                .query_row(
+                    "INSERT OR REPLACE INTO globals (name, base_id) VALUES (?1, ?2) RETURNING id, name, base_id",
+                    params![name, base.0],
+                    Self::global_of_row,
+                )
                 .map_err(database_error)
 
         })
     }
 
-    fn move_global(&mut self, name: &str, from: BaseId, to: BaseId) -> io::Result<bool> {
+    fn global_move(&mut self, name: &str, from: BaseId, to: BaseId) -> io::Result<bool> {
         self.cluster_connection()
             .execute(
                 "UPDATE globals SET base_id = ?3 WHERE name = ?1 AND base_id = ?2
@@ -383,22 +457,22 @@ impl Database for SqliteDatabase {
             .map_err(database_error)
     }
 
-    fn remove_global(&mut self, name: &str, base: BaseId) -> io::Result<()> {
+    fn global_remove(&mut self, name: &str, base: BaseId) -> io::Result<()> {
         self.cluster_connection()
             .execute("DELETE FROM globals WHERE name = ?1 AND base_id = ?2", params![name, base.0])
             .map(|_| ())
             .map_err(database_error)
     }
 
-    fn client(&mut self, account_id: u64) -> io::Result<Option<BaseId>> {
-        Self::client_base(&self.cluster_connection(), account_id)
+    fn client_base(&mut self, account_id: u64) -> io::Result<Option<BaseId>> {
+        Self::alive_client_base(&self.cluster_connection(), account_id)
     }
 
-    fn move_client(&mut self, account_id: u64, to: BaseId) -> io::Result<Option<BaseId>> {
+    fn client_move(&mut self, account_id: u64, to: BaseId) -> io::Result<Option<BaseId>> {
         self.write(|transaction| {
 
             Self::check_alive(transaction, to)?;
-            let before = Self::client_base(transaction, account_id)?;
+            let before = Self::alive_client_base(transaction, account_id)?;
 
             transaction
                 .execute(
@@ -411,7 +485,7 @@ impl Database for SqliteDatabase {
         })
     }
 
-    fn remove_client(&mut self, account_id: u64, base: BaseId) -> io::Result<()> {
+    fn client_remove(&mut self, account_id: u64, base: BaseId) -> io::Result<()> {
         self.cluster_connection()
             .execute("DELETE FROM clients WHERE account_id = ?1 AND base_id = ?2", params![account_id as i64, base.0])
             .map(|_| ())
@@ -514,11 +588,11 @@ mod tests {
 
         let path = env::temp_dir().join(format!("wgtk-db-{}.sqlite", process::id()));
         let mut first = SqliteDatabase::open(&path, NOTES_SCHEMA).unwrap();
-        let base = first.join(&publication(1)).unwrap();
+        let base = first.base_join(&publication(1)).unwrap().id;
 
         let longer = format!("{NOTES_SCHEMA} ALTER TABLE notes ADD COLUMN author TEXT;");
         let mut second = SqliteDatabase::open(&path, &longer).unwrap();
-        assert_eq!(second.bases().unwrap().len(), 1);
+        assert_eq!(second.base_records().unwrap().len(), 1);
         second.connection().execute("UPDATE notes SET author = 'me', base_id = ?1", [base.0]).unwrap();
 
         let renoted = longer.replace("What was noted", "Notes");
@@ -527,7 +601,7 @@ mod tests {
         assert!(matches!(SqliteDatabase::open(&path, &changed), Err(SqliteOpenError::Changed { schema: "game", number: 2 })));
         assert!(matches!(SqliteDatabase::open(&path, NOTES_SCHEMA), Err(SqliteOpenError::Newer { run: 3, known: 2, .. })));
 
-        first.leave(base).unwrap();
+        first.base_leave(base).unwrap();
         let notes = second.connection()
             .query_row("SELECT COUNT(*), COUNT(base_id) FROM notes", [], |row| Ok((row.get(0)?, row.get(1)?)))
             .unwrap();

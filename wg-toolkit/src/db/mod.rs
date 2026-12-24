@@ -58,6 +58,11 @@ const DEAD_BASE_WAIT: Duration = Duration::from_secs(60);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct BaseId(pub u32);
 
+/// The id of a global in its database, never given again. It keeps it as it moves to another
+/// base, whereas one claimed again, once lost with its base, has another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct GlobalId(pub u32);
+
 /// How a base is doing, by which the others choose where to host something.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct BaseStatus {
@@ -96,6 +101,17 @@ pub struct BaseRecord {
     pub status: BaseStatus,
 }
 
+/// A global, as its database knows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GlobalRecord {
+    /// Its id.
+    pub id: GlobalId,
+    /// Its name, unique in the cluster.
+    pub name: String,
+    /// The base hosting it.
+    pub base: BaseId,
+}
+
 /// What a cluster's bases share to know each other, and what each hosts, see the module's
 /// documentation. Its clones, if any, are the same database.
 ///
@@ -109,48 +125,65 @@ pub trait Database: Debug + Send + 'static {
 
     // -- Bases --
 
-    /// Add a base publishing this. It is alive for [`LEASE_DURATION`], and idle until its first
+    /// Add a base publishing this, another one at each call. It is alive for [`LEASE_DURATION`], and idle until its first
     /// renewal says otherwise, see [`BaseStatus::default`]. It fails while bases of another
     /// version are alive.
-    fn join(&mut self, publication: &BasePublication) -> io::Result<BaseId>;
+    fn base_join(&mut self, publication: &BasePublication) -> io::Result<BaseRecord>;
 
     /// Tell how a base is doing, alive for [`LEASE_DURATION`] again. False if it is dead, others
     /// maybe hosting what it did: it can only join again, as another base.
-    fn renew(&mut self, base: BaseId, status: &BaseStatus) -> io::Result<bool>;
+    fn base_renew(&mut self, base: BaseId, status: &BaseStatus) -> io::Result<bool>;
 
     /// Remove a base, with all it hosts.
-    fn leave(&mut self, base: BaseId) -> io::Result<()>;
+    fn base_leave(&mut self, base: BaseId) -> io::Result<()>;
 
-    /// The bases alive, by id.
-    fn bases(&mut self) -> io::Result<Vec<BaseRecord>>;
+    /// All the bases alive, by id. That is for a tool: a base only asks for those it needs.
+    fn base_records(&mut self) -> io::Result<Vec<BaseRecord>>;
+
+    /// Those of these bases that are alive.
+    fn base_records_of(&mut self, bases: &[BaseId]) -> io::Result<Vec<BaseRecord>>;
+
+    /// The base alive that the others reach at this address, the last to have joined: any other
+    /// is what ran there before, its lease not ended yet.
+    fn base_record_at(&mut self, peer_addr: SocketAddrV4) -> io::Result<Option<BaseRecord>>;
+
+    /// The least loaded base alive that isn't draining, but this one if any.
+    fn base_least_loaded(&mut self, except: Option<BaseId>) -> io::Result<Option<BaseRecord>>;
 
     // -- Globals --
 
-    /// The base hosting the global of this name, if any.
-    fn global(&mut self, name: &str) -> io::Result<Option<BaseId>>;
+    /// The global of this name, if a base hosts it.
+    fn global_record(&mut self, name: &str) -> io::Result<Option<GlobalRecord>>;
 
-    /// Have this base host the global of this name, unless another one does already. The base
-    /// hosting it. It fails if this base is dead.
-    fn claim_global(&mut self, name: &str, base: BaseId) -> io::Result<BaseId>;
+    /// All the globals hosted by the bases alive, by id. That is for a tool: a base only asks for
+    /// those it needs.
+    fn global_records(&mut self) -> io::Result<Vec<GlobalRecord>>;
+
+    /// Those of these globals that a base still hosts.
+    fn global_records_of(&mut self, globals: &[GlobalId]) -> io::Result<Vec<GlobalRecord>>;
+
+    /// Have this base host the global of this name, unless another one does already: the
+    /// global tells which. It fails if this base is dead.
+    fn global_claim(&mut self, name: &str, base: BaseId) -> io::Result<GlobalRecord>;
 
     /// Have another base host the global of this name, hosted by the first. False if the
     /// first doesn't host it, or if the other is dead, nothing changing then.
-    fn move_global(&mut self, name: &str, from: BaseId, to: BaseId) -> io::Result<bool>;
+    fn global_move(&mut self, name: &str, from: BaseId, to: BaseId) -> io::Result<bool>;
 
     /// The global of this name is over, if still hosted by this base.
-    fn remove_global(&mut self, name: &str, base: BaseId) -> io::Result<()>;
+    fn global_remove(&mut self, name: &str, base: BaseId) -> io::Result<()>;
 
     // -- Clients --
 
     /// The base the client of this account is on, if any.
-    fn client(&mut self, account_id: u64) -> io::Result<Option<BaseId>>;
+    fn client_base(&mut self, account_id: u64) -> io::Result<Option<BaseId>>;
 
     /// The client of this account is now on this base. The one it was on before, if any,
     /// maybe the same. It fails if this base is dead.
-    fn move_client(&mut self, account_id: u64, to: BaseId) -> io::Result<Option<BaseId>>;
+    fn client_move(&mut self, account_id: u64, to: BaseId) -> io::Result<Option<BaseId>>;
 
     /// The client of this account is gone, if still on this base.
-    fn remove_client(&mut self, account_id: u64, base: BaseId) -> io::Result<()>;
+    fn client_remove(&mut self, account_id: u64, base: BaseId) -> io::Result<()>;
 
 }
 
@@ -196,7 +229,7 @@ mod tests {
 
     /// Have a base of this port join.
     fn join(database: &mut impl Database, port: u16) -> BaseId {
-        database.join(&publication(port)).unwrap()
+        database.base_join(&publication(port)).unwrap().id
     }
 
     /// What every database does, this one being empty, its leases being [`TEST_LEASE`].
@@ -214,15 +247,15 @@ mod tests {
         let other = BasePublication { version: 2, ..publication(3) };
         let first = join(database, 1);
         let second = join(database, 2);
-        assert!(database.join(&other).is_err());
+        assert!(database.base_join(&other).is_err());
 
-        database.leave(first).unwrap();
-        assert!(database.join(&other).is_err());
-        database.leave(second).unwrap();
+        database.base_leave(first).unwrap();
+        assert!(database.base_join(&other).is_err());
+        database.base_leave(second).unwrap();
 
-        let third = database.join(&other).unwrap();
-        assert!(database.join(&publication(1)).is_err());
-        database.leave(third).unwrap();
+        let third = database.base_join(&other).unwrap().id;
+        assert!(database.base_join(&publication(1)).is_err());
+        database.base_leave(third).unwrap();
 
     }
 
@@ -230,23 +263,38 @@ mod tests {
     fn check_bases(database: &mut impl Database) {
 
         let first = join(database, 1);
-        let second = join(database, 2);
+        let joined = database.base_join(&publication(2)).unwrap();
+        let second = joined.id;
         assert_ne!(first, second);
 
         let status = BaseStatus { load: 0.5, players: 3, draining: true };
-        assert!(database.renew(first, &status).unwrap());
+        assert!(database.base_renew(first, &status).unwrap());
 
-        let bases = database.bases().unwrap();
+        let bases = database.base_records().unwrap();
         assert_eq!(bases.iter().map(|base| base.id).collect::<Vec<_>>(), [first, second]);
         assert_eq!(bases[0].status, status);
+        assert_eq!(bases[1], joined);
         assert_eq!(bases[1].status, BaseStatus::default());
         assert_eq!(bases[1].peer_addr.port(), 2);
         assert_eq!(bases[1].publish_addrs, publication(2).publish_addrs);
 
-        database.leave(first).unwrap();
-        database.leave(second).unwrap();
-        assert_eq!(database.bases().unwrap(), []);
-        assert!(!database.renew(first, &status).unwrap());
+        assert_eq!(database.base_records_of(&[second]).unwrap(), [joined.clone()]);
+        assert_eq!(database.base_least_loaded(None).unwrap().as_ref(), Some(&joined));
+        assert_eq!(database.base_least_loaded(Some(second)).unwrap(), None);
+
+        let replacing = join(database, 2);
+        assert_eq!(database.base_record_at(joined.peer_addr).unwrap().unwrap().id, replacing);
+        assert_eq!(database.base_least_loaded(Some(second)).unwrap().unwrap().id, replacing);
+        assert!(database.base_renew(replacing, &BaseStatus { load: 0.1, ..BaseStatus::default() }).unwrap());
+        assert_eq!(database.base_least_loaded(None).unwrap().unwrap().id, second);
+        database.base_leave(replacing).unwrap();
+
+        database.base_leave(first).unwrap();
+        database.base_leave(second).unwrap();
+        assert_eq!(database.base_records().unwrap(), []);
+        assert_eq!(database.base_records_of(&[first, second]).unwrap(), []);
+        assert_eq!(database.base_record_at(joined.peer_addr).unwrap(), None);
+        assert!(!database.base_renew(first, &status).unwrap());
         assert_ne!(join(database, 1), first);
 
     }
@@ -257,24 +305,28 @@ mod tests {
         let first = join(database, 1);
         let second = join(database, 2);
 
-        assert_eq!(database.global("queue").unwrap(), None);
-        assert_eq!(database.claim_global("queue", first).unwrap(), first);
-        assert_eq!(database.claim_global("queue", second).unwrap(), first);
+        assert_eq!(database.global_record("queue").unwrap(), None);
+        let queue = database.global_claim("queue", first).unwrap();
+        assert_eq!((queue.name.as_str(), queue.base), ("queue", first));
+        assert_eq!(database.global_claim("queue", second).unwrap(), queue);
+        let list = database.global_claim("list", second).unwrap();
 
-        assert!(!database.move_global("queue", second, first).unwrap());
-        assert!(!database.move_global("other", first, second).unwrap());
-        assert!(database.move_global("queue", first, second).unwrap());
-        assert_eq!(database.global("queue").unwrap(), Some(second));
+        assert!(!database.global_move("queue", second, first).unwrap());
+        assert!(!database.global_move("other", first, second).unwrap());
+        assert!(database.global_move("queue", first, second).unwrap());
+        let moved = GlobalRecord { base: second, ..queue };
+        assert_eq!(database.global_record("queue").unwrap().as_ref(), Some(&moved));
 
-        database.remove_global("queue", first).unwrap();
-        assert_eq!(database.global("queue").unwrap(), Some(second));
-        database.remove_global("queue", second).unwrap();
-        assert_eq!(database.global("queue").unwrap(), None);
+        database.global_remove("queue", first).unwrap();
+        assert_eq!(database.global_records().unwrap(), [moved.clone(), list.clone()]);
+        assert_eq!(database.global_records_of(&[moved.id]).unwrap(), [moved.clone()]);
+        database.global_remove("queue", second).unwrap();
+        assert_eq!(database.global_record("queue").unwrap(), None);
 
-        database.claim_global("queue", second).unwrap();
-        database.leave(second).unwrap();
-        assert_eq!(database.global("queue").unwrap(), None);
-        assert!(database.claim_global("queue", second).is_err());
+        assert!(database.global_claim("queue", second).unwrap().id > list.id);
+        database.base_leave(second).unwrap();
+        assert_eq!(database.global_record("queue").unwrap(), None);
+        assert!(database.global_claim("queue", second).is_err());
 
     }
 
@@ -284,14 +336,14 @@ mod tests {
         let first = join(database, 1);
         let second = join(database, 2);
 
-        assert_eq!(database.client(7).unwrap(), None);
-        assert_eq!(database.move_client(7, first).unwrap(), None);
-        assert_eq!(database.move_client(7, second).unwrap(), Some(first));
+        assert_eq!(database.client_base(7).unwrap(), None);
+        assert_eq!(database.client_move(7, first).unwrap(), None);
+        assert_eq!(database.client_move(7, second).unwrap(), Some(first));
 
-        database.remove_client(7, first).unwrap();
-        assert_eq!(database.client(7).unwrap(), Some(second));
-        database.remove_client(7, second).unwrap();
-        assert_eq!(database.client(7).unwrap(), None);
+        database.client_remove(7, first).unwrap();
+        assert_eq!(database.client_base(7).unwrap(), Some(second));
+        database.client_remove(7, second).unwrap();
+        assert_eq!(database.client_base(7).unwrap(), None);
 
     }
 
@@ -300,25 +352,30 @@ mod tests {
 
         let dead = join(database, 1);
         let alive = join(database, 2);
-        database.claim_global("queue", dead).unwrap();
-        database.move_client(7, dead).unwrap();
+        let lost = database.global_claim("queue", dead).unwrap();
+        database.client_move(7, dead).unwrap();
 
         for _ in 0..4 {
             thread::sleep(TEST_LEASE / 3);
-            assert!(database.renew(alive, &BaseStatus::default()).unwrap());
+            assert!(database.base_renew(alive, &BaseStatus::default()).unwrap());
         }
 
-        assert!(!database.renew(dead, &BaseStatus::default()).unwrap());
-        assert_eq!(database.bases().unwrap().iter().map(|base| base.id).collect::<Vec<_>>(), [alive]);
-        assert_eq!(database.global("queue").unwrap(), None);
-        assert_eq!(database.client(7).unwrap(), None);
-        assert!(database.claim_global("queue", dead).is_err());
-        assert!(database.move_client(7, dead).is_err());
+        assert!(!database.base_renew(dead, &BaseStatus::default()).unwrap());
+        assert_eq!(database.base_records().unwrap().iter().map(|base| base.id).collect::<Vec<_>>(), [alive]);
+        assert_eq!(database.global_record("queue").unwrap(), None);
+        assert_eq!(database.global_records().unwrap(), []);
+        assert_eq!(database.base_records_of(&[dead]).unwrap(), []);
+        assert_eq!(database.global_records_of(&[lost.id]).unwrap(), []);
+        assert_eq!(database.client_base(7).unwrap(), None);
+        assert!(database.global_claim("queue", dead).is_err());
+        assert!(database.client_move(7, dead).is_err());
 
-        assert_eq!(database.claim_global("queue", alive).unwrap(), alive);
-        assert_eq!(database.move_client(7, alive).unwrap(), None);
-        assert!(!database.move_global("queue", alive, dead).unwrap());
-        assert_eq!(database.global("queue").unwrap(), Some(alive));
+        let queue = database.global_claim("queue", alive).unwrap();
+        assert_eq!(queue.base, alive);
+        assert_ne!(queue.id, lost.id);
+        assert_eq!(database.client_move(7, alive).unwrap(), None);
+        assert!(!database.global_move("queue", alive, dead).unwrap());
+        assert_eq!(database.global_record("queue").unwrap(), Some(queue));
 
     }
 

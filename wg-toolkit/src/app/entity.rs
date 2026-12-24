@@ -1666,6 +1666,52 @@ macro_rules! script_dict {
     };
 }
 
+/// Declare a struct of ours that the bases tell each other, in a `cluster` section, see
+/// [`entity_schema!`](crate::entity_schema): a [`SimpleCodec`], its fields being encoded in order.
+///
+/// ```ignore
+/// cluster_dict! {
+///     #[derive(Debug)]
+///     pub struct QueuedPlayer {
+///         pub account_id: u64,
+///         pub vehicle_id: i64,
+///     }
+/// }
+/// ```
+///
+/// [`SimpleCodec`]: crate::net::codec::SimpleCodec
+#[macro_export]
+macro_rules! cluster_dict {
+    (
+        $(#[$meta:meta])*
+        $vis:vis struct $name:ident {
+            $( $(#[$field_meta:meta])* $field_vis:vis $field:ident : $ty:ty ),* $(,)?
+        }
+    ) => {
+
+        $(#[$meta])*
+        $vis struct $name {
+            $( $(#[$field_meta])* $field_vis $field: $ty ),*
+        }
+
+        impl $crate::net::codec::SimpleCodec for $name {
+
+            fn write(&self, write: &mut dyn ::std::io::Write) -> ::std::io::Result<()> {
+                $( $crate::net::codec::Codec::write(&self.$field, write, &())?; )*
+                Ok(())
+            }
+
+            fn read(read: &mut dyn ::std::io::Read) -> ::std::io::Result<Self> {
+                Ok(Self {
+                    $( $field: $crate::net::codec::Codec::read(read, &())? ),*
+                })
+            }
+
+        }
+
+    };
+}
+
 /// Declare the members of an entity type that a server uses, each with Rust types:
 /// generates the schema, the view its [`Entity`] derefs to, with a method per client
 /// method and a getter and a setter per property, an encoder of its client calls for
@@ -1698,8 +1744,41 @@ macro_rules! script_dict {
 /// side decode to an enum named after the schema and the side, each to a variant named
 /// after its method in camel case (`vehicle_moveWith` to `VehicleMoveWith`), with a
 /// field per argument: `VehicleCell::SetRemoteCamera { data }`.
+///
+/// A last section, `cluster`, declares members of ours, which the game doesn't know:
+/// nothing is checked against the script, and clients neither call nor see them. Its types
+/// are [`SimpleCodec`]s, structs being declared with [`cluster_dict!`]. Its methods make an
+/// enum, `RandomQueueCluster`, sent whole from a base to another, see
+/// `base::App::call_global`, and its properties a struct, `RandomQueueState`, what the
+/// entity is moved with from a base to another. Unlike the other sections, it is named after
+/// who calls its methods, which run on the base hosting the entity. Its members are numbered
+/// apart from the others, in order: the bases of a cluster must have the same. An entity
+/// with this section alone is all of ours, and isn't registered.
+///
+/// ```ignore
+/// entity_schema! {
+///     pub RandomQueue {
+///         cluster {
+///             fn enqueue(account_id: u64, vehicle_id: i64);
+///             players: Vec<QueuedPlayer>,
+///         }
+///     }
+/// }
+///
+/// app.call_global("random_queue", &RandomQueueCluster::Enqueue { account_id, vehicle_id })?;
+/// ```
+///
+/// [`SimpleCodec`]: crate::net::codec::SimpleCodec
 #[macro_export]
 macro_rules! entity_schema {
+
+    // An entity all of ours, which no script has: nothing to bind.
+    (
+        $(#[$meta:meta])*
+        $vis:vis $name:ident { cluster { $( $cluster:tt )* } }
+    ) => {
+        $crate::entity_schema!(@cluster [ $vis $name ] [] [] $( $cluster )*);
+    };
 
     (
         $(#[$meta:meta])*
@@ -1707,11 +1786,13 @@ macro_rules! entity_schema {
             $( client { $( $client:tt )* } )?
             $( base { $( $base:tt )* } )?
             $( cell { $( $cell:tt )* } )?
+            $( cluster { $( $cluster:tt )* } )?
         }
     ) => {
         $crate::entity_schema!(@base
             [ [ $(#[$meta])* $vis $name ] [ $( $( $client )* )? ] [ $( $( $cell )* )? ] ]
             [] [] $( $( $base )* )?);
+        $crate::entity_schema!(@cluster [ $vis $name ] [] [] $( $( $cluster )* )?);
     };
 
     // Sort a side's members into its methods and its properties, the base side then the
@@ -1896,6 +1977,83 @@ macro_rules! entity_schema {
         $crate::entity_schema!(@methods $vis $name Base [ $( { $(#[$base_meta])* $base ( $( $base_arg : $base_ty ),* ) } )* ]);
         $crate::entity_schema!(@methods $vis $name Cell [ $( { $(#[$cell_meta])* $cell ( $( $cell_arg : $cell_ty ),* ) } )* ]);
 
+    } };
+
+    // Sort the cluster members into methods and properties, then make the enum of the first
+    // and the struct of the others, if any.
+    (@cluster $header:tt [ $( $fns:tt )* ] $props:tt
+        $(#[$fn_meta:meta])* fn $fn_name:ident ( $( $args:tt )* ); $( $rest:tt )*
+    ) => {
+        $crate::entity_schema!(@cluster $header [ $( $fns )* { $(#[$fn_meta])* $fn_name ( $( $args )* ) } ] $props $( $rest )*);
+    };
+    (@cluster $header:tt $fns:tt [ $( $props:tt )* ]
+        $(#[$prop_meta:meta])* $prop:ident : $ty:ty $( , $( $rest:tt )* )?
+    ) => {
+        $crate::entity_schema!(@cluster $header $fns [ $( $props )* { $(#[$prop_meta])* $prop : $ty } ] $( $( $rest )* )?);
+    };
+    (@cluster $header:tt $fns:tt $props:tt) => {
+        $crate::entity_schema!(@cluster_methods $header $fns);
+        $crate::entity_schema!(@cluster_state $header $props);
+    };
+
+    (@cluster_methods $header:tt []) => {};
+    (@cluster_methods [ $vis:vis $name:ident ]
+        [ $( { $(#[$fn_meta:meta])* $fn_name:ident ( $( $(#[$arg_meta:meta])* $arg:ident : $ty:ty ),* $(,)? ) } )+ ]
+    ) => { $crate::app::entity::__paste! {
+
+        #[doc = concat!("The cluster methods of `", stringify!($name), "`, called by the bases.")]
+        #[derive(Debug)]
+        $vis enum [<$name Cluster>] {
+            $( $(#[$fn_meta])* [<$fn_name:camel>] { $( $(#[$arg_meta])* $arg: $ty ),* }, )*
+        }
+
+        // Each method as its number in the section, then its arguments.
+        const _: () = {
+
+            #[allow(non_camel_case_types)]
+            enum Method { $( $fn_name, )* }
+
+            impl $crate::net::codec::SimpleCodec for [<$name Cluster>] {
+
+                fn write(&self, write: &mut dyn ::std::io::Write) -> ::std::io::Result<()> {
+                    match self {
+                        $( Self::[<$fn_name:camel>] { $( $arg ),* } => {
+                            $crate::net::codec::SimpleCodec::write(&(Method::$fn_name as u16), write)?;
+                            $( $crate::net::codec::Codec::write($arg, write, &())?; )*
+                        } )*
+                    }
+                    Ok(())
+                }
+
+                fn read(read: &mut dyn ::std::io::Read) -> ::std::io::Result<Self> {
+                    let method = <u16 as $crate::net::codec::SimpleCodec>::read(read)?;
+                    $(
+                        if method == Method::$fn_name as u16 {
+                            return Ok(Self::[<$fn_name:camel>] {
+                                $( $arg: $crate::net::codec::Codec::read(read, &())? ),*
+                            });
+                        }
+                    )*
+                    Err(::std::io::Error::new(::std::io::ErrorKind::InvalidData, format!("no such cluster method: {method}")))
+                }
+
+            }
+
+        };
+
+    } };
+
+    (@cluster_state $header:tt []) => {};
+    (@cluster_state [ $vis:vis $name:ident ]
+        [ $( { $(#[$prop_meta:meta])* $prop:ident : $ty:ty } )+ ]
+    ) => { $crate::app::entity::__paste! {
+        $crate::cluster_dict! {
+            #[doc = concat!("The cluster properties of `", stringify!($name), "`, moved with it.")]
+            #[derive(Debug, Default)]
+            $vis struct [<$name State>] {
+                $( $(#[$prop_meta])* pub $prop: $ty, )*
+            }
+        }
     } };
 
     // The enum of the methods of one side, when it receives any.
@@ -2111,6 +2269,11 @@ mod tests {
                 engineMode: [u8; 2],
                 stickers: Vec<u8>
             }
+            // Of the same names as the game's: neither changes how the others bind.
+            cluster {
+                fn vehicle_shoot(target: u32);
+                health: u64,
+            }
         }
     }
 
@@ -2124,6 +2287,45 @@ mod tests {
                 health: i16,
             }
         }
+    }
+
+    crate::entity_schema! {
+        pub Queue {
+            cluster {
+                /// Someone enters it.
+                fn enter(account_id: u64, name: String);
+                /// Everyone leaves it.
+                fn clear();
+                /// Who is in it.
+                accounts: Vec<u64>,
+                /// Whether it is closed.
+                closed: bool,
+            }
+        }
+    }
+
+    /// Cluster methods and properties read back as written, and an unknown method is refused.
+    #[test]
+    fn cluster_members_round_trip() {
+
+        let mut data = Vec::new();
+        QueueCluster::Enter { account_id: 7, name: "me".to_string() }.write(&mut data, &()).unwrap();
+        QueueCluster::Clear {}.write(&mut data, &()).unwrap();
+        QueueState { accounts: vec![7, 8], closed: true }.write(&mut data, &()).unwrap();
+        2u16.write(&mut data, &()).unwrap();
+
+        let read = &mut &data[..];
+        assert!(matches!(QueueCluster::read(read, &()).unwrap(), QueueCluster::Enter { account_id: 7, name } if name == "me"));
+        assert!(matches!(QueueCluster::read(read, &()).unwrap(), QueueCluster::Clear {}));
+        let state = QueueState::read(read, &()).unwrap();
+        assert_eq!((state.accounts, state.closed), (vec![7, 8], true));
+        assert!(QueueCluster::read(read, &()).is_err());
+
+        let mut data = Vec::new();
+        TankCluster::VehicleShoot { target: 7 }.write(&mut data, &()).unwrap();
+        TankState { health: 1 << 40 }.write(&mut data, &()).unwrap();
+        assert_eq!(data, [0, 0, 7, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0]);
+
     }
 
     fn known_call(exposed_id: u16, args: Vec<Value>) -> MethodCall {

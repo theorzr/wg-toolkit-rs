@@ -3,10 +3,12 @@
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, Instant};
+use std::net::SocketAddrV4;
 use std::io;
 
 use super::{
-    dead_base, other_version, BaseId, BasePublication, BaseRecord, BaseStatus, Database, DEAD_BASE_WAIT, LEASE_DURATION,
+    dead_base, other_version, BaseId, BasePublication, BaseRecord, BaseStatus, Database, GlobalId, GlobalRecord,
+    DEAD_BASE_WAIT, LEASE_DURATION,
 };
 
 
@@ -27,8 +29,10 @@ struct MemoryState {
     joined: u32,
     /// The bases, those dead for a while included.
     bases: BTreeMap<BaseId, MemoryBase>,
-    /// The base hosting each global, maybe dead, by name.
-    globals: HashMap<String, BaseId>,
+    /// How many globals were ever claimed, the id of the last one.
+    claimed: u32,
+    /// The globals, their base maybe dead, by id.
+    globals: BTreeMap<GlobalId, GlobalRecord>,
     /// The base each client is on, maybe dead, by account id.
     clients: HashMap<u64, BaseId>,
 }
@@ -69,7 +73,7 @@ impl Default for MemoryDatabase {
 
 impl Database for MemoryDatabase {
 
-    fn join(&mut self, publication: &BasePublication) -> io::Result<BaseId> {
+    fn base_join(&mut self, publication: &BasePublication) -> io::Result<BaseRecord> {
 
         let now = Instant::now();
         let mut state = self.state();
@@ -82,23 +86,24 @@ impl Database for MemoryDatabase {
         }
 
         state.joined += 1;
-        let id = BaseId(state.joined);
-        state.bases.insert(id, MemoryBase {
-            record: BaseRecord {
-                id,
-                publish_addrs: publication.publish_addrs.clone(),
-                peer_addr: publication.peer_addr,
-                status: BaseStatus::default(),
-            },
+        let record = BaseRecord {
+            id: BaseId(state.joined),
+            publish_addrs: publication.publish_addrs.clone(),
+            peer_addr: publication.peer_addr,
+            status: BaseStatus::default(),
+        };
+
+        state.bases.insert(record.id, MemoryBase {
+            record: record.clone(),
             version: publication.version,
             alive_until: now + self.lease,
         });
 
-        Ok(id)
+        Ok(record)
 
     }
 
-    fn renew(&mut self, base: BaseId, status: &BaseStatus) -> io::Result<bool> {
+    fn base_renew(&mut self, base: BaseId, status: &BaseStatus) -> io::Result<bool> {
 
         let now = Instant::now();
         let mut state = self.state();
@@ -112,12 +117,12 @@ impl Database for MemoryDatabase {
 
     }
 
-    fn leave(&mut self, base: BaseId) -> io::Result<()> {
+    fn base_leave(&mut self, base: BaseId) -> io::Result<()> {
         self.state().remove_bases(|other| other.record.id != base);
         Ok(())
     }
 
-    fn bases(&mut self) -> io::Result<Vec<BaseRecord>> {
+    fn base_records(&mut self) -> io::Result<Vec<BaseRecord>> {
         let now = Instant::now();
         Ok(self.state().bases.values()
             .filter(|base| base.alive_until > now)
@@ -125,52 +130,88 @@ impl Database for MemoryDatabase {
             .collect())
     }
 
-    fn global(&mut self, name: &str) -> io::Result<Option<BaseId>> {
-        let state = self.state();
-        Ok(state.globals.get(name).copied().filter(|&base| state.is_alive(base)))
+    fn base_records_of(&mut self, bases: &[BaseId]) -> io::Result<Vec<BaseRecord>> {
+        let mut records = self.base_records()?;
+        records.retain(|record| bases.contains(&record.id));
+        Ok(records)
     }
 
-    fn claim_global(&mut self, name: &str, base: BaseId) -> io::Result<BaseId> {
+    fn base_record_at(&mut self, peer_addr: SocketAddrV4) -> io::Result<Option<BaseRecord>> {
+        Ok(self.base_records()?.into_iter().rfind(|record| record.peer_addr == peer_addr))
+    }
+
+    fn base_least_loaded(&mut self, except: Option<BaseId>) -> io::Result<Option<BaseRecord>> {
+        Ok(self.base_records()?.into_iter()
+            .filter(|record| Some(record.id) != except && !record.status.draining)
+            .min_by(|a, b| a.status.load.total_cmp(&b.status.load)))
+    }
+
+    fn global_record(&mut self, name: &str) -> io::Result<Option<GlobalRecord>> {
+        Ok(self.state().alive_global(name).cloned())
+    }
+
+    fn global_records(&mut self) -> io::Result<Vec<GlobalRecord>> {
+        let state = self.state();
+        Ok(state.globals.values()
+            .filter(|global| state.is_alive(global.base))
+            .cloned()
+            .collect())
+    }
+
+    fn global_records_of(&mut self, globals: &[GlobalId]) -> io::Result<Vec<GlobalRecord>> {
+        let mut records = self.global_records()?;
+        records.retain(|record| globals.contains(&record.id));
+        Ok(records)
+    }
+
+    fn global_claim(&mut self, name: &str, base: BaseId) -> io::Result<GlobalRecord> {
 
         let mut state = self.state();
         if !state.is_alive(base) {
             return Err(dead_base(base));
         }
 
-        if let Some(&host) = state.globals.get(name) {
-            if state.is_alive(host) {
-                return Ok(host);
-            }
+        if let Some(global) = state.alive_global(name) {
+            return Ok(global.clone());
         }
 
-        state.globals.insert(name.to_string(), base);
-        Ok(base)
+        state.claimed += 1;
+        let global = GlobalRecord {
+            id: GlobalId(state.claimed),
+            name: name.to_string(),
+            base,
+        };
+        state.globals.retain(|_, other| other.name != name);
+        state.globals.insert(global.id, global.clone());
+        Ok(global)
 
     }
 
-    fn move_global(&mut self, name: &str, from: BaseId, to: BaseId) -> io::Result<bool> {
+    fn global_move(&mut self, name: &str, from: BaseId, to: BaseId) -> io::Result<bool> {
 
         let mut state = self.state();
-        let moved = state.is_alive(to) && state.globals.get(name) == Some(&from);
-        if moved {
-            state.globals.insert(name.to_string(), to);
+        if !state.is_alive(to) {
+            return Ok(false);
         }
 
-        Ok(moved)
+        let global = state.globals.values_mut().find(|global| global.name == name && global.base == from);
+        let Some(global) = global else { return Ok(false) };
+        global.base = to;
+        Ok(true)
 
     }
 
-    fn remove_global(&mut self, name: &str, base: BaseId) -> io::Result<()> {
-        self.state().globals.retain(|other, &mut host| other != name || host != base);
+    fn global_remove(&mut self, name: &str, base: BaseId) -> io::Result<()> {
+        self.state().globals.retain(|_, global| global.name != name || global.base != base);
         Ok(())
     }
 
-    fn client(&mut self, account_id: u64) -> io::Result<Option<BaseId>> {
+    fn client_base(&mut self, account_id: u64) -> io::Result<Option<BaseId>> {
         let state = self.state();
         Ok(state.clients.get(&account_id).copied().filter(|&base| state.is_alive(base)))
     }
 
-    fn move_client(&mut self, account_id: u64, to: BaseId) -> io::Result<Option<BaseId>> {
+    fn client_move(&mut self, account_id: u64, to: BaseId) -> io::Result<Option<BaseId>> {
 
         let mut state = self.state();
         if !state.is_alive(to) {
@@ -182,7 +223,7 @@ impl Database for MemoryDatabase {
 
     }
 
-    fn remove_client(&mut self, account_id: u64, base: BaseId) -> io::Result<()> {
+    fn client_remove(&mut self, account_id: u64, base: BaseId) -> io::Result<()> {
         self.state().clients.retain(|&other, &mut host| other != account_id || host != base);
         Ok(())
     }
@@ -196,10 +237,15 @@ impl MemoryState {
         self.bases.get(&base).is_some_and(|base| base.alive_until > Instant::now())
     }
 
+    /// The global of this name, if its base is alive.
+    fn alive_global(&self, name: &str) -> Option<&GlobalRecord> {
+        self.globals.values().find(|global| global.name == name && self.is_alive(global.base))
+    }
+
     /// Remove the bases not to be kept, with all they host.
     fn remove_bases(&mut self, mut keep: impl FnMut(&MemoryBase) -> bool) {
         self.bases.retain(|_, base| keep(base));
-        self.globals.retain(|_, base| self.bases.contains_key(base));
+        self.globals.retain(|_, global| self.bases.contains_key(&global.base));
         self.clients.retain(|_, base| self.bases.contains_key(base));
     }
 

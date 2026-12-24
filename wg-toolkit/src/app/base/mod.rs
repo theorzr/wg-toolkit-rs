@@ -29,15 +29,18 @@ use rand::RngCore;
 use mio::Token;
 use glam::Vec3;
 
-use crate::db::{BaseId, BasePublication, BaseStatus, Database, PublishAddr, RENEW_PERIOD};
+use crate::db::{
+    BaseId, BasePublication, BaseRecord, BaseStatus, Database, GlobalId, GlobalRecord, PublishAddr, LEASE_DURATION,
+    RENEW_PERIOD,
+};
 use crate::net::bundle::{Bundle, NextElementReader, ElementReader};
 use crate::net::element::{Element, ElementLength, SimpleElement};
-use crate::util::io::{WgReadExt, WgWriteExt};
 use crate::net::codec::{Codec, SimpleCodec};
 use crate::net::socket::PacketSocket;
 use crate::net::packet::PacketConfig;
 use crate::script::{Script, Value};
 use crate::net::proto::Protocol;
+use crate::cluster_dict;
 
 use super::entity::{
     self, AnyComponent, AnyEntity, BindError, Component, ComponentKey, ComponentSchema, ComponentState, EncodedCall, Entity,
@@ -56,8 +59,8 @@ use element::{LoginKey, SessionKey};
 
 pub use event::{
     Event, IoErrorEvent, LoginEvent, DisconnectedEvent, Disconnection, EnableEntitiesEvent, BaseMethodEvent,
-    CellMethodEvent, AvatarUpdateEvent, EnteredEvent, ComponentMethodEvent, NrlToCellEvent, BaseCallEvent,
-    BaseLostEvent,
+    CellMethodEvent, AvatarUpdateEvent, EnteredEvent, ComponentMethodEvent, NrlToCellEvent, GlobalHostedEvent,
+    GlobalCallEvent, GlobalMovedEvent, GlobalLostEvent, BaseLostEvent,
 };
 
 
@@ -83,12 +86,9 @@ const FIRST_LOCAL_ENTITY_ID: u32 = 0x7F00_0000;
 /// [`App::push_resource`]. Like the captured server's, whose fragments go up to 9.8 KB.
 const RESOURCE_FRAGMENT_SIZE: usize = 8192;
 
-/// The id of the [`BaseCall`] element, the bases having elements of their own.
-const CLUSTER_CALL_ID: u8 = 0x00;
-
-/// The most bytes the arguments of a call may take, a bundle being sent at once with no
+/// The most bytes a call of a global or its state may take, a bundle being sent at once with no
 /// flow control. Our choice.
-const CLUSTER_CALL_ARGS_MAX_LEN: usize = 1 << 20;
+const CLUSTER_DATA_MAX_LEN: usize = 1 << 20;
 
 /// How long a base tries to join a database that is busy before it fails. Our choice.
 const CLUSTER_JOIN_WAIT: Duration = Duration::from_secs(5);
@@ -171,7 +171,14 @@ pub struct App {
     cluster_status: BaseStatus,
     /// When its lease is next renewed, and the other bases read.
     cluster_next_renewal: Instant,
-    /// The other bases, by their address.
+    /// Until when its lease lasts, from when its last renewal was asked: past it, other bases
+    /// may host what it did.
+    cluster_lease_end: Instant,
+    /// The name of each global that this base called or hosted, by its id, until lost.
+    cluster_globals: HashMap<GlobalId, String>,
+    /// The globals it hosts, by name.
+    cluster_hosted: HashMap<String, HostedGlobal>,
+    /// The other bases that it told something, or that did, by their address.
     cluster_peers: HashMap<SocketAddr, ClusterPeer>,
     /// The socket the bases talk on.
     cluster_socket: PacketSocket,
@@ -184,8 +191,8 @@ pub struct App {
 impl App {
 
     /// Start an app talking with its clients on this bound socket, its entities following this
-    /// script model. It joins the other bases of this database, which it can then call, see
-    /// [`Self::call_base`]: one alone may have a [`MemoryDatabase`] of its own.
+    /// script model. It joins the other bases of this database, with which it hosts globals, see
+    /// [`Self::call_global`]: one alone may have a [`MemoryDatabase`] of its own.
     ///
     /// The bases talk on the second socket, bound to an address of a network which only they
     /// reach, the loopback say if they are all on one computer. What this one tells the others
@@ -228,9 +235,9 @@ impl App {
 
         let start = Instant::now();
         let base = loop {
-            match database.join(&publication) {
+            match database.base_join(&publication) {
                 Err(e) if e.kind() == io::ErrorKind::ResourceBusy && start.elapsed() < CLUSTER_JOIN_WAIT => {}
-                joined => break joined?,
+                joined => break joined?.id,
             }
         };
 
@@ -262,6 +269,9 @@ impl App {
             cluster_id: Some(base),
             cluster_status: BaseStatus::default(),
             cluster_next_renewal: start,
+            cluster_lease_end: Instant::now() + LEASE_DURATION,
+            cluster_globals: HashMap::new(),
+            cluster_hosted: HashMap::new(),
             cluster_peers: HashMap::new(),
             cluster_socket: peer_socket,
             cluster_protocol: Protocol::new(),
@@ -319,7 +329,7 @@ impl App {
     /// was written to clients is sent, one bundle per client, before more packets are read.
     ///
     /// It reads and sends on the app's sockets without ever blocking, only waiting for the
-    /// database when renewing its lease, see [`Database`]. It must be called until it gives
+    /// database when renewing its lease and finding globals, see [`Database`]. It must be called until it gives
     /// none before waiting on the [`mio::Poll`] the app is registered with, which only tells
     /// of packets coming, not of those left unread.
     pub fn work(&mut self) -> Option<Event> {
@@ -332,9 +342,10 @@ impl App {
             self.events.push_back(Event::IoError(IoErrorEvent { error, addr: Some(addr) }));
         }
 
-        if self.cluster_next_renewal <= Instant::now() {
+        if Instant::now() >= self.cluster_next_renewal {
             self.cluster_renew_lease();
-            self.cluster_read_peers();
+            self.cluster_check_peers();
+            self.cluster_check_globals();
         }
 
         // Never given up: those of a base gone are forgotten with it.
@@ -2504,17 +2515,17 @@ const RESOURCE_NAME: &str = "bw.default";
 
 /// Another base of the cluster, one this app talks with over its peer socket.
 ///
-/// Two bases talk over a reliable channel, whose index is the greater of their ids: one that
-/// joins again, or another one started at the same address, has a greater id than all before,
+/// Two bases know nothing of each other until one has something to tell the other, which reads
+/// it in the database and opens a channel. It is reliable, its index being the greater of their
+/// ids: one that joins again, or another one started at the same address, has a greater id than all before,
 /// so that nothing left of an older channel is taken for the new one's.
 ///
 /// Nothing is encrypted nor checked but the address and the index: no one else is to reach that
 /// network.
 ///
 /// ```text
-///   base 3 ◀── channel 5 ──▶ base 5
-///     ▲                        ▲
-///     └── channel 7 ──▶ base 7 ┘ channel 7
+///   base 3 ◀── channel 5 ──▶ base 5 ◀── channel 7 ──▶ base 7
+///     (3 and 7 have nothing to tell each other: no channel)
 /// ```
 ///
 /// What was sent on a channel is sent again until acknowledged, as long as the database says
@@ -2527,19 +2538,61 @@ struct ClusterPeer {
     channel: NonZero<u32>,
 }
 
-/// A call of an entity hosted by another base.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BaseCall {
-    /// The name of the entity in the cluster.
-    pub entity: String,
-    /// The number of the method called, in its type.
-    pub method_id: u16,
-    /// Its arguments, encoded.
-    pub args: Vec<u8>,
+/// A global hosted here.
+#[derive(Debug)]
+struct HostedGlobal {
+    /// Its id.
+    id: GlobalId,
+    /// Its move to another base, if asked.
+    global_move: Option<GlobalMove>,
 }
 
-/// The cluster it is in: its lease in the database, renewed as it works, and the calls between its
-/// bases.
+/// The move of a global hosted here to another base, until that one answers.
+#[derive(Debug)]
+struct GlobalMove {
+    /// The base to host it.
+    base: BaseId,
+    /// The calls received meanwhile, for whichever base hosts it in the end.
+    calls: Vec<ClusterCall>,
+}
+
+cluster_dict! {
+    /// A base calls a global hosted by the one it tells.
+    #[derive(Debug)]
+    struct ClusterCall {
+        /// The name of the global.
+        name: String,
+        /// Whether it comes from a base that no longer hosts it, and is not to be sent on again.
+        forwarded: bool,
+        /// The call, encoded.
+        data: Vec<u8>,
+    }
+}
+
+cluster_dict! {
+    /// A base asks the one it tells to host a global of its own, which keeps it until answered.
+    #[derive(Debug)]
+    struct ClusterMove {
+        /// The name of the global.
+        name: String,
+        /// Its state, encoded.
+        state: Vec<u8>,
+    }
+}
+
+cluster_dict! {
+    /// The answer to a [`ClusterMove`].
+    #[derive(Debug, Clone)]
+    struct ClusterMoveAnswer {
+        /// The name of the global.
+        name: String,
+        /// Whether the base answering now hosts it.
+        moved: bool,
+    }
+}
+
+/// The cluster it is in: its lease in the database, renewed as it works, and what its bases tell
+/// each other.
 impl App {
 
     /// The addresses clients are told to reach it at, as it published them.
@@ -2561,52 +2614,51 @@ impl App {
         self.cluster_status = status;
     }
 
-    /// Call an entity of another base of its cluster, which gets an [`Event::BaseCall`].
-    ///
-    /// The calls of a base arrive in order, each at most once: those it hadn't received are
-    /// lost with it, see [`Event::BaseLost`]. It never blocks, and fails if the base isn't
-    /// known, or if the call is too large.
-    pub fn call_base(&mut self, base: BaseId, call: BaseCall) -> io::Result<()> {
-
-        if call.args.len() > CLUSTER_CALL_ARGS_MAX_LEN {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("the arguments take {} bytes, more than {CLUSTER_CALL_ARGS_MAX_LEN}", call.args.len()),
-            ));
-        }
-
-        let Some((&addr, peer)) = self.cluster_peers.iter().find(|(_, peer)| peer.base == base) else {
-            return Err(io::Error::new(io::ErrorKind::NotConnected, format!("the base {base} isn't known")));
-        };
-
-        self.bundle.clear();
-        self.bundle.element_writer().write_simple(call)?;
-        self.cluster_protocol.channel(addr, Some(peer.channel)).prepare(&mut self.bundle, true);
-        self.cluster_socket.send_bundle(&self.bundle, addr).map(|_| ())
-
-    }
-
     /// Renew the lease, or join again if it ended.
     fn cluster_renew_lease(&mut self) {
 
-        self.cluster_next_renewal = Instant::now() + RENEW_PERIOD;
+        let now = Instant::now();
+        self.cluster_next_renewal = now + RENEW_PERIOD;
 
         let Some(base) = self.cluster_id else {
             self.cluster_join_again();
             return;
         };
 
-        match self.database.renew(base, &self.cluster_status) {
-            Ok(true) => {}
+        match self.database.base_renew(base, &self.cluster_status) {
+            Ok(true) => {
+                self.cluster_lease_end = now + LEASE_DURATION;
+            }
             Ok(false) => {
                 warn!(%base, "Lost the lease in the database: it wasn't renewed in time");
-                self.cluster_id = None;
+                self.cluster_lose_lease();
                 self.cluster_join_again();
             }
             Err(e) => {
                 warn!(%base, "Failed to renew the lease in the database: {e}");
-                self.cluster_next_renewal = Instant::now() + CLUSTER_RENEW_RETRY;
+                self.cluster_next_renewal = now + CLUSTER_RENEW_RETRY;
+                if self.cluster_lease_end <= now {
+                    self.cluster_lose_lease();
+                }
             }
+        }
+
+    }
+
+    /// Its lease ended: it is gone for the other bases, as they are for it, and what it hosted
+    /// is lost.
+    fn cluster_lose_lease(&mut self) {
+
+        self.cluster_id = None;
+
+        let peers = self.cluster_peers.keys().copied().collect::<Vec<_>>();
+        for addr in peers {
+            self.cluster_lose_peer(addr);
+        }
+
+        let hosted = self.cluster_hosted.values().map(|hosted| hosted.id).collect::<Vec<_>>();
+        for id in hosted {
+            self.cluster_lose_global(id);
         }
 
     }
@@ -2614,11 +2666,14 @@ impl App {
     /// Join as another base, its lease renewed at once for the others to know its status: it
     /// may be draining.
     fn cluster_join_again(&mut self) {
-        match self.database.join(&self.cluster_publication) {
-            Ok(base) => {
+        let now = Instant::now();
+        match self.database.base_join(&self.cluster_publication) {
+            Ok(record) => {
+                let base = record.id;
                 info!(%base, "Joined the database again");
                 self.cluster_id = Some(base);
-                if let Err(e) = self.database.renew(base, &self.cluster_status) {
+                self.cluster_lease_end = now + LEASE_DURATION;
+                if let Err(e) = self.database.base_renew(base, &self.cluster_status) {
                     warn!(%base, "Failed to tell the database the status: {e}");
                     self.cluster_next_renewal = Instant::now() + CLUSTER_RENEW_RETRY;
                 }
@@ -2630,46 +2685,137 @@ impl App {
         }
     }
 
-    /// Read the other bases, if this one is in the database: the channels with those gone are
+    /// Check that the bases this one talks with are still alive: the channels with those gone are
     /// closed, each with an [`Event::BaseLost`].
-    ///
-    /// One at the same address as another, or as this one, is what ran there before, its
-    /// lease not ended yet: the last to join is the one there.
-    fn cluster_read_peers(&mut self) {
+    fn cluster_check_peers(&mut self) {
 
-        let Some(own) = self.cluster_id else { return };
-        let bases = match self.database.bases() {
-            Ok(bases) => bases,
+        if self.cluster_peers.is_empty() {
+            return;
+        }
+
+        let bases = self.cluster_peers.values().map(|peer| peer.base).collect::<Vec<_>>();
+        let alive = match self.database.base_records_of(&bases) {
+            Ok(alive) => alive,
             Err(e) => {
-                warn!(base = %own, "Failed to read the other bases: {e}");
+                warn!("Failed to read the other bases: {e}");
                 return;
             }
         };
 
-        // They are by id, the last one at an address replacing those before.
-        let peers = bases.iter()
-            .filter(|other| other.id != own && other.peer_addr != self.cluster_publication.peer_addr)
-            .map(|other| {
-                let channel = NonZero::new(other.id.max(own).0).unwrap_or(NonZero::<u32>::MIN);
-                (SocketAddr::V4(other.peer_addr), ClusterPeer { base: other.id, channel })
-            })
-            .collect::<HashMap<_, _>>();
+        let lost = self.cluster_peers.iter()
+            .filter(|(_, peer)| !alive.iter().any(|base| base.id == peer.base))
+            .map(|(&addr, _)| addr)
+            .collect::<Vec<_>>();
+        for addr in lost {
+            self.cluster_lose_peer(addr);
+        }
 
-        for (addr, peer) in &self.cluster_peers {
-            if peers.get(addr) != Some(peer) {
-                self.cluster_protocol.forget(*addr);
-                self.events.push_back(Event::BaseLost(BaseLostEvent { base: peer.base }));
+    }
+
+    /// The database told of a base to talk with. The one known at its address until then is
+    /// lost if it joined before. None if it is that one, or what ran at the address of this base.
+    fn cluster_know_peer(&mut self, record: &BaseRecord) -> Option<ClusterPeer> {
+
+        let own = self.cluster_id?;
+        if record.peer_addr == self.cluster_publication.peer_addr {
+            return None;
+        }
+
+        let addr = SocketAddr::V4(record.peer_addr);
+        if let Some(&known) = self.cluster_peers.get(&addr) {
+            if known.base >= record.id {
+                return Some(known).filter(|known| known.base == record.id);
+            }
+            self.cluster_lose_peer(addr);
+        }
+
+        let peer = ClusterPeer { base: record.id, channel: NonZero::new(record.id.max(own).0)? };
+        self.cluster_peers.insert(addr, peer);
+        Some(peer)
+
+    }
+
+    /// The base at this address is lost, see [`Event::BaseLost`].
+    fn cluster_lose_peer(&mut self, addr: SocketAddr) {
+        if let Some(peer) = self.cluster_peers.remove(&addr) {
+            self.cluster_protocol.forget(addr);
+            self.events.push_back(Event::BaseLost(BaseLostEvent { base: peer.base }));
+        }
+    }
+
+    /// Check the globals this base called, if it is in the database: those gone are lost, see
+    /// [`Event::GlobalLost`]. Those hosted here are as long as its lease lasts, unless moving:
+    /// the moves to a base lost before it answered end as the database says.
+    fn cluster_check_globals(&mut self) {
+
+        let ids = self.cluster_globals.iter()
+            .filter(|(_, name)| self.cluster_hosted.get(*name).is_none_or(|hosted| hosted.global_move.is_some()))
+            .map(|(&id, _)| id)
+            .collect::<Vec<_>>();
+        if ids.is_empty() || self.cluster_id.is_none() {
+            return;
+        }
+
+        let globals = match self.database.global_records_of(&ids) {
+            Ok(globals) => globals,
+            Err(e) => {
+                warn!("Failed to read the globals: {e}");
+                return;
+            }
+        };
+
+        for id in ids {
+            if !globals.iter().any(|global| global.id == id) {
+                self.cluster_lose_global(id);
             }
         }
 
-        self.cluster_peers = peers;
+        for global in globals {
+            let unanswered = self.cluster_hosted.get(&global.name)
+                .and_then(|hosted| hosted.global_move.as_ref())
+                .is_some_and(|global_move| !self.cluster_peers.values().any(|peer| peer.base == global_move.base));
+            if unanswered {
+                self.cluster_end_move(&global.name, global.base);
+            }
+        }
+
+    }
+
+    /// A global is lost, see [`Event::GlobalLost`], hosted here no longer if it was.
+    fn cluster_lose_global(&mut self, id: GlobalId) {
+        if let Some(name) = self.cluster_globals.remove(&id) {
+            self.cluster_hosted.retain(|_, hosted| hosted.id != id);
+            self.events.push_back(Event::GlobalLost(GlobalLostEvent { name }));
+        }
+    }
+
+    /// The move of a global hosted here ended, this base now hosting it, maybe still this one.
+    /// The calls that waited for it go to that base.
+    fn cluster_end_move(&mut self, name: &str, base: BaseId) {
+
+        let Some(hosted) = self.cluster_hosted.get_mut(name) else { return };
+        let Some(global_move) = hosted.global_move.take() else { return };
+
+        if self.cluster_id == Some(base) {
+            info!(name, base = %global_move.base, "Kept a global: refused by another base");
+            for call in global_move.calls {
+                self.cluster_take_call(call);
+            }
+            return;
+        }
+
+        self.cluster_hosted.remove(name);
+        for call in global_move.calls {
+            if let Err(e) = self.cluster_send(base, ClusterCall { forwarded: true, ..call }) {
+                warn!(name, %base, "Failed to send on a call to a global: {e}");
+            }
+        }
+
+        self.events.push_back(Event::GlobalMoved(GlobalMovedEvent { name: name.to_string(), base }));
 
     }
 
     /// Read every packet the other bases sent.
-    ///
-    /// That of a base unknown yet is ignored: it joined since the bases were last read, and
-    /// sends it again until this one knows it.
     fn cluster_receive(&mut self) {
         loop {
 
@@ -2687,11 +2833,8 @@ impl App {
                 .and_then(|()| config.indexed_channel())
                 .map(|(index, _)| index);
 
-            let peer = self.cluster_peers.get(&addr)
-                .copied()
-                .filter(|peer| channel == Some(peer.channel));
-            let Some(peer) = peer else {
-                debug!(%addr, "Ignored a packet: from a base unknown yet, or no longer there");
+            let Some(peer) = channel.and_then(|channel| self.cluster_sender(addr, channel)) else {
+                debug!(%addr, "Ignored a packet: not from a base of the cluster, or no longer there");
                 continue;
             };
 
@@ -2705,15 +2848,45 @@ impl App {
         }
     }
 
-    /// Read what a base sent in this bundle, each call giving an [`Event::BaseCall`].
+    /// The base that sent a packet from this address, on the channel of this index, read in the
+    /// database if this one doesn't talk with it yet.
+    fn cluster_sender(&mut self, addr: SocketAddr, channel: NonZero<u32>) -> Option<ClusterPeer> {
+
+        let known = self.cluster_peers.get(&addr).copied().filter(|peer| peer.channel == channel);
+        if known.is_some() {
+            return known;
+        }
+
+        let SocketAddr::V4(peer_addr) = addr else { return None };
+        match self.database.base_record_at(peer_addr) {
+            Ok(record) => self.cluster_know_peer(&record?).filter(|peer| peer.channel == channel),
+            Err(e) => {
+                warn!(%addr, "Failed to read another base: {e}");
+                None
+            }
+        }
+
+    }
+
+    /// Read what a base sent in this bundle.
     fn cluster_read_bundle(&mut self, base: BaseId, bundle: &Bundle) -> io::Result<()> {
 
         let mut reader = bundle.element_reader();
         while let Some(reader) = reader.next() {
             match reader {
-                NextElementReader::Element(element) if element.id() == CLUSTER_CALL_ID => {
-                    let call = element.read_simple::<BaseCall>()?.element;
-                    self.events.push_back(Event::BaseCall(BaseCallEvent { base, call }));
+                NextElementReader::Element(element) if element.id() == ClusterCall::ID => {
+                    let call = element.read_simple::<ClusterCall>()?.element;
+                    self.cluster_receive_call(call)?;
+                }
+                NextElementReader::Element(element) if element.id() == ClusterMove::ID => {
+                    let global_move = element.read_simple::<ClusterMove>()?.element;
+                    self.cluster_receive_move(base, global_move)?;
+                }
+                NextElementReader::Element(element) if element.id() == ClusterMoveAnswer::ID => {
+                    let answer = element.read_simple::<ClusterMoveAnswer>()?.element;
+                    if let Some(host) = if answer.moved { Some(base) } else { self.cluster_id } {
+                        self.cluster_end_move(&answer.name, host);
+                    }
                 }
                 NextElementReader::Element(element) => {
                     return Err(io_invalid_data(format_args!("unexpected element #{} from the base {base}", element.id())));
@@ -2725,6 +2898,48 @@ impl App {
         }
 
         Ok(())
+
+    }
+
+    /// A base calls a global it believes hosted here: it is, or was just claimed for this base,
+    /// see [`Self::call_global`], or it moved to another base, to which the call is sent on, once.
+    fn cluster_receive_call(&mut self, call: ClusterCall) -> io::Result<()> {
+
+        if !self.cluster_hosted.contains_key(&call.name) {
+            match self.database.global_record(&call.name)? {
+                Some(global) if Some(global.base) == self.cluster_id => {
+                    self.cluster_host(global, None);
+                }
+                Some(global) if !call.forwarded => {
+                    return self.cluster_send(global.base, ClusterCall { forwarded: true, ..call });
+                }
+                _ => {
+                    debug!(name = call.name, "Ignored a call to a global: not hosted here");
+                    return Ok(());
+                }
+            }
+        }
+
+        self.cluster_take_call(call);
+        Ok(())
+
+    }
+
+    /// Another base asks this one to host a global of its own: refused if draining, or if the
+    /// database says that it doesn't host it.
+    fn cluster_receive_move(&mut self, base: BaseId, global_move: ClusterMove) -> io::Result<()> {
+
+        let mut moved = false;
+        if let Some(own) = self.cluster_id.filter(|_| !self.cluster_status.draining) {
+            if self.database.global_move(&global_move.name, base, own)? {
+                if let Some(global) = self.database.global_record(&global_move.name)? {
+                    self.cluster_host(global, Some(global_move.state));
+                    moved = true;
+                }
+            }
+        }
+
+        self.cluster_send(base, ClusterMoveAnswer { name: global_move.name, moved })
 
     }
 
@@ -2745,11 +2960,208 @@ impl App {
 
 }
 
+/// The globals: entities living once in the cluster, by name, each hosted by a base and called from
+/// any, see the `cluster` section of [`entity_schema!`]. The database says which base hosts
+/// each.
+///
+/// ```text
+///   base A                       base B                    database
+///     │ call "queue" ──────────────────────────────────────▶│ hosted nowhere: claimed for B,
+///     │                            │                        │ the least loaded
+///     ├── ClusterCall ────────────▶│ hosts it, empty
+///     │                            │
+///     │ (B drains)                 │
+///     │◀──────────── ClusterMove ──┤ keeps its calls waiting
+///     │ hosts it ──────────────────────────────────────────▶│ moved to A
+///     ├── ClusterMoveAnswer ──────▶│ no longer hosts it, sends its calls on
+/// ```
+///
+/// [`entity_schema!`]: crate::entity_schema
+impl App {
+
+    /// Call the global of this name, on the base hosting it, maybe this one, which gets an
+    /// [`Event::GlobalCall`]. Hosted by none, it starts on the least loaded base.
+    ///
+    /// The calls from a base to another arrive in order, each at most once: those not received
+    /// yet are lost with the global, see [`Event::GlobalLost`]. While it moves, those that waited
+    /// for it may arrive after later ones. It fails if no base may host it, all draining, or if
+    /// the call is too large.
+    pub fn call_global(&mut self, name: &str, call: &impl SimpleCodec) -> io::Result<()> {
+
+        let call = ClusterCall {
+            name: name.to_string(),
+            forwarded: false,
+            data: encode_cluster_data(call)?,
+        };
+
+        if self.cluster_hosted.contains_key(name) {
+            self.cluster_take_call(call);
+            return Ok(());
+        }
+
+        let global = match self.database.global_record(name)? {
+            Some(global) => global,
+            None => {
+                let base = self.cluster_least_loaded()?
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "every base is draining"))?;
+                self.database.global_claim(name, base)?
+            }
+        };
+
+        if Some(global.base) == self.cluster_id {
+            self.cluster_host(global, None);
+            self.cluster_take_call(call);
+            Ok(())
+        } else {
+            let base = global.base;
+            self.cluster_know_global(global);
+            self.cluster_send(base, call)
+        }
+
+    }
+
+    /// Ask the least loaded of the other bases to host the global of this name, hosted here, from
+    /// this state. False if there is none to ask, those draining taking nothing.
+    ///
+    /// Its calls wait until that base answers, so that its state doesn't change meanwhile, which
+    /// is up to the caller otherwise, see [`Self::is_moving_global`]. Then it is either there, see
+    /// [`Event::GlobalMoved`], or still here, its calls given.
+    pub fn move_global(&mut self, name: &str, state: &impl SimpleCodec) -> io::Result<bool> {
+
+        if !self.cluster_hosted.contains_key(name) || self.is_moving_global(name) {
+            return Err(io::Error::new(io::ErrorKind::NotFound, format!("the global {name} isn't here, or is moving")));
+        }
+
+        let state = encode_cluster_data(state)?;
+        let Some(record) = self.database.base_least_loaded(self.cluster_id)? else { return Ok(false) };
+        self.cluster_send(record.id, ClusterMove { name: name.to_string(), state })?;
+
+        if let Some(hosted) = self.cluster_hosted.get_mut(name) {
+            hosted.global_move = Some(GlobalMove { base: record.id, calls: Vec::new() });
+        }
+
+        Ok(true)
+
+    }
+
+    /// Whether the global of this name, hosted here, waits for another base to host it, see
+    /// [`Self::move_global`].
+    pub fn is_moving_global(&self, name: &str) -> bool {
+        self.cluster_hosted.get(name).is_some_and(|hosted| hosted.global_move.is_some())
+    }
+
+    /// The global of this name, hosted here, is over: the next call starts another one.
+    pub fn remove_global(&mut self, name: &str) -> io::Result<()> {
+        if let Some(base) = self.cluster_id {
+            self.database.global_remove(name, base)?;
+        }
+        if let Some(hosted) = self.cluster_hosted.remove(name) {
+            self.cluster_globals.remove(&hosted.id);
+        }
+        Ok(())
+    }
+
+    /// Whether another base may not have all this one told it yet: some of it waits for its
+    /// acknowledgment. To be waited for before stopping.
+    pub fn calls_unacknowledged(&self) -> bool {
+        self.cluster_peers.keys().any(|addr| self.cluster_protocol.awaits_acknowledgment(*addr))
+    }
+
+    /// The least loaded base that isn't draining, maybe this one, whose status in the database is
+    /// that of its last renewal.
+    fn cluster_least_loaded(&mut self) -> io::Result<Option<BaseId>> {
+
+        let own = self.cluster_id.filter(|_| !self.cluster_status.draining);
+        let load = self.cluster_status.load;
+
+        Ok(self.database.base_least_loaded(self.cluster_id)?
+            .filter(|other| own.is_none() || other.status.load < load)
+            .map(|other| other.id)
+            .or(own))
+
+    }
+
+    /// This base now hosts a global, from this state if moved here.
+    fn cluster_host(&mut self, global: GlobalRecord, state: Option<Vec<u8>>) {
+
+        let name = global.name.clone();
+        let hosted = HostedGlobal { id: global.id, global_move: None };
+
+        self.cluster_know_global(global);
+        self.cluster_hosted.insert(name.clone(), hosted);
+        self.events.push_back(Event::GlobalHosted(GlobalHostedEvent { name, state }));
+
+    }
+
+    /// The database told of a global: another one known by its name until then is lost.
+    fn cluster_know_global(&mut self, global: GlobalRecord) {
+
+        let lost = self.cluster_globals.iter()
+            .find(|(id, name)| **id != global.id && **name == global.name)
+            .map(|(&id, _)| id);
+        if let Some(id) = lost {
+            self.cluster_lose_global(id);
+        }
+
+        self.cluster_globals.insert(global.id, global.name);
+
+    }
+
+    /// Give a call to a global hosted here, once it no longer moves.
+    fn cluster_take_call(&mut self, call: ClusterCall) {
+        let global_move = self.cluster_hosted.get_mut(&call.name).and_then(|hosted| hosted.global_move.as_mut());
+        if let Some(global_move) = global_move {
+            global_move.calls.push(call);
+        } else {
+            self.events.push_back(Event::GlobalCall(GlobalCallEvent { name: call.name, data: call.data }));
+        }
+    }
+
+    /// Tell something to another base, read in the database if this one doesn't talk with it yet.
+    /// What is told arrives in order, each at most once, lost if that base is.
+    fn cluster_send(&mut self, base: BaseId, element: impl SimpleElement) -> io::Result<()> {
+
+        if !self.cluster_peers.values().any(|peer| peer.base == base) {
+            for record in self.database.base_records_of(&[base])? {
+                self.cluster_know_peer(&record);
+            }
+        }
+
+        let Some((&addr, peer)) = self.cluster_peers.iter().find(|(_, peer)| peer.base == base) else {
+            return Err(io::Error::new(io::ErrorKind::NotConnected, format!("the base {base} is gone")));
+        };
+
+        self.bundle.clear();
+        self.bundle.element_writer().write_simple(element)?;
+        self.cluster_protocol.channel(addr, Some(peer.channel)).prepare(&mut self.bundle, true);
+        self.cluster_socket.send_bundle(&self.bundle, addr).map(|_| ())
+
+    }
+
+}
+
+/// Encode a call of a global or its state, unless too large, see [`CLUSTER_DATA_MAX_LEN`].
+fn encode_cluster_data(value: &impl SimpleCodec) -> io::Result<Vec<u8>> {
+
+    let mut data = Vec::new();
+    value.write(&mut data)?;
+
+    if data.len() > CLUSTER_DATA_MAX_LEN {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("it takes {} bytes, more than {CLUSTER_DATA_MAX_LEN}", data.len()),
+        ));
+    }
+
+    Ok(data)
+
+}
+
 impl Drop for App {
     /// It leaves the database, if in it.
     fn drop(&mut self) {
         if let Some(base) = self.cluster_id {
-            match self.database.leave(base) {
+            match self.database.base_leave(base) {
                 Ok(()) => info!(%base, "Left the database"),
                 Err(e) => warn!(%base, "Failed to leave the database: {e}"),
             }
@@ -2757,29 +3169,20 @@ impl Drop for App {
     }
 }
 
-impl SimpleCodec for BaseCall {
-
-    fn write(&self, write: &mut dyn Write) -> io::Result<()> {
-        write.write_string_variable(&self.entity)?;
-        write.write_u16(self.method_id)?;
-        write.write_blob(&self.args)
-    }
-
-    fn read(read: &mut dyn Read) -> io::Result<Self> {
-        Ok(Self {
-            entity: read.read_string_variable()?,
-            method_id: read.read_u16()?,
-            args: read.read_blob_to_end()?,
-        })
-    }
-
-}
-
-impl SimpleElement for BaseCall {
-    const ID: u8 = CLUSTER_CALL_ID;
+impl SimpleElement for ClusterCall {
+    const ID: u8 = 0x00;
     const LEN: ElementLength = ElementLength::Variable32;
 }
 
+impl SimpleElement for ClusterMove {
+    const ID: u8 = 0x01;
+    const LEN: ElementLength = ElementLength::Variable32;
+}
+
+impl SimpleElement for ClusterMoveAnswer {
+    const ID: u8 = 0x02;
+    const LEN: ElementLength = ElementLength::Variable16;
+}
 
 #[cfg(test)]
 mod tests {
@@ -2850,15 +3253,31 @@ mod tests {
 
     /// The id of the app at this port, the last to have joined.
     fn base_at(database: &MemoryDatabase, port: u16) -> BaseId {
-        database.clone().bases().unwrap().iter()
+        database.clone().base_records().unwrap().iter()
             .rfind(|base| base.peer_addr.port() == port)
             .unwrap()
             .id
     }
 
-    /// A call of this number, with this many bytes.
-    fn call(method_id: u16, len: usize) -> BaseCall {
-        BaseCall { entity: "random_queue".to_string(), method_id, args: vec![method_id as u8; len] }
+    /// The next call the last app gets for the global "queue", whose calls are strings here.
+    fn next_call(others: &mut [&mut App], app: &mut App) -> String {
+        let Event::GlobalCall(event) = next_event(others, app) else { panic!("not a call") };
+        assert_eq!(event.name, "queue");
+        SimpleCodec::read(&mut &event.data[..]).unwrap()
+    }
+
+    /// The last app now hosts the global "queue", with this state if moved.
+    fn next_hosted(others: &mut [&mut App], app: &mut App) -> Option<String> {
+        let Event::GlobalHosted(event) = next_event(others, app) else { panic!("not hosted") };
+        assert_eq!(event.name, "queue");
+        event.state.map(|state| SimpleCodec::read(&mut &state[..]).unwrap())
+    }
+
+    /// Have an app tell its status at once.
+    fn tell(app: &mut App, load: f32, draining: bool) {
+        app.tell_status(BaseStatus { load, draining, ..BaseStatus::default() });
+        app.cluster_next_renewal = Instant::now();
+        assert!(app.work().is_none());
     }
 
     /// Run these apps until the last gives an event.
@@ -2876,63 +3295,138 @@ mod tests {
         }
     }
 
-    /// Run this app until it knows this many other bases.
-    fn know(app: &mut App, others: usize) {
-        let start = Instant::now();
-        while app.cluster_peers.len() != others {
-            app.cluster_next_renewal = Instant::now();
-            let _ = app.work();
-            assert!(start.elapsed() < SETTLE, "no such number of bases");
-            thread::sleep(Duration::from_millis(1));
-        }
-    }
-
-    /// Calls arrive in order, large ones too, from a base the other doesn't know at first, and
-    /// nothing waits for an acknowledgment then.
+    /// A global starts on the least loaded base as it is called, from any base, its calls in
+    /// order, large ones too, even from a base it doesn't know at first. Nothing waits for an
+    /// acknowledgment then.
     #[test]
-    fn calls() {
+    fn called_global() {
 
         let database = MemoryDatabase::new();
         let mut first = start(&database, 0);
-        know(&mut first, 0);
         let mut second = start(&database, 0);
-        know(&mut second, 1);
+        tell(&mut second, 0.5, false);
 
-        let first_base = base_at(&database, port(&first));
-        let second_base = base_at(&database, port(&second));
-        let calls = [call(1, 0), call(2, 600_000), call(3, 10)];
+        let calls = ["a".to_string(), "b".repeat(600_000), "c".to_string()];
         for call in &calls {
-            second.call_base(first_base, call.clone()).unwrap();
+            second.call_global("queue", call).unwrap();
         }
 
+        assert_eq!(next_hosted(&mut [&mut second], &mut first), None);
         for call in &calls {
-            let Event::BaseCall(event) = next_event(&mut [&mut second], &mut first) else { panic!("not a call") };
-            assert_eq!(event.base, second_base);
-            assert!(event.call == *call);
+            assert!(next_call(&mut [&mut second], &mut first) == *call);
         }
 
-        first.call_base(second_base, call(4, 1)).unwrap();
-        assert!(matches!(next_event(&mut [&mut first], &mut second), Event::BaseCall(event) if event.call.method_id == 4));
+        first.call_global("queue", &"d".to_string()).unwrap();
+        assert_eq!(next_call(&mut [], &mut first), "d");
 
         let start = Instant::now();
-        while first.cluster_protocol.awaits_acknowledgment(second.cluster_socket.addr().unwrap()) ||
-            second.cluster_protocol.awaits_acknowledgment(first.cluster_socket.addr().unwrap()) {
+        while first.calls_unacknowledged() || second.calls_unacknowledged() {
             assert!(first.work().is_none() && second.work().is_none());
             assert!(start.elapsed() < SETTLE, "never acknowledged");
         }
 
+        assert!(second.call_global("queue", &"e".repeat(CLUSTER_DATA_MAX_LEN)).is_err());
+        first.remove_global("queue").unwrap();
+        assert_eq!(database.clone().global_records().unwrap(), []);
+        tell(&mut first, 0.0, true);
+        second.cluster_next_renewal = Instant::now();
+        assert!(matches!(next_event(&mut [], &mut second), Event::GlobalLost(_)));
+        tell(&mut second, 0.0, true);
+        assert!(second.call_global("queue", &"f".to_string()).is_err());
+
     }
 
-    /// A call too large, or of a base that isn't there, is refused.
+    /// A global moves to another base with its state, then the calls received meanwhile, and
+    /// those of a base that believes it still there.
     #[test]
-    fn refused_calls() {
+    fn moved_global() {
+
         let database = MemoryDatabase::new();
         let mut first = start(&database, 0);
-        let second = start(&database, 0);
-        know(&mut first, 1);
-        let base = base_at(&database, port(&second));
-        assert!(first.call_base(base, call(1, CLUSTER_CALL_ARGS_MAX_LEN + 1)).is_err());
-        assert!(first.call_base(BaseId(1000), call(1, 1)).is_err());
+        first.call_global("queue", &"a".to_string()).unwrap();
+        assert_eq!(next_hosted(&mut [], &mut first), None);
+        assert_eq!(next_call(&mut [], &mut first), "a");
+        assert!(!first.move_global("queue", &"alone".to_string()).unwrap());
+
+        let mut second = start(&database, 0);
+        let first_base = base_at(&database, port(&first));
+        let second_base = base_at(&database, port(&second));
+        assert!(first.move_global("queue", &"state".to_string()).unwrap());
+        assert!(first.is_moving_global("queue") && first.move_global("queue", &"again".to_string()).is_err());
+        first.call_global("queue", &"b".to_string()).unwrap();
+
+        assert_eq!(next_hosted(&mut [], &mut second).as_deref(), Some("state"));
+        let Event::GlobalMoved(event) = next_event(&mut [], &mut first) else { panic!("not moved") };
+        assert_eq!((event.name.as_str(), event.base), ("queue", second_base));
+        assert_eq!(next_call(&mut [&mut first], &mut second), "b");
+
+        let late = ClusterCall { name: "queue".to_string(), forwarded: false, data: encode_cluster_data(&"c".to_string()).unwrap() };
+        second.cluster_send(first_base, late).unwrap();
+        assert_eq!(next_call(&mut [&mut first], &mut second), "c");
+
+    }
+
+    /// A base draining since refuses a global, which stays where it was with its calls. So does
+    /// one whose move was asked to a base lost before it answered.
+    #[test]
+    fn kept_global() {
+
+        let database = MemoryDatabase::new();
+        let mut first = start(&database, 0);
+        let mut second = start(&database, 0);
+        tell(&mut second, 0.5, false);
+        first.call_global("queue", &"a".to_string()).unwrap();
+        assert_eq!(next_hosted(&mut [], &mut first), None);
+        assert_eq!(next_call(&mut [], &mut first), "a");
+
+        assert!(first.move_global("queue", &"state".to_string()).unwrap());
+        first.call_global("queue", &"b".to_string()).unwrap();
+        second.cluster_status.draining = true;
+        assert_eq!(next_call(&mut [&mut second], &mut first), "b");
+        assert!(!first.is_moving_global("queue"));
+
+        second.cluster_status.draining = false;
+        assert!(first.move_global("queue", &"state".to_string()).unwrap());
+        first.call_global("queue", &"c".to_string()).unwrap();
+        drop(second);
+        first.cluster_next_renewal = Instant::now();
+        assert!(matches!(next_event(&mut [], &mut first), Event::BaseLost(_)));
+        assert_eq!(next_call(&mut [], &mut first), "c");
+
+    }
+
+    /// Every base is told of a global lost with its base, even if another one took its name
+    /// since, and that base too if only its lease ended. One that moved isn't lost.
+    #[test]
+    fn lost_global() {
+
+        let mut database = MemoryDatabase::new();
+        let mut first = start(&database, 0);
+        let mut second = start(&database, 0);
+        tell(&mut second, 0.5, false);
+        second.call_global("queue", &"a".to_string()).unwrap();
+        assert_eq!(next_hosted(&mut [&mut second], &mut first), None);
+        assert_eq!(next_call(&mut [&mut second], &mut first), "a");
+
+        database.base_leave(base_at(&database, port(&first))).unwrap();
+        second.call_global("queue", &"b".to_string()).unwrap();
+        assert!(matches!(next_event(&mut [], &mut second), Event::GlobalLost(event) if event.name == "queue"));
+        assert_eq!(next_hosted(&mut [], &mut second), None);
+        assert_eq!(next_call(&mut [], &mut second), "b");
+
+        first.cluster_next_renewal = Instant::now();
+        assert!(matches!(next_event(&mut [], &mut first), Event::BaseLost(_)));
+        assert!(matches!(next_event(&mut [], &mut first), Event::GlobalLost(event) if event.name == "queue"));
+        assert!(first.cluster_hosted.is_empty());
+
+        second.cluster_next_renewal = Instant::now();
+        assert!(matches!(next_event(&mut [], &mut second), Event::BaseLost(_)));
+        assert!(second.move_global("queue", &"state".to_string()).unwrap());
+        assert_eq!(next_hosted(&mut [&mut second], &mut first).as_deref(), Some("state"));
+        assert!(matches!(next_event(&mut [&mut first], &mut second), Event::GlobalMoved(_)));
+        second.cluster_next_renewal = Instant::now();
+        assert!(second.work().is_none());
+
     }
 
     /// The status told is that of the next renewal, and of the base joining again once its
@@ -2943,23 +3437,23 @@ mod tests {
         let mut database = MemoryDatabase::new();
         let mut app = start(&database, 0);
         let base = base_at(&database, port(&app));
-        assert_eq!(database.bases().unwrap()[0].status, BaseStatus::default());
+        assert_eq!(database.base_records().unwrap()[0].status, BaseStatus::default());
 
         let status = BaseStatus { players: 2, draining: true, ..BaseStatus::default() };
         app.tell_status(status);
         app.cluster_next_renewal = Instant::now();
         assert!(app.work().is_none());
-        assert_eq!(database.bases().unwrap()[0].status, status);
+        assert_eq!(database.base_records().unwrap()[0].status, status);
 
-        database.leave(base).unwrap();
+        database.base_leave(base).unwrap();
         app.cluster_next_renewal = Instant::now();
         assert!(app.work().is_none());
-        let bases = database.bases().unwrap();
+        let bases = database.base_records().unwrap();
         assert_ne!(bases[0].id, base);
         assert_eq!(bases[0].status, status);
 
         drop(app);
-        assert_eq!(database.bases().unwrap(), []);
+        assert_eq!(database.base_records().unwrap(), []);
 
     }
 
@@ -2973,27 +3467,58 @@ mod tests {
         let port = app.socket.addr().unwrap().port();
         let addrs = [format!("0.0.0.0/0=127.0.0.1:{port}").parse().unwrap()];
         assert_eq!(app.publish_addrs(), addrs);
-        assert_eq!(*database.bases().unwrap()[0].publish_addrs, addrs);
+        assert_eq!(*database.base_records().unwrap()[0].publish_addrs, addrs);
 
         let base = base_at(&database, self::port(&app));
-        database.leave(base).unwrap();
+        database.base_leave(base).unwrap();
         app.cluster_next_renewal = Instant::now();
         assert!(app.work().is_none());
-        assert_eq!(*database.bases().unwrap()[0].publish_addrs, addrs);
+        assert_eq!(*database.base_records().unwrap()[0].publish_addrs, addrs);
 
     }
 
-    /// The other bases are known each once, without what ran before at an address, and one of
-    /// another version, or bound to every address, doesn't start.
+    /// A base only talks with those it calls, or that call it, however many there are.
     #[test]
-    fn known_peers() {
+    fn needed_peers() {
+
+        let database = MemoryDatabase::new();
+        let mut first = start(&database, 0);
+        let mut second = start(&database, 0);
+        let mut third = start(&database, 0);
+        tell(&mut second, 0.5, false);
+        tell(&mut third, 0.5, false);
+
+        second.call_global("queue", &"a".to_string()).unwrap();
+        assert_eq!(next_hosted(&mut [&mut second, &mut third], &mut first), None);
+        assert_eq!(next_call(&mut [&mut second, &mut third], &mut first), "a");
+        tell(&mut third, 0.5, false);
+        assert_eq!([&first, &second, &third].map(|app| app.cluster_peers.len()), [1, 1, 0]);
+        assert_eq!([&first, &second, &third].map(|app| app.cluster_globals.len()), [1, 1, 0]);
+
+        drop(second);
+        tell(&mut third, 0.5, false);
+        first.cluster_next_renewal = Instant::now();
+        assert!(matches!(next_event(&mut [&mut third], &mut first), Event::BaseLost(_)));
+
+    }
+
+    /// What ran before at the address of a base isn't talked with, and a base of another version,
+    /// or bound to every address, doesn't start.
+    #[test]
+    fn replaced_peers() {
 
         let database = MemoryDatabase::new();
         let mut first = start(&database, 0);
         let second = start(&database, 0);
-        let replacing = database.clone().join(&second.cluster_publication).unwrap();
-        database.clone().join(&first.cluster_publication).unwrap();
-        know(&mut first, 1);
+        let second_addr = second.cluster_publication.peer_addr;
+        let second_base = base_at(&database, second_addr.port());
+        let first_replacing = database.clone().base_join(&first.cluster_publication).unwrap().id;
+        let replacing = database.clone().base_join(&second.cluster_publication).unwrap().id;
+
+        let answer = ClusterMoveAnswer { name: "queue".to_string(), moved: false };
+        first.cluster_send(replacing, answer.clone()).unwrap();
+        assert!(first.cluster_send(second_base, answer.clone()).is_err());
+        assert!(first.cluster_send(first_replacing, answer).is_err());
         assert!(first.cluster_peers.values().all(|peer| peer.base == replacing));
 
         assert!(try_start(&database, "127.0.0.1:0".parse().unwrap(), 2).is_err());
@@ -3009,26 +3534,25 @@ mod tests {
         let database = MemoryDatabase::new();
         let mut first = start(&database, 0);
         let mut second = start(&database, 0);
-        let first_base = base_at(&database, port(&first));
         let second_port = port(&second);
         let second_base = base_at(&database, second_port);
-        know(&mut second, 1);
 
-        for method_id in 0..3 {
-            second.call_base(first_base, call(method_id, 1)).unwrap();
-            assert!(matches!(next_event(&mut [&mut second], &mut first), Event::BaseCall(_)));
+        tell(&mut second, 0.5, false);
+        for _ in 0..3 {
+            second.call_global("queue", &"a".to_string()).unwrap();
+        }
+        assert_eq!(next_hosted(&mut [&mut second], &mut first), None);
+        for _ in 0..3 {
+            assert_eq!(next_call(&mut [&mut second], &mut first), "a");
         }
 
         drop(second);
         let mut third = start(&database, second_port);
-        let third_base = base_at(&database, second_port);
-        assert_ne!(third_base, second_base);
-        know(&mut third, 1);
-        third.call_base(first_base, call(9, 1)).unwrap();
+        assert_ne!(base_at(&database, second_port), second_base);
+        third.call_global("queue", &"b".to_string()).unwrap();
 
         assert!(matches!(next_event(&mut [&mut third], &mut first), Event::BaseLost(event) if event.base == second_base));
-        let Event::BaseCall(event) = next_event(&mut [&mut third], &mut first) else { panic!("not a call") };
-        assert_eq!((event.base, event.call.method_id), (third_base, 9));
+        assert_eq!(next_call(&mut [&mut third], &mut first), "b");
 
     }
 

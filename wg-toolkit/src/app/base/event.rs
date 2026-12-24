@@ -10,7 +10,7 @@ use crate::app::client::element::NrlStream;
 use crate::app::dispatch::MethodCall;
 use crate::db::BaseId;
 
-use super::{BaseCall, ClientKey};
+use super::ClientKey;
 
 
 /// An event that happened in the base app.
@@ -37,9 +37,15 @@ pub enum Event {
     NrlToCell(NrlToCellEvent),
     /// A logged in client is gone.
     Disconnected(DisconnectedEvent),
-    /// Another base of the cluster called an entity of this one.
-    BaseCall(BaseCallEvent),
-    /// Another base of the cluster is gone, or can no longer be talked with.
+    /// This base now hosts a global.
+    GlobalHosted(GlobalHostedEvent),
+    /// A base of the cluster, maybe this one, called a global hosted here.
+    GlobalCall(GlobalCallEvent),
+    /// A global hosted here is now on another base.
+    GlobalMoved(GlobalMovedEvent),
+    /// A global that this base called or hosted is lost.
+    GlobalLost(GlobalLostEvent),
+    /// Another base that this one talked with is gone, or can no longer be talked with.
     BaseLost(BaseLostEvent),
 }
 
@@ -173,18 +179,49 @@ pub struct NrlToCellEvent {
     pub stream: NrlStream,
 }
 
-/// Another base of the cluster called an entity of this one, see [`App::call_base`].
-///
-/// [`App::call_base`]: super::App::call_base
+/// This base now hosts a global: a call starts it, or another base moved it here. The calls to
+/// it come after.
 #[derive(Debug)]
-pub struct BaseCallEvent {
-    /// The base calling.
-    pub base: BaseId,
-    /// The call.
-    pub call: BaseCall,
+pub struct GlobalHostedEvent {
+    /// Its name.
+    pub name: String,
+    /// What it was moved with, see [`App::move_global`], none if it starts.
+    ///
+    /// [`App::move_global`]: super::App::move_global
+    pub state: Option<Vec<u8>>,
 }
 
-/// Another base of the cluster is gone: its lease ended, or that of this base, which is then
+/// A global hosted here is called, see [`App::call_global`].
+///
+/// [`App::call_global`]: super::App::call_global
+#[derive(Debug)]
+pub struct GlobalCallEvent {
+    /// Its name.
+    pub name: String,
+    /// The call, encoded.
+    pub data: Vec<u8>,
+}
+
+/// A global hosted here is now on another base, see [`App::move_global`]: it is to be dropped.
+///
+/// [`App::move_global`]: super::App::move_global
+#[derive(Debug)]
+pub struct GlobalMovedEvent {
+    /// Its name.
+    pub name: String,
+    /// The base hosting it.
+    pub base: BaseId,
+}
+
+/// A global is lost with the base hosting it, or removed by it. If it was this base, whose lease
+/// ended, it is to be dropped: the next call starts another one.
+#[derive(Debug)]
+pub struct GlobalLostEvent {
+    /// Its name.
+    pub name: String,
+}
+
+/// Another base that this one talked with is gone: its lease ended, or that of this base, which is then
 /// another one for it. The calls not received yet, both ways, are lost.
 #[derive(Debug)]
 pub struct BaseLostEvent {

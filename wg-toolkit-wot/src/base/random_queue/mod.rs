@@ -1,15 +1,16 @@
 //! The `random_queue` global: the players of the cluster waiting for a random battle,
 //! whichever base app they are on. What they ask of it goes to it as a
-//! [`RandomQueueCall`], through the hub, which hosts it on its least loaded base app at
-//! the first call. It places each battle once full, or once its first player has waited
-//! long enough and enough players are there, see [`RandomQueueOptions`], and each player's
-//! base app is told to switch it there:
+//! [`schema::RandomQueueCluster`], from base app to base app, the least loaded one
+//! hosting it at the first call, see [`App::call_global`]. It places each battle once full,
+//! or once its first player has waited long enough and enough players are there, see
+//! [`RandomQueueOptions`], and each player's base app is told to switch it there, through
+//! the hub, as are the answers to its players:
 //!
 //! ```text
-//!   player's base app           hub                queue's base app
-//!   Enqueue, Dequeue      ->    Call         ->    RandomQueue
+//!   player's base app                              queue's base app
+//!   Enqueue, Dequeue      ->    call_global  ->    RandomQueue
 //!                                 "random_queue"     places a battle once due
-//!   switches the player   <-    Call         <-    AccountMail::Fight
+//!   switches the player   <-    hub          <-    AccountMail::Fight
 //!   to its battle                 account id
 //! ```
 //!
@@ -19,22 +20,19 @@
 //! A draining base app moves the global to another one with its players, whose wait then
 //! starts again. If no other one takes it, it keeps it, or drops it once empty, the next
 //! call then hosting it again.
+//!
+//! [`App::call_global`]: wgtk::app::base::App::call_global
 
-mod call;
+pub mod schema;
 
 use std::time::{Duration, Instant};
-use std::io;
-
-use serde::{Deserialize, Serialize};
 
 use wgtk::pickle::Value as PickleValue;
 use wgtk::app::entity::Pickle;
 
 use crate::game::item_def::VehicleClass;
 
-use super::{invalid_data, pickle_dict};
-
-pub use call::RandomQueueCall;
+use super::pickle_dict;
 
 
 /// The queue of random battles, as the client's `QUEUE_TYPE.RANDOMS`.
@@ -58,17 +56,16 @@ pub struct RandomQueueOptions {
 
 /// The random battle queue, on the base app hosting the global, see the module's
 /// documentation.
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Default)]
 pub struct RandomQueue {
     /// The players in it, the first to enter it first.
     players: Vec<QueuedPlayer>,
     /// When no base app would host its last refused battle, if any was.
-    #[serde(skip)]
     battle_refused_at: Option<Instant>,
 }
 
 /// A player in the queue.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug)]
 struct QueuedPlayer {
     /// The player's account id.
     account_id: u64,
@@ -77,28 +74,33 @@ struct QueuedPlayer {
     /// The class of that vehicle.
     vehicle_class: VehicleClass,
     /// Since when it waits for a battle.
-    #[serde(skip, default = "Instant::now")]
     waiting_since: Instant,
     /// The id of its battle while the hub places it, none while it waits for one.
-    #[serde(skip)]
     battle: Option<u32>,
 }
 
 impl RandomQueue {
 
-    /// Read the global from its state: empty when a call has it hosted, else its players,
-    /// moved from the draining base app that hosted it.
-    pub fn from_bytes(data: &[u8]) -> io::Result<Self> {
-        if data.is_empty() {
-            Ok(Self::default())
-        } else {
-            serde_json::from_slice(data).map_err(|e| invalid_data(&format!("Invalid random queue state: {e}")))
+    /// The queue in this state, moved from the draining base app that hosted it.
+    pub fn from_state(state: schema::RandomQueueState) -> Self {
+        let mut queue = Self::default();
+        for player in state.players {
+            queue.enqueue(player.account_id, player.vehicle_id, player.vehicle_class);
         }
+        queue
     }
 
-    /// Its bytes, as its global's state.
-    pub fn to_bytes(&self) -> Vec<u8> {
-        serde_json::to_vec(self).expect("a random queue state is always written")
+    /// Its state, to move it to another base app.
+    pub fn state(&self) -> schema::RandomQueueState {
+        schema::RandomQueueState {
+            players: self.players.iter()
+                .map(|player| schema::QueuedPlayerState {
+                    account_id: player.account_id,
+                    vehicle_id: player.vehicle_id,
+                    vehicle_class: player.vehicle_class,
+                })
+                .collect(),
+        }
     }
 
     /// Whether no player is in it.
@@ -206,6 +208,8 @@ impl RandomQueue {
 #[cfg(test)]
 mod tests {
 
+    use wgtk::net::codec::SimpleCodec;
+
     use super::*;
 
     /// Battles of two to four players, started without waiting.
@@ -291,12 +295,13 @@ mod tests {
     #[test]
     fn moved_queue() {
 
-        let mut moved = RandomQueue::from_bytes(&queue([2, 1]).to_bytes()).unwrap();
+        let mut data = Vec::new();
+        queue([2, 1]).state().write(&mut data).unwrap();
+
+        let mut moved = RandomQueue::from_state(schema::RandomQueueState::read(&mut &data[..]).unwrap());
+        assert!(moved.players.iter().all(|player| player.vehicle_class == VehicleClass::HeavyTank));
         assert_eq!(moved.launch(5, &AT_ONCE), 2);
         assert_eq!(moved.take_fighters(5), [(2, 20), (1, 10)]);
-
-        assert!(RandomQueue::from_bytes(&[]).unwrap().is_empty());
-        assert!(RandomQueue::from_bytes(b"{").is_err());
 
     }
 

@@ -5,15 +5,16 @@
 //! shell's id.
 
 use std::collections::HashMap;
+use std::io::{self, Read, Write};
 use std::sync::Arc;
-use std::io;
 
-use serde::{Deserialize, Serialize};
 use glam::{Affine3A, Vec2, Vec3};
 
 use tracing::warn;
 
+use wgtk::util::io::{WgReadExt, WgWriteExt};
 use wgtk::res::fs::ResFilesystem;
+use wgtk::net::codec::SimpleCodec;
 use wgtk::pxml::{self, Element};
 
 use super::collision::{ArmorMaterial, CollisionModel, VehicleCollision};
@@ -141,7 +142,7 @@ pub struct VehicleDef {
 
 /// A vehicle's class, its first tag in its nation's list, numbered as the clients'
 /// `VEHICLE_CLASSES` order them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum VehicleClass {
     /// A light tank, `lightTank`.
     LightTank = 0,
@@ -153,6 +154,26 @@ pub enum VehicleClass {
     Artillery = 3,
     /// A tank destroyer, `AT-SPG`.
     TankDestroyer = 4,
+}
+
+/// As its number, between base apps.
+impl SimpleCodec for VehicleClass {
+
+    fn write(&self, write: &mut dyn Write) -> io::Result<()> {
+        write.write_u8(*self as u8)
+    }
+
+    fn read(read: &mut dyn Read) -> io::Result<Self> {
+        match read.read_u8()? {
+            0 => Ok(Self::LightTank),
+            1 => Ok(Self::MediumTank),
+            2 => Ok(Self::HeavyTank),
+            3 => Ok(Self::Artillery),
+            4 => Ok(Self::TankDestroyer),
+            class => Err(io::Error::new(io::ErrorKind::InvalidData, format!("no such vehicle class: {class}"))),
+        }
+    }
+
 }
 
 /// A vehicle's infrared scanner, as `SightPointerParams` reads its

@@ -26,11 +26,13 @@ CREATE TABLE bases (
 
 -- The globals, each on a base.
 CREATE TABLE globals (
+    -- Never given again, the same as it moves to another base.
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
     -- Unique in the cluster.
-    name TEXT PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE,
     -- The base hosting it, if still alive.
     base_id INTEGER NOT NULL REFERENCES bases (id) ON DELETE CASCADE
-) WITHOUT ROWID;
+);
 
 -- The connected clients, each on a base.
 CREATE TABLE clients (

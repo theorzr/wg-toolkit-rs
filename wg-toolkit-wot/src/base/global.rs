@@ -1,7 +1,6 @@
 //! The globals a base app hosts: what lives once in the cluster, apart from the
-//! players, on the base app the hub picks by load, see `Message::Host`.
-//! Each has its name, see [`GlobalName`], by which the other base apps call it, see
-//! `Message::Call`, each kind with calls of its own. Their players stay on their
+//! players, on the least loaded base app. Each has its name, see [`GlobalName`], by which the
+//! other base apps call it, each kind with calls of its own. Their players stay on their
 //! own base app, and are reached by account id, see the `courier` module:
 //!
 //! ```text
@@ -11,8 +10,11 @@
 //!   battle:<id>      a battle, placed by its queue or its prebattle, see `battle`
 //! ```
 //!
+//! The base apps host the random queue among themselves, see [`App::call_global`]. The hub
+//! hosts the others, see `Message::Host` and `Message::Call`.
+//!
 //! Each kind is a module of the base app, `random_queue`, `training`, `prebattle` and
-//! `battle`, kept in a field of its own, a name only meeting the link.
+//! `battle`, kept in a field of its own, a name only meeting the link or the app.
 //! A draining base app moves its `random_queue`, its `training` and its prebattles to
 //! other ones, their state whole, see `BaseServer::move_globals`: found by name, they are called the same.
 //! A battle takes no calls: its fighters are switched to its base app, which they then
@@ -23,13 +25,14 @@
 //! player goes, and whom to keep while draining.
 //!
 //! [`AccountMail::Joined`]: super::courier::AccountMail::Joined
+//! [`App::call_global`]: wgtk::app::base::App::call_global
 
 use serde::{Deserialize, Serialize};
 
 use wgtk::app::entity::EntityId;
 
 
-/// What separates the kind of a global from its id in its name, as the hub knows
+/// What separates the kind of a global from its id in its name, as the hub and the app know
 /// it: `prebattle:12`. Our choice.
 const ID_SEPARATOR: char = ':';
 /// The kind of the [`GlobalName::RandomQueue`] global, its whole name.
@@ -63,7 +66,7 @@ pub enum GlobalName {
 
 impl GlobalName {
 
-    /// The global of this name, as the hub knows it, if one of ours: its kind,
+    /// The global of this name, as the hub and the app know it, if one of ours: its kind,
     /// then its id after [`ID_SEPARATOR`] for the kinds that have one.
     pub fn from_hub_name(name: &str) -> Option<Self> {
 
@@ -84,7 +87,7 @@ impl GlobalName {
 
     }
 
-    /// Its name as the hub knows it, see [`Self::from_hub_name`].
+    /// Its name as the hub and the app know it, see [`Self::from_hub_name`].
     pub fn hub_name(self) -> String {
         match self.id() {
             Some(id) => format!("{}{ID_SEPARATOR}{id}", self.kind()),
