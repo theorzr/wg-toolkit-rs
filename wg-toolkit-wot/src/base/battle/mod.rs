@@ -82,10 +82,12 @@ use crate::base::debug::{self, DebugChannel, DebugChannels, DebugFrame};
 use crate::game::collision::{VehicleIntersection, VehiclePart};
 use crate::base::ballistics::ricochet::{self, GroundMaterial};
 use crate::base::messenger::{self, BattleChannel, ChatAction};
+use crate::base::chat_command::{ChatCommand, ChatCommandLine};
 use crate::base::ballistics::impact::{self, ShellOutcome};
 use crate::base::ballistics::dual::DualGunChargerAction;
 use crate::base::ballistics::history::ShotTargetHistory;
 use crate::game::arena_def::ArenaGameplay;
+use crate::base::garage::role::PlayerRole;
 use crate::base::garage::player::Player;
 use crate::game::item_def::ShellKind;
 use crate::base::map::{Map, MapId};
@@ -150,19 +152,56 @@ const FORCED_RELOAD: f32 = 0.1;
 /// The most `/power` and `/speed` multiply a vehicle's engine power and top speeds by,
 /// see [`Battle::boost_command`]. The user's choice.
 const MAX_MOBILITY_FACTOR: f32 = 100.0;
-/// What `/help` tells a participant, a line each: the commands of the battle's chat,
-/// see [`Battle::command`].
-const COMMANDS_HELP: [&str; 10] = [
-    "Commands:",
-    "/help: this list",
-    "/debug [<channel>...|off]: draw what the server computes",
-    "/bot <who> <order>: order bots (goto, follow, speed, fire, shell, stop, start, clear)",
-    "/route [start|stop|add|clear]: the route bots follow",
-    "/reload [<s>|on|off]: reload this fast, shells not counted",
-    "/invincible [<n>|on|off]: take no damage, or n a hit",
-    "/boost [<power> <speed> <traverse>]: multiply engine, top speeds and traverse",
-    "/flip: back on your tracks",
-    "/noclip: fly through everything, or fall again",
+/// The commands of the battle's chat, see [`Battle::command`].
+const COMMANDS: [ChatCommand; 8] = [
+    ChatCommand {
+        name: "debug",
+        usage: "[<channel>...|off]",
+        help: "draw what the server computes",
+        role: PlayerRole::Dev,
+    },
+    ChatCommand {
+        name: "bot",
+        usage: "<who> <order>",
+        help: "order bots (goto, follow, speed, fire, shell, stop, start, clear)",
+        role: PlayerRole::Dev,
+    },
+    ChatCommand {
+        name: "route",
+        usage: "[start|stop|add|clear]",
+        help: "the route bots follow",
+        role: PlayerRole::Dev,
+    },
+    ChatCommand {
+        name: "reload",
+        usage: "[<s>|on|off]",
+        help: "reload this fast, shells not counted",
+        role: PlayerRole::Dev,
+    },
+    ChatCommand {
+        name: "invincible",
+        usage: "[<n>|on|off]",
+        help: "take no damage, or n a hit",
+        role: PlayerRole::Dev,
+    },
+    ChatCommand {
+        name: "boost",
+        usage: "[<power> <speed> <traverse>]",
+        help: "multiply engine, top speeds and traverse",
+        role: PlayerRole::Dev,
+    },
+    ChatCommand {
+        name: "flip",
+        usage: "",
+        help: "back on your tracks",
+        role: PlayerRole::Dev,
+    },
+    ChatCommand {
+        name: "noclip",
+        usage: "",
+        help: "fly through everything, or fall again",
+        role: PlayerRole::Dev,
+    },
 ];
 
 
@@ -423,7 +462,7 @@ impl Battle {
                 index,
                 vehicles_info,
                 vehicles.len(),
-                arrival.player.dev,
+                arrival.player.role,
             ));
         }
 
@@ -1130,7 +1169,7 @@ impl Battle {
     /// `ChatAction::battle_server_message`:
     ///
     /// ```text
-    ///   /help                  the commands, see `COMMANDS_HELP`
+    ///   /help                  the commands its player's role allows, see `COMMANDS`
     ///   /debug                 the debug drawing's channels, see `debug_command`
     ///   /debug <channel>...    each of these channels drawn if it wasn't, else no more
     ///   /debug off             none drawn
@@ -1150,20 +1189,19 @@ impl Battle {
     /// ```
     fn command(&mut self, app: &mut base::App, from: usize, line: &str) -> io::Result<()> {
 
-        let mut words = line.split_whitespace();
-        let reply = match words.next() {
-            Some("help") => Ok(COMMANDS_HELP.join("\n")),
-            Some("debug") => self.debug_command(from, words),
-            Some("bot") => self.bot_command(from, words),
-            Some("route") => self.route_command(from, words),
-            Some("reload") => self.reload_command(from, words),
-            Some("invincible") => self.invincible_command(from, words),
-            Some("boost") => self.boost_command(app, from, words),
-            Some("flip") => self.flip_command(from),
-            Some("noclip") => self.noclip_command(from),
-            Some(name) => Err(format!("Unknown command: /{name}, see /help")),
-            None => Err("No command after /, see /help".to_string()),
-        };
+        let role = self.participants[from].role;
+        let reply = ChatCommand::read(&COMMANDS, role, line).and_then(|command| match command {
+            ChatCommandLine::Help(list) => Ok(list),
+            ChatCommandLine::Command("debug", words) => self.debug_command(words),
+            ChatCommandLine::Command("bot", words) => self.bot_command(from, words),
+            ChatCommandLine::Command("route", words) => self.route_command(from, words),
+            ChatCommandLine::Command("reload", words) => self.reload_command(from, words),
+            ChatCommandLine::Command("invincible", words) => self.invincible_command(from, words),
+            ChatCommandLine::Command("boost", words) => self.boost_command(app, from, words),
+            ChatCommandLine::Command("flip", _) => self.flip_command(from),
+            ChatCommandLine::Command("noclip", _) => self.noclip_command(from),
+            ChatCommandLine::Command(name, _) => Err(format!("/{name} does nothing yet")),
+        });
 
         let avatar = self.participants[from].avatar;
         let channel = self.server_channel();
@@ -1177,13 +1215,10 @@ impl Battle {
     }
 
     /// The `/debug` command of a participant, with the words after it, see
-    /// [`Self::command`], for devs only: the channels drawn after it, of all, else what
+    /// [`Self::command`]: the channels drawn after it, of all, else what
     /// is wrong. None changes if one of its words is no channel.
-    fn debug_command<'a>(&mut self, from: usize, words: impl Iterator<Item = &'a str>) -> Result<String, String> {
+    fn debug_command<'a>(&mut self, words: impl Iterator<Item = &'a str>) -> Result<String, String> {
 
-        if !self.participants[from].dev {
-            return Err("Only devs may use /debug".to_string());
-        }
         let Some(frame) = &mut self.debug else {
             return Err("No debug drawing in this battle".to_string());
         };
@@ -1207,7 +1242,7 @@ impl Battle {
     }
 
     /// The `/bot` command of a participant, with the words after it, see
-    /// [`Self::command`], for devs only: the orders of the bots it names after it, else
+    /// [`Self::command`]: the orders of the bots it names after it, else
     /// what is wrong.
     ///
     /// ```text
@@ -1233,9 +1268,6 @@ impl Battle {
     /// ```
     fn bot_command<'a>(&mut self, from: usize, mut words: impl Iterator<Item = &'a str>) -> Result<String, String> {
 
-        if !self.participants[from].dev {
-            return Err("Only devs may use /bot".to_string());
-        }
         let Some(who) = words.next() else {
             return Err(
                 "/bot <number|aimed|all|allies|enemies> <goto [here] [km/h]|follow [loop] [km/h]|\
@@ -1495,7 +1527,7 @@ impl Battle {
     }
 
     /// The `/route` command of a participant, with the words after it, see
-    /// [`Self::command`], for devs only: what its bots' route is after it, else what is
+    /// [`Self::command`]: what its bots' route is after it, else what is
     /// wrong.
     ///
     /// ```text
@@ -1506,10 +1538,6 @@ impl Battle {
     ///   /route clear           no points, and no more recording
     /// ```
     fn route_command<'a>(&mut self, from: usize, mut words: impl Iterator<Item = &'a str>) -> Result<String, String> {
-
-        if !self.participants[from].dev {
-            return Err("Only devs may use /route".to_string());
-        }
 
         let route = &mut self.route;
         match words.next() {
@@ -1540,7 +1568,7 @@ impl Battle {
     }
 
     /// The `/reload` command of a participant, with the words after it, see
-    /// [`Self::command`], for devs only: how long its gun reloads after it, its shells
+    /// [`Self::command`]: how long its gun reloads after it, its shells
     /// fired not counted then, see `Gun::set_forced_reload`, else what is wrong.
     ///
     /// ```text
@@ -1550,10 +1578,6 @@ impl Battle {
     ///   /reload off            as long as it should
     /// ```
     fn reload_command<'a>(&mut self, from: usize, mut words: impl Iterator<Item = &'a str>) -> Result<String, String> {
-
-        if !self.participants[from].dev {
-            return Err("Only devs may use /reload".to_string());
-        }
 
         let now = self.game_time();
         let vehicle = &mut self.vehicles[self.participants[from].vehicle];
@@ -1581,7 +1605,7 @@ impl Battle {
     }
 
     /// The `/invincible` command of a participant, with the words after it, see
-    /// [`Self::command`], for devs only: whether its vehicle is invincible after it, and
+    /// [`Self::command`]: whether its vehicle is invincible after it, and
     /// the damage a hit deals it then, see `BattleVehicle::invincible`, else what is
     /// wrong.
     ///
@@ -1592,10 +1616,6 @@ impl Battle {
     ///   /invincible off        as its shells deal
     /// ```
     fn invincible_command<'a>(&mut self, from: usize, mut words: impl Iterator<Item = &'a str>) -> Result<String, String> {
-
-        if !self.participants[from].dev {
-            return Err("Only devs may use /invincible".to_string());
-        }
 
         let vehicle = &mut self.vehicles[self.participants[from].vehicle];
         let invincible = match words.next() {
@@ -1622,7 +1642,7 @@ impl Battle {
     }
 
     /// The `/boost` command of a participant, with the words after it, see
-    /// [`Self::command`], for devs only: what its vehicle's engine power, top speeds and
+    /// [`Self::command`]: what its vehicle's engine power, top speeds and
     /// traverse, how fast its hull turns, are multiplied by after it, see
     /// `BattleVehicle::set_mobility_factors`, else what is wrong.
     ///
@@ -1631,10 +1651,6 @@ impl Battle {
     ///   /boost <power> <speed> <traverse>   these factors, its own at 1 1 1
     /// ```
     fn boost_command<'a>(&mut self, app: &mut base::App, from: usize, words: impl Iterator<Item = &'a str>) -> Result<String, String> {
-
-        if !self.participants[from].dev {
-            return Err("Only devs may use /boost".to_string());
-        }
 
         let vehicle = &mut self.vehicles[self.participants[from].vehicle];
         let words = words.collect::<Vec<_>>();
@@ -1655,14 +1671,10 @@ impl Battle {
 
     }
 
-    /// The `/flip` command of a participant, see [`Self::command`], for devs only: its
+    /// The `/flip` command of a participant, see [`Self::command`]: its
     /// vehicle back on its tracks where it lies, on its roof or its side say, see
     /// `Hull::set_upright`, else what is wrong.
     fn flip_command(&mut self, from: usize) -> Result<String, String> {
-
-        if !self.participants[from].dev {
-            return Err("Only devs may use /flip".to_string());
-        }
 
         let vehicle = &self.vehicles[self.participants[from].vehicle];
         if !vehicle.alive() {
@@ -1676,15 +1688,11 @@ impl Battle {
 
     }
 
-    /// The `/noclip` command of a participant, see [`Self::command`], for devs only: its
+    /// The `/noclip` command of a participant, see [`Self::command`]: its
     /// vehicle flying through everything if it wasn't, forward and back along where its
     /// gun aims, see `Vehicle::fly`, else falling under its weight again from where it
     /// is, see `Hull::set_noclip`; else what is wrong.
     fn noclip_command(&mut self, from: usize) -> Result<String, String> {
-
-        if !self.participants[from].dev {
-            return Err("Only devs may use /noclip".to_string());
-        }
 
         let vehicle = &self.vehicles[self.participants[from].vehicle];
         if !vehicle.alive() {

@@ -11,6 +11,7 @@ use tracing::info;
 use wgtk::app::entity::{ComponentKey, EntityId, EntityKey};
 use wgtk::app::base::{self, ClientKey};
 
+use crate::base::garage::role::PlayerRole;
 use crate::base::{VehicleLoadout, TICK};
 use crate::base::physics::World;
 use crate::game::schema;
@@ -76,14 +77,14 @@ pub struct Participant {
     watched: Option<usize>,
     /// Whether its client is done loading, ready for the countdown.
     pub ready: bool,
-    /// Whether its player may use the server's dev commands, see `Player::dev`.
-    pub dev: bool,
+    /// Its player's role, which says the chat commands it may use.
+    pub role: PlayerRole,
 }
 
 impl Participant {
 
     /// A client in a battle of `vehicles` vehicles, with its avatar and its vehicle's,
-    /// and whether its player is a dev.
+    /// and its player's role.
     pub fn new(
         client: ClientKey,
         avatar: EntityKey<schema::Avatar>,
@@ -91,7 +92,7 @@ impl Participant {
         vehicle: usize,
         vehicles_info: ComponentKey<schema::AvatarVehiclesInfo>,
         vehicles: usize,
-        dev: bool,
+        role: PlayerRole,
     ) -> Self {
         Self {
             client,
@@ -105,7 +106,7 @@ impl Participant {
             locked: None,
             watched: None,
             ready: false,
-            dev,
+            role,
         }
     }
 

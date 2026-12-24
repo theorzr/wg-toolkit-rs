@@ -43,9 +43,11 @@ use wgtk::res::fs::ResFilesystem;
 
 use crate::base::battle::{ArenaBonusType, ArenaGuiType, PlacedBot, PlacedLineup, Team};
 use crate::base::messenger::{ChatAction, BROADCAST_UNIT_MESSAGE};
+use crate::base::chat_command::{ChatCommand, ChatCommandLine};
 use crate::game::account_command::{RES_FAILURE, RES_SUCCESS};
 use crate::base::courier::{AccountCourier, AccountMail};
 use crate::game::item_descr::VehicleDescr;
+use crate::base::garage::role::PlayerRole;
 use crate::base::garage::player::Player;
 use crate::game::item_def::VehicleDef;
 use crate::base::account_entity_id;
@@ -63,12 +65,15 @@ const TRAINING_ASSIGNED_MAX: usize = 15;
 /// How many players wait unassigned in a training room's team at most. Our choice:
 /// enough for two full teams.
 const TRAINING_UNASSIGNED_MAX: usize = 2 * TRAINING_ASSIGNED_MAX;
-/// What `/help` tells a member, a line each: the commands of a prebattle's chat, see
-/// [`Prebattle::chat_command`].
-const COMMANDS_HELP: [&str; 3] = [
-    "Commands:",
-    "/help: this list",
-    "/bot add <team> [<nation>:<name>]: add a bot to team 1 or 2, ready in that vehicle, else in yours",
+/// The commands of a prebattle's chat, see [`Prebattle::chat_command`]. Those the member's
+/// rights in the prebattle limit further say so themselves.
+const COMMANDS: [ChatCommand; 1] = [
+    ChatCommand {
+        name: "bot",
+        usage: "add <team> [<nation>:<name>]",
+        help: "add a bot to team 1 or 2, ready in that vehicle, else in yours",
+        role: PlayerRole::Player,
+    },
 ];
 /// How the `/bot` chat command is written, told to those writing it wrong.
 const BOT_COMMAND_USAGE: &str = "Usage: /bot add <team> [<nation>:<name>]";
@@ -1036,7 +1041,7 @@ impl Prebattle {
     /// chat.
     ///
     /// ```text
-    ///   /help                  the commands, see `COMMANDS_HELP`
+    ///   /help                  the commands its role allows, see `COMMANDS`
     ///   /bot add <team> [<nation>:<name>]
     ///                          a bot in that team, 1 or 2, ready in that vehicle, else
     ///                          in the member's own, see `bot_command`
@@ -1050,12 +1055,12 @@ impl Prebattle {
         line: &str,
     ) -> io::Result<()> {
 
-        let mut words = line.split_whitespace();
-        let reply = match words.next() {
-            Some("help") => Ok(COMMANDS_HELP.join("\n")),
-            Some("bot") => self.bot_command(courier, fs, account_id, words)?,
-            Some(name) => Err(format!("Unknown command: /{name}, see /help")),
-            None => Err("No command after /, see /help".to_string()),
+        let Some(role) = self.member(account_id).map(|member| member.player.role) else { return Ok(()) };
+        let reply = match ChatCommand::read(&COMMANDS, role, line) {
+            Ok(ChatCommandLine::Help(list)) => Ok(list),
+            Ok(ChatCommandLine::Command("bot", words)) => self.bot_command(courier, fs, account_id, words)?,
+            Ok(ChatCommandLine::Command(name, _)) => Err(format!("/{name} does nothing yet")),
+            Err(e) => Err(e),
         };
 
         let message = match reply {
@@ -1133,7 +1138,7 @@ impl Prebattle {
                 id: id.0.into(),
                 name,
                 revision: 1,
-                dev: false,
+                role: PlayerRole::Player,
             },
             roster,
             state: PrebattleAccountState::READY,
@@ -1574,7 +1579,7 @@ mod tests {
         PrebattleMember {
             id: account_entity_id(id),
             control,
-            player: Player::new(id, name),
+            player: Player::new(id, name, PlayerRole::Player),
             roster: PrebattleRoster { team: Team::Two, assigned: true },
             state,
             roles: PrebattleRoles::TRAINING_CREATOR,
@@ -1600,7 +1605,7 @@ mod tests {
                 arena_voip: PrebattleArenaVoip::Separate,
             },
             created: 1766533326.5,
-            creator: Player::new(4, "Creator"),
+            creator: Player::new(4, "Creator", PlayerRole::Dev),
             members: vec![
                 member(4, "Creator", PrebattleMemberControl::InBattle, PrebattleAccountState::IN_BATTLE),
                 member(5, "Other", PrebattleMemberControl::Player, PrebattleAccountState::READY),

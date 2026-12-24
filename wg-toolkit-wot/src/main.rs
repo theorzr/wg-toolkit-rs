@@ -31,7 +31,7 @@ use wgtk::net::socket::PacketSocket;
 use wgtk::res::fs::ResFilesystem;
 use wgtk::script::{self, Script};
 
-use crate::base::{AdvertiseRule, DebugChannel};
+use crate::base::{AdvertiseRule, DebugChannel, PlayerRole, PlayerRoleRule};
 
 
 /// World of Tanks server tools.
@@ -392,6 +392,14 @@ pub struct BaseArgs {
     /// `scripts/item_defs/vehicles/<nation>/list.xml`). Can be repeated.
     #[arg(long)]
     pub give_vehicle: Vec<String>,
+    /// Give the player of this name this role, `player` or `dev`, as `<name>=<role>`: devs
+    /// may use every chat command, `/help` listing each player's. Nothing proves a player's
+    /// name yet: anyone logging in with it has its role. Can be repeated.
+    #[arg(long, value_name = "NAME=ROLE")]
+    pub role: Vec<PlayerRoleRule>,
+    /// The role of the players `--role` doesn't name.
+    #[arg(long, value_enum, default_value_t = PlayerRole::Player)]
+    pub default_role: PlayerRole,
     /// A map random battles are on, by its name in the game's
     /// `scripts/arena_defs/_list_.xml`. Can be repeated: each battle is on one of them,
     /// drawn at random. By default, every map with standard battles but the game's event

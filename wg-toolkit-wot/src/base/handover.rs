@@ -88,6 +88,8 @@ impl BattleFighter {
 #[cfg(test)]
 mod tests {
 
+    use crate::base::garage::role::PlayerRole;
+
     use super::*;
 
     /// A hand-over reads back as it was written.
@@ -95,13 +97,14 @@ mod tests {
     fn handovers_round_trip() {
 
         let handover = ClientHandover::new(
-            Player::new(7, "Player"),
+            Player::new(7, "Player", PlayerRole::Dev),
             vec![GlobalName::Battle(3)],
             Some(BattleFighter::new(3, 12)),
         );
 
         let read = ClientHandover::from_bytes(&handover.to_bytes()).unwrap();
         assert_eq!(read.player().id, 7);
+        assert_eq!(read.player().role, PlayerRole::Dev);
         assert_eq!(read.globals_joined(), [GlobalName::Battle(3)]);
         assert_eq!(read.fighter().map(|fighter| fighter.vehicle_id()), Some(12));
 

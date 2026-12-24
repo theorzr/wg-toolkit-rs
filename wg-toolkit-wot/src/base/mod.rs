@@ -25,6 +25,7 @@ mod garage;
 mod map;
 mod messenger;
 mod courier;
+mod chat_command;
 mod handover;
 mod global;
 mod random_queue;
@@ -97,12 +98,14 @@ use handover::{BattleFighter, ClientHandover};
 use courier::{AccountCourier, AccountMail};
 use map::{MapId, MapModes, MapRegistry};
 use garage::account::{self, Garage};
+use garage::role::PlayerRoles;
 use garage::player::Player;
 use ballistics::gun::Gun;
 use debug::DebugChannels;
 use global::GlobalName;
 use garage::shop::Shop;
 
+pub use garage::role::{PlayerRole, PlayerRoleRule};
 pub use advertise::AdvertiseRule;
 pub use debug::DebugChannel;
 
@@ -289,6 +292,8 @@ pub struct BaseServer {
     random_queue: Option<RandomQueue>,
     /// When that queue starts battles, and how big.
     random_queue_options: RandomQueueOptions,
+    /// The roles of the players logging in.
+    player_roles: PlayerRoles,
     /// The training global, if it hosts it.
     training: Option<Training>,
     /// The prebattles' globals it hosts, by id.
@@ -509,6 +514,7 @@ impl BaseServer {
             battles: HashMap::new(),
             random_queue: None,
             random_queue_options,
+            player_roles: PlayerRoles::new(args.default_role, &args.role),
             training: None,
             prebattles: HashMap::new(),
             next_move: Instant::now(),
@@ -729,7 +735,7 @@ impl BaseServer {
         let base_app = match state {
             HostedState::Client(client) => {
 
-                let hosted = login_client(&client)
+                let hosted = login_client(&client, &self.player_roles)
                     .filter(|login_client| self.takes_client(login_client))
                     .map(|login_client| self.login_clients.insert(client.login_key, login_client))
                     .is_some();
@@ -2870,8 +2876,9 @@ fn account_entity_id(account_id: u64) -> EntityId {
     EntityId(FIRST_ACCOUNT_ENTITY_ID.wrapping_add(account_id as u32))
 }
 
-/// The client the hub handed over, if its blowfish key is one.
-fn login_client(client: &ClientState) -> Option<LoginClient> {
+/// The client the hub handed over, if its blowfish key is one. One logging in has the role
+/// its name has here, one handed over by a base app keeps its own.
+fn login_client(client: &ClientState, player_roles: &PlayerRoles) -> Option<LoginClient> {
 
     if <Blowfish as KeyInit>::new_from_slice(&client.blowfish_key).is_err() {
         warn!(addr = %client.addr, "Refused a client with an invalid blowfish key: {:?}", client.blowfish_key);
@@ -2883,7 +2890,7 @@ fn login_client(client: &ClientState) -> Option<LoginClient> {
         return Some(LoginClient {
             addr: client.addr,
             blowfish_key,
-            player: Player::new(client.account_id, &client.name),
+            player: Player::new(client.account_id, &client.name, player_roles.role(&client.name)),
             globals_joined: Vec::new(),
             fighter: None,
             handed_at: Instant::now(),
