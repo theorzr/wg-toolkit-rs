@@ -2,7 +2,6 @@
 //! module.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::io;
 
@@ -44,28 +43,16 @@ pub fn cmd_hub_run(args: HubRunArgs) -> CliResult<()> {
         .map_err(|e| format!("Failed to handle SIGTERM: {e}"))?;
 
     CommandHub {
-        hub_bind: local_addr(hub_listener.addr()),
         hub: Hub::new(hub_listener),
         commands,
     }.run(&stop_requested).map_err(|e| format!("Failed to run the hub: {e}"))
 
 }
 
-/// Where a hub listening there is reached from this machine: through the loopback if it
-/// listens on every address.
-fn local_addr(mut addr: SocketAddr) -> SocketAddr {
-    if addr.ip().is_unspecified() {
-        addr.set_ip(Ipv4Addr::LOCALHOST.into());
-    }
-    addr
-}
-
 
 /// A hub, and the commands it runs.
 #[derive(Debug)]
 struct CommandHub {
-    /// Where the commands reach the hub.
-    hub_bind: SocketAddr,
     /// The hub.
     hub: Hub,
     /// The commands.
@@ -86,7 +73,7 @@ impl CommandHub {
         loop {
 
             for command in &mut self.commands {
-                command.poll(&self.hub, self.hub_bind);
+                command.poll();
             }
 
             if stop_requested.load(Ordering::Relaxed) && !stopping {

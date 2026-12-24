@@ -83,8 +83,8 @@ own resources at startup.
   - `tool spawns`: extract each map's spawn slots from game battle replays, as
     `data/map/spawn_slots.csv` holds them
 
-The server's apps link with a hub, `wgtk hub run`, which can run them too, and `wgtk hub gui`
-shows them in a window:
+The server's apps know of each other by the database they share, `--database`, an SQLite file.
+`wgtk hub run` runs them together, and again from each new build:
 
 ```sh
 wgtk hub run -s 'wot app login' -s 'wot app base --bind 127.0.0.1:20017-20020'

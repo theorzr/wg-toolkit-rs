@@ -115,6 +115,11 @@ impl RandomQueue {
         self.players.len()
     }
 
+    /// The account ids of the players in it.
+    pub fn player_ids(&self) -> impl Iterator<Item = AccountId> {
+        self.players.iter().map(|player| player.account_id)
+    }
+
     /// Whether the player of this account id is in it.
     pub fn has_player(&self, account_id: AccountId) -> bool {
         self.players.iter().any(|player| player.account_id == account_id)

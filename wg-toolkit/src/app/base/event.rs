@@ -48,12 +48,18 @@ pub enum Event {
     GlobalLost(GlobalLostEvent),
     /// A base of the cluster, maybe this one, called an account whose client is here.
     AccountCall(AccountCallEvent),
+    /// An account hosted here is no longer in use on another base.
+    AccountHosted(AccountHostedEvent),
+    /// Another base now has an account hosted here.
+    AccountReplaced(AccountReplacedEvent),
     /// Another base, maybe this one, moves a client of its own here, which is to log in.
     ClientHosted(ClientHostedEvent),
     /// Another base answered the move of a client.
     ClientMoved(ClientMovedEvent),
     /// Another base that this one talked with is gone, or can no longer be talked with.
     BaseLost(BaseLostEvent),
+    /// The lease of this base ended, with all it hosted: the others took it for dead.
+    LeaseLost,
 }
 
 /// Some IO error happened internally and optionally related to a client.
@@ -237,6 +243,27 @@ pub struct AccountCallEvent {
     pub account_id: AccountId,
     /// The call, encoded.
     pub data: Vec<u8>,
+}
+
+/// An account hosted here, see [`App::host_account`], is no longer in use on the base it was on
+/// before, if any: what it wrote of the account can be read.
+///
+/// [`App::host_account`]: super::App::host_account
+#[derive(Debug)]
+pub struct AccountHostedEvent {
+    /// The account's id.
+    pub account_id: AccountId,
+}
+
+/// An account hosted here is now on another base, a client having logged in to it there. The client
+/// it has here is to go, and the other base waits for [`App::release_account`], once nothing of
+/// the account is left to write.
+///
+/// [`App::release_account`]: super::App::release_account
+#[derive(Debug)]
+pub struct AccountReplacedEvent {
+    /// The account's id.
+    pub account_id: AccountId,
 }
 
 /// A base moves a client here, see [`App::move_client`]: it is to log in with this key, from

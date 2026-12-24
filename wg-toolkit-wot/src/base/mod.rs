@@ -42,16 +42,15 @@ use std::sync::Arc;
 use std::io;
 
 use tracing::{debug, error, info, instrument, warn};
-use mio::{Events, Interest, Poll, Token};
+use mio::{Events, Interest, Poll, Token, Waker};
 use rsa::rand_core::{OsRng, RngCore};
 use signal_hook::consts::SIGTERM;
 use blowfish::cipher::KeyInit;
 use blowfish::Blowfish;
 use glam::Vec2;
 
-use wgtk::hub::{ClientState, HostedId, HostedState, HubLink, HubLinkEvent, Role};
 use wgtk::app::entity::{AnyComponent, AnyEntity, ComponentKey, EntityId, EntityKey, Pickle};
-use wgtk::db::{AccountId, BaseStatus, PublishAddr};
+use wgtk::db::{AccountId, BaseStatus, RENEW_PERIOD};
 use wgtk::pickle::{self, Value as PickleValue};
 use wgtk::app::dispatch::MethodCall;
 use wgtk::net::socket::PacketSocket;
@@ -77,8 +76,8 @@ use crate::res::item_def::{
     VisionDef,
 };
 use crate::{app_addr, bind_app, init_tracing, load_script, AppBaseArgs, BaseArgs, CliResult};
+use crate::database::{AccountEnd, DatabaseAnswer, DatabaseWorker, WotDatabase};
 use crate::res::item_descr::{IntCompactDescr, TankmanDescr};
-use crate::database::{DatabaseWriter, WotDatabase};
 use crate::res::collision::VehicleCollision;
 use crate::res::arena_def::ArenaGameplay;
 use crate::res::item_price::ItemPrices;
@@ -104,7 +103,6 @@ pub use prebattle::{
 pub use garage::account::{DeliveredVehicle, Garage, GarageVehicle, Money};
 pub use garage::setting::{ClientSettingChanges, ClientSettings};
 pub use battle::{ArenaBonusType, ArenaGuiType, Team};
-pub use garage::role::PlayerRole;
 pub use garage::player::Player;
 pub use debug::DebugChannel;
 pub use global::GlobalName;
@@ -117,8 +115,8 @@ const CLUSTER_VERSION: u32 = 1;
 /// The token of its app's sockets on its poll. All it waits on is looked at each time it
 /// wakes, whichever woke it.
 const APP_TOKEN: Token = Token(0);
-/// The token of its link with the hub on its poll.
-const HUB_TOKEN: Token = Token(1);
+/// The token of the waker of its poll, for the thread using the database.
+const WAKER_TOKEN: Token = Token(1);
 /// How many events its poll gives at most each time, the others left for the next. Our
 /// choice.
 const POLL_EVENTS: usize = 64;
@@ -206,6 +204,10 @@ const CONSUMABLES: [i64; 3] = [1531, 1019, 507];
 /// starting.
 const MOVE_PERIOD: Duration = Duration::from_secs(2);
 
+/// How long a draining base app still waits for clients once it said so: a login app may have
+/// chosen it just before. Our choice, longer than a client takes to come.
+const LAST_LOGINS_WAIT: Duration = Duration::from_secs(10);
+
 /// How long the players of a draining base app may stay in their garage, before they are
 /// kicked, see [`BaseServer::kick_garage`]. Our choice, about as long as a battle.
 const GARAGE_DRAIN_WAIT: Duration = Duration::from_secs(15 * 60);
@@ -246,8 +248,7 @@ const UNPLACED_BATTLE_TEXT: &str = "No server could host the battle: get ready a
     try once more.";
 
 
-/// Run a base app with these arguments, from the game in this directory: linked with
-/// the hub, until it stops, drained or told to.
+/// Run a base app with these arguments, from the game in this directory, until it stops, drained.
 pub fn run(args: AppBaseArgs, game_dir: &Path) -> CliResult<()> {
 
     let socket = bind_app(args.bind)?;
@@ -259,17 +260,15 @@ pub fn run(args: AppBaseArgs, game_dir: &Path) -> CliResult<()> {
         .map_err(|e| format!("Failed to open the database {}: {e}", args.database.display()))?;
 
     let script = load_script(game_dir)?;
-    let link = HubLink::connect(args.hub, Role::Base, app_addr(&socket)?)
-        .map_err(|e| format!("Failed to link with the hub: {e}"))?;
-    BaseServer::new(socket, peer_socket, script, game_dir, &args.base, link, database)?.run();
+    BaseServer::new(socket, peer_socket, script, game_dir, &args.base, database)?.run();
 
     Ok(())
 
 }
 
 
-/// A base app's server: its clients, in their garage, their prebattles or their
-/// battles, and its link with the hub, see the module's documentation.
+/// A base app's server: its clients, in their garage, their prebattles or their battles, see the
+/// module's documentation.
 #[derive(Debug)]
 pub struct BaseServer {
     /// What its loop waits on.
@@ -278,16 +277,14 @@ pub struct BaseServer {
     poll_events: Events,
     /// The app talking with the clients, holding their entities.
     app: base::App,
-    /// Its link with the hub, which hands it the clients of the login app.
-    link: HubLink<()>,
-    /// How busy it is, as the hub and the database are told.
+    /// How busy it is, as the database is told.
     load_meter: LoadMeter,
     /// Set on SIGTERM, which has it drain, see [`Self::drain`].
     drain_requested: Arc<AtomicBool>,
+    /// Since when it drains, if it does.
+    draining_since: Option<Instant>,
     /// When it next moves its globals, once it drains.
     next_move: Instant,
-    /// When it kicks the players still in their garage, none until it drains.
-    garage_kick_at: Option<Instant>,
     /// The client version required, the client's own.
     required_version: String,
     /// The game's resources, whose vehicle definitions complete what the account says,
@@ -295,17 +292,22 @@ pub struct BaseServer {
     fs: ResFilesystem,
     /// The shop, what the clients may buy and its prices, the same for every player.
     shop: Shop,
-    /// What writes what its players change in the database.
-    database_writer: DatabaseWriter,
+    /// What reads its players in the database, and writes what they change.
+    database_worker: DatabaseWorker,
     /// The maps battles are on, a random battle's drawn among those played in random
     /// battles, see [`Self::tick_random_queue`].
     maps: MapRegistry,
-    /// Clients the login app or another base app handed over, by the login key they will log
-    /// in with.
+    /// Clients from the login app that logged in, answered once their player is read, by their
+    /// login key.
+    logging_in: HashMap<u32, LoggingInClient>,
+    /// Clients that another base app moves here, by the login key they will log in with.
     login_clients: HashMap<u32, LoginClient>,
     /// When it next forgets the clients that never logged in, see
     /// [`Self::forget_absent_clients`].
     next_forget: Instant,
+    /// When it next looks for the players gone from the globals it hosts, see
+    /// [`Self::forget_lost_players`].
+    next_lost_players: Instant,
     /// Each logged in client's player.
     players: HashMap<ClientKey, Player>,
     /// Each logged in client's settings.
@@ -376,8 +378,21 @@ struct BattleClient {
     avatar: Option<EntityKey<schema::Avatar>>,
 }
 
-/// A client the login app handed over, see [`HubLinkEvent::Host`], or another base app, see
-/// [`base::Event::ClientHosted`].
+/// A client that the login app handed over, logged in, but whose player isn't read yet.
+#[derive(Debug)]
+struct LoggingInClient {
+    /// Where it logged in from.
+    addr: SocketAddr,
+    /// The key its channel is encrypted with.
+    blowfish_key: Arc<[u8]>,
+    /// Its player.
+    player: Player,
+    /// Whether its settings and garage are being read: no other base app uses its account then.
+    loading: bool,
+}
+
+/// A client whose player is all here, to be accepted: moved by another base app, see
+/// [`base::Event::ClientHosted`], or read as it logged in, see [`LoggingInClient`].
 #[derive(Debug)]
 struct LoginClient {
     /// Where it is, whose IP its login must come from.
@@ -455,15 +470,14 @@ impl BattleStarter {
 impl BaseServer {
 
     /// The base app, on this socket, the other base apps calling it on the second one. It
-    /// takes the clients of the hub it is linked with, what they change written in this
-    /// database, by which it joins the others.
+    /// joins them by this database, where it finds the clients that the login apps hand over, and
+    /// writes what they change.
     pub fn new(
         socket: PacketSocket,
         peer_socket: PacketSocket,
         script: Script,
         game_dir: &Path,
         args: &BaseArgs,
-        mut link: HubLink<()>,
         database: WotDatabase,
     ) -> CliResult<Self> {
 
@@ -540,33 +554,34 @@ impl BaseServer {
         let poll = Poll::new()
             .and_then(|poll| {
                 poll.registry().register(&mut app, APP_TOKEN, Interest::READABLE)?;
-                poll.registry().register(&mut link, HUB_TOKEN, Interest::READABLE)?;
                 Ok(poll)
             })
-            .map_err(|e| format!("Failed to wait on the base app and its link: {e}"))?;
+            .map_err(|e| format!("Failed to wait on the base app: {e}"))?;
         schema::register(&mut app)
             .map_err(|e| format!("Failed to bind the entity schemas: {e}"))?;
         app.reserve_entity_ids(EntityId(FIRST_ACCOUNT_ENTITY_ID));
 
-        let database_writer = DatabaseWriter::start(database)
-            .map_err(|e| format!("Failed to start the thread writing in the database: {e}"))?;
+        let database_worker = Waker::new(poll.registry(), WAKER_TOKEN)
+            .and_then(|waker| DatabaseWorker::start(database, waker))
+            .map_err(|e| format!("Failed to start the thread using the database: {e}"))?;
 
         Ok(Self {
             poll,
             poll_events: Events::with_capacity(POLL_EVENTS),
             app,
-            link,
             load_meter: LoadMeter::new(),
             drain_requested,
+            draining_since: None,
             next_move: Instant::now(),
-            garage_kick_at: None,
             required_version,
             fs,
             shop,
-            database_writer,
+            database_worker,
             maps,
+            logging_in: HashMap::new(),
             login_clients: HashMap::new(),
             next_forget: Instant::now(),
+            next_lost_players: Instant::now(),
             players: HashMap::new(),
             settings: HashMap::new(),
             garages: HashMap::new(),
@@ -611,7 +626,7 @@ impl BaseServer {
                 self.tick_prebattle_lists();
             }
 
-            self.hub_events();
+            self.database_answers();
             self.tell_status();
 
             if self.next_forget <= now {
@@ -619,20 +634,28 @@ impl BaseServer {
                 self.forget_absent_clients();
             }
 
-            if self.drain_requested.load(Ordering::Relaxed) && !self.link.draining() {
+            if self.next_lost_players <= now {
+                self.next_lost_players = now + RENEW_PERIOD;
+                self.forget_lost_players();
+            }
+
+            if self.drain_requested.load(Ordering::Relaxed) && !self.draining() {
                 self.drain();
             }
 
-            if self.garage_kick_at.is_some_and(|kick_at| kick_at <= now) {
+            if self.draining_for(GARAGE_DRAIN_WAIT) {
                 self.kick_garage();
             }
 
-            if self.link.draining() && self.next_move <= now {
+            if self.draining() && self.next_move <= now {
                 self.next_move = now + MOVE_PERIOD;
                 self.move_globals();
             }
 
-            if self.link.draining() && self.drained() {
+            if self.drained() {
+                // All is written before the app leaves the database, which tells the others that its
+                // accounts are free.
+                drop(self.database_worker);
                 info!("Stopped once drained");
                 return;
             }
@@ -642,7 +665,7 @@ impl BaseServer {
             self.load_meter.update(work_end - work_start, ticks_time);
             work_start = work_end;
 
-            // Wait for packets or for the hub until the next tick is due, no longer.
+            // Wait for packets or for the database until the next tick is due, no longer.
             let Some(event) = self.app.work() else {
 
                 let timeout = next_tick.saturating_duration_since(Instant::now());
@@ -668,30 +691,7 @@ impl BaseServer {
                     }
                 }
                 base::Event::Login(login) => {
-
-                    let Some(client) = self.login_client(login.login_key) else {
-                        warn!(addr = %login.addr, attempt = login.attempt_num, "Refused a login: invalid key");
-                        continue;
-                    };
-
-                    // Its IP only: a client moved here from another base app may come
-                    // from another port.
-                    if client.addr.ip() != login.addr.ip() {
-                        warn!(addr = %login.addr, attempt = login.attempt_num, "Refused a login: invalid address");
-                        continue;
-                    }
-
-                    // A client moved for its battle, see `fight`, gets its avatar once it
-                    // enables its entities, others their account.
-                    if let Some(fighter) = client.fighter {
-                        info!(addr = %login.addr, attempt = login.attempt_num, name = %client.player.name, battle = fighter.battle, "Logged in for the battle");
-                        self.accept_fighter(login.addr, client, fighter);
-                    } else {
-                        info!(addr = %login.addr, attempt = login.attempt_num, name = %client.player.name, "Logged in");
-                        self.kick(client.player.id);
-                        self.accept_login(login.addr, client);
-                    }
-
+                    self.log_in(login.addr, login.login_key, login.attempt_num);
                 }
                 base::Event::EnableEntities(event) => {
                     info!(client = %event.client, "Enabled entities");
@@ -782,6 +782,13 @@ impl BaseServer {
                 base::Event::AccountCall(event) => {
                     self.account_call(event.account_id, &event.data);
                 }
+                base::Event::AccountHosted(event) => {
+                    self.account_hosted(event.account_id);
+                }
+                base::Event::AccountReplaced(event) => {
+                    self.logged_in_again(event.account_id);
+                    self.database_worker.finish(event.account_id, AccountEnd::Released);
+                }
                 base::Event::ClientHosted(event) => {
                     self.client_hosted(event);
                 }
@@ -791,84 +798,16 @@ impl BaseServer {
                 base::Event::BaseLost(event) => {
                     info!(base = %event.base, "Lost another base app");
                 }
-            }
-
-        }
-
-    }
-
-    // -- Its link --
-
-    /// Handle the events of the link with the hub.
-    fn hub_events(&mut self) {
-
-        while let Some(event) = self.link.next_event() {
-            match event {
-                HubLinkEvent::Host { request_id, state } => {
-                    self.host(request_id, state);
-                }
-                // From the login app, which is not in the cluster.
-                HubLinkEvent::Call { id: HostedId::Client(account_id), data } => {
-                    self.account_call(AccountId(account_id), &data);
-                }
-                HubLinkEvent::Lost { id: HostedId::Client(account_id) } => {
-                    self.client_lost(AccountId(account_id));
-                }
-                // It places nothing, and the globals aren't the hub's.
-                HubLinkEvent::Placed { .. } |
-                HubLinkEvent::Call { .. } |
-                HubLinkEvent::Lost { .. } => {}
-                HubLinkEvent::GivenUp => {
-                    self.given_up();
+                base::Event::LeaseLost => {
+                    self.lease_lost();
                 }
             }
+
         }
 
     }
 
-    /// Host a client the hub asks, as its request of this id, its link refusing those asked
-    /// while it drains.
-    fn host(&mut self, request_id: u32, state: HostedState) {
-
-        let id = state.id();
-        let base_app = match state {
-            HostedState::Client(client) => self.host_client(&client),
-            HostedState::Global(_) => None,
-        };
-
-        if let Err(e) = self.link.hosted(request_id, id, base_app) {
-            warn!("Failed to answer the hub: {e}");
-        }
-
-    }
-
-    /// Host a client the login app hands over, its account called here from now on. The address
-    /// it is to come to, or none if refused.
-    fn host_client(&mut self, client: &ClientState) -> Option<SocketAddrV4> {
-
-        let told_addr = PublishAddr::told_addr(self.app.publish_addrs(), client.addr)?;
-        let login_client = login_client(client.addr, Arc::from(client.blowfish_key.as_slice()), &client.app_state)?;
-
-        if let Err(e) = self.app.host_account(login_client.player.id) {
-            warn!(account_id = %login_client.player.id, "Refused a client: failed to tell the database it is here: {e}");
-            return None;
-        }
-
-        self.login_clients.insert(client.login_key, login_client);
-        Some(told_addr)
-
-    }
-
-    /// A client is moved here by another base app, or by this one, see [`Self::move_client`],
-    /// its account called here already: it is awaited, the hub told it is here.
-    fn client_hosted(&mut self, event: base::ClientHostedEvent) {
-        if let Some(login_client) = login_client(event.addr.into(), event.blowfish_key, &event.state) {
-            self.link.here(HostedId::Client(event.account_id.0));
-            self.login_clients.insert(event.login_key, login_client);
-        } else {
-            self.app.leave_account(event.account_id);
-        }
-    }
+    // -- The cluster --
 
     /// A call to the account of this account id, from another base app or from itself, see
     /// [`schema::AccountCluster`]. A player said in a global but gone
@@ -921,9 +860,6 @@ impl BaseServer {
             schema::AccountCluster::Fight { battle, vehicle_id } => {
                 self.fight(account_id, battle, vehicle_id);
             }
-            schema::AccountCluster::LoggedInAgain {} => {
-                self.logged_in_again(account_id);
-            }
         }
 
     }
@@ -949,6 +885,36 @@ impl BaseServer {
         if matches!(name, GlobalName::Prebattle(_)) {
             if let Some(call) = self.training_requests.take_after_leave(account_id) {
                 self.call_training(call);
+            }
+        }
+
+    }
+
+    /// Take the players without any client left in the cluster, gone with their base app, out of
+    /// the queue and the prebattles hosted here.
+    fn forget_lost_players(&mut self) {
+
+        let queued = self.random_queue.iter().flat_map(RandomQueue::player_ids);
+        let account_ids = self.prebattles.values()
+            .flat_map(Prebattle::player_ids)
+            .chain(queued)
+            .collect::<Vec<_>>();
+        if account_ids.is_empty() {
+            return;
+        }
+
+        let bases = match self.app.database().client_bases_of(&account_ids) {
+            Ok(bases) => bases,
+            Err(e) => {
+                warn!("Failed to look for the players gone: {e}");
+                return;
+            }
+        };
+
+        for account_id in account_ids {
+            if !bases.contains_key(&account_id) {
+                info!(%account_id, "Took out a player gone with its base app");
+                self.client_lost(account_id);
             }
         }
 
@@ -1198,12 +1164,12 @@ impl BaseServer {
 
     }
 
-    /// The hub dropped this base app for a while, the others told that the clients here are
-    /// gone: they took them out of the queue and of the prebattles they host, so those here do
-    /// too, and the players here are out of them. Its battles go on, their fighters being here.
-    fn given_up(&mut self) {
+    /// The other base apps took this one for dead, its lease in the database having ended: they
+    /// took its players out of the queue and of the prebattles they host, so the players here are
+    /// out of them. Its battles go on, their fighters being here.
+    fn lease_lost(&mut self) {
 
-        warn!("Took every player out of the queue and the prebattles: the hub had dropped this base app");
+        warn!("Took every player out of the queue and the prebattles: the others took this base app for dead");
 
         let joined = self.globals_joined.values()
             .chain(self.login_clients.values().map(|login_client| &login_client.globals_joined))
@@ -1242,38 +1208,43 @@ impl BaseServer {
 
     }
 
-    /// Tell the hub and the database its status, if it changed, see
-    /// [`HubLink::tell_status`] and [`base::App::tell_status`].
+    /// Tell the database its status, see [`base::App::tell_status`].
     fn tell_status(&mut self) {
 
         let load = self.load_meter.load();
         let players = self.players.len() as u32;
 
-        self.link.tell_status(players, load);
         self.app.tell_status(BaseStatus {
             load,
             players,
-            draining: self.link.draining(),
+            draining: self.draining(),
         });
 
     }
 
     // -- Draining --
 
-    /// Take no more clients, keeping those it has: it unregisters from the hub, which
-    /// no longer hands it any. Those in their garage go on as before, their battles on
-    /// other base apps, but those still there after [`GARAGE_DRAIN_WAIT`] are kicked, see
-    /// [`Self::kick_garage`]. Those leaving their battle are moved to other base apps, see
-    /// [`Self::move_client`], as are its globals, see [`Self::move_globals`]. It stops
-    /// once they all left, see [`Self::drained`].
+    /// Take no more clients, keeping those it has: the login apps no longer choose it. Those in
+    /// their garage go on as before, their battles on other base apps, but those still there after
+    /// [`GARAGE_DRAIN_WAIT`] are kicked, see [`Self::kick_garage`]. Those leaving their battle are
+    /// moved to other base apps, see [`Self::move_client`], as are its globals, see
+    /// [`Self::move_globals`]. It stops once they all left, see [`Self::drained`].
     fn drain(&mut self) {
 
-        self.link.drain();
-        self.garage_kick_at = Some(Instant::now() + GARAGE_DRAIN_WAIT);
-
+        self.draining_since = Some(Instant::now());
         info!(players = self.players.len(), "Started draining, on SIGTERM");
         self.tell_draining();
 
+    }
+
+    /// Whether it drains, see [`Self::drain`].
+    fn draining(&self) -> bool {
+        self.draining_since.is_some()
+    }
+
+    /// Whether it has been draining for so long.
+    fn draining_for(&self, duration: Duration) -> bool {
+        self.draining_since.is_some_and(|since| since.elapsed() >= duration)
     }
 
     /// Tell its players it drains, and how long they may stay: those in their garage with a
@@ -1387,11 +1358,13 @@ impl BaseServer {
 
     }
 
-    /// Whether it has no client left, nor any switching to it, those it switched to
+    /// Whether it drains and has no client left, nor any logging in or switching to it, those it switched to
     /// another base app have their switch, and it no longer hosts any global, see
     /// [`Self::move_globals`], the other base apps having all it told them.
     fn drained(&self) -> bool {
-        self.players.is_empty()
+        self.draining_for(LAST_LOGINS_WAIT)
+            && self.players.is_empty()
+            && self.logging_in.is_empty()
             && self.login_clients.is_empty()
             && self.gatherings.is_empty()
             && self.random_queue.is_none()
@@ -1490,14 +1463,169 @@ impl BaseServer {
 
     // -- Its clients --
 
+    /// A client logs in with this key, another base app having moved it here, or the login app
+    /// having handed it over: its player is then read first, see [`Self::start_login`].
+    fn log_in(&mut self, addr: SocketAddr, login_key: u32, attempt: u8) {
+
+        if self.logging_in.contains_key(&login_key) {
+            debug!(%addr, attempt, "Ignored a login: its client is already logging in");
+            return;
+        }
+
+        let Some(client) = self.login_clients.remove(&login_key) else {
+            self.start_login(addr, login_key, attempt);
+            return;
+        };
+
+        // Its IP only: it may come from another port.
+        if client.addr.ip() != addr.ip() {
+            warn!(%addr, attempt, "Refused a login: invalid address");
+            self.login_clients.insert(login_key, client);
+            return;
+        }
+
+        // A client moved for its battle, see `fight`, gets its avatar once it
+        // enables its entities, others their account.
+        if let Some(fighter) = client.fighter {
+            info!(%addr, attempt, name = %client.player.name, battle = fighter.battle, "Logged in for the battle");
+            self.accept_fighter(addr, client, fighter);
+        } else {
+            info!(%addr, attempt, name = %client.player.name, "Logged in");
+            self.kick(client.player.id);
+            self.accept_login(addr, client);
+        }
+
+    }
+
+    /// Start the login of a client that the login app handed over with this key, if it did: its
+    /// player's other clients go first, those here now, and one on another base app before
+    /// [`Self::account_hosted`].
+    fn start_login(&mut self, addr: SocketAddr, login_key: u32, attempt: u8) {
+
+        let login = match self.app.database().login_take(login_key, addr.ip()) {
+            Ok(Some(login)) => login,
+            Ok(None) => {
+                warn!(%addr, attempt, "Refused a login: invalid key");
+                return;
+            }
+            Err(e) => {
+                warn!(%addr, attempt, "Failed to look for a client logging in: {e}");
+                return;
+            }
+        };
+
+        let player = match Player::read(&mut &login.data[..]) {
+            Ok(player) if is_blowfish_key(&login.blowfish_key) => player,
+            Ok(_) => {
+                warn!(%addr, "Refused a login: invalid blowfish key");
+                return;
+            }
+            Err(e) => {
+                warn!(%addr, "Refused a login: failed to read its player: {e}");
+                return;
+            }
+        };
+
+        // Before the others go, for the account to stay here meanwhile.
+        let account_id = player.id;
+        if let Err(e) = self.app.host_account(account_id) {
+            warn!(%addr, %account_id, "Refused a login: failed to tell the database it is here: {e}");
+            return;
+        }
+        self.logged_in_again(account_id);
+
+        info!(%addr, attempt, %account_id, name = player.name, "Started a login");
+        self.logging_in.insert(login_key, LoggingInClient {
+            addr,
+            blowfish_key: Arc::from(login.blowfish_key),
+            player,
+            loading: false,
+        });
+
+    }
+
+    /// No other base app uses this account any longer: read what is to be of its player logging in.
+    fn account_hosted(&mut self, account_id: AccountId) {
+        for (&login_key, client) in &mut self.logging_in {
+            if client.player.id == account_id && !client.loading {
+                client.loading = true;
+                self.database_worker.load(login_key, account_id);
+            }
+        }
+    }
+
+    /// Handle what the database answered: accept the clients whose player is read, and leave the
+    /// accounts whose last changes are written.
+    fn database_answers(&mut self) {
+        while let Some(answer) = self.database_worker.answer() {
+            match answer {
+                DatabaseAnswer::Loaded { login_key, loaded } => {
+                    // None if its player logged in again meanwhile.
+                    if let Some(client) = self.logging_in.remove(&login_key) {
+                        self.end_login(client, loaded);
+                    }
+                }
+                DatabaseAnswer::Finished { account_id, end: AccountEnd::Left } => {
+                    self.app.leave_account(account_id);
+                }
+                DatabaseAnswer::Finished { account_id, end: AccountEnd::Released } => {
+                    self.app.release_account(account_id);
+                }
+            }
+        }
+    }
+
+    /// Accept a client that logged in, its player's settings and garage read, if they could be.
+    fn end_login(&mut self, client: LoggingInClient, loaded: rusqlite::Result<(ClientSettings, Garage)>) {
+
+        let (settings, garage) = match loaded {
+            Ok(loaded) => loaded,
+            Err(e) => {
+                warn!(addr = %client.addr, account_id = %client.player.id, "Refused a login: failed to read its player: {e}");
+                self.client_gone(client.player.id);
+                return;
+            }
+        };
+
+        info!(addr = %client.addr, name = %client.player.name, "Logged in");
+        self.accept_login(client.addr, LoginClient {
+            addr: client.addr,
+            blowfish_key: client.blowfish_key,
+            player: client.player,
+            settings,
+            garage,
+            globals_joined: Vec::new(),
+            fighter: None,
+            notice: None,
+            handed_at: Instant::now(),
+        });
+
+    }
+
+    /// A client is moved here by another base app, or by this one, see [`Self::move_client`],
+    /// its account called here already: it is awaited.
+    fn client_hosted(&mut self, event: base::ClientHostedEvent) {
+        if let Some(login_client) = login_client(event.addr.into(), event.blowfish_key, &event.state) {
+            self.login_clients.insert(event.login_key, login_client);
+        } else {
+            self.app.leave_account(event.account_id);
+        }
+    }
+
     /// Accept the login of a client handed over: it gets the update
     /// frequency, plays as its player, and is in the globals it was.
     fn accept_login(&mut self, addr: SocketAddr, login_client: LoginClient) -> Option<ClientKey> {
 
-        let client = match self.app.answer_login_success(addr, login_client.blowfish_key) {
-            Ok(client) => client?,
+        let client = match self.app.answer_login_success(addr, Arc::clone(&login_client.blowfish_key)) {
+            Ok(Some(client)) => client,
+            Ok(None) => {
+                warn!(%addr, "Failed to accept a login: its client no longer waits for it");
+                self.forget_login_client(login_client);
+                return None;
+            }
             Err(e) => {
                 warn!(%addr, "Failed to accept a login: {e}");
+                self.forget_login_client(login_client);
                 return None;
             }
         };
@@ -1553,13 +1681,8 @@ impl BaseServer {
         }
     }
 
-    /// The client handed over with this login key.
-    fn login_client(&mut self, login_key: u32) -> Option<LoginClient> {
-        self.login_clients.remove(&login_key)
-    }
-
-    /// Forget the clients handed over that never logged in: the hub is told they are not
-    /// here, and the globals they were in that they are gone.
+    /// Forget the clients handed over that never logged in: their account is no longer here, and the
+    /// globals they were in that they are gone.
     fn forget_absent_clients(&mut self) {
 
         let absent = self.login_clients
@@ -1583,10 +1706,10 @@ impl BaseServer {
         }
     }
 
-    /// A client of this account is no longer here, which the hub and the database are told.
+    /// A client of this account is no longer here: the account is left once all it changed is
+    /// written, for the next base app to read it.
     fn client_gone(&mut self, account_id: AccountId) {
-        self.link.gone(HostedId::Client(account_id.0));
-        self.app.leave_account(account_id);
+        self.database_worker.finish(account_id, AccountEnd::Left);
     }
 
     /// The player of this account id logs in again from another client, on any base app of
@@ -1598,10 +1721,18 @@ impl BaseServer {
             .extract_if(|_, login_client| login_client.player.id == account_id)
             .map(|(_, login_client)| login_client)
             .collect::<Vec<_>>();
-
         for login_client in replaced {
             info!(addr = %login_client.addr, %account_id, "Forgot a client: its player logged in again");
             self.forget_login_client(login_client);
+        }
+
+        let logging_in = self.logging_in
+            .extract_if(|_, client| client.player.id == account_id)
+            .map(|(_, client)| client.addr)
+            .collect::<Vec<_>>();
+        for addr in logging_in {
+            info!(%addr, %account_id, "Refused a login: its player logged in again");
+            self.client_gone(account_id);
         }
 
         self.kick(account_id);
@@ -1647,10 +1778,9 @@ impl BaseServer {
         Ok(())
     }
 
-    /// Forget a client gone: its player, its account or its battle, and its globals, quitting from its garage or a prebattle's battle. A
-    /// client switching between them is no longer its player's then. A client whose
-    /// player it forgets left this base app: the hub is told it no longer hosts it,
-    /// and the globals it is in that it is gone.
+    /// Forget a client gone: its player, its account or its battle, and its globals, told that it
+    /// is gone. One switched to another base app is no longer its player's then: its globals are
+    /// told nothing.
     fn forget(&mut self, client: ClientKey) {
 
         if let Some(player) = self.players.remove(&client) {
@@ -2034,7 +2164,7 @@ impl BaseServer {
         let vehicle_id = garage.buy(delivered.clone(), price);
         let diff = garage.bought_value(vehicle_id);
 
-        self.database_writer.buy_vehicle(account_id, vehicle_id, delivered, price);
+        self.database_worker.buy_vehicle(account_id, vehicle_id, delivered, price);
         info!(%client, %account_id, vehicle_id, ?price, "Sold a vehicle: {}", vehicle_def.name);
 
         self.update(client, account, diff)?;
@@ -2078,7 +2208,7 @@ impl BaseServer {
             .id;
 
         self.settings.entry(client).or_default().change(&changes)?;
-        self.database_writer.change_settings(account_id, changes);
+        self.database_worker.change_settings(account_id, changes);
         Ok(())
 
     }
@@ -2122,7 +2252,7 @@ impl BaseServer {
     fn tick_random_queue(&mut self) {
 
         // Draining, it moves instead, its players launched from there.
-        if self.link.draining() {
+        if self.draining() {
             return;
         }
 
@@ -3294,11 +3424,16 @@ fn account_entity_id(account_id: AccountId) -> EntityId {
     EntityId(FIRST_ACCOUNT_ENTITY_ID.wrapping_add(account_id.0 as u32))
 }
 
+/// Whether these bytes can be a blowfish key.
+fn is_blowfish_key(key: &[u8]) -> bool {
+    <Blowfish as KeyInit>::new_from_slice(key).is_ok()
+}
+
 /// The client at this address handed over in this state, a [`schema::ClientState`], if it can be read
 /// and its blowfish key is one.
 fn login_client(addr: SocketAddr, blowfish_key: Arc<[u8]>, mut state: &[u8]) -> Option<LoginClient> {
 
-    if <Blowfish as KeyInit>::new_from_slice(&blowfish_key).is_err() {
+    if !is_blowfish_key(&blowfish_key) {
         warn!(%addr, "Refused a client with an invalid blowfish key: {blowfish_key:?}");
         return None;
     }

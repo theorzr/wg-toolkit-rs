@@ -3,7 +3,7 @@
 
 use std::str::SplitWhitespace;
 
-use super::garage::role::PlayerRole;
+use wgtk::db::AccountRole;
 
 
 /// The name of the command every chat has, listing the others.
@@ -20,7 +20,7 @@ pub struct ChatCommand {
     /// What it does, for `/help`.
     pub help: &'static str,
     /// The least role a player needs to use it.
-    pub role: PlayerRole,
+    pub role: AccountRole,
 }
 
 /// What a player's line asks for.
@@ -36,7 +36,7 @@ impl ChatCommand {
 
     /// Read a player's line, without its `/`, in a chat having these commands: what it
     /// asks for, else what is wrong, the player's role not allowing it say.
-    pub fn read<'a>(commands: &[Self], role: PlayerRole, line: &'a str) -> Result<ChatCommandLine<'a>, String> {
+    pub fn read<'a>(commands: &[Self], role: AccountRole, line: &'a str) -> Result<ChatCommandLine<'a>, String> {
 
         let mut words = line.split_whitespace();
         let Some(name) = words.next() else {
@@ -58,7 +58,7 @@ impl ChatCommand {
     }
 
     /// The list of these commands a player of this role may use, a line each.
-    fn list(commands: &[Self], role: PlayerRole) -> String {
+    fn list(commands: &[Self], role: AccountRole) -> String {
 
         let mut list = format!("Commands:\n/{HELP_COMMAND}: this list");
         for command in commands.iter().filter(|command| role >= command.role) {
@@ -84,13 +84,13 @@ mod tests {
             name: "wave",
             usage: "<who>",
             help: "wave at someone",
-            role: PlayerRole::Player,
+            role: AccountRole::Default,
         },
         ChatCommand {
             name: "fly",
             usage: "",
             help: "fly away",
-            role: PlayerRole::Dev,
+            role: AccountRole::Admin,
         },
     ];
 
@@ -98,17 +98,17 @@ mod tests {
     #[test]
     fn commands_by_role() {
 
-        let Ok(ChatCommandLine::Command("wave", words)) = ChatCommand::read(&COMMANDS, PlayerRole::Player, "wave at  me") else {
+        let Ok(ChatCommandLine::Command("wave", words)) = ChatCommand::read(&COMMANDS, AccountRole::Default, "wave at  me") else {
             panic!("no command")
         };
         assert_eq!(words.collect::<Vec<_>>(), ["at", "me"]);
 
-        assert!(ChatCommand::read(&COMMANDS, PlayerRole::Dev, "fly").is_ok());
-        let refused = ChatCommand::read(&COMMANDS, PlayerRole::Player, "fly").unwrap_err();
-        assert_eq!(refused, "You may not use /fly: it needs the dev role, yours is player");
+        assert!(ChatCommand::read(&COMMANDS, AccountRole::Admin, "fly").is_ok());
+        let refused = ChatCommand::read(&COMMANDS, AccountRole::Default, "fly").unwrap_err();
+        assert_eq!(refused, "You may not use /fly: it needs the admin role, yours is default");
 
-        assert!(ChatCommand::read(&COMMANDS, PlayerRole::Dev, "jump").is_err());
-        assert!(ChatCommand::read(&COMMANDS, PlayerRole::Dev, "").is_err());
+        assert!(ChatCommand::read(&COMMANDS, AccountRole::Admin, "jump").is_err());
+        assert!(ChatCommand::read(&COMMANDS, AccountRole::Admin, "").is_err());
 
     }
 
@@ -116,12 +116,12 @@ mod tests {
     #[test]
     fn help_by_role() {
 
-        let Ok(ChatCommandLine::Help(list)) = ChatCommand::read(&COMMANDS, PlayerRole::Player, "help") else {
+        let Ok(ChatCommandLine::Help(list)) = ChatCommand::read(&COMMANDS, AccountRole::Default, "help") else {
             panic!("no help")
         };
         assert_eq!(list, "Commands:\n/help: this list\n/wave <who>: wave at someone");
 
-        let Ok(ChatCommandLine::Help(list)) = ChatCommand::read(&COMMANDS, PlayerRole::Dev, "help") else {
+        let Ok(ChatCommandLine::Help(list)) = ChatCommand::read(&COMMANDS, AccountRole::Admin, "help") else {
             panic!("no help")
         };
         assert!(list.ends_with("\n/fly: fly away"));

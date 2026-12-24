@@ -136,8 +136,8 @@ use std::borrow::Cow;
 use std::sync::Arc;
 use std::fmt;
 
-use blowfish::cipher::KeyInit;
 use tracing::{debug, info, warn};
+use blowfish::cipher::KeyInit;
 use mio::event::Source;
 use blowfish::Blowfish;
 use rand::rngs::OsRng;
@@ -171,14 +171,16 @@ use super::io_invalid_data;
 use super::client;
 
 use cluster::{
-    ClusterAccountCall, ClusterCall, ClusterClientMove, ClusterClientMoveAnswer, ClusterMove, ClusterMoveAnswer,
+    ClusterAccountCall, ClusterAccountLeave, ClusterAccountLeft, ClusterCall, ClusterClientMove, ClusterClientMoveAnswer,
+    ClusterMove, ClusterMoveAnswer,
 };
 use element::{LoginKey, SessionKey};
 
 pub use event::{
-    AccountCallEvent, AvatarUpdateEvent, BaseLostEvent, BaseMethodEvent, CellMethodEvent, ClientHostedEvent,
-    ClientMovedEvent, ComponentMethodEvent, DisconnectedEvent, Disconnection, EnableEntitiesEvent, EnteredEvent, Event,
-    GlobalCallEvent, GlobalHostedEvent, GlobalLostEvent, GlobalMovedEvent, IoErrorEvent, LoginEvent, NrlToCellEvent,
+    AccountCallEvent, AccountHostedEvent, AccountReplacedEvent, AvatarUpdateEvent, BaseLostEvent, BaseMethodEvent,
+    CellMethodEvent, ClientHostedEvent, ClientMovedEvent, ComponentMethodEvent, DisconnectedEvent, Disconnection,
+    EnableEntitiesEvent, EnteredEvent, Event, GlobalCallEvent, GlobalHostedEvent, GlobalLostEvent, GlobalMovedEvent,
+    IoErrorEvent, LoginEvent, NrlToCellEvent,
 };
 
 
@@ -299,6 +301,10 @@ pub struct App {
     /// The accounts whose client is here or on its way, by id, each with how many times it was
     /// hosted without leaving since.
     cluster_accounts: HashMap<AccountId, u32>,
+    /// The accounts hosted here that another base is still to be done with, and which.
+    cluster_account_waits: HashMap<AccountId, BaseId>,
+    /// The accounts that another base has now, to be told once this one is done with them.
+    cluster_account_replacers: HashMap<AccountId, BaseId>,
     /// The base each client moving waits for, until it answers.
     cluster_client_moves: HashMap<ClientKey, BaseId>,
     /// The other bases that it told something, or that did, by their address.
@@ -396,6 +402,8 @@ impl App {
             cluster_globals: HashMap::new(),
             cluster_hosted: HashMap::new(),
             cluster_accounts: HashMap::new(),
+            cluster_account_waits: HashMap::new(),
+            cluster_account_replacers: HashMap::new(),
             cluster_client_moves: HashMap::new(),
             cluster_peers: HashMap::new(),
             cluster_socket: peer_socket,
@@ -2701,10 +2709,13 @@ impl App {
     }
 
     /// Tell the other bases of its cluster how it is doing, which they know within
-    /// [`RENEW_PERIOD`].
+    /// [`RENEW_PERIOD`], or at the next [`Self::work`] if it now drains, or no longer does.
     ///
     /// [`RENEW_PERIOD`]: crate::db::RENEW_PERIOD
     pub fn tell_status(&mut self, status: BaseStatus) {
+        if status.draining != self.cluster_status.draining {
+            self.cluster_next_renewal = Instant::now();
+        }
         self.cluster_status = status;
     }
 
@@ -2740,7 +2751,7 @@ impl App {
     }
 
     /// Its lease ended: it is gone for the other bases, as they are for it, and what it hosted
-    /// is lost.
+    /// is lost, see [`Event::LeaseLost`].
     fn cluster_lose_lease(&mut self) {
 
         self.cluster_id = None;
@@ -2754,6 +2765,8 @@ impl App {
         for id in hosted {
             self.cluster_lose_global(id);
         }
+
+        self.events.push_back(Event::LeaseLost);
 
     }
 
@@ -2780,13 +2793,16 @@ impl App {
         }
     }
 
-    /// Tell the database that the accounts here are on this base, joined again, but those whose
-    /// client went to another one meanwhile.
+    /// Tell the database that the accounts here are on this base, joined again, but those that
+    /// another one has meanwhile, see [`Event::AccountReplaced`].
     fn cluster_tell_accounts(&mut self, base: BaseId) {
         for &account_id in self.cluster_accounts.keys() {
             let told = match self.database.client_base(account_id) {
                 Ok(None) => self.database.client_move(account_id, base).map(|_| ()),
-                Ok(Some(_)) => Ok(()),
+                Ok(Some(_)) => {
+                    self.events.push_back(Event::AccountReplaced(AccountReplacedEvent { account_id }));
+                    Ok(())
+                }
                 Err(e) => Err(e),
             };
             if let Err(e) = told {
@@ -2854,6 +2870,10 @@ impl App {
             let unanswered = self.cluster_client_moves.extract_if(|_, base| *base == peer.base)
                 .map(|(client, _)| Event::ClientMoved(ClientMovedEvent { client, base_addr: None }));
             self.events.extend(unanswered);
+
+            let hosted = self.cluster_account_waits.extract_if(|_, base| *base == peer.base)
+                .map(|(account_id, _)| Event::AccountHosted(AccountHostedEvent { account_id }));
+            self.events.extend(hosted);
 
             self.events.push_back(Event::BaseLost(BaseLostEvent { base: peer.base }));
         }
@@ -3007,7 +3027,7 @@ impl App {
                 NextElementReader::Element(element) if element.id() == ClusterClientMove::ID => {
                     let client_move = element.read_simple::<ClusterClientMove>()?.element;
                     let login_key = client_move.login_key;
-                    let base_addr = self.cluster_take_client(client_move).map(WgSocketAddrV4::from);
+                    let base_addr = self.cluster_take_client(base, client_move).map(WgSocketAddrV4::from);
                     self.cluster_send(base, ClusterClientMoveAnswer { login_key, base_addr })?;
                 }
                 NextElementReader::Element(element) if element.id() == ClusterClientMoveAnswer::ID => {
@@ -3017,6 +3037,17 @@ impl App {
                 NextElementReader::Element(element) if element.id() == ClusterAccountCall::ID => {
                     let call = element.read_simple::<ClusterAccountCall>()?.element;
                     self.cluster_receive_account_call(call)?;
+                }
+                NextElementReader::Element(element) if element.id() == ClusterAccountLeave::ID => {
+                    let leave = element.read_simple::<ClusterAccountLeave>()?.element;
+                    self.cluster_receive_account_leave(base, leave.account_id)?;
+                }
+                NextElementReader::Element(element) if element.id() == ClusterAccountLeft::ID => {
+                    let left = element.read_simple::<ClusterAccountLeft>()?.element;
+                    if self.cluster_account_waits.get(&left.account_id) == Some(&base) {
+                        self.cluster_account_waits.remove(&left.account_id);
+                        self.events.push_back(Event::AccountHosted(AccountHostedEvent { account_id: left.account_id }));
+                    }
                 }
                 NextElementReader::Element(element) => {
                     return Err(io_invalid_data(format_args!("unexpected element #{} from the base {base}", element.id())));
@@ -3333,7 +3364,7 @@ impl App {
         let Some(base) = base else { return Ok(false) };
 
         if Some(base) == self.cluster_id {
-            let base_addr = self.cluster_take_client(client_move);
+            let base_addr = self.cluster_take_client(base, client_move);
             self.events.push_back(Event::ClientMoved(ClientMovedEvent { client, base_addr }));
         } else {
             self.cluster_send(base, client_move)?;
@@ -3351,9 +3382,10 @@ impl App {
             || self.events.iter().any(|event| matches!(event, Event::ClientMoved(moved) if moved.client == client))
     }
 
-    /// A base moves a client here. The address to tell it, none if refused: going to a global not
-    /// hosted here, or to none while this base drains.
-    fn cluster_take_client(&mut self, client_move: ClusterClientMove) -> Option<SocketAddrV4> {
+    /// This base moves a client here. The address to tell it, none if refused: going to a global
+    /// not hosted here, or to none while this base drains, or replaced meanwhile by a client of the
+    /// same account, logged in to another base.
+    fn cluster_take_client(&mut self, base: BaseId, client_move: ClusterClientMove) -> Option<SocketAddrV4> {
 
         let taken = match &client_move.global {
             Some(name) => self.cluster_hosted.contains_key(name),
@@ -3366,9 +3398,16 @@ impl App {
 
         let addr = SocketAddrV4::from(client_move.addr);
         let base_addr = PublishAddr::told_addr(self.publish_addrs(), addr.into())?;
-        if let Err(e) = self.host_account(client_move.account_id) {
-            warn!(account_id = %client_move.account_id, "Refused a client moved here: failed to host its account: {e}");
-            return None;
+        match self.cluster_take_account(base, client_move.account_id) {
+            Ok(true) => {}
+            Ok(false) => {
+                debug!(account_id = %client_move.account_id, "Refused a client moved here: its account is on another base");
+                return None;
+            }
+            Err(e) => {
+                warn!(account_id = %client_move.account_id, "Refused a client moved here: failed to host its account: {e}");
+                return None;
+            }
         }
 
         self.events.push_back(Event::ClientHosted(ClientHostedEvent {
@@ -3380,6 +3419,23 @@ impl App {
         }));
 
         Some(base_addr)
+
+    }
+
+    /// Host the account of a client moved here by this base, which has nothing left to write of it.
+    /// False if the account is on another one.
+    fn cluster_take_account(&mut self, base: BaseId, account_id: AccountId) -> io::Result<bool> {
+
+        if self.database.client_base(account_id)?.is_some_and(|current| current != base) {
+            return Ok(false);
+        }
+
+        if let Some(own) = self.cluster_id {
+            self.database.client_move(account_id, own)?;
+        }
+
+        *self.cluster_accounts.entry(account_id).or_default() += 1;
+        Ok(true)
 
     }
 
@@ -3414,22 +3470,68 @@ impl App {
 ///     ├── ClusterAccountCall ─────▶│ Event::AccountCall     │
 /// ```
 ///
+/// An account is in use on one base at a time. When a client logs in to it on another base, the
+/// former is told, and the new one waits until it is done with the account, or dead:
+///
+/// ```text
+///   base B                       base C                    database
+///     │                            │ host_account(7)        │
+///     │                            ├───────────────────────▶│ 7 is on C, it was on B
+///     │◀─── ClusterAccountLeave ───┤                        │
+///     │ Event::AccountReplaced     │                        │
+///     │ (disconnects its client, and writes what is left of its account)
+///     │ release_account(7)         │                        │
+///     ├──── ClusterAccountLeft ───▶│                        │
+///     │                            │ Event::AccountHosted   │
+///     │                            │ (reads the account, accepts its client)
+/// ```
+///
 /// [`entity_schema!`]: crate::entity_schema
 impl App {
 
-    /// The client of this account is here, or on its way: the calls to the account come here from
-    /// now on. It is to be told gone as many times, see [`Self::leave_account`], as one may come
-    /// here again before the former left.
+    /// A client logs in to this account here: the calls to the account come here from now on. An
+    /// [`Event::AccountHosted`] then tells that no other base uses it any longer. It is to be told
+    /// gone as many times, see [`Self::leave_account`], as one may come here again before the
+    /// former left.
     pub fn host_account(&mut self, account_id: AccountId) -> io::Result<()> {
-        if let Some(base) = self.cluster_id {
-            self.database.client_move(account_id, base)?;
-        }
+
+        let previous = match self.cluster_id {
+            Some(own) => self.database.client_move(account_id, own)?.filter(|&previous| previous != own),
+            None => None,
+        };
+
         *self.cluster_accounts.entry(account_id).or_default() += 1;
+
+        if let Some(previous) = previous {
+            match self.cluster_send(previous, ClusterAccountLeave { account_id }) {
+                Ok(()) => {
+                    self.cluster_account_waits.insert(account_id, previous);
+                }
+                Err(e) => debug!(%account_id, "Failed to tell the base {previous} that it lost an account: {e}"),
+            }
+        }
+
+        if !self.cluster_account_waits.contains_key(&account_id) {
+            self.events.push_back(Event::AccountHosted(AccountHostedEvent { account_id }));
+        }
+
         Ok(())
+
+    }
+
+    /// This base is done with an account that another one has now, see
+    /// [`Event::AccountReplaced`]: nothing of it is left to write. That base is told so.
+    pub fn release_account(&mut self, account_id: AccountId) {
+        if let Some(base) = self.cluster_account_replacers.remove(&account_id) {
+            if let Err(e) = self.cluster_send(base, ClusterAccountLeft { account_id }) {
+                debug!(%account_id, "Failed to tell the base {base} that it can use an account: {e}");
+            }
+        }
     }
 
     /// A client of this account is no longer here, see [`Self::host_account`]: gone, or on another
-    /// base, which already told so.
+    /// base, which already told so. Nothing of the account is to be left to write, as the next base
+    /// hosting it doesn't wait for this one.
     pub fn leave_account(&mut self, account_id: AccountId) {
 
         let Some(times) = self.cluster_accounts.get_mut(&account_id) else { return };
@@ -3439,6 +3541,7 @@ impl App {
         }
 
         self.cluster_accounts.remove(&account_id);
+        self.cluster_account_waits.remove(&account_id);
         if let Some(base) = self.cluster_id {
             if let Err(e) = self.database.client_remove(account_id, base) {
                 warn!(%account_id, "Failed to tell the database that an account left: {e}");
@@ -3468,6 +3571,18 @@ impl App {
             Ok(())
         } else {
             self.cluster_send_account_call(ClusterAccountCall { forwarded: true, ..call })
+        }
+    }
+
+    /// This base has an account that was here. It is answered at once if the account isn't here any
+    /// longer.
+    fn cluster_receive_account_leave(&mut self, base: BaseId, account_id: AccountId) -> io::Result<()> {
+        if self.cluster_accounts.contains_key(&account_id) {
+            self.cluster_account_replacers.insert(account_id, base);
+            self.events.push_back(Event::AccountReplaced(AccountReplacedEvent { account_id }));
+            Ok(())
+        } else {
+            self.cluster_send(base, ClusterAccountLeft { account_id })
         }
     }
 
@@ -3612,6 +3727,12 @@ mod tests {
         let Event::AccountCall(event) = next_event(others, app) else { panic!("not a call") };
         assert_eq!(event.account_id, AccountId(7));
         SimpleCodec::read(&mut &event.data[..]).unwrap()
+    }
+
+    /// The last app has the account 7, which no other uses.
+    fn next_account_hosted(others: &mut [&mut App], app: &mut App) {
+        let Event::AccountHosted(event) = next_event(others, app) else { panic!("not hosted") };
+        assert_eq!(event.account_id, AccountId(7));
     }
 
     /// The last app now hosts the global "queue", with this state if moved.
@@ -3796,6 +3917,7 @@ mod tests {
         first.cluster_next_renewal = Instant::now();
         assert!(matches!(next_event(&mut [], &mut first), Event::BaseLost(_)));
         assert!(matches!(next_event(&mut [], &mut first), Event::GlobalLost(event) if event.name == "queue"));
+        assert!(matches!(next_event(&mut [], &mut first), Event::LeaseLost));
         assert!(first.cluster_hosted.is_empty());
 
         second.cluster_next_renewal = Instant::now();
@@ -3835,6 +3957,7 @@ mod tests {
         tell(&mut first, 0.5, false);
         let client = logged_in(&mut first, 4000);
         first.host_account(AccountId(7)).unwrap();
+        next_account_hosted(&mut [], &mut first);
 
         assert!(first.move_client(client, AccountId(7), None, &"state".to_string()).unwrap());
         assert!(first.is_moving_client(client));
@@ -3851,22 +3974,22 @@ mod tests {
         assert_eq!(next_hosted(&mut [], &mut second), None);
         assert_eq!(next_call(&mut [], &mut second), "a");
         tell(&mut second, 0.0, true);
-        assert!(first.move_client(client, AccountId(7), Some("queue"), &()).unwrap());
+        assert!(first.move_client(client, AccountId(8), Some("queue"), &()).unwrap());
         assert!(matches!(next_event(&mut [], &mut second), Event::ClientHosted(_)));
         assert!(next_moved(&mut [], &mut first, client).is_some());
 
-        assert!(first.move_client(client, AccountId(7), None, &()).unwrap());
+        assert!(first.move_client(client, AccountId(9), None, &()).unwrap());
         assert!(first.is_moving_client(client));
-        assert!(first.move_client(client, AccountId(7), None, &()).is_err());
+        assert!(first.move_client(client, AccountId(9), None, &()).is_err());
         assert!(matches!(next_event(&mut [], &mut first), Event::ClientHosted(_)));
         assert!(next_moved(&mut [], &mut first, client).is_some());
 
         tell(&mut second, 0.0, false);
         second.cluster_status.draining = true;
-        assert!(first.move_client(client, AccountId(7), None, &()).unwrap());
+        assert!(first.move_client(client, AccountId(10), None, &()).unwrap());
         assert_eq!(next_moved(&mut [&mut second], &mut first, client), None);
 
-        assert!(first.move_client(client, AccountId(7), None, &()).unwrap());
+        assert!(first.move_client(client, AccountId(11), None, &()).unwrap());
         drop(second);
         first.cluster_next_renewal = Instant::now();
         assert_eq!(next_moved(&mut [], &mut first, client), None);
@@ -3890,14 +4013,17 @@ mod tests {
         assert!(first.work().is_none());
 
         second.host_account(AccountId(7)).unwrap();
+        next_account_hosted(&mut [], &mut second);
         first.call_account(AccountId(7), &"b".to_string()).unwrap();
         assert_eq!(next_account_call(&mut [&mut first], &mut second), "b");
         second.call_account(AccountId(7), &"c".to_string()).unwrap();
         assert_eq!(next_account_call(&mut [], &mut second), "c");
 
         third.host_account(AccountId(7)).unwrap();
-        third.host_account(AccountId(7)).unwrap();
         second.leave_account(AccountId(7));
+        next_account_hosted(&mut [&mut second], &mut third);
+        third.host_account(AccountId(7)).unwrap();
+        next_account_hosted(&mut [], &mut third);
         third.leave_account(AccountId(7));
         assert_eq!(database.client_base(AccountId(7)).unwrap(), Some(third_base));
 
@@ -3914,6 +4040,43 @@ mod tests {
 
     }
 
+    /// An account logged in to on another base is given once the former is done with it, or lost,
+    /// and a move of its former client is refused.
+    #[test]
+    fn replaced_account() {
+
+        let mut database = MemoryDatabase::new();
+        let mut first = start(&database, 0);
+        let mut second = start(&database, 0);
+        let mut third = start(&database, 0);
+        let first_base = base_at(&database, port(&first));
+
+        first.host_account(AccountId(7)).unwrap();
+        next_account_hosted(&mut [], &mut first);
+        second.host_account(AccountId(7)).unwrap();
+        assert!(matches!(next_event(&mut [&mut second], &mut first), Event::AccountReplaced(_)));
+        assert!(!second.cluster_take_account(first_base, AccountId(7)).unwrap());
+        assert!(second.work().is_none());
+        first.leave_account(AccountId(7));
+        first.release_account(AccountId(7));
+        next_account_hosted(&mut [&mut first], &mut second);
+
+        third.host_account(AccountId(7)).unwrap();
+        assert!(matches!(next_event(&mut [&mut third], &mut second), Event::AccountReplaced(_)));
+        drop(second);
+        third.cluster_next_renewal = Instant::now();
+        next_account_hosted(&mut [&mut first], &mut third);
+
+        let third_base = base_at(&database, port(&third));
+        assert!(matches!(next_event(&mut [], &mut third), Event::BaseLost(_)));
+        database.base_leave(third_base).unwrap();
+        first.host_account(AccountId(7)).unwrap();
+        third.cluster_next_renewal = Instant::now();
+        while !matches!(next_event(&mut [], &mut third), Event::LeaseLost) {}
+        assert!(matches!(next_event(&mut [], &mut third), Event::AccountReplaced(_)));
+
+    }
+
     /// The status told is that of the next renewal, and of the base joining again once its
     /// lease ended.
     #[test]
@@ -3926,13 +4089,12 @@ mod tests {
 
         let status = BaseStatus { players: 2, draining: true, ..BaseStatus::default() };
         app.tell_status(status);
-        app.cluster_next_renewal = Instant::now();
         assert!(app.work().is_none());
         assert_eq!(database.base_records().unwrap()[0].status, status);
 
         database.base_leave(base).unwrap();
         app.cluster_next_renewal = Instant::now();
-        assert!(app.work().is_none());
+        assert!(matches!(app.work(), Some(Event::LeaseLost)));
         let bases = database.base_records().unwrap();
         assert_ne!(bases[0].id, base);
         assert_eq!(bases[0].status, status);
@@ -3957,7 +4119,7 @@ mod tests {
         let base = base_at(&database, self::port(&app));
         database.base_leave(base).unwrap();
         app.cluster_next_renewal = Instant::now();
-        assert!(app.work().is_none());
+        assert!(matches!(app.work(), Some(Event::LeaseLost)));
         assert_eq!(*database.base_records().unwrap()[0].publish_addrs, addrs);
 
     }

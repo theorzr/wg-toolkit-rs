@@ -6,8 +6,8 @@ use std::collections::HashMap;
 
 use glam::{Vec3, Vec4};
 
-use wgtk::app::entity::{BindError, Bytes, EncodedCall, EntityId, Pickle};
 use wgtk::{component_schema, entity_schema, enum_codec, script_dict, struct_codec};
+use wgtk::app::entity::{BindError, Bytes, EncodedCall, EntityId, Pickle};
 use wgtk::script::Value;
 use wgtk::db::AccountId;
 use wgtk::app::base;
@@ -132,38 +132,16 @@ entity_schema! {
         }
         cluster {
             /// A call of one of its client's methods.
-            fn call(
-                /// The call.
-                call: EncodedCall,
-            );
-            /// The answer to a command of its client, to stream to it.
-            fn stream(
-                /// The id of the request it answers.
-                request_id: i16,
-                /// The data, compressed as the client reads it.
-                data: Vec<u8>,
-            );
+            fn call(call: EncodedCall);
+            /// The answer to a command of its client, to stream to it, compressed as it reads it.
+            fn stream(request_id: i16, data: Vec<u8>);
             /// Its player joined a global.
-            fn joined(
-                /// The global's name.
-                global: GlobalName,
-            );
+            fn joined(global: GlobalName);
             /// Its player left a global.
-            fn left(
-                /// The global's name.
-                global: GlobalName,
-            );
+            fn left(global: GlobalName);
             /// Its player fights a battle placed on a base app: the one of the account switches it
-            /// there.
-            fn fight(
-                /// The battle's id.
-                battle: u32,
-                /// The inventory id of the vehicle it fights in.
-                vehicle_id: i64,
-            );
-            /// Its player logs in again, from another client, as the login app tells once it
-            /// checked its account: the client it has here is kicked.
-            fn logged_in_again();
+            /// there. It fights in the vehicle of this inventory id.
+            fn fight(battle: u32, vehicle_id: i64);
         }
     }
 }
@@ -1932,7 +1910,6 @@ script_dict! {
     }
 }
 
-
 // ===================== //
 // BETWEEN THE BASE APPS //
 // ===================== //
@@ -1946,7 +1923,7 @@ script_dict! {
 
 struct_codec! {
     /// What a client is moved with to another base app, see [`App::move_client`]. The login app
-    /// hands over a client logging in with the same, only its player, its settings and its garage.
+    /// hands over a client logging in with its player only.
     ///
     /// [`App::move_client`]: wgtk::app::base::App::move_client
     #[derive(Debug)]
@@ -1983,38 +1960,17 @@ struct_codec! {
 entity_schema! {
     pub RandomQueue {
         cluster {
-            /// A player enters the queue.
-            fn enqueue(
-                /// The player's account id.
-                account_id: AccountId,
-                /// The inventory id of the vehicle it is to fight in.
-                vehicle_id: i64,
-                /// The class of that vehicle.
-                vehicle_class: VehicleClass,
-            );
+            /// A player enters the queue, to fight in the vehicle of this inventory id.
+            fn enqueue(account_id: AccountId, vehicle_id: i64, vehicle_class: VehicleClass);
             /// A player leaves the queue. It is told that it left whether it was in it or not,
             /// so that its client shows it out.
-            fn dequeue(
-                /// The player's account id.
-                account_id: AccountId,
-            );
+            fn dequeue(account_id: AccountId);
             /// A player asks who is in the queue.
-            fn info(
-                /// The player's account id.
-                account_id: AccountId,
-            );
+            fn info(account_id: AccountId);
             /// The client of a player is gone, and is told nothing.
-            fn gone(
-                /// The player's account id.
-                account_id: AccountId,
-            );
+            fn gone(account_id: AccountId);
             /// A battle it launched is ready for its fighters, or can't be hosted.
-            fn battle_placed(
-                /// The battle's id.
-                battle: u32,
-                /// Whether it is ready.
-                placed: bool,
-            );
+            fn battle_placed(battle: u32, placed: bool);
             /// The players in it, the first to enter it first.
             players: Vec<QueuedPlayerState>,
         }
@@ -2041,38 +1997,16 @@ entity_schema! {
     pub Training {
         cluster {
             /// A player creates a prebattle, out of any other.
-            fn create(
-                /// The player.
-                player: Player,
-                /// The prebattle's settings.
-                settings: PrebattleSettings,
-            );
+            fn create(player: Player, settings: PrebattleSettings);
             /// A player joins a prebattle, out of any other.
-            fn join(
-                /// The player.
-                player: Player,
-                /// The prebattle's id.
-                prebattle: EntityId,
-            );
-            /// A player asks the list, streamed to its account.
-            fn list(
-                /// The player's account id.
-                account_id: AccountId,
-                /// The id of the request the list answers.
-                request_id: i16,
-                /// What it asks, `[prebattle type, sort key, idle only, first, last]`.
-                args: Vec<i32>,
-            );
+            fn join(player: Player, prebattle: EntityId);
+            /// A player asks the list, streamed to its account as the answer to this request. The
+            /// arguments are `[prebattle type, sort key, idle only, first, last]`.
+            fn list(account_id: AccountId, request_id: i16, args: Vec<i32>);
             /// A prebattle tells what the list shows of it, after it changed.
-            fn listed(
-                /// What the list shows of it.
-                listing: PrebattleListing,
-            );
+            fn listed(listing: PrebattleListing);
             /// A prebattle closed.
-            fn closed(
-                /// The prebattle's id.
-                prebattle: EntityId,
-            );
+            fn closed(prebattle: EntityId);
             /// What the list shows of each prebattle.
             listings: Vec<PrebattleListing>,
         }
@@ -2087,59 +2021,21 @@ entity_schema! {
         cluster {
             /// It is created, by the `training` global. It is its first call, the only one that
             /// starts it.
-            fn create(
-                /// Its kind.
-                prebattle_type: PrebattleType,
-                /// What its creator chose for it.
-                settings: PrebattleSettings,
-                /// Its creator's player.
-                creator: Player,
-            );
+            fn create(prebattle_type: PrebattleType, settings: PrebattleSettings, creator: Player);
             /// A player joins it.
-            fn join(
-                /// The player.
-                player: Player,
-            );
+            fn join(player: Player);
             /// A player leaves it.
-            fn leave(
-                /// The player's account id.
-                account_id: AccountId,
-            );
+            fn leave(account_id: AccountId);
             /// A player gives a command on it.
-            fn command(
-                /// The player's account id.
-                account_id: AccountId,
-                /// The id of the request it answers.
-                request_id: i16,
-                /// The command.
-                command: PrebattleCommand,
-            );
+            fn command(account_id: AccountId, request_id: i16, command: PrebattleCommand);
             /// A player writes in its chat.
-            fn chat(
-                /// The player's account id.
-                account_id: AccountId,
-                /// The id of the chat request it answers.
-                request_id: u16,
-                /// The message's text.
-                text: String,
-            );
+            fn chat(account_id: AccountId, request_id: u16, text: String);
             /// A player came back from its battle, on its account.
-            fn back(
-                /// The player's account id.
-                account_id: AccountId,
-            );
+            fn back(account_id: AccountId);
             /// The client of a player is gone, from its garage or the prebattle's battle.
-            fn gone(
-                /// The player's account id.
-                account_id: AccountId,
-            );
+            fn gone(account_id: AccountId);
             /// A battle it launched is ready for its fighters, or can't be hosted.
-            fn battle_placed(
-                /// The battle's id.
-                battle: u32,
-                /// Whether it is ready.
-                placed: bool,
-            );
+            fn battle_placed(battle: u32, placed: bool);
             /// Its kind.
             prebattle_type: PrebattleType,
             /// What its creator chose for it.
@@ -2208,12 +2104,7 @@ entity_schema! {
         cluster {
             /// It is created, to gather its fighters. It is its only call. What launched it is told
             /// whether its fighters may come.
-            fn create(
-                /// The global that launched it, the random queue or a prebattle.
-                starter: GlobalName,
-                /// What it is.
-                placement: BattlePlacement,
-            );
+            fn create(starter: GlobalName, placement: BattlePlacement);
         }
     }
 }
@@ -2275,8 +2166,9 @@ mod tests {
     use std::collections::BTreeMap;
 
     use wgtk::net::codec::SimpleCodec;
+    use wgtk::db::AccountRole;
 
-    use crate::base::{DeliveredVehicle, Money, PlayerRole};
+    use crate::base::{DeliveredVehicle, Money};
 
     use super::*;
 
@@ -2312,7 +2204,7 @@ mod tests {
         garage.buy(delivered, Money::default());
 
         let state = ClientState {
-            player: Player::new(AccountId(7), "Player", PlayerRole::Dev),
+            player: Player::new(AccountId(7), "Player", AccountRole::Admin),
             settings: ClientSettings::new(BTreeMap::from([(59, -7)])),
             garage,
             globals_joined: vec![GlobalName::Battle(3)],
@@ -2324,7 +2216,7 @@ mod tests {
         state.write(&mut data).unwrap();
         let read = ClientState::read(&mut &data[..]).unwrap();
         assert_eq!(read.player.id, AccountId(7));
-        assert_eq!(read.player.role, PlayerRole::Dev);
+        assert_eq!(read.player.role, AccountRole::Admin);
         assert_eq!(read.settings, state.settings);
         assert_eq!(read.garage, state.garage);
         assert_eq!(read.globals_joined, [GlobalName::Battle(3)]);

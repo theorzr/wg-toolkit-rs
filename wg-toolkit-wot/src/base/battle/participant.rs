@@ -10,8 +10,8 @@ use tracing::info;
 
 use wgtk::app::entity::{ComponentKey, EntityId, EntityKey};
 use wgtk::app::base::{self, ClientKey};
+use wgtk::db::AccountRole;
 
-use crate::base::garage::role::PlayerRole;
 use crate::base::{VehicleLoadout, TICK};
 use crate::base::physics::World;
 use crate::res::schema;
@@ -78,7 +78,7 @@ pub struct Participant {
     /// Whether its client is done loading, ready for the countdown.
     pub ready: bool,
     /// Its player's role, which says the chat commands it may use.
-    pub role: PlayerRole,
+    pub role: AccountRole,
 }
 
 impl Participant {
@@ -92,7 +92,7 @@ impl Participant {
         vehicle: usize,
         vehicles_info: ComponentKey<schema::AvatarVehiclesInfo>,
         vehicles: usize,
-        role: PlayerRole,
+        role: AccountRole,
     ) -> Self {
         Self {
             client,

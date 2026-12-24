@@ -1,10 +1,8 @@
-//! The players, as the login app read their accounts from the database. Each has its
+//! The players, as the login app hands them over from their accounts. Each has its
 //! own garage, see `Garage`.
 
-use wgtk::db::AccountId;
+use wgtk::db::{AccountId, AccountRole};
 use wgtk::struct_codec;
-
-use super::role::PlayerRole;
 
 
 struct_codec! {
@@ -18,7 +16,7 @@ struct_codec! {
         /// The revision of the account's data, which each update brings to the next.
         pub revision: i64,
         /// Its role, which says the chat commands it may use.
-        pub role: PlayerRole,
+        pub role: AccountRole,
     }
 }
 
@@ -26,7 +24,7 @@ impl Player {
 
     /// The player of this account id, name and role, its account's data at its first
     /// revision.
-    pub fn new(id: AccountId, name: &str, role: PlayerRole) -> Self {
+    pub fn new(id: AccountId, name: &str, role: AccountRole) -> Self {
         Self {
             id,
             name: name.to_string(),

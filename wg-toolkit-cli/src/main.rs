@@ -273,16 +273,14 @@ pub enum HubCommand {
     Gui(HubGuiArgs),
 }
 
-/// Run a hub, which every app of a cluster links with.
+/// Run a hub, and the apps of a server beside it.
 ///
-/// It has the base apps host the clients the login apps log in, and routes what they
-/// tell each other. A cluster has only one.
-///
-/// It also runs the commands given with --start, each quoted as a whole, and again from
-/// each new build of its program. Quotes within keep an argument's spaces. A base app
-/// hands over to the new one, which takes the clients while it drains: give it a range of
-/// ports, as both run meanwhile. Any other command is stopped, then started again. On
-/// SIGTERM, it tells them all to stop, and runs until they did:
+/// It runs the commands given with --start, each quoted as a whole, and again from each new
+/// build of its program. Quotes within keep an argument's spaces. The new one runs for 10
+/// seconds before the old one is told to stop: a base app then drains while the new one takes
+/// the clients, so give it a range of ports. A command that can't run twice at once, its only
+/// port being taken, is stopped, then started again. On SIGTERM, it tells them all to stop, and
+/// runs until they did:
 ///
 ///   $ wgtk hub run -s 'wot app login' -s 'wot app base --bind 127.0.0.1:20017-20020'
 ///
@@ -292,9 +290,6 @@ pub enum HubCommand {
 /// again from the next build.
 ///
 ///   $ wgtk hub run -s 'wot app login' -s '2* wot app base --bind 127.0.0.1:20017-20020'
-///
-/// Their environment's WGTK_HUB is the hub's address, which the apps' --hub
-/// defaults to.
 #[derive(Debug, Args)]
 #[command(verbatim_doc_comment)]
 pub struct HubRunArgs {

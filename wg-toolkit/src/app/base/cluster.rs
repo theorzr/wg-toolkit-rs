@@ -121,3 +121,33 @@ impl SimpleElement for ClusterClientMoveAnswer {
     const ID: u8 = 0x05;
     const LEN: ElementLength = ElementLength::Variable16;
 }
+
+
+crate::struct_codec! {
+    /// A base now has an account of the one it tells, which is to answer once done with it.
+    #[derive(Debug)]
+    pub struct ClusterAccountLeave {
+        /// The account's id.
+        pub account_id: AccountId,
+    }
+}
+
+impl SimpleElement for ClusterAccountLeave {
+    const ID: u8 = 0x06;
+    const LEN: ElementLength = ElementLength::Fixed(8);
+}
+
+
+crate::struct_codec! {
+    /// The answer to a [`ClusterAccountLeave`].
+    #[derive(Debug)]
+    pub struct ClusterAccountLeft {
+        /// The account's id.
+        pub account_id: AccountId,
+    }
+}
+
+impl SimpleElement for ClusterAccountLeft {
+    const ID: u8 = 0x07;
+    const LEN: ElementLength = ElementLength::Fixed(8);
+}

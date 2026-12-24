@@ -38,9 +38,9 @@ use crate::base::DebugChannel;
 
 /// World of Tanks server tools.
 ///
-/// `app` runs an app of a server, which links with a hub: `wgtk hub run` runs one, and the
-/// apps with it. It also runs a proxy of the real server, which needs none. `tool` works on
-/// files offline, without running any app. A server:
+/// `app` runs an app of a server, those sharing a database making a cluster: `wgtk hub run` runs
+/// them together. It also runs a proxy of the real server, alone. `tool` works on files offline,
+/// without running any app. A server:
 ///
 ///   $ wgtk hub run -s 'wot app login' -s 'wot app base --bind 127.0.0.1:20017-20020'
 ///
@@ -83,7 +83,7 @@ pub enum AppCommand {
 
 /// Run a login app.
 ///
-/// It logs clients in and hands them over to the base apps its hub places them on.
+/// It logs clients in and hands them over to the least loaded base app.
 #[derive(Debug, Args)]
 pub struct AppLoginArgs {
     /// The address where the login app should be bound. Given a range of
@@ -92,20 +92,17 @@ pub struct AppLoginArgs {
     pub bind: RangeSocketAddr,
     #[command(flatten)]
     pub login: LoginArgs,
-    /// The hub to link with, `wgtk hub run`'s `--bind`.
-    #[arg(long, default_value = "127.0.0.1:20019", env = "WGTK_HUB")]
-    pub hub: SocketAddr,
     /// The file of the database the accounts are in, made if missing, the same for every
-    /// login and base app of the cluster. A player's first login creates its account, with the
-    /// password it gives. Its role there, `player` until changed to `dev`, says the chat
-    /// commands it may use.
+    /// login and base app of the cluster, by which they know of each other. A player's first login
+    /// creates its account, with the password it gives. Its role there, `default` until changed to
+    /// `admin`, says the chat commands it may use.
     #[arg(long, default_value = "wot.sqlite", env = "WGTK_DATABASE")]
     pub database: PathBuf,
 }
 
 /// Run a base app.
 ///
-/// It takes the clients the hub it links with hands over. On SIGTERM, it drains:
+/// It takes the clients that the login apps of its cluster hand over. On SIGTERM, it drains:
 /// it takes no more clients, and stops once those it has left.
 #[derive(Debug, Args)]
 pub struct AppBaseArgs {
@@ -118,9 +115,6 @@ pub struct AppBaseArgs {
     /// computer itself unless they run on several.
     #[arg(long, default_value = "127.0.0.1:0")]
     pub peer_bind: RangeSocketAddr,
-    /// The hub to link with, `wgtk hub run`'s `--bind`.
-    #[arg(long, default_value = "127.0.0.1:20019", env = "WGTK_HUB")]
-    pub hub: SocketAddr,
     /// The file of the database what the players change is kept in, the same as the login
     /// apps' of the cluster.
     #[arg(long, default_value = "wot.sqlite", env = "WGTK_DATABASE")]

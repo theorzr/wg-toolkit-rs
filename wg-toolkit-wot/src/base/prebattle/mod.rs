@@ -36,16 +36,15 @@ use bitflags::bitflags;
 
 use wgtk::pickle::{self, Value as PickleValue};
 use wgtk::app::entity::{Bytes, EntityId};
+use wgtk::db::{AccountId, AccountRole};
 use wgtk::{enum_codec, struct_codec};
 use wgtk::net::codec::SimpleCodec;
 use wgtk::res::fs::ResFilesystem;
-use wgtk::db::AccountId;
 
 use crate::base::messenger::{ChatAction, BROADCAST_UNIT_MESSAGE};
 use crate::base::battle::{ArenaBonusType, ArenaGuiType, Team};
 use crate::base::chat_command::{ChatCommand, ChatCommandLine};
 use crate::res::account_command::{RES_FAILURE, RES_SUCCESS};
-use crate::base::garage::role::PlayerRole;
 use crate::res::item_descr::VehicleDescr;
 use crate::base::courier::AccountCourier;
 use crate::base::garage::player::Player;
@@ -71,7 +70,7 @@ const COMMANDS: [ChatCommand; 1] = [
         name: "bot",
         usage: "add <team> [<nation>:<name>]",
         help: "add a bot to team 1 or 2, ready in that vehicle, else in yours",
-        role: PlayerRole::Player,
+        role: AccountRole::Default,
     },
 ];
 /// How the `/bot` chat command is written, told to those writing it wrong.
@@ -822,6 +821,11 @@ impl Prebattle {
         self.members.iter().find(|member| member.account_id() == Some(account_id))
     }
 
+    /// The account ids of the players in it, on their account or away in its battle.
+    pub fn player_ids(&self) -> impl Iterator<Item = AccountId> {
+        self.members.iter().filter_map(PrebattleMember::player_id)
+    }
+
     /// Whether the player of this account id is in it, on its account or away in its battle.
     pub fn has_player(&self, account_id: AccountId) -> bool {
         self.members.iter().any(|member| member.player_id() == Some(account_id))
@@ -1246,7 +1250,7 @@ impl Prebattle {
                 id: AccountId(id.0.into()),
                 name,
                 revision: 1,
-                role: PlayerRole::Player,
+                role: AccountRole::Default,
             },
             roster,
             state: PrebattleAccountState::READY,
@@ -1707,7 +1711,7 @@ mod tests {
         PrebattleMember {
             id: account_entity_id(id),
             control,
-            player: Player::new(id, name, PlayerRole::Player),
+            player: Player::new(id, name, AccountRole::Default),
             roster: PrebattleRoster { team: Team::Two, assigned: true },
             state,
             roles: PrebattleRoles::TRAINING_CREATOR,
@@ -1733,7 +1737,7 @@ mod tests {
                 arena_voip: PrebattleArenaVoip::Separate,
             },
             created: 1766533326.5,
-            creator: Player::new(AccountId(4), "Creator", PlayerRole::Dev),
+            creator: Player::new(AccountId(4), "Creator", AccountRole::Admin),
             members: vec![
                 member(AccountId(4), "Creator", PrebattleMemberControl::InBattle, PrebattleAccountState::IN_BATTLE),
                 member(AccountId(5), "Other", PrebattleMemberControl::Player, PrebattleAccountState::READY),

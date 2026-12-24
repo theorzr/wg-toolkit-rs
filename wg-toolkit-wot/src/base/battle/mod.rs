@@ -68,6 +68,7 @@ use clap::ValueEnum;
 
 use wgtk::app::base::{self, CellPlayerInit, ClientKey, EntityInit, Interest, SpaceKey, Visibility};
 use wgtk::app::entity::{AnyEntity, Audience, EntityId, EntityKey};
+use wgtk::db::AccountRole;
 use wgtk::space::Space;
 
 use crate::base::{
@@ -84,7 +85,6 @@ use crate::base::chat_command::{ChatCommand, ChatCommandLine};
 use crate::base::ballistics::impact::{self, ShellOutcome};
 use crate::base::ballistics::dual::DualGunChargerAction;
 use crate::base::ballistics::history::ShotTargetHistory;
-use crate::base::garage::role::PlayerRole;
 use crate::res::arena_def::ArenaGameplay;
 use crate::base::garage::player::Player;
 use crate::res::item_def::ShellKind;
@@ -155,49 +155,49 @@ const COMMANDS: [ChatCommand; 8] = [
         name: "debug",
         usage: "[<channel>...|off]",
         help: "draw what the server computes",
-        role: PlayerRole::Dev,
+        role: AccountRole::Admin,
     },
     ChatCommand {
         name: "bot",
         usage: "<who> <order>",
         help: "order bots (goto, follow, speed, fire, shell, stop, start, clear)",
-        role: PlayerRole::Dev,
+        role: AccountRole::Admin,
     },
     ChatCommand {
         name: "route",
         usage: "[start|stop|add|clear]",
         help: "the route bots follow",
-        role: PlayerRole::Dev,
+        role: AccountRole::Admin,
     },
     ChatCommand {
         name: "reload",
         usage: "[<s>|on|off]",
         help: "reload this fast, shells not counted",
-        role: PlayerRole::Dev,
+        role: AccountRole::Admin,
     },
     ChatCommand {
         name: "invincible",
         usage: "[<n>|on|off]",
         help: "take no damage, or n a hit",
-        role: PlayerRole::Dev,
+        role: AccountRole::Admin,
     },
     ChatCommand {
         name: "boost",
         usage: "[<power> <speed> <traverse>]",
         help: "multiply engine, top speeds and traverse",
-        role: PlayerRole::Dev,
+        role: AccountRole::Admin,
     },
     ChatCommand {
         name: "flip",
         usage: "",
         help: "back on your tracks",
-        role: PlayerRole::Dev,
+        role: AccountRole::Admin,
     },
     ChatCommand {
         name: "noclip",
         usage: "",
         help: "fly through everything, or fall again",
-        role: PlayerRole::Dev,
+        role: AccountRole::Admin,
     },
 ];
 

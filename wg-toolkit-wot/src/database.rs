@@ -1,9 +1,9 @@
 //! The server's database, an SQLite file that the apps of a cluster share, all on one
-//! computer: the players' accounts, settings and garages. All of its SQL is here, but that of
-//! the cluster's own tables, in the same file, see [`SqliteDatabase`].
+//! computer: the players' settings and garages. All of its SQL is here, but that of the
+//! cluster's own tables, the accounts among them, in the same file, see [`SqliteDatabase`].
 //!
-//! The login app reads all of a player's as it logs in, and hands it over with its client.
-//! Base apps only write what changes, see [`DatabaseWriter`].
+//! The base app that a player logs in to reads all of theirs, then only writes what changes, see
+//! [`DatabaseWorker`].
 
 use std::collections::{BTreeMap, HashMap};
 use std::thread::{self, JoinHandle};
@@ -11,15 +11,15 @@ use std::sync::MutexGuard;
 use std::path::Path;
 use std::io;
 
-use rusqlite::{params, Connection, OptionalExtension, Row, TransactionBehavior};
+use rusqlite::{params, Connection, Row, TransactionBehavior};
 use crossbeam_channel::{Receiver, Sender};
 use rusqlite::types::{FromSql, Type};
-use clap::ValueEnum;
 use tracing::warn;
+use mio::Waker;
 
 use wgtk::db::{AccountId, SqliteDatabase, SqliteOpenError};
 
-use crate::base::{ClientSettingChanges, ClientSettings, DeliveredVehicle, Garage, GarageVehicle, Money, PlayerRole};
+use crate::base::{ClientSettingChanges, ClientSettings, DeliveredVehicle, Garage, GarageVehicle, Money};
 use crate::res::item_descr::DescrError;
 
 
@@ -35,33 +35,23 @@ pub struct WotDatabase {
     sqlite_database: SqliteDatabase,
 }
 
-/// A player's account.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Account {
-    /// Its id, the client's `databaseID`, from 1.
-    pub id: AccountId,
-    /// Its name, as it was first written.
-    pub name: String,
-    /// The hash of its password, with its salt and how it was made, in PHC format.
-    pub password_hash: String,
-    /// Its player's role.
-    pub role: PlayerRole,
-}
-
-/// What writes in the database for a base app, on a thread of its own: the app's battles
-/// never wait for the disk, nor for another app writing. Dropped, it first writes all it was
+/// What reads and writes in the database for a base app, on a thread of its own: the app's battles
+/// never wait for the disk, nor for another app writing. It does what it is asked in order, so that
+/// a player is read with all that was written of them before. Dropped, it first writes all it was
 /// asked to.
 #[derive(Debug)]
-pub struct DatabaseWriter {
-    /// The writes asked, none once dropped, which ends the thread.
-    writes: Option<Sender<DatabaseWrite>>,
+pub struct DatabaseWorker {
+    /// What it is asked, none once dropped, which ends the thread.
+    requests: Option<Sender<DatabaseRequest>>,
+    /// What it answers, in the same order.
+    answers: Receiver<DatabaseAnswer>,
     /// The thread, none once dropped.
     thread: Option<JoinHandle<()>>,
 }
 
-/// Something to write in the database.
+/// Something to do in the database.
 #[derive(Debug)]
-enum DatabaseWrite {
+enum DatabaseRequest {
     /// A player changed some of its client's settings.
     Settings {
         /// The player's account id.
@@ -80,6 +70,52 @@ enum DatabaseWrite {
         /// What it cost.
         price: Money,
     },
+    /// A player logs in.
+    Load {
+        /// The key its client logs in with.
+        login_key: u32,
+        /// The player's account id.
+        account_id: AccountId,
+    },
+    /// The base app is done with a player, once all of the above is written.
+    Finish {
+        /// The player's account id.
+        account_id: AccountId,
+        /// How it is done with it.
+        end: AccountEnd,
+    },
+}
+
+/// What a [`DatabaseWorker`] did, that the base app waits for.
+#[derive(Debug)]
+pub enum DatabaseAnswer {
+    /// A player logging in was read.
+    Loaded {
+        /// The key its client logs in with.
+        login_key: u32,
+        /// Its settings and its garage.
+        loaded: rusqlite::Result<(ClientSettings, Garage)>,
+    },
+    /// All that was to write of a player is written.
+    Finished {
+        /// The player's account id.
+        account_id: AccountId,
+        /// How the base app is done with it.
+        end: AccountEnd,
+    },
+}
+
+/// How a base app is done with an account.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccountEnd {
+    /// A client of it left, see [`App::leave_account`].
+    ///
+    /// [`App::leave_account`]: wgtk::app::base::App::leave_account
+    Left,
+    /// Another base app has it now, see [`App::release_account`].
+    ///
+    /// [`App::release_account`]: wgtk::app::base::App::release_account
+    Released,
 }
 
 impl WotDatabase {
@@ -96,44 +132,9 @@ impl WotDatabase {
         &self.sqlite_database
     }
 
-    /// The account of this name, whatever its case, if there is one.
-    pub fn account_of_name(&self, name: &str) -> rusqlite::Result<Option<Account>> {
-        let connection = self.connection();
-        connection
-            .prepare_cached("SELECT id, name, password_hash, role FROM accounts WHERE name = ?1")?
-            .query_row([name], Self::account)
-            .optional()
-    }
-
     /// The open file, once no other thread uses it.
     fn connection(&self) -> MutexGuard<'_, Connection> {
         self.sqlite_database.connection()
-    }
-
-    /// The account of a row, its id, name, password's hash and role.
-    fn account(row: &Row<'_>) -> rusqlite::Result<Account> {
-
-        let role = row.get::<_, String>(3)?;
-        let role = PlayerRole::from_str(&role, false)
-            .map_err(|e| rusqlite::Error::FromSqlConversionFailure(3, Type::Text, e.into()))?;
-
-        Ok(Account {
-            id: AccountId(row.get::<_, i64>(0)? as u64),
-            name: row.get(1)?,
-            password_hash: row.get(2)?,
-            role,
-        })
-
-    }
-
-    /// Create an account of this name and password's hash, with a player's role, unless its
-    /// name is taken. Whether it was created.
-    pub fn create_account(&self, name: &str, password_hash: &str) -> rusqlite::Result<bool> {
-        let created = self.connection().execute(
-            "INSERT INTO accounts (name, password_hash) VALUES (?1, ?2) ON CONFLICT (name) DO NOTHING",
-            [name, password_hash],
-        )?;
-        Ok(created != 0)
     }
 
     /// The settings of the client of this account.
@@ -168,14 +169,18 @@ impl WotDatabase {
 
     }
 
-    /// The garage of this account.
+    /// The garage of this account, a new one if it has none yet.
     pub fn garage(&self, account_id: AccountId) -> rusqlite::Result<Garage> {
 
         let connection = self.connection();
         let account_id = account_id.0 as i64;
 
+        connection
+            .prepare_cached("INSERT INTO garages (account_id) VALUES (?1) ON CONFLICT (account_id) DO NOTHING")?
+            .execute([account_id])?;
+
         let money = connection
-            .prepare_cached("SELECT credits, gold FROM accounts WHERE id = ?1")?
+            .prepare_cached("SELECT credits, gold FROM garages WHERE account_id = ?1")?
             .query_row([account_id], |row| Ok(Money { credits: row.get(0)?, gold: row.get(1)? }))?;
 
         let mut vehicles = connection
@@ -245,7 +250,7 @@ impl WotDatabase {
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         transaction.execute(
-            "UPDATE accounts SET credits = credits - ?2, gold = gold - ?3 WHERE id = ?1",
+            "UPDATE garages SET credits = credits - ?2, gold = gold - ?3 WHERE account_id = ?1",
             params![account_id, price.credits, price.gold],
         )?;
         transaction.execute(
@@ -274,47 +279,86 @@ impl WotDatabase {
 
 }
 
-impl DatabaseWriter {
+impl DatabaseWorker {
 
-    /// Start the thread, writing in this database.
-    pub fn start(database: WotDatabase) -> io::Result<Self> {
+    /// Start the thread, on this database, waking the base app after each answer.
+    pub fn start(database: WotDatabase, waker: Waker) -> io::Result<Self> {
 
-        let (writes, writes_receiver) = crossbeam_channel::unbounded();
+        let (requests, requests_receiver) = crossbeam_channel::unbounded();
+        let (answers_sender, answers) = crossbeam_channel::unbounded();
         let thread = thread::Builder::new()
-            .name("database-writer".to_string())
-            .spawn(move || Self::run(database, writes_receiver))?;
+            .name("database-worker".to_string())
+            .spawn(move || Self::run(database, requests_receiver, answers_sender, waker))?;
 
-        Ok(Self { writes: Some(writes), thread: Some(thread) })
+        Ok(Self {
+            requests: Some(requests),
+            answers,
+            thread: Some(thread),
+        })
 
     }
 
-    /// Write what is asked, in order, until the writer is dropped.
-    fn run(database: WotDatabase, writes: Receiver<DatabaseWrite>) {
-        for write in writes {
-            match write {
-                DatabaseWrite::Settings { account_id, changes } => {
+    /// Do what is asked, in order, until the worker is dropped.
+    fn run(database: WotDatabase, requests: Receiver<DatabaseRequest>, answers: Sender<DatabaseAnswer>, waker: Waker) {
+        for request in requests {
+
+            let answer = match request {
+                DatabaseRequest::Settings { account_id, changes } => {
                     if let Err(e) = database.change_settings(account_id, &changes) {
                         warn!(%account_id, "Failed to save a player's settings: {e}");
                     }
+                    continue;
                 }
-                DatabaseWrite::BoughtVehicle { account_id, vehicle_id, delivered, price } => {
+                DatabaseRequest::BoughtVehicle { account_id, vehicle_id, delivered, price } => {
                     if let Err(e) = database.buy_vehicle(account_id, vehicle_id, &delivered, price) {
                         warn!(%account_id, vehicle_id, "Failed to save a vehicle bought: {e}");
                     }
+                    continue;
+                }
+                DatabaseRequest::Load { login_key, account_id } => {
+                    let loaded = database.settings(account_id)
+                        .and_then(|settings| Ok((settings, database.garage(account_id)?)));
+                    DatabaseAnswer::Loaded { login_key, loaded }
+                }
+                DatabaseRequest::Finish { account_id, end } => DatabaseAnswer::Finished { account_id, end },
+            };
+
+            // Not waited for once the worker is dropped, which still writes the rest.
+            if answers.send(answer).is_ok() {
+                if let Err(e) = waker.wake() {
+                    warn!("Failed to wake the base app for the database: {e}");
                 }
             }
+
         }
+    }
+
+    /// The next answer, if there is one yet, without blocking.
+    pub fn answer(&self) -> Option<DatabaseAnswer> {
+        self.answers.try_recv().ok()
+    }
+
+    /// Have the settings and the garage of this account read, for the client logging in with this
+    /// key, see [`DatabaseAnswer::Loaded`].
+    pub fn load(&self, login_key: u32, account_id: AccountId) {
+        self.ask(DatabaseRequest::Load { login_key, account_id });
+    }
+
+    /// The base app is done with this account: be told once all is written of it, see
+    /// [`DatabaseAnswer::Finished`].
+    pub fn finish(&self, account_id: AccountId, end: AccountEnd) {
+        self.ask(DatabaseRequest::Finish { account_id, end });
     }
 
     /// Have these changes made to the settings of the client of this account.
     pub fn change_settings(&self, account_id: AccountId, changes: ClientSettingChanges) {
-        self.write(DatabaseWrite::Settings { account_id, changes });
+        self.ask(DatabaseRequest::Settings { account_id, changes });
     }
 
     /// Have this vehicle added to the garage of this account, which bought it at this price,
     /// see [`WotDatabase::buy_vehicle`].
     pub fn buy_vehicle(&self, account_id: AccountId, vehicle_id: i64, delivered: DeliveredVehicle, price: Money) {
-        self.write(DatabaseWrite::BoughtVehicle {
+        self.ask(DatabaseRequest::BoughtVehicle {
             account_id,
             vehicle_id,
             delivered,
@@ -322,19 +366,19 @@ impl DatabaseWriter {
         });
     }
 
-    /// Hand something to write to the thread.
-    fn write(&self, write: DatabaseWrite) {
-        let sent = self.writes.as_ref().is_some_and(|writes| writes.send(write).is_ok());
+    /// Hand something to do to the thread.
+    fn ask(&self, request: DatabaseRequest) {
+        let sent = self.requests.as_ref().is_some_and(|requests| requests.send(request).is_ok());
         if !sent {
-            warn!("Failed to write in the database: the thread writing in it stopped");
+            warn!("Failed to use the database: the thread using it stopped");
         }
     }
 
 }
 
-impl Drop for DatabaseWriter {
+impl Drop for DatabaseWorker {
     fn drop(&mut self) {
-        self.writes = None;
+        self.requests = None;
         if let Some(thread) = self.thread.take() {
             if thread.join().is_err() {
                 warn!("Failed to write everything in the database: its thread panicked");
@@ -347,55 +391,36 @@ impl Drop for DatabaseWriter {
 #[cfg(test)]
 mod tests {
 
+    use std::time::Duration;
+
+    use mio::{Events, Poll, Token};
+
+    use wgtk::db::Database;
+
     use crate::res::account_command::{CMD_ADD_INT_USER_SETTINGS, CMD_DEL_INT_USER_SETTINGS};
 
     use super::*;
 
-    /// An account is found by its name in any case, taken then.
-    #[test]
-    fn accounts() {
-
-        let database = WotDatabase::open(Path::new(":memory:")).unwrap();
-        assert_eq!(database.account_of_name("Theo").unwrap(), None);
-        assert!(database.create_account("Theo", "hash").unwrap());
-        assert!(!database.create_account("THEO", "other").unwrap());
-
-        let account = database.account_of_name("theo").unwrap().unwrap();
-        assert_eq!(account, Account {
-            id: AccountId(1),
-            name: "Theo".to_string(),
-            password_hash: "hash".to_string(),
-            role: PlayerRole::Player,
-        });
-
+    /// Create an account of this name in the database.
+    fn create_account(database: &WotDatabase, name: &str) {
+        database.sqlite_database().clone().account_create(name, "hash").unwrap().unwrap();
     }
 
-    /// A role changed in the file is the account's.
-    #[test]
-    fn changed_role() {
-
-        let database = WotDatabase::open(Path::new(":memory:")).unwrap();
-        database.create_account("Theo", "hash").unwrap();
-        database.connection().execute("UPDATE accounts SET role = 'dev' WHERE name = 'theo'", []).unwrap();
-
-        assert_eq!(database.account_of_name("Theo").unwrap().unwrap().role, PlayerRole::Dev);
-
-    }
-
-    /// Settings are written once the writer is dropped, those of each account apart, and
+    /// Settings are written once the worker is dropped, those of each account apart, and
     /// refused for no account.
     #[test]
     fn written_settings() {
 
         let database = WotDatabase::open(Path::new(":memory:")).unwrap();
-        database.create_account("Theo", "hash").unwrap();
-        database.create_account("Other", "hash").unwrap();
+        create_account(&database, "Theo");
+        create_account(&database, "Other");
 
-        let writer = DatabaseWriter::start(database.clone()).unwrap();
+        let poll = Poll::new().unwrap();
+        let worker = DatabaseWorker::start(database.clone(), Waker::new(poll.registry(), Token(0)).unwrap()).unwrap();
         let added = ClientSettingChanges::of_command(CMD_ADD_INT_USER_SETTINGS, &[1, 10, 2, i32::MIN, 1, 11]).unwrap();
-        writer.change_settings(AccountId(1), added.clone());
-        writer.change_settings(AccountId(1), ClientSettingChanges::of_command(CMD_DEL_INT_USER_SETTINGS, &[1, 9]).unwrap());
-        drop(writer);
+        worker.change_settings(AccountId(1), added.clone());
+        worker.change_settings(AccountId(1), ClientSettingChanges::of_command(CMD_DEL_INT_USER_SETTINGS, &[1, 9]).unwrap());
+        drop(worker);
 
         assert_eq!(database.settings(AccountId(1)).unwrap(), ClientSettings::new(BTreeMap::from([(2, i32::MIN)])));
         assert_eq!(database.settings(AccountId(2)).unwrap(), ClientSettings::default());
@@ -409,7 +434,7 @@ mod tests {
     fn bought_vehicle() {
 
         let database = WotDatabase::open(Path::new(":memory:")).unwrap();
-        database.create_account("Theo", "hash").unwrap();
+        create_account(&database, "Theo");
         let mut garage = database.garage(AccountId(1)).unwrap();
         assert_eq!(garage, Garage { money: garage.money, ..Garage::default() });
 
@@ -432,7 +457,7 @@ mod tests {
     fn barracks_and_depot() {
 
         let database = WotDatabase::open(Path::new(":memory:")).unwrap();
-        database.create_account("Theo", "hash").unwrap();
+        create_account(&database, "Theo");
         let mut garage = database.garage(AccountId(1)).unwrap();
         let delivered = DeliveredVehicle::sample(1);
         let vehicle_id = garage.buy(delivered.clone(), Money::default());
@@ -451,32 +476,30 @@ mod tests {
 
     }
 
-    /// A clone, used by another thread, has the same accounts.
+    /// A player is read with what was written before, then said finished, waking the base app.
     #[test]
-    fn shared_by_threads() {
+    fn answers_in_order() {
 
         let database = WotDatabase::open(Path::new(":memory:")).unwrap();
-        let shared = database.clone();
-        std::thread::spawn(move || shared.create_account("Theo", "hash").unwrap())
-            .join()
-            .unwrap();
+        create_account(&database, "Theo");
+        let mut poll = Poll::new().unwrap();
+        let worker = DatabaseWorker::start(database, Waker::new(poll.registry(), Token(0)).unwrap()).unwrap();
 
-        assert!(database.account_of_name("Theo").unwrap().is_some());
+        worker.change_settings(AccountId(1), ClientSettingChanges::of_command(CMD_ADD_INT_USER_SETTINGS, &[1, 10]).unwrap());
+        worker.load(5, AccountId(1));
+        worker.finish(AccountId(1), AccountEnd::Released);
 
-    }
+        let mut answers = Vec::new();
+        let mut poll_events = Events::with_capacity(8);
+        while answers.len() < 2 {
+            poll.poll(&mut poll_events, Some(Duration::from_secs(20))).unwrap();
+            assert!(!poll_events.is_empty(), "not woken");
+            answers.extend(std::iter::from_fn(|| worker.answer()));
+        }
 
-    /// A file opened again, by another app say, has the same accounts.
-    #[test]
-    fn shared_file() {
-
-        let path = std::env::temp_dir().join(format!("wot-database-{}.sqlite", std::process::id()));
-        let first = WotDatabase::open(&path).unwrap();
-        let second = WotDatabase::open(&path).unwrap();
-        first.create_account("Theo", "hash").unwrap();
-        assert!(second.account_of_name("Theo").unwrap().is_some());
-
-        drop((first, second));
-        std::fs::remove_file(&path).unwrap();
+        let DatabaseAnswer::Loaded { login_key: 5, loaded: Ok(loaded) } = &answers[0] else { panic!("{answers:?}") };
+        assert_eq!(loaded.0, ClientSettings::new(BTreeMap::from([(1, 10)])));
+        assert!(matches!(answers[1], DatabaseAnswer::Finished { account_id: AccountId(1), end: AccountEnd::Released }));
 
     }
 

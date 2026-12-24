@@ -2,6 +2,7 @@
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::net::{IpAddr, SocketAddrV4};
+use std::collections::HashMap;
 use std::time::Duration;
 use std::path::Path;
 use std::{io, mem};
@@ -11,8 +12,8 @@ use sha2::{Digest, Sha256};
 use rusqlite::types::Type;
 
 use super::{
-    dead_base, other_version, AccountId, BaseId, BasePublication, BaseRecord, BaseStatus, Database, GlobalId, GlobalRecord, LoginRecord,
-    PublishAddr, DEAD_BASE_WAIT, LEASE_DURATION, LOGIN_DURATION,
+    dead_base, other_version, AccountId, AccountRecord, AccountRole, BaseId, BasePublication, BaseRecord, BaseStatus, Database,
+    GlobalId, GlobalRecord, LoginRecord, PublishAddr, DEAD_BASE_WAIT, LEASE_DURATION, LOGIN_DURATION,
 };
 
 
@@ -267,6 +268,22 @@ impl SqliteDatabase {
             .map_err(database_error)
     }
 
+    /// The account of a row, its id, name, password's hash and role.
+    fn account_of_row(row: &Row<'_>) -> rusqlite::Result<AccountRecord> {
+
+        let role = row.get::<_, String>(3)?;
+        let role = AccountRole::from_name(&role)
+            .ok_or_else(|| rusqlite::Error::FromSqlConversionFailure(3, Type::Text, format!("no role {role}").into()))?;
+
+        Ok(AccountRecord {
+            id: AccountId(row.get::<_, i64>(0)? as u64),
+            name: row.get(1)?,
+            password_hash: row.get(2)?,
+            role,
+        })
+
+    }
+
     /// The base of a row, its id, addresses for clients, address for the other bases, load,
     /// number of players and whether it drains.
     fn base_of_row(row: &Row<'_>) -> rusqlite::Result<BaseRecord> {
@@ -492,6 +509,42 @@ impl Database for SqliteDatabase {
         self.cluster_connection()
             .execute("DELETE FROM clients WHERE account_id = ?1 AND base_id = ?2", params![account_id.0 as i64, base.0])
             .map(|_| ())
+            .map_err(database_error)
+    }
+
+    fn client_bases_of(&mut self, account_ids: &[AccountId]) -> io::Result<HashMap<AccountId, BaseId>> {
+        let connection = self.cluster_connection();
+        account_ids.iter()
+            .filter_map(|&account_id| {
+                let base = Self::alive_client_base(&connection, account_id).transpose()?;
+                Some(base.map(|base| (account_id, base)))
+            })
+            .collect()
+    }
+
+    fn account_record(&mut self, name: &str) -> io::Result<Option<AccountRecord>> {
+        self.cluster_connection()
+            .prepare_cached("SELECT id, name, password_hash, role FROM accounts WHERE name = ?1")
+            .and_then(|mut statement| statement.query_row([name], Self::account_of_row).optional())
+            .map_err(database_error)
+    }
+
+    fn account_create(&mut self, name: &str, password_hash: &str) -> io::Result<Option<AccountRecord>> {
+        self.cluster_connection()
+            .query_row(
+                "INSERT INTO accounts (name, password_hash) VALUES (?1, ?2) ON CONFLICT (name) DO NOTHING
+                RETURNING id, name, password_hash, role",
+                [name, password_hash],
+                Self::account_of_row,
+            )
+            .optional()
+            .map_err(database_error)
+    }
+
+    fn account_set_role(&mut self, account_id: AccountId, role: AccountRole) -> io::Result<bool> {
+        self.cluster_connection()
+            .execute("UPDATE accounts SET role = ?2 WHERE id = ?1", params![account_id.0 as i64, role.name()])
+            .map(|changed| changed != 0)
             .map_err(database_error)
     }
 

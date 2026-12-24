@@ -388,6 +388,14 @@ Definition types, the `…Def`s read from the game's files and what they hold, d
 Every field has its own doc comment: struct fields, enum variants, and the fields of
 schema components and dicts. Don't share one comment between two fields.
 
+The arguments of a schema's methods have none, those of its `cluster` section included: the
+method's own comment says what its arguments don't tell by their name and type.
+
+```rust
+/// A player enters the queue, to fight in the vehicle of this inventory id.
+fn enqueue(account_id: AccountId, vehicle_id: i64, vehicle_class: VehicleClass);
+```
+
 Doc comments (`///`, `//!`) describe what the code is and does now. They never mention
 tests, experiments, measurements, or how the code used to be. Keep that evidence in
 commit messages, test comments or notes. Stating which protocol or client behaviour the

@@ -2,13 +2,13 @@
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::collections::{BTreeMap, HashMap};
-use std::time::{Duration, Instant};
 use std::net::{IpAddr, SocketAddrV4};
+use std::time::{Duration, Instant};
 use std::io;
 
 use super::{
-    dead_base, other_version, AccountId, BaseId, BasePublication, BaseRecord, BaseStatus, Database, GlobalId, GlobalRecord,
-    LoginRecord, DEAD_BASE_WAIT, LEASE_DURATION, LOGIN_DURATION,
+    dead_base, other_version, AccountId, AccountRecord, AccountRole, BaseId, BasePublication, BaseRecord, BaseStatus, Database,
+    GlobalId, GlobalRecord, LoginRecord, DEAD_BASE_WAIT, LEASE_DURATION, LOGIN_DURATION,
 };
 
 
@@ -37,6 +37,8 @@ struct MemoryState {
     globals: BTreeMap<GlobalId, GlobalRecord>,
     /// The base each client is on, maybe dead, by account id.
     clients: HashMap<AccountId, BaseId>,
+    /// The accounts, that of the id 1 first, none ever removed.
+    accounts: Vec<AccountRecord>,
     /// The logins, each with when it expires, by login key.
     logins: HashMap<u32, (LoginRecord, Instant)>,
 }
@@ -233,6 +235,43 @@ impl Database for MemoryDatabase {
         Ok(())
     }
 
+    fn client_bases_of(&mut self, account_ids: &[AccountId]) -> io::Result<HashMap<AccountId, BaseId>> {
+        let state = self.state();
+        Ok(account_ids.iter()
+            .filter_map(|account_id| state.clients.get_key_value(account_id))
+            .filter(|(_, base)| state.is_alive(**base))
+            .map(|(&account_id, &base)| (account_id, base))
+            .collect())
+    }
+
+    fn account_record(&mut self, name: &str) -> io::Result<Option<AccountRecord>> {
+        Ok(self.state().account(name).cloned())
+    }
+
+    fn account_create(&mut self, name: &str, password_hash: &str) -> io::Result<Option<AccountRecord>> {
+
+        let mut state = self.state();
+        if state.account(name).is_some() {
+            return Ok(None);
+        }
+
+        let account = AccountRecord {
+            id: AccountId(state.accounts.len() as u64 + 1),
+            name: name.to_string(),
+            password_hash: password_hash.to_string(),
+            role: AccountRole::Default,
+        };
+        state.accounts.push(account.clone());
+        Ok(Some(account))
+
+    }
+
+    fn account_set_role(&mut self, account_id: AccountId, role: AccountRole) -> io::Result<bool> {
+        let mut state = self.state();
+        let account = state.accounts.iter_mut().find(|account| account.id == account_id);
+        Ok(account.map(|account| account.role = role).is_some())
+    }
+
     fn login_add(&mut self, login: &LoginRecord) -> io::Result<()> {
 
         let now = Instant::now();
@@ -268,6 +307,11 @@ impl MemoryState {
     /// The global of this name, if its base is alive.
     fn alive_global(&self, name: &str) -> Option<&GlobalRecord> {
         self.globals.values().find(|global| global.name == name && self.is_alive(global.base))
+    }
+
+    /// The account of this name, whatever its case.
+    fn account(&self, name: &str) -> Option<&AccountRecord> {
+        self.accounts.iter().find(|account| account.name.eq_ignore_ascii_case(name))
     }
 
     /// Remove the bases not to be kept, with all they host.

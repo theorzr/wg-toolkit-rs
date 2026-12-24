@@ -4,6 +4,5 @@
 pub mod contact;
 pub mod account;
 pub mod player;
-pub mod role;
 pub mod setting;
 pub mod shop;

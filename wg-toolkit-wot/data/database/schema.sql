@@ -1,20 +1,12 @@
--- The database's tables, beside those of the cluster itself, as statements run in order,
+-- The database's tables, beside those of the cluster itself, its accounts among them, as statements run in order,
 -- each once: a new database runs them all, an older one those added since. A statement never
 -- changes once released, its comments aside: another one, at the end, does what is needed,
 -- `ALTER TABLE` say.
 
--- The players' accounts.
-CREATE TABLE accounts (
-    -- The client's `databaseID`, never given again.
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    -- Unique whatever its case, so that no player passes for another.
-    name TEXT NOT NULL UNIQUE COLLATE NOCASE,
-    -- The hash of the password, with its salt and how it was made, in PHC format.
-    password_hash TEXT NOT NULL,
-    -- What the player is on the server, `player` or `dev`, only ever changed by hand here:
-    --     UPDATE accounts SET role = 'dev' WHERE name = 'Theo';
-    -- It counts from the player's next login.
-    role TEXT NOT NULL DEFAULT 'player',
+-- What each account's player owns that can be counted, added as it first logs in to a base app.
+CREATE TABLE garages (
+    -- The account it is of.
+    account_id INTEGER PRIMARY KEY REFERENCES accounts (id) ON DELETE CASCADE,
     -- Its money: a new account has plenty, to buy its first vehicles.
     credits INTEGER NOT NULL DEFAULT 100000000 CHECK (credits >= 0),
     gold INTEGER NOT NULL DEFAULT 1000000 CHECK (gold >= 0)

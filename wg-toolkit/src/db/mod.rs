@@ -1,8 +1,8 @@
 //! The database the apps of a cluster share, a cluster being the bases of one database: which
 //! bases are running, where they are, and which one hosts each global and each client. It also
-//! has the clients on their way from the login app to a base. Every
-//! app uses it by itself, no other process being between them. A game may keep its own data
-//! in it too, see [`SqliteDatabase`].
+//! has the accounts, which clients log in to, and the clients on their way from the login app to
+//! a base. Every app uses it by itself, no other process being between them. A game may keep its
+//! own data in it too, see [`SqliteDatabase`].
 //!
 //! A [`Database`] only says where things are, what they hold staying on their base. Its
 //! implementations are [`MemoryDatabase`], for the apps of a single process, and the
@@ -32,16 +32,17 @@ mod memory;
 #[cfg(feature = "sqlite")]
 mod sqlite;
 
-use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddrV4};
+use std::io::{self, Read, Write};
+use std::collections::HashMap;
 use std::fmt::{self, Debug};
 use std::time::Duration;
 
 use crate::util::io::{WgReadExt, WgWriteExt};
 use crate::net::codec::SimpleCodec;
 
-pub use publish::PublishAddr;
 pub use memory::MemoryDatabase;
+pub use publish::PublishAddr;
 #[cfg(feature = "sqlite")]
 pub use sqlite::{SqliteDatabase, SqliteOpenError};
 
@@ -71,7 +72,7 @@ pub struct BaseId(pub u32);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct GlobalId(pub u32);
 
-/// The id of an account, given by the game, `wgtk` only carrying it.
+/// The id of an account, from 1, never given again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct AccountId(pub u64);
 
@@ -122,6 +123,30 @@ pub struct GlobalRecord {
     pub name: String,
     /// The base hosting it.
     pub base: BaseId,
+}
+
+crate::enum_codec! {
+    /// What an account may do, each role being allowed all that those before it are.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub enum AccountRole {
+        /// What every player may: a new account's.
+        Default,
+        /// What only those running the server may.
+        Admin,
+    }
+}
+
+/// An account, as its database knows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountRecord {
+    /// Its id.
+    pub id: AccountId,
+    /// Its name, as it was first written, unique whatever its case.
+    pub name: String,
+    /// The hash of its password, with its salt and how it was made, in PHC format.
+    pub password_hash: String,
+    /// Its role.
+    pub role: AccountRole,
 }
 
 /// A client that passed the login app, awaited by a base app, as its database knows it.
@@ -210,6 +235,22 @@ pub trait Database: Debug + Send + 'static {
     /// The client of this account is gone, if still on this base.
     fn client_remove(&mut self, account_id: AccountId, base: BaseId) -> io::Result<()>;
 
+    /// The base the client of each of these accounts is on, those without one left out.
+    fn client_bases_of(&mut self, account_ids: &[AccountId]) -> io::Result<HashMap<AccountId, BaseId>>;
+
+    // -- Accounts --
+
+    /// The account of this name, whatever its case, if there is one.
+    fn account_record(&mut self, name: &str) -> io::Result<Option<AccountRecord>>;
+
+    /// Create an account of this name, whose password has this hash, of the default role. None
+    /// if its name is taken, whatever its case.
+    fn account_create(&mut self, name: &str, password_hash: &str) -> io::Result<Option<AccountRecord>>;
+
+    /// Change the role of an account, counting from its next login. False if there is none of this
+    /// id.
+    fn account_set_role(&mut self, account_id: AccountId, role: AccountRole) -> io::Result<bool>;
+
     // -- Logins --
 
     /// Keep a login for [`LOGIN_DURATION`] at most, until its client reaches its base app. It
@@ -231,6 +272,32 @@ impl fmt::Display for BaseId {
 impl fmt::Display for AccountId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Display::fmt(&self.0, f)
+    }
+}
+
+impl AccountRole {
+
+    /// Every role.
+    pub const ALL: [Self; 2] = [Self::Default, Self::Admin];
+
+    /// Its name.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Admin => "admin",
+        }
+    }
+
+    /// The role of this name, if one.
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|role| role.name() == name)
+    }
+
+}
+
+impl fmt::Display for AccountRole {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
     }
 }
 
@@ -293,6 +360,7 @@ mod tests {
         check_globals(&mut database);
         check_clients(&mut database);
         check_dead(&mut database);
+        check_accounts(&mut database);
         check_logins(&mut database);
     }
 
@@ -397,8 +465,31 @@ mod tests {
 
         database.client_remove(AccountId(7), first).unwrap();
         assert_eq!(database.client_base(AccountId(7)).unwrap(), Some(second));
+        let bases = database.client_bases_of(&[AccountId(6), AccountId(7)]).unwrap();
+        assert_eq!(bases, HashMap::from([(AccountId(7), second)]));
         database.client_remove(AccountId(7), second).unwrap();
         assert_eq!(database.client_base(AccountId(7)).unwrap(), None);
+
+    }
+
+    /// An account is found by its name in any case, taken then, and its role changes.
+    fn check_accounts(database: &mut impl Database) {
+
+        assert_eq!(database.account_record("Theo").unwrap(), None);
+        let created = database.account_create("Theo", "hash").unwrap().unwrap();
+        assert_eq!(created, AccountRecord {
+            id: AccountId(1),
+            name: "Theo".to_string(),
+            password_hash: "hash".to_string(),
+            role: AccountRole::Default,
+        });
+        assert_eq!(database.account_create("THEO", "other").unwrap(), None);
+        assert_eq!(database.account_record("theo").unwrap(), Some(created.clone()));
+
+        assert!(database.account_set_role(created.id, AccountRole::Admin).unwrap());
+        assert!(!database.account_set_role(AccountId(9), AccountRole::Admin).unwrap());
+        assert_eq!(database.account_record("Theo").unwrap().unwrap().role, AccountRole::Admin);
+        assert!(database.account_create("Other", "hash").unwrap().unwrap().id > created.id);
 
     }
 

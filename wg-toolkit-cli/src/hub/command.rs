@@ -1,8 +1,8 @@
 //! The commands a hub runs beside it, `hub run`'s `--start`. Each is started again
-//! whenever its program's file is replaced, by a new build say. A base app is replaced
-//! without a cut: the new one runs beside the old one, and once it registered with the
-//! hub, the old one is told to stop, then draining. Any other command is stopped, then
-//! started again.
+//! whenever its program's file is replaced, by a new build say. The new one runs beside the old
+//! one, which is told to stop once the new one had time to start: a base app then drains, its
+//! clients never without a server. If the new one exits at once, its port being taken say, the old
+//! one is told to stop first, and the new one starts again after it.
 //!
 //! A command may run as several replicas, all replaced by the next build. One that exits by
 //! itself isn't started again before that.
@@ -10,18 +10,16 @@
 use std::time::{Duration, Instant, SystemTime};
 use std::process::{Child, Command};
 use std::path::{Path, PathBuf};
-use std::net::SocketAddr;
 use std::{env, fs, mem};
 
 use tracing::{info, warn};
 
-use wgtk::hub::Hub;
-
 use crate::CliResult;
 
 
-/// The environment variable telling the commands where the hub is.
-const HUB_ENV: &str = "WGTK_HUB";
+/// How long a command runs before it is taken as started. Our choice, above the few seconds a base
+/// app takes to load.
+const START_DURATION: Duration = Duration::from_secs(10);
 /// How often the file of a program is looked at, and how long it must stay the same to be
 /// taken as built. Our choice.
 const WATCH_PERIOD: Duration = Duration::from_secs(1);
@@ -34,8 +32,8 @@ pub struct RunningCommand {
     name: String,
     /// Its process.
     process: Child,
-    /// Whether it registered with the hub.
-    registered: bool,
+    /// When it was started.
+    started_at: Instant,
     /// Whether its program was replaced since, by a new build.
     replaced: bool,
     /// Whether it was told to stop.
@@ -44,15 +42,14 @@ pub struct RunningCommand {
 
 impl RunningCommand {
 
-    /// Start this command, told where the hub is, see [`HUB_ENV`].
-    pub fn start(args: &[String], hub_bind: SocketAddr) -> CliResult<Self> {
+    /// Start this command.
+    pub fn start(args: &[String]) -> CliResult<Self> {
 
         let name = Path::new(&args[0]).file_name()
             .map_or_else(|| args[0].clone(), |name| name.to_string_lossy().into_owned());
 
         let process = Command::new(&args[0])
             .args(&args[1..])
-            .env(HUB_ENV, hub_bind.to_string())
             .spawn()
             .map_err(|e| format!("Failed to start {}: {e}", args[0]))?;
 
@@ -60,11 +57,16 @@ impl RunningCommand {
         Ok(Self {
             name,
             process,
-            registered: false,
+            started_at: Instant::now(),
             replaced: false,
             stopping: false,
         })
 
+    }
+
+    /// Whether it ran for long enough to be taken as started, see [`START_DURATION`].
+    fn has_started(&self) -> bool {
+        self.started_at.elapsed() >= START_DURATION
     }
 
     /// Whether its process exited, which it logs.
@@ -130,7 +132,7 @@ pub struct StartedCommand {
     running: Vec<RunningCommand>,
     /// How many are to start.
     to_start: usize,
-    /// How many of this build exited before they registered, no port being free say. They
+    /// How many of this build exited before they had started, no port being free say. They
     /// are started again once another exits.
     failed: usize,
     /// Whether it was told to stop, none being started any more.
@@ -181,13 +183,10 @@ impl StartedCommand {
     }
 
     /// Forget those that exited, start those that are to, and stop as many replaced ones as
-    /// registered with the hub since.
-    pub fn poll(&mut self, hub: &Hub, hub_bind: SocketAddr) {
+    /// started since, or as failed to.
+    pub fn poll(&mut self) {
 
         self.forget_exited();
-        for command in &mut self.running {
-            command.registered |= hub.is_registered(command.process.id());
-        }
 
         if self.stopping {
             return;
@@ -198,17 +197,14 @@ impl StartedCommand {
             self.watch_program();
         }
 
-        // Only beside base apps handing over to them: others exit first.
-        if self.running.iter().all(|command| command.registered || !command.replaced) {
-            self.start(hub_bind);
-        }
+        self.start();
 
-        let registered = self.running.iter()
-            .filter(|command| command.registered && !command.replaced)
+        let started = self.running.iter()
+            .filter(|command| !command.replaced && command.has_started())
             .count();
         self.running.iter_mut()
             .filter(|command| command.replaced && !command.stopping)
-            .skip(self.replicas.saturating_sub(registered))
+            .skip(self.replicas.saturating_sub(started + self.failed))
             .for_each(RunningCommand::stop);
 
     }
@@ -219,7 +215,7 @@ impl StartedCommand {
 
         let mut freed = false;
         for command in self.running.extract_if(.., |command| command.exited()) {
-            if command.registered || command.stopping {
+            if command.stopping || command.has_started() {
                 freed = true;
             } else {
                 self.failed += 1;
@@ -234,8 +230,7 @@ impl StartedCommand {
     }
 
     /// Look at its program's file. Once it was replaced, and stayed so since the last look, a
-    /// build being written, all are to start again. Those that can't hand over, not
-    /// registered with the hub, are told to stop.
+    /// build being written, all are to start again.
     fn watch_program(&mut self) {
 
         let stamp = ProgramStamp::of(&self.program);
@@ -253,9 +248,6 @@ impl StartedCommand {
 
             for command in &mut self.running {
                 command.replaced = true;
-                if !command.registered {
-                    command.stop();
-                }
             }
 
         }
@@ -263,9 +255,9 @@ impl StartedCommand {
     }
 
     /// Start those that are to.
-    fn start(&mut self, hub_bind: SocketAddr) {
+    fn start(&mut self) {
         for _ in 0..mem::take(&mut self.to_start) {
-            match RunningCommand::start(&self.args, hub_bind) {
+            match RunningCommand::start(&self.args) {
                 Ok(command) => self.running.push(command),
                 Err(e) => warn!("{e}"),
             }

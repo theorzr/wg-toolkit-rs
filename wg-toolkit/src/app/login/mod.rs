@@ -1,7 +1,27 @@
 //! Login application where clients ping and initiate connection in order to be routed
 //! to the base application afterward.
+//!
+//! It shares the database of the cluster: the accounts are there, the bases to choose from, and
+//! the clients on their way to them. It tells the bases nothing itself:
+//!
+//! ```text
+//!   client                    login app                            database       base app
+//!     │ login {name, password} │                                      │              │
+//!     ├───────────────────────▶│ event Login                          │              │
+//!     │                        │ check_account(name, password)        │              │
+//!     │                        ├╌ the account of this name? ╌╌╌╌╌╌╌╌╌▶│              │
+//!     │                        │ (checks its password, on a thread)   │              │
+//!     │                        │ event AccountChecked {account}       │              │
+//!     │                        │ hand_over(client, data)              │              │
+//!     │                        ├╌ the least loaded base? ╌╌╌╌╌╌╌╌╌╌╌╌▶│              │
+//!     │                        ├╌ add the login {key, data} ╌╌╌╌╌╌╌╌╌▶│              │
+//!     │◀ go to the base {key} ─┤                                      │              │
+//!     ├─ login {key} ───────────────────────────────────────────────────────────────▶│
+//!     │                        │                                      │◀╌ take it ╌╌╌┤
+//! ```
 
 pub mod element;
+mod password;
 mod event;
 
 use std::collections::{HashMap, VecDeque};
@@ -10,18 +30,20 @@ use std::time::Instant;
 use std::sync::Arc;
 use std::io;
 
-use mio::{Interest, Registry, Token};
+use mio::{Interest, Registry, Token, Waker};
 use crypto_common::KeyInit;
+use tracing::{info, trace};
 use mio::event::Source;
 use rsa::RsaPrivateKey;
 use blowfish::Blowfish;
 use rand::rngs::OsRng;
-use tracing::trace;
 use rand::RngCore;
 
 use crate::net::bundle::{Bundle, NextElementReader, ElementReader};
+use crate::db::{AccountRecord, Database, LoginRecord, PublishAddr};
 use crate::util::cuckoo::CuckooContext;
 use crate::net::socket::PacketSocket;
+use crate::net::codec::SimpleCodec;
 use crate::net::proto::Protocol;
 
 use super::io_invalid_data;
@@ -34,12 +56,16 @@ use element::{
     ChallengeResponse, CuckooCycleResponse,
 };
 
-pub use event::{Event, IoErrorEvent, PingEvent, LoginEvent, ChallengeEvent};
+use password::{Password, PasswordHasher, PasswordOutcome};
+
+pub use event::{AccountCheckedEvent, AccountError, ChallengeEvent, Event, IoErrorEvent, LoginEvent, PingEvent};
 
 
 /// The login application.
 #[derive(Debug)]
 pub struct App {
+    /// The database with the accounts, saying which bases there are.
+    database: Box<dyn Database>,
     /// Internal socket for this application.
     socket: PacketSocket,
     /// The packet tracker used to build bundles.
@@ -58,15 +84,21 @@ pub struct App {
     pending_responses: VecDeque<PendingResponse>,
     /// Issued and pending challenges.
     pending_challenges: HashMap<SocketAddr, PendingChallenge>,
+    /// The clients whose account is being checked.
+    account_checks: HashMap<SocketAddr, AccountCheck>,
+    /// The thread hashing their passwords.
+    password_hasher: PasswordHasher,
     /// Used for benchmarking performance.
     received_instant: Option<Instant>,
 }
 
 impl App {
 
-    /// Start a login app on this bound socket, where its clients reach it.
-    pub fn start(socket: PacketSocket) -> io::Result<Self> {
+    /// Start a login app on this bound socket, where its clients reach it, logging them in to the
+    /// accounts and the bases of this database. It starts a thread, to hash the passwords.
+    pub fn start(socket: PacketSocket, database: Box<dyn Database>) -> io::Result<Self> {
         Ok(Self {
+            database,
             socket,
             protocol: Protocol::new(),
             events: VecDeque::new(),
@@ -75,6 +107,8 @@ impl App {
             pending_requests: HashMap::new(),
             pending_responses: VecDeque::new(),
             pending_challenges: HashMap::new(),
+            account_checks: HashMap::new(),
+            password_hasher: PasswordHasher::start()?,
             received_instant: None,
         })
     }
@@ -104,9 +138,10 @@ impl App {
     ///
     /// The answers given since the last call are sent first.
     ///
-    /// It reads and sends on the app's socket without ever blocking. It must be called until it
-    /// gives none before waiting on the [`mio::Poll`] the app is registered with, which only
-    /// tells of packets coming, not of those left unread.
+    /// It reads and sends on the app's socket without ever blocking, only waiting for the
+    /// database, see [`Database`]. It must be called until it gives none before waiting on the
+    /// [`mio::Poll`] the app is registered with, which only tells of packets coming, not of those
+    /// left unread.
     pub fn work(&mut self) -> Option<Event> {
         loop {
 
@@ -121,6 +156,11 @@ impl App {
                 if let Err(error) = self.send_response(res) {
                     return Some(Event::IoError(IoErrorEvent { error, addr: Some(addr) }));
                 }
+            }
+
+            if let Some(answer) = self.password_hasher.answer() {
+                self.password_hashed(answer.addr, answer.outcome);
+                continue;
             }
 
             let (packet, addr) = match self.socket.recv() {
@@ -210,6 +250,7 @@ impl App {
 
         // Update or insert the login tracker... 
         self.pending_requests.insert(addr, PendingRequest {
+            blowfish_key: login.element.blowfish_key.clone(),
             blowfish,
             request_id,
         });
@@ -254,6 +295,89 @@ impl App {
         }));
 
         Ok(())
+
+    }
+
+    /// The password of a client was hashed: its account is checked, or created now with that hash.
+    fn password_hashed(&mut self, addr: SocketAddr, outcome: io::Result<PasswordOutcome>) {
+
+        let Some(check) = self.account_checks.remove(&addr) else { return };
+        let account = match (outcome, check.account) {
+            (Ok(PasswordOutcome::Right), Some(account)) => Ok(account),
+            (Ok(PasswordOutcome::Hashed(hash)), _) => match self.database.account_create(&check.name, &hash) {
+                Ok(Some(account)) => {
+                    info!(%addr, account_id = %account.id, name = account.name, "Created an account");
+                    Ok(account)
+                }
+                // Another login app created it meanwhile, maybe with another password.
+                Ok(None) => match self.start_check(addr, check.name, check.password) {
+                    Ok(()) => return,
+                    Err(e) => Err(e.into()),
+                },
+                Err(e) => Err(e.into()),
+            },
+            (Ok(_), _) => Err(AccountError::WrongPassword),
+            (Err(e), _) => Err(e.into()),
+        };
+
+        self.events.push_back(Event::AccountChecked(AccountCheckedEvent { addr, account }));
+
+    }
+
+    /// Have the password that a client gives hashed, against that of the account of this name if
+    /// there is one.
+    fn start_check(&mut self, addr: SocketAddr, name: String, password: Password) -> io::Result<()> {
+        let account = self.database.account_record(&name)?;
+        let hash = account.as_ref().map(|account| account.password_hash.clone());
+        self.password_hasher.ask(addr, password.clone(), hash)?;
+        self.account_checks.insert(addr, AccountCheck { name, password, account });
+        Ok(())
+    }
+
+    /// In response to a [`LoginEvent`], check the account of this name with this password, or
+    /// create it if there is none: an [`Event::AccountChecked`] tells how it went. Whether a name
+    /// or a password is allowed at all is up to the caller.
+    ///
+    /// False if an account is already being checked for this client, which repeats its login until
+    /// answered: nothing more is done then.
+    pub fn check_account(&mut self, addr: SocketAddr, name: String, password: String) -> io::Result<bool> {
+
+        if self.account_checks.contains_key(&addr) {
+            return Ok(false);
+        }
+
+        self.start_check(addr, name, Password(password))?;
+        Ok(true)
+
+    }
+
+    /// In response to a [`LoginEvent`], have a client log in to the least loaded base, which
+    /// takes it from the database with this data, see [`Database::login_take`]. The client is told
+    /// the address of that base for its own, with this message.
+    ///
+    /// That address, or none if there is no base for it: the client is then still to be answered.
+    pub fn hand_over(&mut self, addr: SocketAddr, data: &impl SimpleCodec, server_message: String) -> io::Result<Option<SocketAddrV4>> {
+
+        let Some(request) = self.pending_requests.get(&addr) else {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "the client doesn't wait for an answer"));
+        };
+
+        let base = self.database.base_least_loaded(None)?;
+        let Some(base_addr) = base.and_then(|base| PublishAddr::told_addr(&base.publish_addrs, addr)) else {
+            return Ok(None);
+        };
+
+        let mut login = LoginRecord {
+            login_key: OsRng.next_u32(),
+            client_ip: addr.ip(),
+            blowfish_key: request.blowfish_key.clone(),
+            data: Vec::new(),
+        };
+        data.write(&mut login.data)?;
+        self.database.login_add(&login)?;
+
+        self.answer_login_success(addr, base_addr, login.login_key, server_message);
+        Ok(Some(base_addr))
 
     }
 
@@ -356,25 +480,43 @@ impl App {
 
 }
 
+/// It takes the only [`Waker`] that a poll may have, for the thread hashing the passwords.
 impl Source for App {
 
     fn register(&mut self, registry: &Registry, token: Token, interests: Interest) -> io::Result<()> {
+        self.password_hasher.set_waker(Some(Waker::new(registry, token)?));
         self.socket.register(registry, token, interests)
     }
 
     fn reregister(&mut self, registry: &Registry, token: Token, interests: Interest) -> io::Result<()> {
+        self.password_hasher.set_waker(None);
+        self.password_hasher.set_waker(Some(Waker::new(registry, token)?));
         self.socket.reregister(registry, token, interests)
     }
 
     fn deregister(&mut self, registry: &Registry) -> io::Result<()> {
+        self.password_hasher.set_waker(None);
         self.socket.deregister(registry)
     }
 
 }
 
+/// A client whose account is being checked.
+#[derive(Debug)]
+struct AccountCheck {
+    /// The name it gives.
+    name: String,
+    /// The password it gives.
+    password: Password,
+    /// The account of that name, none if it is to be created.
+    account: Option<AccountRecord>,
+}
+
 /// Describe a client trying to log into the server.
 #[derive(Debug)]
 struct PendingRequest {
+    /// The same key, as its bytes, for the base it is handed over to.
+    blowfish_key: Vec<u8>,
     /// This is the blowfish key as sent by the client when requesting login.
     blowfish: Arc<Blowfish>,
     /// Id of the last request the client sent and where replies should be sent.
@@ -401,10 +543,6 @@ struct PendingChallenge {
     max_nonce: u32,
 }
 
-// ============ //
-//    EVENTS    //
-// ============ //
-
 
 #[cfg(test)]
 mod tests {
@@ -413,7 +551,104 @@ mod tests {
 
     use mio::{Events, Poll};
 
+    use crate::db::{AccountRole, BasePublication, MemoryDatabase};
+
     use super::*;
+
+    /// An app on this database.
+    fn start(database: &MemoryDatabase) -> App {
+        App::start(PacketSocket::bind("127.0.0.1:0").unwrap(), Box::new(database.clone())).unwrap()
+    }
+
+    /// Check an account for a client at this address, waiting on the poll the app is on.
+    fn check(app: &mut App, poll: &mut Poll, addr: SocketAddr, name: &str, password: &str) -> Result<AccountRecord, AccountError> {
+
+        assert!(app.check_account(addr, name.to_string(), password.to_string()).unwrap());
+        assert!(!app.check_account(addr, name.to_string(), password.to_string()).unwrap());
+
+        let mut poll_events = Events::with_capacity(8);
+        loop {
+            if let Some(event) = app.work() {
+                let Event::AccountChecked(checked) = event else { panic!("unexpected {event:?}") };
+                assert_eq!(checked.addr, addr);
+                return checked.account;
+            }
+            poll.poll(&mut poll_events, Some(Duration::from_secs(20))).unwrap();
+            assert!(!poll_events.is_empty(), "not woken");
+        }
+
+    }
+
+    /// The first login to a name creates its account, the next ones need its password.
+    #[test]
+    fn checked_account() {
+
+        let mut poll = Poll::new().unwrap();
+        let mut app = start(&MemoryDatabase::new());
+        poll.registry().register(&mut app, Token(0), Interest::READABLE).unwrap();
+        let addr = "10.0.0.7:7".parse().unwrap();
+
+        let created = check(&mut app, &mut poll, addr, "Theo", "secret").unwrap();
+        assert_eq!(created.role, AccountRole::Default);
+        assert!(!created.password_hash.contains("secret"));
+        assert_eq!(check(&mut app, &mut poll, addr, "theo", "secret").unwrap(), created);
+        assert!(matches!(check(&mut app, &mut poll, addr, "Theo", "other"), Err(AccountError::WrongPassword)));
+
+    }
+
+    /// An account created by another app while its password was hashed is checked instead.
+    #[test]
+    fn taken_name() {
+
+        let mut database = MemoryDatabase::new();
+        let mut poll = Poll::new().unwrap();
+        let mut app = start(&database);
+        poll.registry().register(&mut app, Token(0), Interest::READABLE).unwrap();
+
+        let addr = "10.0.0.7:7".parse().unwrap();
+        app.start_check(addr, "Theo".to_string(), Password("secret".to_string())).unwrap();
+        database.account_create("theo", "$argon2id$v=19$m=8,t=1,p=1$c29tZXNhbHQ$AAAAAAAAAAAAAAAAAAAAAA").unwrap().unwrap();
+
+        let mut poll_events = Events::with_capacity(8);
+        let account = loop {
+            match app.work() {
+                Some(Event::AccountChecked(checked)) => break checked.account,
+                Some(event) => panic!("unexpected {event:?}"),
+                None => poll.poll(&mut poll_events, Some(Duration::from_secs(20))).unwrap(),
+            }
+        };
+        assert!(matches!(account, Err(AccountError::WrongPassword)), "{account:?}");
+
+    }
+
+    /// A client is handed over to a base through the database, or to none without a base.
+    #[test]
+    fn handed_over() {
+
+        let mut database = MemoryDatabase::new();
+        let mut app = start(&database);
+        let addr = "10.0.0.7:7".parse().unwrap();
+        assert!(app.hand_over(addr, &7u32, String::new()).is_err());
+        app.pending_requests.insert(addr, PendingRequest {
+            blowfish_key: vec![1; 16],
+            blowfish: Arc::new(Blowfish::new_from_slice(&[1; 16]).unwrap()),
+            request_id: 1,
+        });
+        assert_eq!(app.hand_over(addr, &7u32, String::new()).unwrap(), None);
+
+        database.base_join(&BasePublication {
+            publish_addrs: Box::new(["0.0.0.0/0=203.0.113.7:20017".parse().unwrap()]),
+            peer_addr: "127.0.0.1:1".parse().unwrap(),
+            version: 1,
+        }).unwrap();
+        assert_eq!(app.hand_over(addr, &7u32, String::new()).unwrap(), Some("203.0.113.7:20017".parse().unwrap()));
+
+        let LoginResponse::Success(success) = &app.pending_responses[0].inner else { panic!("no success") };
+        let login = database.login_take(success.login_key, addr.ip()).unwrap().unwrap();
+        assert_eq!(login.blowfish_key, [1; 16]);
+        assert_eq!(login.data, 7u32.to_le_bytes());
+
+    }
 
     /// A client's ping wakes the app, which answers it, then has no event left.
     #[test]
@@ -421,7 +656,7 @@ mod tests {
 
         let mut poll = Poll::new().unwrap();
         let mut poll_events = Events::with_capacity(8);
-        let mut app = App::start(PacketSocket::bind("127.0.0.1:0").unwrap()).unwrap();
+        let mut app = start(&MemoryDatabase::new());
         poll.registry().register(&mut app, Token(0), Interest::READABLE).unwrap();
         assert!(app.work().is_none());
 

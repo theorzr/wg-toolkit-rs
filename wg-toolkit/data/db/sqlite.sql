@@ -36,7 +36,7 @@ CREATE TABLE globals (
 
 -- The connected clients, each on a base.
 CREATE TABLE clients (
-    -- The game's own id of its account.
+    -- Its account.
     account_id INTEGER PRIMARY KEY,
     -- The base it is on, if still alive.
     base_id INTEGER NOT NULL REFERENCES bases (id) ON DELETE CASCADE
@@ -60,4 +60,17 @@ CREATE TABLE logins (
     data BLOB NOT NULL,
     -- When it is no longer awaited, in milliseconds since 1970.
     expires_at INTEGER NOT NULL
+);
+
+-- The accounts the clients log in to.
+CREATE TABLE accounts (
+    -- Never given again.
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    -- Unique whatever its case, so that no player passes for another.
+    name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    -- The hash of the password, with its salt and how it was made, in PHC format.
+    password_hash TEXT NOT NULL,
+    -- What it may do, `default` or `admin`, from its next login:
+    --     UPDATE accounts SET role = 'admin' WHERE name = 'Theo';
+    role TEXT NOT NULL DEFAULT 'default'
 );

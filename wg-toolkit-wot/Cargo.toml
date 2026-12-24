@@ -23,7 +23,6 @@ crossbeam-channel.workspace = true
 blowfish.workspace = true
 rsa.workspace = true
 crc32fast.workspace = true
-argon2 = "0.5"
 
 rusqlite.workspace = true
 
