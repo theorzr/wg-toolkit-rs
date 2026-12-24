@@ -43,6 +43,8 @@ const MAIL_JOINED: u8 = 2;
 const MAIL_LEFT: u8 = 3;
 /// The first byte of an [`AccountMail::Fight`]. Our choice.
 const MAIL_FIGHT: u8 = 4;
+/// The first byte of an [`AccountMail::LoggedInAgain`]. Our choice.
+const MAIL_LOGGED_IN_AGAIN: u8 = 5;
 
 
 /// What calls players' accounts, here and on the other base apps of the cluster, see
@@ -80,6 +82,9 @@ pub enum AccountMail {
         /// The inventory id of the vehicle it fights in.
         vehicle_id: i64,
     },
+    /// Its player logs in again, from another client, as the login app tells once it checked
+    /// its account: the base app of the account kicks the client it has.
+    LoggedInAgain,
 }
 
 impl<'a> AccountCourier<'a> {
@@ -185,6 +190,7 @@ impl AccountMail {
                     vehicle_id: i64::from_le_bytes(vehicle_id),
                 })
             }
+            MAIL_LOGGED_IN_AGAIN => Ok(Self::LoggedInAgain),
             _ => Err(invalid_data("Mail of an unknown kind to an account")),
         }
 
@@ -223,6 +229,7 @@ impl AccountMail {
                 bytes.extend_from_slice(&vehicle_id.to_le_bytes());
                 bytes
             }
+            Self::LoggedInAgain => vec![MAIL_LOGGED_IN_AGAIN],
         }
     }
 
@@ -262,6 +269,9 @@ mod tests {
         let read = AccountMail::from_bytes(&fight.to_bytes()).unwrap();
         assert!(matches!(read, AccountMail::Fight { battle: 3, vehicle_id: -2 }));
         assert!(AccountMail::from_bytes(&[MAIL_FIGHT, 3, 0, 0, 0]).is_err());
+
+        let again = AccountMail::from_bytes(&AccountMail::LoggedInAgain.to_bytes()).unwrap();
+        assert!(matches!(again, AccountMail::LoggedInAgain));
 
         assert!(AccountMail::from_bytes(&[]).is_err());
         assert!(AccountMail::from_bytes(&[9]).is_err());

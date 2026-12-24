@@ -66,6 +66,7 @@ Server emulator and proxy for World of Tanks, installed as the `wot` binary. The
 script model (entities, interfaces, aliases) is loaded dynamically from the game's
 own resources at startup.
 - `app login` and `app base`: a proof of concept server
+  - Accounts with a password, created at a name's first login (`--database`)
   - Hangar with configurable vehicles (`--give-vehicle`)
   - Battles against bots on a configurable map (`--map`)
 - `app login --real-login-app` and `app proxy`: a proxy of the real server, that
@@ -79,7 +80,7 @@ own resources at startup.
   - `tool drive`: extract a vehicle's drive from a game battle replay (`.wotreplay`),
     for the physics' drive harness
   - `tool spawns`: extract each map's spawn slots from game battle replays, as
-    `data/spawn_slots.csv` holds them
+    `data/map/spawn_slots.csv` holds them
 
 The apps link with a hub, `wgtk hub run`, which can run them too, and `wgtk hub gui`
 shows them in a window:

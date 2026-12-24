@@ -4,13 +4,15 @@
 `res_mods` folder so that it outlives the game's updates:
 
     {"servers": [
-        {"short_name": "Home", "address": "192.168.1.10:20016", "login": "Player"},
+        {"short_name": "Home", "address": "192.168.1.10:20016", "login": "Player", "password": "secret"},
         {"short_name": "EU1", "name": "Friend EU1", "address": "203.0.113.7:20016", "public_key": "-----BEGIN PUBLIC KEY-----\n...", "url": "https://example.org/wgtk.json"}
     ]}
 
 As the client's own, in `scripts_config.xml`: a server has a short name, and a name, the
 login screen's, its short name if none. It has the name last logged into it as, its
-`login`, which the login form is filled with, see [`ServerList.remember_login`]. A server
+`login`, which the login form is filled with, and its `password`, as it is, if the player
+had it remembered, see [`ServerList.remember_login`]: the file isn't to be given away
+then. A server
 added from the HTTPS link its host publishes it at keeps that link, its `url`, see
 `published`.
 
@@ -27,7 +29,7 @@ every hook of this part in, see [`install`], the one taking the token above all.
 own, so that the lobby's server switch lists it too, see `PERIPHERY_BASE`: switching
 logs in again with the last login's name and token, which a server must have sent.
 
-A login to one of our servers is by name, never by token, see
+A login to one of our servers is by name and password, never by token, see
 [`ServerList.login_params`]: where the login gives none, the name it last logged in as,
 switching server from the lobby, else the Game Center's player's. A login is an e-mail,
 as the game's servers take: a name, without `@`, is sent as `<name>@wgtk.test`, see
@@ -41,7 +43,7 @@ import re
 import BigWorld
 import ResMgr
 import WGC
-from connection_mgr import ConnectionManager
+from connection_mgr import CONNECTION_METHOD, ConnectionManager
 from debug_utils import LOG_CURRENT_EXCEPTION
 from helpers import dependency
 from predefined_hosts import HOST_AVAILABILITY, _PreDefinedHostList, g_preDefinedHosts
@@ -142,7 +144,7 @@ def dump_servers(servers):
 def save_server(index, short_name, name, address, key):
     """Change the server at this index of the servers file, or add one where there is
     none, of an index below 0; its short name its address if empty, its name and key
-    left out if empty, its login and link kept. Servers are unique by their name, see
+    left out if empty, its login and link kept, see [`keep_login`]. Servers are unique by their name, see
     [`server_name`]: a new one replaces the one of its name, and another of its name is
     removed."""
     servers = read_servers()
@@ -159,9 +161,9 @@ def save_server(index, short_name, name, address, key):
     if not 0 <= index < len(servers):
         index = next((position for position, other in enumerate(servers) if server_name(other) == name), -1)
     if index >= 0:
-        for kept in ('login', 'url'):
-            if servers[index].get(kept):
-                server[kept] = servers[index][kept]
+        if servers[index].get('url'):
+            server['url'] = servers[index]['url']
+        keep_login(server, servers[index])
         servers[index] = server
     else:
         servers.append(server)
@@ -173,10 +175,10 @@ def save_published(url, published):
     """Put the servers published at this link in the servers file, see `published`, in
     place of those it published before and of those of the same name, see
     [`server_name`], where the first of them was, else after the others. Each keeps the
-    login of the one it replaces of its name."""
+    login of the one it replaces of its name, see [`keep_login`]."""
     servers = read_servers()
     names = set(server_name(server) for server in published)
-    logins = {}
+    replaced = {}
     kept = []
     position = None
     for server in servers:
@@ -186,18 +188,25 @@ def save_published(url, published):
             continue
         if position is None:
             position = len(kept)
-        if server.get('login'):
-            logins[name] = server['login']
+        replaced[name] = server
     if position is None:
         position = len(kept)
     added = []
     for server in published:
         server = dict(server, url=url)
-        if server_name(server) in logins:
-            server['login'] = logins[server_name(server)]
+        keep_login(server, replaced.get(server_name(server), {}))
         added.append(server)
     kept[position:position] = added
     write_servers(kept)
+
+
+def keep_login(server, replaced):
+    """Give a server the login of the one it replaces, and its password only if it has the
+    same address: another server isn't to be sent it."""
+    if replaced.get('login'):
+        server['login'] = replaced['login']
+        if replaced.get('password') and replaced.get('address') == server['address']:
+            server['password'] = replaced['password']
 
 
 def server_name(server):
@@ -320,6 +329,8 @@ class ServerList(object):
             return params
         params = dict(params)
         params.pop('token2', None)
+        # By token, the client has the Game Center log in again once refused.
+        params['auth_method'] = CONNECTION_METHOD.BASIC
         try:
             params['login'] = login_email(params.get('login') or _last_name() or _wgc_user_name())
         except Exception:
@@ -329,24 +340,37 @@ class ServerList(object):
 
     def login_name(self, url):
         """The name last logged into the server of this address as, empty if none."""
+        return self.server(url).get('login', '')
+
+    def login_password(self, url):
+        """The password remembered with the server of this address's [`login_name`], empty if
+        none."""
+        return self.server(url).get('password', '')
+
+    def server(self, url):
+        """The server of this address in the servers file, empty if none."""
         for server in read_servers():
             if server.get('address', '').strip() == url:
-                return server.get('login', '')
-        return ''
+                return server
+        return {}
 
-    def remember_login(self, url, name):
-        """Keep the name the server of this address is logged into as, in its `login`,
-        the servers file written without reloading its servers."""
+    def remember_login(self, url, name, password):
+        """Keep the name the server of this address is logged into as, in its `login`, and
+        its password, in its `password`, none kept if empty: the servers file is written
+        without reloading its servers."""
         servers = read_servers()
         for server in servers:
             if server.get('address', '').strip() != url:
                 continue
-            if server.get('login') == name:
+            if server.get('login') == name and server.get('password', '') == password:
                 return
             server['login'] = name
+            server.pop('password', None)
+            if password:
+                server['password'] = password
             if dump_servers(servers):
                 self.modified = _modified(config_path())
-                log('Remembered a login name', url, name)
+                log('Remembered a login', url, name, 'with its password' if password else 'without its password')
             return
 
     def reload(self, hosts):

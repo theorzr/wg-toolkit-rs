@@ -1,6 +1,7 @@
 //! What a base app hands over of a client it places on another, or on itself, as the
 //! app state of its `ClientState`, see [`ClientHandover`]: its player, the globals it is in,
-//! and the battle it goes to fight, if any. A client logging in has none.
+//! and the battle it goes to fight, if any. The login app hands over a client logging in
+//! the same way, only its player.
 
 use std::io;
 
@@ -49,6 +50,11 @@ impl ClientHandover {
             fighter,
             notice,
         }
+    }
+
+    /// A client of this player, just logged in.
+    pub fn logged_in(player: Player) -> Self {
+        Self::new(player, Vec::new(), None, None)
     }
 
     /// Read a hand-over from the app state of a `ClientState`.

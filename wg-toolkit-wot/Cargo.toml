@@ -22,6 +22,9 @@ crossbeam-channel.workspace = true
 blowfish.workspace = true
 rsa.workspace = true
 crc32fast.workspace = true
+argon2 = "0.5"
+
+rusqlite = { version = "0.37", features = ["bundled"] }
 
 flate2.workspace = true
 serde.workspace = true

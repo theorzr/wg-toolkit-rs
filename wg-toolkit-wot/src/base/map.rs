@@ -35,7 +35,7 @@ use super::battle::Team;
 /// standard battles, as `wot tool spawns` extracts them from the game's replays: rows
 /// of `map,team,x,z,yaw`, then how many battles started a vehicle of each class on it,
 /// in the order of [`VehicleClass::ALL`].
-const SPAWN_SLOTS: &str = include_str!("../../data/spawn_slots.csv");
+const SPAWN_SLOTS: &str = include_str!("../../data/map/spawn_slots.csv");
 
 /// How many spaces no battle uses stay loaded, the last used, for the next battles on
 /// them not to wait: our choice, a space taking about 300 MB.

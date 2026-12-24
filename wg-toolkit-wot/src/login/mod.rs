@@ -1,5 +1,6 @@
 //! The login app, logging clients in or forwarding them to the real login app, then
-//! handing them over to a base app, which its hub places them on.
+//! handing them over to a base app, which its hub places them on. Players log in with their
+//! account's password, in the database, see the `account` module.
 
 mod account;
 mod server;
@@ -8,6 +9,9 @@ mod proxy;
 use wgtk::hub::{ClientState, HubLink, Role};
 
 use crate::{app_addr, bind_app, init_tracing, AppLoginArgs, CliResult};
+use crate::database::Database;
+
+use account::AccountChecker;
 
 pub use server::LoginThread;
 pub use proxy::LoginProxy;
@@ -32,7 +36,11 @@ pub fn run(args: AppLoginArgs) -> CliResult<()> {
         let real_encryption_key = args.real.encryption_key()?;
         LoginProxy::new(socket, encryption_key, real_login_app, real_encryption_key, link)?.run();
     } else {
-        LoginThread::new(socket, encryption_key, link, &args.name)?.run();
+        let database = Database::open(&args.database)
+            .map_err(|e| format!("Failed to open the database {}: {e}", args.database.display()))?;
+
+        let account_checker = AccountChecker::start(database, args.role)?;
+        LoginThread::new(socket, encryption_key, link, account_checker)?.run();
     }
 
     Ok(())

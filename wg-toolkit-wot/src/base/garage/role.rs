@@ -1,7 +1,6 @@
 //! The roles of the players, which say the chat commands each may use, see
-//! [`PlayerRole`], as the server is launched with, see [`PlayerRoles`].
+//! [`PlayerRole`]: each account has its own.
 
-use std::collections::HashMap;
 use std::str::FromStr;
 use std::fmt;
 
@@ -37,6 +36,20 @@ pub struct PlayerRoleRule {
     role: PlayerRole,
 }
 
+impl PlayerRoleRule {
+
+    /// The player's name.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Its role.
+    pub fn role(&self) -> PlayerRole {
+        self.role
+    }
+
+}
+
 impl FromStr for PlayerRoleRule {
 
     type Err = String;
@@ -58,47 +71,17 @@ impl FromStr for PlayerRoleRule {
 
 }
 
-/// The role of every player, by name.
-#[derive(Debug)]
-pub struct PlayerRoles {
-    /// The role of the players given none of their own.
-    default_role: PlayerRole,
-    /// The players' own roles, by name.
-    roles: HashMap<String, PlayerRole>,
-}
-
-impl PlayerRoles {
-
-    /// The roles these rules give, the last one counting for a name given several, and
-    /// this one for the other players.
-    pub fn new(default_role: PlayerRole, rules: &[PlayerRoleRule]) -> Self {
-        Self {
-            default_role,
-            roles: rules.iter()
-                .map(|rule| (rule.name.clone(), rule.role))
-                .collect(),
-        }
-    }
-
-    /// The role of the player of this name.
-    pub fn role(&self, name: &str) -> PlayerRole {
-        self.roles.get(name).copied().unwrap_or(self.default_role)
-    }
-
-}
-
 
 #[cfg(test)]
 mod tests {
 
     use super::*;
 
-    /// Named players have their own role, the others the default one.
+    /// A rule gives its role to its name.
     #[test]
-    fn roles_by_name() {
-        let roles = PlayerRoles::new(PlayerRole::Player, &["Theo=dev".parse().unwrap()]);
-        assert_eq!(roles.role("Theo"), PlayerRole::Dev);
-        assert_eq!(roles.role("theo"), PlayerRole::Player);
+    fn rule() {
+        let rule = "Theo=dev".parse::<PlayerRoleRule>().unwrap();
+        assert_eq!((rule.name(), rule.role()), ("Theo", PlayerRole::Dev));
     }
 
     /// A rule needs a name and a role that exists.

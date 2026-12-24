@@ -1,5 +1,6 @@
 //! A World of Tanks server built on wg-toolkit.
 
+mod database;
 mod login;
 mod base;
 mod proxy;
@@ -31,7 +32,7 @@ use wgtk::net::socket::PacketSocket;
 use wgtk::res::fs::ResFilesystem;
 use wgtk::script::{self, Script};
 
-use crate::base::{AdvertiseRule, DebugChannel, PlayerRole, PlayerRoleRule};
+use crate::base::{AdvertiseRule, DebugChannel, PlayerRoleRule};
 
 
 /// World of Tanks server tools.
@@ -100,10 +101,17 @@ pub struct AppLoginArgs {
     pub real_login_app: Option<SocketAddrV4>,
     #[command(flatten)]
     pub real: RealLoginArgs,
-    /// The name of the players logging in without a username, by token, until
-    /// accounts are stored. Not with `--real-login-app`.
-    #[arg(long, default_value = "Player", conflicts_with = "real_login_app")]
-    pub name: String,
+    /// The file of the database the accounts are in, made if missing, the same for every
+    /// login app of the cluster. A player's first login creates its account, with the
+    /// password it gives. Not with `--real-login-app`.
+    #[arg(long, default_value = "wot.sqlite", env = "WGTK_DATABASE", conflicts_with = "real_login_app")]
+    pub database: PathBuf,
+    /// Give the player of this name this role, `player` or `dev`, as `<name>=<role>`: devs
+    /// may use every chat command, `/help` listing each player's. Its account keeps it, once
+    /// created, even started again without this option. Can be repeated. Not with
+    /// `--real-login-app`.
+    #[arg(long, value_name = "NAME=ROLE", conflicts_with = "real_login_app")]
+    pub role: Vec<PlayerRoleRule>,
 }
 
 /// Run a base app.
@@ -312,7 +320,7 @@ pub struct ToolDriveRenderArgs {
 }
 
 /// Extract each map's spawn slots from battle replays of the game's, as the server's
-/// `data/spawn_slots.csv` holds them.
+/// `data/map/spawn_slots.csv` holds them.
 ///
 /// A spawn slot is where the real server starts a vehicle of a random standard battle.
 /// Each team has about 30 slots per map, and each battle uses 15 of them, each vehicle
@@ -340,7 +348,7 @@ pub struct ToolDriveRenderArgs {
 /// it: their rows replace theirs, and the other maps' rows stay. A map no replay was
 /// read of keeps its rows. To update Berlin in the server's table:
 ///
-///   wot tool spawns --version 2.4 --map 105_germany <replays> -o data/spawn_slots.csv
+///   wot tool spawns --version 2.4 --map 105_germany <replays> -o data/map/spawn_slots.csv
 #[derive(Debug, Args)]
 #[command(verbatim_doc_comment)]
 pub struct ToolSpawnsArgs {
@@ -392,14 +400,6 @@ pub struct BaseArgs {
     /// `scripts/item_defs/vehicles/<nation>/list.xml`). Can be repeated.
     #[arg(long)]
     pub give_vehicle: Vec<String>,
-    /// Give the player of this name this role, `player` or `dev`, as `<name>=<role>`: devs
-    /// may use every chat command, `/help` listing each player's. Nothing proves a player's
-    /// name yet: anyone logging in with it has its role. Can be repeated.
-    #[arg(long, value_name = "NAME=ROLE")]
-    pub role: Vec<PlayerRoleRule>,
-    /// The role of the players `--role` doesn't name.
-    #[arg(long, value_enum, default_value_t = PlayerRole::Player)]
-    pub default_role: PlayerRole,
     /// A map random battles are on, by its name in the game's
     /// `scripts/arena_defs/_list_.xml`. Can be repeated: each battle is on one of them,
     /// drawn at random. By default, every map with standard battles but the game's event

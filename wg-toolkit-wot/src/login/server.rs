@@ -1,6 +1,6 @@
 //! The server's login app, logging every client in.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::time::Instant;
 use std::sync::Arc;
@@ -10,26 +10,25 @@ use serde_json::{json, Value as JsonValue};
 use rsa::rand_core::{OsRng, RngCore};
 use rsa::RsaPrivateKey;
 
-use wgtk::hub::{ClientState, HostedState, HubLinkEvent, HUB_POLL};
+use wgtk::hub::{ClientState, HostedId, HostedState, HubLinkEvent, HUB_POLL};
 use wgtk::app::login::element::LoginError;
 use wgtk::net::socket::PacketSocket;
 use wgtk::util::load::LoadMeter;
 use wgtk::app::login;
 
+use crate::base::{AccountMail, ClientHandover, Player};
 use crate::CliResult;
 
-use super::account::account_id;
+use super::account::{AccountChecker, AccountLogin, CheckedLogin};
 use super::LoginLink;
 
 
-/// What the tokens this server gives start with, its player's name following, see
-/// [`login_reply`].
-const TOKEN_PREFIX: &str = "wgtk:";
-/// What a login that is a player's name, not an e-mail, ends with, the name before it:
-/// the client's login form takes e-mails only, and its `wgtk` mod sends a name
+/// What ends the login of a player logging in by name, which the client mod sends
 /// as `<name>@wgtk.test`.
 const NAME_LOGIN_SUFFIX: &str = "@wgtk.test";
 
+
+/// The server's login app, see the module's documentation.
 #[derive(Debug)]
 pub struct LoginThread {
     app: login::App,
@@ -38,18 +37,21 @@ pub struct LoginThread {
     /// How busy it is, as the hub is told.
     load_meter: LoadMeter,
     login_challenges: HashMap<SocketAddr, bool>,
-    /// The name of the players logging in without a username, by token.
-    name: String,
+    /// The check of the clients' accounts.
+    account_checker: AccountChecker,
+    /// Where the clients whose accounts are being checked are.
+    checking: HashSet<SocketAddr>,
 }
 
 impl LoginThread {
 
-    /// The login app, on this socket, its clients placed through this link.
+    /// The login app, on this socket, its clients placed through this link once their
+    /// accounts are checked.
     pub fn new(
         socket: PacketSocket,
         encryption_key: Option<Arc<RsaPrivateKey>>,
         link: LoginLink,
-        name: &str,
+        account_checker: AccountChecker,
     ) -> CliResult<Self> {
 
         let mut app = login::App::new(socket)
@@ -64,7 +66,8 @@ impl LoginThread {
             link,
             load_meter: LoadMeter::new(),
             login_challenges: HashMap::new(),
-            name: name.to_string(),
+            account_checker,
+            checking: HashSet::new(),
         })
 
     }
@@ -102,7 +105,12 @@ impl LoginThread {
 
             }
 
-            self.link.tell_status(self.link.placing_count() as u32, self.load_meter.load());
+            while let Some(checked) = self.account_checker.poll() {
+                self.account_checked(checked);
+            }
+
+            let logging_in = self.checking.len() + self.link.placing_count();
+            self.link.tell_status(logging_in as u32, self.load_meter.load());
 
             let wait_start = Instant::now();
             let event = self.app.poll_until(wait_start + HUB_POLL);
@@ -131,18 +139,11 @@ impl LoginThread {
                         self.app.answer_login_challenge(login.addr);
                     } else {
 
-                        // Answered once a base app hosts the client: it knows of the
-                        // client before the client knows of it.
-                        info!(addr = %login.addr, "Accepted a login, handing the client to a base app");
-                        let name = player_name(&login.request.username, &self.name);
-                        self.place_client(ClientState {
-                            login_key: OsRng.next_u32(),
+                        self.check_account(AccountLogin {
                             addr: login.addr,
                             blowfish_key: login.request.blowfish_key.clone(),
-                            account_id: account_id(&name),
-                            name,
-                            real_base_app: None,
-                            app_state: Vec::new(),
+                            name: player_name(&login.request.username),
+                            password: login.request.password.clone(),
                         });
 
                         // app.answer_login_error(login.addr, LoginError::Banned, "{\"bans\":\"{\\\"expiryTime\\\":1726435530,\\\"reason\\\":\\\"It's the reason\\\"}\"}".to_string());
@@ -162,62 +163,89 @@ impl LoginThread {
 
     }
 
-    /// Have the hub place this client logging in, unless it already is: clients repeat
-    /// their login until answered.
-    fn place_client(&mut self, client: ClientState) {
+    /// Have the account of this client logging in checked, unless its login already is on its
+    /// way: clients repeat their login until answered.
+    fn check_account(&mut self, login: AccountLogin) {
 
-        if self.link.is_placing(|placing| placing.addr == client.addr) {
-            debug!(addr = %client.addr, "Ignored a login: its client is being placed");
+        let addr = login.addr;
+        if self.link.is_placing(|placing| placing.addr == addr) || !self.checking.insert(addr) {
+            debug!(%addr, "Ignored a login: its client is already logging in");
             return;
         }
 
+        info!(%addr, name = login.name, "Checking the account of a client");
+        if !self.account_checker.check(login) {
+            warn!(%addr, "Failed to check an account: the thread checking them stopped");
+            self.checking.remove(&addr);
+            self.app.answer_login_error(addr, LoginError::DatabaseNotReady, String::new());
+        }
+
+    }
+
+    /// The account of a client is checked: have the hub place the client as its player, or
+    /// refuse its login. The client its player already has, if any, is kicked first by its
+    /// base app, whichever it is. It is answered once a base app hosts it, which so knows of the
+    /// client before the client knows of it.
+    fn account_checked(&mut self, checked: CheckedLogin) {
+
+        self.checking.remove(&checked.addr);
+        let account = match checked.account {
+            Ok(account) => account,
+            Err(e) => {
+                self.app.answer_login_error(checked.addr, e, String::new());
+                return;
+            }
+        };
+
+        let again = AccountMail::LoggedInAgain.to_bytes();
+        if let Err(e) = self.link.call(HostedId::Client(account.id), again) {
+            warn!(account_id = account.id, "Failed to have the player's other client kicked: {e}");
+        }
+
+        let player = Player::new(account.id, &account.name, account.role);
+        let client = ClientState {
+            login_key: OsRng.next_u32(),
+            addr: checked.addr,
+            blowfish_key: checked.blowfish_key,
+            account_id: account.id,
+            name: account.name,
+            real_base_app: None,
+            app_state: ClientHandover::logged_in(player).to_bytes(),
+        };
+
+        info!(addr = %client.addr, name = %client.name, account_id = client.account_id, "Accepted a login, handing the client to a base app");
         self.link.place(HostedState::Client(client.clone()), None, client);
 
     }
 
 }
 
-/// The name a client logging in with this username plays as. The client's username is
-/// its login's parameters as JSON: a token this server gave says whose it is, see
-/// [`login_reply`], else its login, a name if it ends with [`NAME_LOGIN_SUFFIX`], else an
-/// e-mail, up to its `@`, else the given one, as a login by the Game Center's token,
-/// which gives none. A username not of JSON is taken as a login.
-fn player_name(username: &str, default: &str) -> String {
+/// The name of the player logging in with this username, empty if it gives none. The
+/// client's username is its login's parameters as JSON, among them its login: a name if it
+/// ends with [`NAME_LOGIN_SUFFIX`], else an e-mail, whose name is up to its `@`. A username
+/// not of JSON is taken as a login.
+fn player_name(username: &str) -> String {
 
     let login = match serde_json::from_str::<JsonValue>(username) {
-        Ok(params) => {
-            let ours = params.get("token2")
-                .and_then(JsonValue::as_str)
-                .and_then(|token| token.strip_prefix(TOKEN_PREFIX))
-                .filter(|name| !name.is_empty());
-            if let Some(name) = ours {
-                return name.to_string();
-            }
-            params.get("login").and_then(JsonValue::as_str).unwrap_or_default().to_string()
-        }
+        Ok(params) => params.get("login").and_then(JsonValue::as_str).unwrap_or_default().to_string(),
         Err(_) => username.to_string(),
     };
 
     let name = match login.strip_suffix(NAME_LOGIN_SUFFIX) {
-        Some(name) => name.trim(),
-        None => login.split('@').next().unwrap_or_default().trim(),
+        Some(name) => name,
+        None => login.split('@').next().unwrap_or_default(),
     };
-    
-    if name.is_empty() {
-        default.to_string()
-    } else {
-        name.to_string()
-    }
+
+    name.trim().to_string()
 
 }
 
-/// What a client logged in as this player is told, as JSON: its name, and a token to log
-/// in again with as it switches server from its garage, see [`player_name`]. It is no
-/// secret: this server checks no login.
+/// What a client logged in as this player is told, as JSON: its name, and the token it
+/// expects to log in again with, empty, as players log in with their password only.
 fn login_reply(name: &str) -> String {
     json!({
         "name": name,
-        "token2": format!("{TOKEN_PREFIX}{name}"),
+        "token2": "",
     }).to_string()
 }
 
@@ -227,20 +255,13 @@ mod tests {
 
     use super::*;
 
+    /// The name is the login's, by e-mail or by name.
     #[test]
-    fn plays_as_its_login_or_its_token() {
-        // A login by e-mail and password.
-        assert_eq!(player_name(r#"{"login": "theo@example.com", "auth_method": "basic"}"#, "Player"), "theo");
-        // A login by name, as the mod sends it.
-        assert_eq!(player_name(r#"{"login": "Theo Rz@wgtk.test"}"#, "Player"), "Theo Rz");
-        // The Game Center's token, which says no login.
-        assert_eq!(player_name(r#"{"login": "", "token2": "518858105:299:267", "auth_method": "token2"}"#, "Player"), "Player");
-        // Our own token, given at the last login, see `login_reply`.
-        let reply = serde_json::from_str::<JsonValue>(&login_reply("theo")).unwrap();
-        let token = reply["token2"].as_str().unwrap();
-        assert_eq!(player_name(&json!({"login": "", "token2": token}).to_string(), "Player"), "theo");
-        // Not JSON.
-        assert_eq!(player_name("theo@example.com", "Player"), "theo");
+    fn player_names() {
+        assert_eq!(player_name(r#"{"login": "theo@example.com", "auth_method": "basic"}"#), "theo");
+        assert_eq!(player_name(r#"{"login": "Theo Rz@wgtk.test"}"#), "Theo Rz");
+        assert_eq!(player_name("theo@example.com"), "theo");
+        assert_eq!(player_name(r#"{"token2": "518858105:299:267"}"#), "");
     }
 
 }

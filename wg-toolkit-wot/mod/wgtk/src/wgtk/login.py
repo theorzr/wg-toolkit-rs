@@ -20,7 +20,10 @@ it stays on the server last logged into.
 The normal form is filled, for each of ours, with the name last logged into it as, kept
 in the servers file, see [`ServerList.remember_login`]: the client keeps one login,
 which logging in by the Game Center clears. It is kept as the player logs in, whether
-the server lets them in or not, so that the form is filled again for another try.
+the server lets them in or not, so that the form is filled again for another try. So is
+the password, if the player checks "remember me", which the client hides once launched by
+the Game Center: the form shows asterisks for it, as the client's, and logs in with it
+unless the player types another, see [`typed_password`].
 """
 
 import BigWorld
@@ -144,6 +147,8 @@ class LoginForms(object):
         self.shown = url
         wgc = getattr(mode, WGC_FORM_FLAG)
         ours = url in g_serverList.urls
+        if ours and (wgc or url != previous):
+            mode._fallbackMode.setRememberPassword(bool(g_serverList.login_password(url)))
         if wgc and ours:
             setattr(mode, WGC_FORM_FLAG, False)
             view.update()
@@ -164,9 +169,20 @@ class LoginForms(object):
     def login(self, mode, login):
         """The login the form of the Game Center's mode shows, `login` by the client:
         the normal form's, for ours, the name last logged into it as."""
-        if getattr(mode, WGC_FORM_FLAG) or self.shown not in g_serverList.urls:
+        if not self.shows_ours(mode):
             return login
         return g_serverList.login_name(self.shown)
+
+    def password(self, mode, password):
+        """The password the form of the Game Center's mode shows, `password` by the client:
+        for ours, asterisks for the one remembered."""
+        if not self.shows_ours(mode):
+            return password
+        return '*' * len(g_serverList.login_password(self.shown))
+
+    def shows_ours(self, mode):
+        """Whether the Game Center's mode shows the normal form, for a server of ours."""
+        return not getattr(mode, WGC_FORM_FLAG) and self.shown in g_serverList.urls
 
 
 def _wgc_mode(view):
@@ -191,11 +207,22 @@ def login_to_ours(mode, user_name, password, url):
         message = _ms(MENU.LOGIN_STATUS_EMPTY_LOGIN)
         mode._view.as_setErrorMessageS(message, INVALID_FIELDS.LOGIN_INVALID)
         return True
+    password = typed_password(url, name, password)
     if not Waiting.isOpened('login'):
         Waiting.show('login')
     mode._loginManager.initiateLogin(name, password, url, False, mode.rememberUser)
-    g_serverList.remember_login(url, name)
+    g_serverList.remember_login(url, name, password if mode.rememberUser else '')
     return True
+
+
+def typed_password(url, name, password):
+    """The password to log into this server of ours with: the form's, or the one remembered
+    for this name if the form still shows its asterisks, empty if none is."""
+    if password.strip('*'):
+        return password
+    if name != g_serverList.login_name(url):
+        return ''
+    return g_serverList.login_password(url)
 
 
 g_loginForms = LoginForms()
@@ -266,3 +293,42 @@ def _wgc_login(original, self):
     except Exception:
         LOG_CURRENT_EXCEPTION()
         return login
+
+
+@HOOKS.override(WgcMode, 'password')
+def _wgc_password(original, self):
+    """The password of the Game Center's mode's form: asterisks for the one remembered, for
+    ours, see [`LoginForms.password`]."""
+    password = original(self)
+    try:
+        return g_loginForms.password(self, password)
+    except Exception:
+        LOG_CURRENT_EXCEPTION()
+        return password
+
+
+@HOOKS.override(WgcMode, 'rememberUser')
+def _wgc_remember_user(original, self):
+    """Whether the Game Center's mode's form has "remember me" checked: as the normal
+    form's, for ours."""
+    if g_loginForms.shows_ours(self):
+        return self._fallbackMode.rememberUser
+    return original(self)
+
+
+@HOOKS.override(WgcMode, 'rememberPassVisible')
+def _wgc_remember_visible(original, self):
+    """Whether the Game Center's mode's form has "remember me": as the normal form, for
+    ours."""
+    if g_loginForms.shows_ours(self):
+        return self._fallbackMode.rememberPassVisible
+    return original(self)
+
+
+@HOOKS.override(WgcMode, 'setRememberPassword')
+def _wgc_set_remember_password(original, self, remember, *args, **kwargs):
+    """The player checking "remember me", or not, in the Game Center's mode's form: the
+    normal form's, for ours."""
+    if g_loginForms.shows_ours(self):
+        return self._fallbackMode.setRememberPassword(remember)
+    return original(self, remember, *args, **kwargs)

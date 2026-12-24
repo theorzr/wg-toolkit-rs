@@ -349,7 +349,23 @@ impl LoginResponse {
             65 => LoginError::BadProtocolVersion,
             67 => LoginError::InvalidUser,
             68 => LoginError::InvalidPassword,
-            // TODO: Implement other variants
+            69 => LoginError::AlreadyLoggedIn,
+            70 => LoginError::BadDigest,
+            71 => LoginError::DatabaseGeneralFailure,
+            72 => LoginError::DatabaseNotReady,
+            73 => LoginError::IllegalCharacters,
+            74 => LoginError::ServerNotReady,
+            75 => LoginError::UpdaterNotReady,
+            76 => LoginError::NoBaseApp,
+            77 => LoginError::BaseAppOverload,
+            78 => LoginError::CellAppOverload,
+            79 => LoginError::BaseAppTimeout,
+            80 => LoginError::BaseAppManagerTimeout,
+            81 => LoginError::DatabaseAppOverload,
+            82 => LoginError::LoginNotAllowed,
+            83 => LoginError::RateLimited,
+            84 => LoginError::Banned,
+            85 => LoginError::ChallengeError,
             code => return Ok(LoginResponse::Unknown(code))
         };
 

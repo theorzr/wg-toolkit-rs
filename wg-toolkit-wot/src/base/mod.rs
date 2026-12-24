@@ -96,19 +96,20 @@ use random_queue::{RandomQueue, RandomQueueCall, RandomQueueOptions, RANDOM_QUEU
 use messenger::{BattleChannel, ChatAction, BROADCAST_UNIT_MESSAGE};
 use garage::contact::{self, REQUEST_USERS_ROSTER_COMMAND};
 use training::{Training, TrainingCall, TrainingRequests};
-use handover::{BattleFighter, ClientHandover};
-use courier::{AccountCourier, AccountMail};
+use handover::BattleFighter;
+use courier::AccountCourier;
 use map::{MapId, MapModes, MapRegistry};
 use garage::account::{self, Garage};
-use garage::role::PlayerRoles;
-use garage::player::Player;
 use ballistics::gun::Gun;
 use debug::DebugChannels;
 use global::GlobalName;
 use garage::shop::Shop;
 
 pub use garage::role::{PlayerRole, PlayerRoleRule};
+pub use handover::ClientHandover;
+pub use courier::AccountMail;
 pub use advertise::AdvertiseRule;
+pub use garage::player::Player;
 pub use debug::DebugChannel;
 
 
@@ -286,8 +287,6 @@ pub struct BaseServer {
     /// The maps battles are on, a random battle's drawn among those played in random
     /// battles, see [`Self::tick_random_queue`].
     maps: MapRegistry,
-    /// The roles of the players logging in.
-    player_roles: PlayerRoles,
     /// Clients the hub handed over, by the login key they will log in with.
     login_clients: HashMap<u32, LoginClient>,
     /// When it next forgets the clients that never logged in, see
@@ -558,7 +557,6 @@ impl BaseServer {
             shop,
             garage,
             maps,
-            player_roles: PlayerRoles::new(args.default_role, &args.role),
             login_clients: HashMap::new(),
             next_forget: Instant::now(),
             players: HashMap::new(),
@@ -665,7 +663,7 @@ impl BaseServer {
                         self.accept_fighter(login.addr, client, fighter);
                     } else {
                         info!(addr = %login.addr, attempt = login.attempt_num, name = %client.player.name, "Logged in");
-                        self.kick(&client.player.name);
+                        self.kick(client.player.id);
                         self.accept_login(login.addr, client);
                     }
 
@@ -788,7 +786,7 @@ impl BaseServer {
         let base_app = match state {
             HostedState::Client(client) => {
 
-                let hosted = login_client(&client, &self.player_roles)
+                let hosted = login_client(&client)
                     .filter(|login_client| self.takes_client(login_client))
                     .map(|login_client| self.login_clients.insert(client.login_key, login_client))
                     .is_some();
@@ -856,6 +854,9 @@ impl BaseServer {
             }
             AccountMail::Fight { battle, vehicle_id } => {
                 self.fight(account_id, battle, vehicle_id);
+            }
+            AccountMail::LoggedInAgain => {
+                self.logged_in_again(account_id);
             }
         }
 
@@ -1403,24 +1404,49 @@ impl BaseServer {
 
         for login_client in absent {
             info!(addr = %login_client.addr, name = %login_client.player.name, "Forgot a client: it never logged in");
-            self.link.gone(HostedId::Client(login_client.player.id));
-            for name in login_client.globals_joined {
-                self.global_gone(name, login_client.player.id);
-            }
+            self.forget_login_client(login_client);
         }
 
     }
 
-    /// Kick the clients playing as this player, logging in again from another: told why,
-    /// then forgotten.
-    fn kick(&mut self, name: &str) {
+    /// Forget a client handed over that isn't to log in anymore, already out of those
+    /// awaited: it is no longer here, nor in its globals.
+    fn forget_login_client(&mut self, login_client: LoginClient) {
+        self.link.gone(HostedId::Client(login_client.player.id));
+        for name in login_client.globals_joined {
+            self.global_gone(name, login_client.player.id);
+        }
+    }
+
+    /// The player of this account id logs in again from another client, on any base app of
+    /// the cluster: the client it has here is kicked, or refused if it hasn't logged in to
+    /// this base app yet.
+    fn logged_in_again(&mut self, account_id: u64) {
+
+        let replaced = self.login_clients
+            .extract_if(|_, login_client| login_client.player.id == account_id)
+            .map(|(_, login_client)| login_client)
+            .collect::<Vec<_>>();
+
+        for login_client in replaced {
+            info!(addr = %login_client.addr, account_id, "Forgot a client: its player logged in again");
+            self.forget_login_client(login_client);
+        }
+
+        self.kick(account_id);
+
+    }
+
+    /// Kick the clients of the player of this account id, logging in again from another:
+    /// told why, then forgotten.
+    fn kick(&mut self, account_id: u64) {
         let kicked = self.players.iter()
-            .filter(|(_, player)| player.name == name)
+            .filter(|(_, player)| player.id == account_id)
             .map(|(&client, _)| client)
             .collect::<Vec<_>>();
         for client in kicked {
             self.kick_client(client, KICKED_LOGGED_IN_AGAIN);
-            info!(%client, name, "Kicked a client: its player logged in again");
+            info!(%client, account_id, "Kicked a client: its player logged in again");
         }
     }
 
@@ -3003,9 +3029,9 @@ fn account_entity_id(account_id: u64) -> EntityId {
     EntityId(FIRST_ACCOUNT_ENTITY_ID.wrapping_add(account_id as u32))
 }
 
-/// The client the hub handed over, if its blowfish key is one. One logging in has the role
-/// its name has here, one handed over by a base app keeps its own.
-fn login_client(client: &ClientState, player_roles: &PlayerRoles) -> Option<LoginClient> {
+/// The client the hub handed over, by a login app or a base app, if its blowfish key is
+/// one.
+fn login_client(client: &ClientState) -> Option<LoginClient> {
 
     if <Blowfish as KeyInit>::new_from_slice(&client.blowfish_key).is_err() {
         warn!(addr = %client.addr, "Refused a client with an invalid blowfish key: {:?}", client.blowfish_key);
@@ -3013,18 +3039,6 @@ fn login_client(client: &ClientState, player_roles: &PlayerRoles) -> Option<Logi
     }
 
     let blowfish_key = Arc::from(client.blowfish_key.as_slice());
-    if client.app_state.is_empty() {
-        return Some(LoginClient {
-            addr: client.addr,
-            blowfish_key,
-            player: Player::new(client.account_id, &client.name, player_roles.role(&client.name)),
-            globals_joined: Vec::new(),
-            fighter: None,
-            notice: None,
-            handed_at: Instant::now(),
-        });
-    }
-
     let handover = match ClientHandover::from_bytes(&client.app_state) {
         Ok(handover) => handover,
         Err(e) => {

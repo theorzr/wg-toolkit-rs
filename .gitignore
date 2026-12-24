@@ -4,3 +4,4 @@ Cargo.lock
 /proxy-dump*
 /*-trace.jsonl*
 /re-work
+/*.sqlite*
