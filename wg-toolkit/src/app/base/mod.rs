@@ -106,7 +106,7 @@ const CLUSTER_RENEW_RETRY: Duration = Duration::from_millis(500);
 /// `AnyEntity` sum type -- entities, methods and properties are all resolved by name (or
 /// exposed id) against that script model at runtime (see [`ScriptDispatch`]), so this
 /// type itself never needs to know about any concrete game's entity types. Schemas
-/// registered with [`Self::register`] give typed access on top, see
+/// registered with [`Self::register_entity`] give typed access on top, see
 /// [`super::entity`].
 ///
 /// Clients, entities and spaces are given as keys, [`ClientKey`], [`EntityKey`] and
@@ -118,7 +118,7 @@ pub struct App {
     /// The scripting model for this app, and its per entity-type dispatch tables
     /// computed from it at construction time.
     dispatch: ScriptDispatch,
-    /// The registered entity schemas, see [`Self::register`].
+    /// The registered entity schemas, see [`Self::register_entity`].
     entity_schemas: Registry,
     /// The registered component schemas, see [`Self::register_component`].
     component_schemas: Registry,
@@ -282,7 +282,7 @@ impl App {
     /// Bind a schema to its entity type of the loaded script, checking every member it
     /// declares, see [`super::entity`]. Its entities can then be created, viewed
     /// through it with [`Self::entity`], and their calls decoded with [`Self::decode`].
-    pub fn register<T: EntitySchema>(&mut self) -> Result<(), BindError> {
+    pub fn register_entity<T: EntitySchema>(&mut self) -> Result<(), BindError> {
         self.entity_schemas.register::<T>(&self.dispatch)
     }
 
@@ -724,7 +724,6 @@ impl Element<()> for SkippedEntityMethod {
 
 }
 
-
 // ============= //
 //    CLIENTS    //
 // ============= //
@@ -1015,7 +1014,6 @@ struct ClientState {
     /// When it was last heard from, see [`CLIENT_TIMEOUT`].
     heard: Instant,
 }
-
 
 // ============== //
 //    ENTITIES    //
@@ -1539,7 +1537,6 @@ fn visible_properties(state: &EntityState, dispatch: &EntityDispatch, own: bool,
 
 }
 
-
 // ============ //
 //    SPACES    //
 // ============ //
@@ -1917,7 +1914,6 @@ pub struct CellPlayerInit<D, C> {
     /// Its static components' cell-hosted, client-visible properties, as one dict.
     pub components_data: C,
 }
-
 
 // =============== //
 //    WITNESSES    //
@@ -2501,7 +2497,6 @@ const NO_ALIAS: u8 = 255;
 /// What entity creations carry before their position, always this in captures, see
 /// [`client::element::CreateEntity::resource_name`].
 const RESOURCE_NAME: &str = "bw.default";
-
 
 // ============= //
 //    CLUSTER    //

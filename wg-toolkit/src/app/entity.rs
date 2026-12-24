@@ -50,7 +50,6 @@ pub use paste::paste as __paste;
 /// A step of a path into a property's value, see `set_<property>_at`.
 pub use super::client::element::EntityPropertyPathStep as PathStep;
 
-
 // ============ //
 //    VALUES    //
 // ============ //
@@ -345,7 +344,6 @@ impl_args!(A0 a0, A1 a1, A2 a2, A3 a3, A4 a4, A5 a5, A6 a6, A7 a7, A8 a8, A9 a9,
 impl_args!(A0 a0, A1 a1, A2 a2, A3 a3, A4 a4, A5 a5, A6 a6, A7 a7, A8 a8, A9 a9, A10 a10, A11 a11, A12 a12, A13 a13, A14 a14);
 impl_args!(A0 a0, A1 a1, A2 a2, A3 a3, A4 a4, A5 a5, A6 a6, A7 a7, A8 a8, A9 a9, A10 a10, A11 a11, A12 a12, A13 a13, A14 a14, A15 a15);
 
-
 // ============= //
 //    SCHEMAS    //
 // ============= //
@@ -604,7 +602,6 @@ fn describe(ty: &Ty) -> String {
     }
 }
 
-
 // ========== //
 //    KEYS    //
 // ========== //
@@ -762,8 +759,6 @@ impl<C> fmt::Debug for ComponentKey<C> {
         write!(f, "ComponentKey({}, {:?})", self.entity, self.slot)
     }
 }
-
-
 
 // =========== //
 //    VIEWS    //
@@ -1229,7 +1224,6 @@ impl EntityComponents<'_> {
 
 }
 
-
 // =================== //
 //    ENCODED CALLS    //
 // =================== //
@@ -1331,7 +1325,6 @@ impl RawEncoder<'_> {
     }
 
 }
-
 
 // ================ //
 //    COMPONENTS    //
@@ -1610,8 +1603,6 @@ pub(super) fn create_entity_node(entity_id: u32, node: u16) -> NrlMessage {
         },
     }
 }
-
-
 
 // ============ //
 //    MACROS    //

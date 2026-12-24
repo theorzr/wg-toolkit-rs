@@ -11,13 +11,13 @@ use wgtk::app::base;
 
 /// Register every schema of this module with the given app.
 pub fn register(app: &mut base::App) -> Result<(), BindError> {
-    app.register::<Account>()?;
-    app.register::<Avatar>()?;
-    app.register::<Vehicle>()?;
-    app.register::<AvatarInfo>()?;
-    app.register::<AreaDestructibles>()?;
-    app.register::<DebugDrawEntity>()?;
-    app.register::<TeamInfo>()?;
+    app.register_entity::<Account>()?;
+    app.register_entity::<Avatar>()?;
+    app.register_entity::<Vehicle>()?;
+    app.register_entity::<AvatarInfo>()?;
+    app.register_entity::<AreaDestructibles>()?;
+    app.register_entity::<DebugDrawEntity>()?;
+    app.register_entity::<TeamInfo>()?;
     app.register_component::<AvatarVehiclesInfo>()?;
     app.register_component::<OwnVehicle>()?;
     app.register_component::<GunMarkerComponent>()?;

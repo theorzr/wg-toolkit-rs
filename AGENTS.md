@@ -63,6 +63,9 @@ Split long impls into sections with plain ASCII comments, and sort within each s
 // -- Its shells --
 ```
 
+A banner between the parts of a file (`// ===== //`, its title, `// ===== //`) has a single
+blank line before it, not two.
+
 Never use box-drawing characters for section comments. They're fine in diagrams inside
 doc comments' `text` blocks.
 
