@@ -2009,7 +2009,7 @@ macro_rules! entity_schema {
     ) => { $crate::app::entity::__paste! {
         $crate::struct_codec! {
             #[doc = concat!("The cluster properties of `", stringify!($name), "`, moved with it.")]
-            #[derive(Debug, Default)]
+            #[derive(Debug)]
             $vis struct [<$name State>] {
                 $( $(#[$prop_meta])* pub $prop: $ty, )*
             }

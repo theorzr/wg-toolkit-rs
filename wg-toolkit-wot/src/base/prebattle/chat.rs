@@ -28,7 +28,6 @@ use std::io;
 use wgtk::pickle::Value as PickleValue;
 use wgtk::app::entity::Bytes;
 use wgtk::db::AccountId;
-use wgtk::struct_codec;
 
 use crate::base::messenger::{
     self, ChatAction, BROADCAST_UNIT_MESSAGE, DEINIT_UNIT_CHAT, INIT_UNIT_CHAT,
@@ -36,7 +35,7 @@ use crate::base::messenger::{
 };
 use crate::base::courier::AccountCourier;
 use crate::base::garage::player::Player;
-use crate::game::schema;
+use crate::res::schema;
 
 use super::{unix_now, PrebattleType};
 
@@ -46,31 +45,53 @@ use super::{unix_now, PrebattleType};
 const HISTORY_LEN: usize = 20;
 
 
-struct_codec! {
-    /// A prebattle's chat: its last messages.
-    #[derive(Debug, Clone, Default)]
-    pub struct PrebattleChat {
-        /// Its last messages, oldest first.
-        history: Vec<PrebattleChatMessage>,
-    }
+/// A prebattle's chat: its last messages.
+#[derive(Debug, Clone, Default)]
+pub struct PrebattleChat {
+    /// Its last messages, oldest first.
+    history: Vec<PrebattleChatMessage>,
 }
 
-struct_codec! {
-    /// A message in a prebattle's chat.
-    #[derive(Debug, Clone)]
-    struct PrebattleChatMessage {
-        /// When it was sent, in seconds since the Unix epoch.
-        sent: f64,
-        /// The account id of who sent it.
-        sender_id: AccountId,
-        /// The name of who sent it.
-        sender_name: String,
-        /// Its text.
-        text: String,
-    }
+/// A message in a prebattle's chat.
+#[derive(Debug, Clone)]
+struct PrebattleChatMessage {
+    /// When it was sent, in seconds since the Unix epoch.
+    sent: f64,
+    /// The account id of who sent it.
+    sender_id: AccountId,
+    /// The name of who sent it.
+    sender_name: String,
+    /// Its text.
+    text: String,
 }
 
 impl PrebattleChat {
+
+    /// The chat of these last messages, moved with its prebattle.
+    pub fn from_state(messages: Vec<schema::PrebattleMessageState>) -> Self {
+        Self {
+            history: messages.into_iter()
+                .map(|message| PrebattleChatMessage {
+                    sent: message.sent,
+                    sender_id: message.sender_id,
+                    sender_name: message.sender_name,
+                    text: message.text,
+                })
+                .collect(),
+        }
+    }
+
+    /// Its last messages, to move it with its prebattle.
+    pub fn state(&self) -> Vec<schema::PrebattleMessageState> {
+        self.history.iter()
+            .map(|message| schema::PrebattleMessageState {
+                sent: message.sent,
+                sender_id: message.sender_id,
+                sender_name: message.sender_name.clone(),
+                text: message.text.clone(),
+            })
+            .collect()
+    }
 
     /// Set up the chat of a prebattle of this type for the account of this account id
     /// joining it, with the chat's history.

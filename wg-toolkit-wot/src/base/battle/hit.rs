@@ -8,9 +8,9 @@ use glam::Vec3;
 use wgtk::app::entity::EntityId;
 
 use crate::base::ballistics::impact::{ShellImpact, ShellExplosion, ShellOutcome};
-use crate::game::collision::VehicleIntersection;
+use crate::res::collision::VehicleIntersection;
 use crate::base::ballistics::shot::Shot;
-use crate::game::schema;
+use crate::res::schema;
 
 
 /// The `VEHICLE_HIT_FLAGS` of a shell piercing a vehicle, as captured: a direct

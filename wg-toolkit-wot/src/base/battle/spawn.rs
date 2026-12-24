@@ -8,8 +8,8 @@ use glam::{Vec2, Vec3};
 
 use wgtk::space::terrain::Terrain;
 
-use crate::game::arena_def::{ArenaTypeDef, Spawn};
-use crate::game::item_def::VehicleClass;
+use crate::res::arena_def::{ArenaTypeDef, Spawn};
+use crate::res::item_def::VehicleClass;
 use crate::base::map::{Map, SpawnSlot};
 
 use super::team::Team;

@@ -15,7 +15,7 @@
 //! Its clients run its delay and its step's progress on from where they were told,
 //! by its state.
 
-use crate::game::item_def::OverheatStacksDef;
+use crate::res::item_def::OverheatStacksDef;
 
 
 /// `OVERHEAT_GAIN_STATE`: what a heated shot does, see the module's documentation.

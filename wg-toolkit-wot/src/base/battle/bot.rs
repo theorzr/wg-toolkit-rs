@@ -32,7 +32,7 @@ use glam::{Vec3, Vec4};
 
 use crate::base::physics::{wrap_angle, GunDispersion, MovementFlags, Vehicle, VehicleId, World};
 use crate::base::debug::{self, DebugChannel, DebugPlace};
-use crate::game::collision::VehiclePart;
+use crate::res::collision::VehiclePart;
 use crate::base::TICK;
 
 

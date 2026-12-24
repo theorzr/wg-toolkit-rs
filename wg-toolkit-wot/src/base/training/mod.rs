@@ -18,11 +18,10 @@
 //! A draining base app moves the global to another one with its list. If no other one takes
 //! it, it keeps it, or drops it once its list is empty, the next call then hosting it again.
 //!
-//! [`TrainingCluster`]: cluster::TrainingCluster
+//! [`TrainingCluster`]: crate::res::schema::TrainingCluster
 //! [`App::call_global`]: wgtk::app::base::App::call_global
 //! [`App::follow_global`]: wgtk::app::base::App::follow_global
 
-pub mod cluster;
 mod request;
 
 use std::collections::HashMap;
@@ -36,10 +35,9 @@ use wgtk::app::entity::EntityId;
 use wgtk::db::AccountId;
 
 use crate::base::garage::account;
+use crate::res::schema;
 
 use super::prebattle::{PrebattleListing, PrebattleType};
-
-use cluster::TrainingState;
 
 pub use request::TrainingRequests;
 
@@ -64,7 +62,7 @@ pub struct Training {
 impl Training {
 
     /// The list in this state, moved from the draining base app that hosted it.
-    pub fn from_state(state: TrainingState) -> Self {
+    pub fn from_state(state: schema::TrainingState) -> Self {
         let mut training = Self::default();
         for listing in state.listings {
             training.listed(listing);
@@ -73,8 +71,8 @@ impl Training {
     }
 
     /// Its state, to move it to another base app.
-    pub fn state(&self) -> TrainingState {
-        TrainingState {
+    pub fn state(&self) -> schema::TrainingState {
+        schema::TrainingState {
             listings: self.listings.values().cloned().collect(),
         }
     }
@@ -175,7 +173,7 @@ mod tests {
 
         let mut data = Vec::new();
         training.state().write(&mut data).unwrap();
-        let mut moved = Training::from_state(TrainingState::read(&mut &data[..]).unwrap());
+        let mut moved = Training::from_state(schema::TrainingState::read(&mut &data[..]).unwrap());
         assert_eq!(moved.ids(), [created]);
         assert_eq!(moved.closed(created), None);
         assert!(moved.is_empty());

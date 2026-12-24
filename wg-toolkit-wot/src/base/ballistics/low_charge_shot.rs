@@ -10,7 +10,7 @@
 //!   empty            no shell left, or none loading yet
 //! ```
 
-use crate::game::item_def::LowChargeShotDef;
+use crate::res::item_def::LowChargeShotDef;
 
 use super::gun::GunReload;
 

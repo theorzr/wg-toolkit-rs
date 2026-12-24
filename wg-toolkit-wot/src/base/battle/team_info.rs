@@ -7,7 +7,7 @@ use glam::Vec3;
 use wgtk::app::entity::{Audience, ComponentKey, EntityId, EntityKey};
 use wgtk::app::base::{self, ClientKey, EntityInit, SpaceKey, Visibility};
 
-use crate::game::schema;
+use crate::res::schema;
 
 use super::team::Team;
 

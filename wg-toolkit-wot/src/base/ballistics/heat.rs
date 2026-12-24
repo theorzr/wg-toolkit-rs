@@ -10,7 +10,7 @@
 //!   too hot         overheated: it fires not until cooled to its off temperature
 //! ```
 
-use crate::game::item_def::GunHeatDef;
+use crate::res::item_def::GunHeatDef;
 
 
 /// A gun that heats as it fires, see the module's documentation.
@@ -271,7 +271,7 @@ impl GunHeat {
 #[cfg(test)]
 mod tests {
 
-    use crate::game::item_def::{GunOverheatDef, GunThermalStateDef};
+    use crate::res::item_def::{GunOverheatDef, GunThermalStateDef};
 
     use super::*;
 

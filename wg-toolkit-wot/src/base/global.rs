@@ -24,7 +24,7 @@
 //! player goes, and whom to keep while draining. It also follows them, see
 //! [`App::follow_global`]: the players here in one that is lost are out of it.
 //!
-//! [`AccountCluster::Joined`]: crate::game::schema::AccountCluster::Joined
+//! [`AccountCluster::Joined`]: crate::res::schema::AccountCluster::Joined
 //! [`App::move_client`]: wgtk::app::base::App::move_client
 //! [`App::call_global`]: wgtk::app::base::App::call_global
 //! [`App::follow_global`]: wgtk::app::base::App::follow_global
@@ -143,7 +143,7 @@ impl SimpleCodec for GlobalName {
 #[cfg(test)]
 mod tests {
 
-    use crate::game::schema;
+    use crate::res::schema;
 
     use super::*;
 

@@ -20,7 +20,7 @@
 //!
 //! [`Shot::impact`]: super::shot::Shot::impact
 
-use crate::game::item_def::{ShellKind, ShotDef};
+use crate::res::item_def::{ShellKind, ShotDef};
 
 
 /// How a kinetic shell's penetration follows its speed, by De Marre's formula: as its

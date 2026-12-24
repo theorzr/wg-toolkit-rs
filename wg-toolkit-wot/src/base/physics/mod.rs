@@ -198,7 +198,7 @@ use wgtk::space::terrain::GroundKind;
 use wgtk::space::Space;
 
 use crate::base::debug::{self, DebugChannel, DebugPlace};
-use crate::game::item_def::{AimingDef, MobilityDef};
+use crate::res::item_def::{AimingDef, MobilityDef};
 
 use self::body::{blocking, HullStep, HullTick, CONTACT_MARGIN, CONTACT_PASSES, SUBSTEPS};
 use self::collision::{hold_apart, touching, HullPose, HullSolid, HullTouching};
@@ -1384,7 +1384,7 @@ mod tests {
 
     use wgtk::space::statics::{StaticBodyKind, Statics};
 
-    use crate::game::item_def::{HullAimingDef, HullPitchDef, PitchCurve};
+    use crate::res::item_def::{HullAimingDef, HullPitchDef, PitchCurve};
 
     use super::fixture::{blocks, chieftain, chieftain_aiming, chieftain_mobility, slope, GUN_HEIGHT};
     use super::*;

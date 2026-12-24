@@ -15,8 +15,8 @@
 
 use wgtk::app::entity::EntityId;
 
-use crate::game::item_def::TargetDesignatorDef;
-use crate::game::schema;
+use crate::res::item_def::TargetDesignatorDef;
+use crate::res::schema;
 
 
 /// Where a vehicle's laser target designator is, numbered as the clients know them,

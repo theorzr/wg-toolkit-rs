@@ -24,8 +24,8 @@ use glam::Vec2;
 use wgtk::res::fs::ResFilesystem;
 use wgtk::space::Space;
 
-use crate::game::arena_def::{ArenaGameplay, ArenaTypeDef};
-use crate::game::item_def::{invalid, VehicleClass};
+use crate::res::arena_def::{ArenaGameplay, ArenaTypeDef};
+use crate::res::item_def::{invalid, VehicleClass};
 use crate::CliResult;
 
 use super::battle::Team;

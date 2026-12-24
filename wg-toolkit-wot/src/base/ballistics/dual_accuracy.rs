@@ -10,7 +10,7 @@
 //!   then        cooled: its own dispersion, NOT_ACTIVE, until its next shell
 //! ```
 
-use crate::game::item_def::DualAccuracyDef;
+use crate::res::item_def::DualAccuracyDef;
 
 
 /// Whether a gun of two accuracies disperses more, as `DUAL_ACCURACY_STATE`.

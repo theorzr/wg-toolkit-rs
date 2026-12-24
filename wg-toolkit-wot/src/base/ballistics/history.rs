@@ -22,7 +22,7 @@ use glam::Vec3;
 
 use wgtk::app::entity::EntityId;
 
-use crate::game::collision::VehiclePart;
+use crate::res::collision::VehiclePart;
 use crate::base::TICK;
 
 use super::shot::ShotTarget;

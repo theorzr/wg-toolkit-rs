@@ -170,7 +170,7 @@
 
 use wgtk::space::terrain::GroundKind;
 
-use crate::game::item_def::GeneralWheels;
+use crate::res::item_def::GeneralWheels;
 
 use super::{approach, Hull, MovementFlags, GRAVITY, REST_SPEED};
 
@@ -722,7 +722,7 @@ mod tests {
 
     use wgtk::space::Space;
 
-    use crate::game::item_def::MobilityDef;
+    use crate::res::item_def::MobilityDef;
 
     use super::super::fixture::{chieftain, chieftain_mobility, ebr, slope, tick};
     use super::super::{wrap_angle, Rubble, GRAVITY};

@@ -8,7 +8,7 @@
 //!   cooldown   reloading, until its reload time is over
 //! ```
 
-use crate::game::item_def::SecondaryGunDef;
+use crate::res::item_def::SecondaryGunDef;
 
 use super::gun::GunReload;
 
@@ -173,7 +173,7 @@ mod tests {
 
     use glam::Vec3;
 
-    use crate::game::item_def::{SecondaryGunKind, ShellKind};
+    use crate::res::item_def::{SecondaryGunKind, ShellKind};
 
     use super::super::fixture::shot;
     use super::*;

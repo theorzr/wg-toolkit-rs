@@ -304,7 +304,7 @@ use wgtk::space::statics::{StaticBodyKind, StaticTriangle};
 use wgtk::space::Space;
 
 use crate::base::debug::{self, DebugChannel};
-use crate::game::item_def::MobilityDef;
+use crate::res::item_def::MobilityDef;
 
 use super::contact::{tyre_reach_toward, tyre_reach, tyre_edge, HullContact, HullContactShape, MAX_CONTACTS};
 use super::{approach, Hull, Rubble, GRAVITY};

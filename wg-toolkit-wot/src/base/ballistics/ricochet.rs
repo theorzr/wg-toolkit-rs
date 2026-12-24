@@ -33,7 +33,7 @@ use rand::Rng;
 
 use wgtk::space::terrain::GroundKind;
 
-use crate::game::item_def::{ShellKind, ShotDef};
+use crate::res::item_def::{ShellKind, ShotDef};
 
 
 /// The share of what of its velocity goes into armour a shell bounces back at, see

@@ -10,7 +10,7 @@ use wgtk::app::base;
 use crate::base::ballistics::shot::{Shot, ShotLanding, ShotObstacles, ShotPiece};
 use crate::base::ballistics::history::ShotTargetHistory;
 use crate::base::NO_PREFAB_EFFECTS;
-use crate::game::schema;
+use crate::res::schema;
 
 
 /// The gun index of `showShooting` for all of a vehicle's barrels at once, as

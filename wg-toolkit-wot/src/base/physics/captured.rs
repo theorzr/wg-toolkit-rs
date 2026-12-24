@@ -37,9 +37,9 @@ use glam::{Quat, Vec2, Vec3};
 use wgtk::res::fs::ResFilesystem;
 use wgtk::space::Space;
 
-use crate::game::item_def::{self, AimingDef, MobilityDef, RechargeableNitroDef, VehicleDef};
-use crate::game::arena_def::{self, ArenaGameplay};
-use crate::game::item_descr::VehicleDescr;
+use crate::res::item_def::{self, AimingDef, MobilityDef, RechargeableNitroDef, VehicleDef};
+use crate::res::arena_def::{self, ArenaGameplay};
+use crate::res::item_descr::VehicleDescr;
 
 use crate::base::TICK;
 

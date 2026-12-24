@@ -26,7 +26,7 @@ use wgtk::app::entity::{Bytes, EntityKey};
 use wgtk::db::AccountId;
 use wgtk::app::base;
 
-use crate::game::schema;
+use crate::res::schema;
 
 use super::courier::AccountCourier;
 

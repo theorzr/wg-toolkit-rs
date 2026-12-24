@@ -19,9 +19,9 @@ use wgtk::net::codec::SimpleCodec;
 use wgtk::util::load::LoadMeter;
 use wgtk::app::login;
 
-use crate::base::{ClientHandover, Player};
 use crate::database::WotDatabase;
-use crate::game::schema;
+use crate::base::Player;
+use crate::res::schema;
 use crate::CliResult;
 
 use super::account::{AccountChecker, AccountLogin, CheckedLogin};
@@ -251,8 +251,16 @@ impl LoginThread {
         }
 
         let player = Player::new(account.id, &account.name, account.role);
+        let state = schema::ClientState {
+            player,
+            settings,
+            garage,
+            globals_joined: Vec::new(),
+            fighter: None,
+            notice: None,
+        };
         let mut app_state = Vec::new();
-        if let Err(e) = ClientHandover::logged_in(player, settings, garage).write(&mut app_state) {
+        if let Err(e) = state.write(&mut app_state) {
             warn!(account_id = %account.id, "Refused a login: failed to write what is handed over: {e}");
             self.app.answer_login_error(checked.addr, LoginError::DatabaseNotReady, String::new());
             return;

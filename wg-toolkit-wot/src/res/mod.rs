@@ -1,4 +1,4 @@
-//! The game's own definitions and data, as the apps need them.
+//! The mirror of the game's own resources, its definitions and data, as the apps need them.
 
 pub mod account_command;
 pub mod item_descr;

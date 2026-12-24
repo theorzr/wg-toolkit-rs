@@ -13,8 +13,8 @@
 //! the server's commands, adding bots say.
 //!
 //! Each prebattle is a global of its own, `prebattle:<id>`, on the least loaded base app
-//! when it is created, see the `global` module: its first call creates it, and those of
-//! its players' base apps follow, see [`PrebattleCluster`]. When its base app drains, it
+//! when it is created, see [`GlobalName`]: its first call creates it, and those of
+//! its players' base apps follow, see [`schema::PrebattleCluster`]. When its base app drains, it
 //! moves whole to another one. Its players are known by their account id, and what they
 //! are told goes to their accounts wherever they are, see [`AccountCourier`]. It tells the
 //! `training` global what its kind's list shows of it, see [`PrebattleListing`].
@@ -25,7 +25,6 @@
 //! battle are away from it, and come back to it with their new account, see
 //! [`Prebattle::rejoin`].
 
-pub mod cluster;
 mod chat;
 
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -42,21 +41,19 @@ use wgtk::net::codec::SimpleCodec;
 use wgtk::res::fs::ResFilesystem;
 use wgtk::db::AccountId;
 
-use crate::base::battle::{ArenaBonusType, ArenaGuiType, PlacedBot, PlacedLineup, Team};
 use crate::base::messenger::{ChatAction, BROADCAST_UNIT_MESSAGE};
+use crate::base::battle::{ArenaBonusType, ArenaGuiType, Team};
 use crate::base::chat_command::{ChatCommand, ChatCommandLine};
-use crate::game::account_command::{RES_FAILURE, RES_SUCCESS};
-use crate::game::item_descr::VehicleDescr;
+use crate::res::account_command::{RES_FAILURE, RES_SUCCESS};
 use crate::base::garage::role::PlayerRole;
+use crate::res::item_descr::VehicleDescr;
 use crate::base::courier::AccountCourier;
 use crate::base::garage::player::Player;
-use crate::game::item_def::VehicleDef;
+use crate::res::item_def::VehicleDef;
 use crate::base::account_entity_id;
-use crate::game::schema;
+use crate::base::GlobalName;
+use crate::res::schema;
 
-use super::global::GlobalName;
-
-use cluster::PrebattleCluster;
 use chat::PrebattleChat;
 
 
@@ -80,29 +77,27 @@ const COMMANDS: [ChatCommand; 1] = [
 /// How the `/bot` chat command is written, told to those writing it wrong.
 const BOT_COMMAND_USAGE: &str = "Usage: /bot add <team> [<nation>:<name>]";
 
-struct_codec! {
-    /// A prebattle.
-    #[derive(Debug, Clone)]
-    pub struct Prebattle {
-        /// Its id, the client's prebattle id.
-        pub id: EntityId,
-        /// Its kind.
-        pub prebattle_type: PrebattleType,
-        /// What its creator chose for it.
-        pub settings: PrebattleSettings,
-        /// When it was created, in seconds since the Unix epoch.
-        pub created: f64,
-        /// Its creator's player.
-        pub creator: Player,
-        /// Those in it, its creator first.
-        pub members: Vec<PrebattleMember>,
-        /// Each team's state, team one's first.
-        team_states: [PrebattleTeamState; 2],
-        /// The number the next bot added is named after.
-        next_bot: u32,
-        /// Its chat.
-        chat: PrebattleChat,
-    }
+/// A prebattle.
+#[derive(Debug, Clone)]
+pub struct Prebattle {
+    /// Its id, the client's prebattle id.
+    pub id: EntityId,
+    /// Its kind.
+    pub prebattle_type: PrebattleType,
+    /// What its creator chose for it.
+    pub settings: PrebattleSettings,
+    /// When it was created, in seconds since the Unix epoch.
+    pub created: f64,
+    /// Its creator's player.
+    pub creator: Player,
+    /// Those in it, its creator first.
+    pub members: Vec<PrebattleMember>,
+    /// Each team's state, team one's first.
+    team_states: [PrebattleTeamState; 2],
+    /// The number the next bot added is named after.
+    next_bot: u32,
+    /// Its chat.
+    chat: PrebattleChat,
 }
 
 enum_codec! {
@@ -280,29 +275,27 @@ pub enum PrebattleCommandOutcome {
     Refused(&'static str),
 }
 
-struct_codec! {
-    /// A member of a prebattle, a player or a bot.
-    #[derive(Debug, Clone)]
-    pub struct PrebattleMember {
-        /// Its id in the prebattle: its account's, or one spared for a bot.
-        pub id: EntityId,
-        /// Who plays it.
-        pub control: PrebattleMemberControl,
-        /// Its player, a bot's being its own name and its id as account id.
-        pub player: Player,
-        /// Where it is in the prebattle.
-        pub roster: PrebattleRoster,
-        /// Its state in the prebattle.
-        pub state: PrebattleAccountState,
-        /// What it may do in the prebattle.
-        pub roles: PrebattleRoles,
-        /// When it joined, in seconds since the Unix epoch.
-        pub joined: f64,
-        /// The inventory id of the vehicle it readied with last, if any.
-        pub vehicle_id: Option<i64>,
-        /// That vehicle's descriptor, empty without one.
-        pub vehicle_descr: Vec<u8>,
-    }
+/// A member of a prebattle, a player or a bot.
+#[derive(Debug, Clone)]
+pub struct PrebattleMember {
+    /// Its id in the prebattle: its account's, or one spared for a bot.
+    pub id: EntityId,
+    /// Who plays it.
+    pub control: PrebattleMemberControl,
+    /// Its player, a bot's being its own name and its id as account id.
+    pub player: Player,
+    /// Where it is in the prebattle.
+    pub roster: PrebattleRoster,
+    /// Its state in the prebattle.
+    pub state: PrebattleAccountState,
+    /// What it may do in the prebattle.
+    pub roles: PrebattleRoles,
+    /// When it joined, in seconds since the Unix epoch.
+    pub joined: f64,
+    /// The inventory id of the vehicle it readied with last, if any.
+    pub vehicle_id: Option<i64>,
+    /// That vehicle's descriptor, empty without one.
+    pub vehicle_descr: Vec<u8>,
 }
 
 enum_codec! {
@@ -478,6 +471,35 @@ impl SimpleCodec for PrebattleRoles {
 
 impl Prebattle {
 
+    /// The prebattle of this id in this state, moved from the draining base app that hosted it.
+    pub fn from_state(id: EntityId, state: schema::PrebattleState) -> Self {
+        Self {
+            id,
+            prebattle_type: state.prebattle_type,
+            settings: state.settings,
+            created: state.created,
+            creator: state.creator,
+            members: state.members.into_iter().map(PrebattleMember::from_state).collect(),
+            team_states: state.team_states,
+            next_bot: state.next_bot,
+            chat: PrebattleChat::from_state(state.messages),
+        }
+    }
+
+    /// Its state, to move it to another base app.
+    pub fn state(&self) -> schema::PrebattleState {
+        schema::PrebattleState {
+            prebattle_type: self.prebattle_type,
+            settings: self.settings.clone(),
+            created: self.created,
+            creator: self.creator.clone(),
+            members: self.members.iter().map(PrebattleMember::state).collect(),
+            team_states: self.team_states,
+            next_bot: self.next_bot,
+            messages: self.chat.state(),
+        }
+    }
+
     /// The prebattle of this id and kind that a player creates from its account, with the
     /// settings it chose: the player is in it, where its kind puts its creator, and told so.
     pub fn create(
@@ -600,33 +622,33 @@ impl Prebattle {
         }
     }
 
-    /// A call from the base app of one of its players, see [`PrebattleCluster`], answered
+    /// A call from the base app of one of its players, see [`schema::PrebattleCluster`], answered
     /// here. What follows it.
     pub fn call(
         &mut self,
         courier: &mut AccountCourier<'_>,
         fs: &ResFilesystem,
-        call: PrebattleCluster,
+        call: schema::PrebattleCluster,
     ) -> io::Result<PrebattleCallOutcome> {
         match call {
-            PrebattleCluster::Create { .. } => {
+            schema::PrebattleCluster::Create { .. } => {
                 warn!(prebattle = %self.id, "Ignored the creation of a prebattle: it exists");
                 Ok(PrebattleCallOutcome::Done)
             }
-            PrebattleCluster::BattlePlaced { battle, placed } => {
+            schema::PrebattleCluster::BattlePlaced { battle, placed } => {
                 Ok(PrebattleCallOutcome::BattlePlaced { battle, placed })
             }
-            PrebattleCluster::Join { player } => self.join_call(courier, player),
-            PrebattleCluster::Leave { account_id } => self.leave_call(courier, account_id),
-            PrebattleCluster::Command { account_id, request_id, command } => {
+            schema::PrebattleCluster::Join { player } => self.join_call(courier, player),
+            schema::PrebattleCluster::Leave { account_id } => self.leave_call(courier, account_id),
+            schema::PrebattleCluster::Command { account_id, request_id, command } => {
                 self.command_call(courier, account_id, request_id, command)
             }
-            PrebattleCluster::Chat { account_id, request_id, text } => {
+            schema::PrebattleCluster::Chat { account_id, request_id, text } => {
                 self.chat(courier, fs, account_id, request_id, text)?;
                 Ok(PrebattleCallOutcome::Done)
             }
-            PrebattleCluster::Back { account_id } => self.back_call(courier, account_id),
-            PrebattleCluster::Gone { account_id } => self.gone_call(courier, account_id),
+            schema::PrebattleCluster::Back { account_id } => self.back_call(courier, account_id),
+            schema::PrebattleCluster::Gone { account_id } => self.gone_call(courier, account_id),
         }
     }
 
@@ -1277,7 +1299,7 @@ impl Prebattle {
     /// Who fights its battle, its members assigned and ready: its players' account ids,
     /// each with its vehicle's inventory id, and the battle's lineup with their teams
     /// and its bots.
-    pub fn lineup(&self) -> (Vec<(AccountId, i64)>, PlacedLineup) {
+    pub fn lineup(&self) -> (Vec<(AccountId, i64)>, schema::PlacedLineup) {
 
         let mut players = Vec::new();
         let mut teams = HashMap::new();
@@ -1296,7 +1318,7 @@ impl Prebattle {
                 }
                 PrebattleMemberControl::InBattle => {}
                 PrebattleMemberControl::Bot => {
-                    bots.push(PlacedBot {
+                    bots.push(schema::PlacedBot {
                         team: member.roster.team,
                         name: member.player.name.clone(),
                         vehicle_descr: member.vehicle_descr.clone(),
@@ -1305,7 +1327,7 @@ impl Prebattle {
             }
         }
 
-        (players, PlacedLineup::Prebattle { teams, bots })
+        (players, schema::PlacedLineup::Prebattle { teams, bots })
 
     }
 
@@ -1525,6 +1547,36 @@ impl PrebattleListing {
 
 impl PrebattleMember {
 
+    /// The member in this state, moved with its prebattle.
+    fn from_state(state: schema::PrebattleMemberState) -> Self {
+        Self {
+            id: state.id,
+            control: state.control,
+            player: state.player,
+            roster: state.roster,
+            state: state.state,
+            roles: state.roles,
+            joined: state.joined,
+            vehicle_id: state.vehicle_id,
+            vehicle_descr: state.vehicle_descr,
+        }
+    }
+
+    /// Its state, to move it with its prebattle.
+    fn state(&self) -> schema::PrebattleMemberState {
+        schema::PrebattleMemberState {
+            id: self.id,
+            control: self.control,
+            player: self.player.clone(),
+            roster: self.roster,
+            state: self.state,
+            roles: self.roles,
+            joined: self.joined,
+            vehicle_id: self.vehicle_id,
+            vehicle_descr: self.vehicle_descr.clone(),
+        }
+    }
+
     /// Its player's account id, if a player on its account.
     pub fn account_id(&self) -> Option<AccountId> {
         match self.control {
@@ -1693,10 +1745,10 @@ mod tests {
         };
 
         let mut data = Vec::new();
-        prebattle.write(&mut data).unwrap();
-        let moved = Prebattle::read(&mut &data[..]).unwrap();
+        prebattle.state().write(&mut data).unwrap();
+        let moved = Prebattle::from_state(prebattle.id, schema::PrebattleState::read(&mut &data[..]).unwrap());
         let mut moved_data = Vec::new();
-        moved.write(&mut moved_data).unwrap();
+        moved.state().write(&mut moved_data).unwrap();
         assert_eq!(moved_data, data);
         assert_eq!(moved.id, EntityId(7));
 
@@ -1704,7 +1756,7 @@ mod tests {
         assert_eq!(moved.members[0].roles, PrebattleRoles::TRAINING_CREATOR);
         assert_eq!(moved.team_states, [PrebattleTeamState::Ready, PrebattleTeamState::NotReady]);
 
-        let (players, PlacedLineup::Prebattle { bots, .. }) = moved.lineup() else { panic!("no lineup") };
+        let (players, schema::PlacedLineup::Prebattle { bots, .. }) = moved.lineup() else { panic!("no lineup") };
         assert_eq!(players, [(AccountId(5), 37)]);
         assert_eq!(bots[0].vehicle_descr, [1, 0, 255]);
 

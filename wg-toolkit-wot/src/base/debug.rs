@@ -52,7 +52,7 @@ use wgtk::app::base::{self, EntityInit, SpaceKey, Visibility};
 use wgtk::app::entity::{EntityId, EntityKey};
 
 use crate::base::physics::VehicleId;
-use crate::game::schema;
+use crate::res::schema;
 
 
 /// How finely what is drawn is placed, in metres, see the module's documentation.

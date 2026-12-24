@@ -7,8 +7,8 @@ use std::io;
 use wgtk::app::entity::{ComponentKey, EntityId};
 use wgtk::app::base;
 
-use crate::game::item_def::ShotDef;
-use crate::game::schema;
+use crate::res::item_def::ShotDef;
+use crate::res::schema;
 
 
 /// Why a vehicle was damaged or destroyed, numbered as the clients know it, its
@@ -163,7 +163,7 @@ mod tests {
     use super::*;
 
     use crate::base::ballistics::fixture::shot;
-    use crate::game::item_def::ShellKind;
+    use crate::res::item_def::ShellKind;
 
     /// Packs as the client's `BATTLE_EVENT_TYPE.packDamage(350, 0, shellTypeID=1)`.
     #[test]

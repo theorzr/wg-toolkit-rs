@@ -30,7 +30,7 @@ use wgtk::app::entity::{Bytes, EntityId, EntityKey};
 use wgtk::app::base;
 
 use crate::base::messenger::{self, BattleChannel, ChatAction, INIT_BATTLE_CHAT, ON_BATTLE_MESSAGE_BROADCAST};
-use crate::game::schema;
+use crate::res::schema;
 
 
 /// Set up a client's battle chat, as its avatar is told: its history, none.

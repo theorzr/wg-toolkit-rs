@@ -12,7 +12,7 @@ use wgtk::app::entity::{EntityId, EntityKey, Pickle};
 use wgtk::pickle::Value as PickleValue;
 use wgtk::app::base;
 
-use crate::game::schema;
+use crate::res::schema;
 
 
 /// The old chat's command asking for the player's contacts, `requestUsersRoster` in the

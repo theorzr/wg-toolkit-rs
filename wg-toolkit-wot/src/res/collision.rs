@@ -372,7 +372,7 @@ pub fn segment_triangle(from: Vec3, delta: Vec3, [a, b, c]: &[Vec3; 3]) -> Optio
 #[cfg(test)]
 mod tests {
 
-    use crate::game::item_def::VehicleDef;
+    use crate::res::item_def::VehicleDef;
     use super::*;
 
     /// The end of an encoded segment at this bit, as `decodeSegment` reads it, in a box

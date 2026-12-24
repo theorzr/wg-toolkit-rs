@@ -2,7 +2,7 @@
 //! vehicles and bots, see [`BattleOptions`]: every vehicle the same, but who drives it,
 //! see [`Driver`].
 //!
-//! A battle is a global, placed on the least loaded base app, see [`BattlePlacement`].
+//! A battle is a global, placed on the least loaded base app, see `BattlePlacement`.
 //! It gathers the clients a queue or a prebattle switched into it, waiting for
 //! them to enter, see [`Gathering`], then is made with them all at once: their vehicles,
 //! each one's own arena info, and the bots, on the teams its lineup says, see
@@ -19,7 +19,6 @@
 //! ```text
 //!   (here)       a battle: made, its tick, its shells landing, its clients' calls
 //!   lineup       who fights it, on which team
-//!   placement    what it is hosted from, as a global placed on a base app
 //!   arena        its kind as the client knows it: random or training
 //!   participant  a client in it: its avatar, its vehicle, what it sees
 //!   spotting     what each team spots of the other's vehicles
@@ -38,10 +37,8 @@
 //!   chat         its clients' messages, and the server's commands
 //! ```
 
-pub mod cluster;
 mod participant;
 mod lineup;
-mod placement;
 mod arena;
 mod spotting;
 mod period;
@@ -80,19 +77,19 @@ use crate::base::{
 use crate::base::ballistics::shot::{Shot, ShotLanding, ShotObstacles, ShotTarget, DEBUG_SHOT_SECONDS};
 use crate::base::physics::{ground_at, MovementFlags, Vehicle, VehicleId, World};
 use crate::base::debug::{self, DebugChannel, DebugChannels, DebugFrame};
-use crate::game::collision::{VehicleIntersection, VehiclePart};
+use crate::res::collision::{VehicleIntersection, VehiclePart};
 use crate::base::ballistics::ricochet::{self, GroundMaterial};
 use crate::base::messenger::{self, BattleChannel, ChatAction};
 use crate::base::chat_command::{ChatCommand, ChatCommandLine};
 use crate::base::ballistics::impact::{self, ShellOutcome};
 use crate::base::ballistics::dual::DualGunChargerAction;
 use crate::base::ballistics::history::ShotTargetHistory;
-use crate::game::arena_def::ArenaGameplay;
 use crate::base::garage::role::PlayerRole;
+use crate::res::arena_def::ArenaGameplay;
 use crate::base::garage::player::Player;
-use crate::game::item_def::ShellKind;
+use crate::res::item_def::ShellKind;
 use crate::base::map::{Map, MapId};
-use crate::game::schema;
+use crate::res::schema;
 
 use bot::{Bot, BotAlly, BotFire, BotFireMode, BotRoute, BotSpot, BotTravel};
 use vehicle::{hold_gun, BattleVehicle, Driver, MobilityFactors};
@@ -100,8 +97,7 @@ use hit::{ShellHit, ShellHitResult, VehicleHitFlags};
 use area::{explosion_obstacle, DestructibleAreas};
 pub use arena::{ArenaBonusType, ArenaGuiType};
 use shell::{show_shot, show_tracer, Shells};
-pub use lineup::{Lineup, LineupBot};
-pub use placement::{BattlePlacement, PlacedBot, PlacedLineup};
+pub use lineup::Lineup;
 use spawn::{TeamSpawn, TeamStart};
 use participant::Participant;
 use team_info::TeamInfos;
@@ -2257,11 +2253,11 @@ impl Battle {
     }
 
     /// A stunning shell explodes where it ended, see
-    /// [`StunDef`](crate::game::item_def::StunDef): the crews of the vehicles alive
+    /// [`StunDef`](crate::res::item_def::StunDef): the crews of the vehicles alive
     /// with main armour within its stun's radius as they were at game time `seen`, see
     /// [`Self::explosion_targets`], the shooter's own too, are stunned,
     /// each for the share of the shell's damage it took, as `results` has it, see
-    /// [`StunDef::of_damage`](crate::game::item_def::StunDef::of_damage). Each newly
+    /// [`StunDef::of_damage`](crate::res::item_def::StunDef::of_damage). Each newly
     /// stunned has its result flag the stun's start, a result of its own if undamaged.
     fn stun(&mut self, app: &mut base::App, seen: f64, shot: &Shot, results: &mut Vec<ShellHitResult>) -> io::Result<()> {
 

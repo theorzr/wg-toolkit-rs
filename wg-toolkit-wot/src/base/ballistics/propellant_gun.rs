@@ -13,7 +13,7 @@
 //!   discharging  down to its limit, set again above it
 //! ```
 
-use crate::game::item_def::{PropellantGunDef, PropellantStageDef};
+use crate::res::item_def::{PropellantGunDef, PropellantStageDef};
 
 
 /// A gun's charge boosting its shells' damage, see the module's documentation.

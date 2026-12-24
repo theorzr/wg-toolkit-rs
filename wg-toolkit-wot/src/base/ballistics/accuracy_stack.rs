@@ -9,7 +9,7 @@
 //!   a shot        back to its level after a shot, its progress lost
 //! ```
 
-use crate::game::item_def::AccuracyStacksDef;
+use crate::res::item_def::AccuracyStacksDef;
 
 
 /// A gun's accuracy levels, see the module's documentation.

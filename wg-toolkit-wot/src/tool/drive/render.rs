@@ -26,7 +26,7 @@ use crate::base::physics::{
     VEHICLE_CONTACT_NEAR,
 };
 use crate::{CliResult, ToolDriveRenderArgs};
-use crate::game::item_def::MobilityDef;
+use crate::res::item_def::MobilityDef;
 
 use super::harness::Errors;
 

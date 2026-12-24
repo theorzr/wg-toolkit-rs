@@ -12,9 +12,9 @@ use bitflags::bitflags;
 
 use wgtk::pickle::{Global, Value};
 
-use crate::game::item_def::{VehicleClass, VehicleDef, NATIONS};
-use crate::game::item_descr::{IntCompactDescr, ItemType};
-use crate::game::item_price::{ItemPrices, Price};
+use crate::res::item_def::{VehicleClass, VehicleDef, NATIONS};
+use crate::res::item_descr::{IntCompactDescr, ItemType};
+use crate::res::item_price::{ItemPrices, Price};
 
 use super::account::{self, Money};
 

@@ -324,18 +324,22 @@ Write degree constants as `25.0f32.to_radians()`, and convert for display with
 
 ### Schema types
 
-The game's schema types, its entities, components and dicts (`game::schema`), are
-always written `schema::Name`, never imported by name: `use crate::game::schema;`, then
+The game's schema types, its entities, components and dicts (`res::schema`), are
+always written `schema::Name`, never imported by name: `use crate::res::schema;`, then
 `schema::GunMarker`, `schema::OwnVehicle`. What the clients see is then obvious where it
 is used, and never mistaken for our own model's type of a close name.
 
 ```rust
 // Not this:
-use crate::game::schema::{GunMarker, OwnVehicle};
+use crate::res::schema::{GunMarker, OwnVehicle};
 
 // This:
-use crate::game::schema;
+use crate::res::schema;
 ```
+
+What base apps tell each other is at the end of the same module, apart from the `cluster`
+section of `Account`. The `…State` structs there are apart from the types a base app works
+with, which turn into them and back: `state()` and `from_state()`.
 
 ### Codec types
 

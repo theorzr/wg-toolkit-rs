@@ -29,9 +29,9 @@ use wgtk::space::statics::StaticBodyKind;
 use wgtk::app::entity::EntityId;
 use wgtk::space::Space;
 
-use crate::game::collision::{segment_triangle, VehicleCollision, VehicleIntersection};
+use crate::res::collision::{segment_triangle, VehicleCollision, VehicleIntersection};
 use crate::base::physics::{DestructiblePiece, Rubble};
-use crate::game::item_def::{ShellKind, ShotDef};
+use crate::res::item_def::{ShellKind, ShotDef};
 use crate::base::debug::{self, DebugChannel};
 
 use super::history::ShotTargetHistory;
@@ -676,7 +676,7 @@ mod tests {
     use wgtk::space::destructible::{DestructibleKind, DestructibleModuleDef, PenetrationLoss};
     use wgtk::space::statics::{DestructibleModel, Statics, StaticTriangle};
 
-    use crate::game::collision::{ArmorGroup, CollisionModel, VehiclePart};
+    use crate::res::collision::{ArmorGroup, CollisionModel, VehiclePart};
     use crate::base::physics::World;
 
     use super::super::fixture::shot;

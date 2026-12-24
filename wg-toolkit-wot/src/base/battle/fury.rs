@@ -1,7 +1,7 @@
 //! A vehicle's semi-automatic loading, a T803's, see [`BattleFury`].
 
-use crate::game::item_def::BattleFuryDef;
-use crate::game::schema;
+use crate::res::item_def::BattleFuryDef;
+use crate::res::schema;
 
 
 /// A vehicle's semi-automatic loading, see [`BattleFuryDef`]: each enemy it hits raises

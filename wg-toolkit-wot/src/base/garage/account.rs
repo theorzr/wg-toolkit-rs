@@ -21,8 +21,8 @@ use wgtk::pickle::{self, Value};
 use wgtk::pxml::Element;
 use wgtk::struct_codec;
 
-use crate::game::item_descr::{IntCompactDescr, ItemType, TankmanDescr, VehicleDescr};
-use crate::game::item_def::{self, VehicleDef, NATIONS};
+use crate::res::item_descr::{IntCompactDescr, ItemType, TankmanDescr, VehicleDescr};
+use crate::res::item_def::{self, VehicleDef, NATIONS};
 
 use super::setting::ClientSettings;
 use super::shop::Shop;

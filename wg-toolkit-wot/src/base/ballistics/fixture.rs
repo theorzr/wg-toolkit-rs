@@ -2,9 +2,9 @@
 
 use glam::{Affine3A, Vec3};
 
-use crate::game::collision::{ArmorGroup, ArmorMaterial, CollisionModel, VehicleCollision};
-use crate::game::item_descr::{IntCompactDescr, ItemType};
-use crate::game::item_def::{ShellKind, ShotDef};
+use crate::res::collision::{ArmorGroup, ArmorMaterial, CollisionModel, VehicleCollision};
+use crate::res::item_descr::{IntCompactDescr, ItemType};
+use crate::res::item_def::{ShellKind, ShotDef};
 
 
 /// A shell of this kind, caliber and penetration, the same at any distance: 800 m/s,

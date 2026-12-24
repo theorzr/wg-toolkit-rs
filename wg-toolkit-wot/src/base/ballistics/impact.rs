@@ -25,8 +25,8 @@ use std::collections::HashSet;
 use glam::{Affine3A, Vec3};
 use rand::Rng;
 
-use crate::game::collision::{ArmorMaterial, VehicleCollision, VehicleIntersection, VehiclePart};
-use crate::game::item_def::{ShellKind, ShotDef};
+use crate::res::collision::{ArmorMaterial, VehicleCollision, VehicleIntersection, VehiclePart};
+use crate::res::item_def::{ShellKind, ShotDef};
 use crate::base::debug::{self, DebugChannel};
 
 use super::speed;
@@ -520,8 +520,8 @@ mod tests {
 
     use wgtk::res::fs::ResFilesystem;
 
-    use crate::game::collision::ArmorGroup;
-    use crate::game::item_def::VehicleDef;
+    use crate::res::collision::ArmorGroup;
+    use crate::res::item_def::VehicleDef;
 
     use super::super::fixture::{material, plate, shot, vehicle};
     use super::*;

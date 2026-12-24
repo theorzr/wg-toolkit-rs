@@ -12,7 +12,7 @@
 //!   finishing    loaded or stopped, waiting its finishing delay
 //! ```
 
-use crate::game::item_def::StationaryReloadDef;
+use crate::res::item_def::StationaryReloadDef;
 
 use super::gun::GunReload;
 

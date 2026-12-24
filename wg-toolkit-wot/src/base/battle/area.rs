@@ -15,7 +15,7 @@ use wgtk::space::statics::Statics;
 use wgtk::app::entity::EntityKey;
 
 use crate::base::physics::{wrap_angle, DestructibleBreakage, DestructiblePiece, World};
-use crate::game::schema;
+use crate::res::schema;
 
 
 /// How far from the middle of its chunk a [`schema::AreaDestructibles`] entity is, in

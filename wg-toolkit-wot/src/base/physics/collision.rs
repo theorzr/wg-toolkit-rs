@@ -575,7 +575,7 @@ mod tests {
     use wgtk::app::slot::Slots;
     use wgtk::space::Space;
 
-    use crate::game::item_def::MobilityDef;
+    use crate::res::item_def::MobilityDef;
 
     use super::super::fixture::{chieftain, chieftain_aiming, chieftain_mobility, slope};
     use super::super::{rotation_of, MovementFlags, Rubble, Vehicle, World};

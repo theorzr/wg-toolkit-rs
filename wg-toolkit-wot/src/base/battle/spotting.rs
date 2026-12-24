@@ -76,7 +76,7 @@ use rand::Rng;
 
 use crate::base::debug::{self, DebugChannel, DebugPlace};
 use crate::base::ballistics::history::ShotTargetHistory;
-use crate::game::collision::VehiclePart;
+use crate::res::collision::VehiclePart;
 use crate::base::physics::World;
 
 use super::vehicle::{BattleVehicle, Driver};

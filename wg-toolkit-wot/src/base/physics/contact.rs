@@ -35,7 +35,7 @@
 use smallvec::SmallVec;
 use glam::Vec3;
 
-use crate::game::item_def::{GeneralWheels, MobilityDef, Wheels, MAX_GENERAL_WHEELS, MAX_ROAD_WHEELS, MAX_TRACK_ENDS};
+use crate::res::item_def::{GeneralWheels, MobilityDef, Wheels, MAX_GENERAL_WHEELS, MAX_ROAD_WHEELS, MAX_TRACK_ENDS};
 
 use super::drive::TrackSide;
 

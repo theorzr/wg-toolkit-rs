@@ -5,7 +5,7 @@ mod login;
 mod base;
 mod proxy;
 mod tool;
-mod game;
+mod res;
 
 use std::net::{SocketAddr, SocketAddrV4};
 use std::path::{Path, PathBuf};

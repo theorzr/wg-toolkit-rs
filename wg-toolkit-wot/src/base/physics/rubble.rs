@@ -108,7 +108,7 @@ use wgtk::space::destructible::DestructibleKind;
 use wgtk::space::contact::SpaceCuboid;
 use wgtk::space::Space;
 
-use crate::game::item_def::MobilityDef;
+use crate::res::item_def::MobilityDef;
 
 use super::drive::{MAX_ACCELERATION, POWER_FACTOR};
 use super::wall::wall_contact;

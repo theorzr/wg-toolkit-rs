@@ -54,7 +54,7 @@ use std::f32::consts::TAU;
 use glam::Vec3;
 use rand::Rng;
 
-use crate::game::item_def::{MagazineDef, SecondaryGunDef, ShotDef};
+use crate::res::item_def::{MagazineDef, SecondaryGunDef, ShotDef};
 use crate::base::physics::{GunAim, GunDispersion};
 
 use super::dual::{DualGun, DualGunBarrel, DualGunChargerAction, DualGunChargerStatus};
@@ -1449,11 +1449,11 @@ mod tests {
     use rand::rngs::StdRng;
     use rand::SeedableRng;
 
-    use crate::game::item_def::{
+    use crate::res::item_def::{
         AutoReloadDef, AutoShootDef, ChargeableBurstDef, DualGunDef, ExtraShotClipDef, ShellKind,
         LowChargeShotDef, StationaryReloadDef,
     };
-    use crate::game::item_descr::{IntCompactDescr, ItemType};
+    use crate::res::item_descr::{IntCompactDescr, ItemType};
 
     use super::super::stationary_reload::StationaryReloadState;
     use super::super::extra_shot_clip::ExtraShotClipState;

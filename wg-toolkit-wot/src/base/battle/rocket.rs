@@ -1,8 +1,8 @@
 //! A vehicle's rocket boosters, see [`RocketBoosters`].
 
-use crate::game::item_def::RocketAccelerationDef;
+use crate::res::item_def::RocketAccelerationDef;
 use crate::base::physics::MovementFlags;
-use crate::game::schema;
+use crate::res::schema;
 
 
 /// Where a vehicle's rocket boosters are, numbered as the clients know them,
@@ -84,7 +84,7 @@ impl RocketBoosters {
     }
 
     /// Whether they push their vehicle at game time `now`: as they light, for their
-    /// push's duration, see [`RocketPushDef`](crate::game::item_def::RocketPushDef).
+    /// push's duration, see [`RocketPushDef`](crate::res::item_def::RocketPushDef).
     pub fn pushing(&self, now: f64) -> bool {
         self.burning() && now < self.since + f64::from(self.def.push_def.duration)
     }
@@ -200,7 +200,7 @@ mod tests {
 
     use glam::Vec3;
 
-    use crate::game::item_def::{BoosterMobilityDef, RocketPushDef};
+    use crate::res::item_def::{BoosterMobilityDef, RocketPushDef};
 
     use super::*;
 

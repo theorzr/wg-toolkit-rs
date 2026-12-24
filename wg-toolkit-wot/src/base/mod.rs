@@ -8,7 +8,6 @@
 //!   map           the maps battles are on, in which modes, their spaces loaded as needed
 //!   messenger     the chat protocol of battles and prebattles
 //!   courier       how calls reach players' accounts, here or on other base apps
-//!   handover      what a base app hands over of a client it moves to another
 //!   global        the names of what lives once in the cluster, its globals
 //!   random_queue  the players waiting for a random battle, a global
 //!   training      the training prebattles' list, and their ids, a global
@@ -24,7 +23,6 @@ mod map;
 mod messenger;
 mod courier;
 mod chat_command;
-mod handover;
 mod global;
 mod random_queue;
 mod training;
@@ -65,7 +63,7 @@ use wgtk::script::Script;
 use wgtk::app::base;
 use wgtk::pxml;
 
-use crate::game::account_command::{
+use crate::res::account_command::{
     command_name, token_type, CMD_ADD_INT_USER_SETTINGS, CMD_BUY_VEHICLE, CMD_DEL_INT_USER_SETTINGS, CMD_DEQUEUE_FROM_BATTLE_QUEUE,
     CMD_ENQUEUE_IN_BATTLE_QUEUE, CMD_EQUIP, CMD_LOG_CLIENT_XMPP_EVENTS, CMD_SELL_MULTIPLE_ITEMS,
     CMD_PRB_ASSIGN, CMD_PRB_CH_ARENA, CMD_PRB_CH_ARENAVOIP, CMD_PRB_CH_COMMENT, CMD_PRB_CH_ROUND, CMD_PRB_JOIN, CMD_PRB_KICK,
@@ -73,47 +71,40 @@ use crate::game::account_command::{
     CMD_REQ_PREBATTLES, CMD_REQ_QUEUE_INFO, CMD_REQ_SERVER_STATS, CMD_RESET_SESSION_STAT, CMD_SET_ACTIVE_VEH_SEASON, CMD_SYNC_DATA,
     CMD_SYNC_DOSSIERS, CMD_SYNC_SHOP, REQUEST_ID_NO_RESPONSE, RES_CACHE, RES_FAILURE, RES_STREAM, RES_SUCCESS,
 };
-use crate::game::item_def::{
+use crate::res::item_def::{
     self, AimingDef, BattleFuryDef, MagazineDef, MobilityDef, RechargeableNitroDef, RocketAccelerationDef,
     SecondaryGunDef, ShotDef, SiegeDef, SightPointerDef, TargetDesignatorDef, VehicleClass, VehicleDef,
     VisionDef,
 };
 use crate::{app_addr, bind_app, init_tracing, load_script, AppBaseArgs, BaseArgs, CliResult};
-use crate::game::item_descr::{IntCompactDescr, TankmanDescr};
+use crate::res::item_descr::{IntCompactDescr, TankmanDescr};
 use crate::database::{DatabaseWriter, WotDatabase};
-use crate::game::collision::VehicleCollision;
-use crate::game::arena_def::ArenaGameplay;
-use crate::game::item_price::ItemPrices;
-use crate::game::schema;
+use crate::res::collision::VehicleCollision;
+use crate::res::arena_def::ArenaGameplay;
+use crate::res::item_price::ItemPrices;
+use crate::res::schema;
 
-use prebattle::{
-    Prebattle, PrebattleArenaVoip, PrebattleCallOutcome, PrebattleCommand, PrebattleJoinFailure, PrebattleRoster,
-    PrebattleSettingChange, PrebattleSettings, PrebattleType,
-};
-use battle::{
-    ArenaBonusType, ArenaGuiType, Arrival, Battle, BattleOptions, BattlePlacement, BattleSetup, Gathering,
-    Lineup, PlacedLineup, Team,
-};
+use prebattle::{Prebattle, PrebattleArenaVoip, PrebattleCallOutcome, PrebattleJoinFailure, PrebattleSettingChange};
+use battle::{Arrival, Battle, BattleOptions, BattleSetup, Gathering, Lineup};
 use random_queue::{RandomQueue, RandomQueueOptions, RANDOM_QUEUE_TYPE};
 use messenger::{BattleChannel, ChatAction, BROADCAST_UNIT_MESSAGE};
-use random_queue::cluster::{RandomQueueCluster, RandomQueueState};
 use garage::contact::{self, REQUEST_USERS_ROSTER_COMMAND};
-use training::cluster::{TrainingCluster, TrainingState};
 use training::{Training, TrainingRequests};
 use garage::shop::{Shop, VehiclePurchase};
-use prebattle::cluster::PrebattleCluster;
 use map::{MapId, MapModes, MapRegistry};
-use battle::cluster::BattleCluster;
-use handover::BattleFighter;
 use courier::AccountCourier;
 use ballistics::gun::Gun;
 use debug::DebugChannels;
 use garage::account;
 
+pub use prebattle::{
+    PrebattleAccountState, PrebattleCommand, PrebattleListing, PrebattleMemberControl, PrebattleRoles, PrebattleRoster,
+    PrebattleSettings, PrebattleTeamState, PrebattleType,
+};
 pub use garage::account::{DeliveredVehicle, Garage, GarageVehicle, Money};
 pub use garage::setting::{ClientSettingChanges, ClientSettings};
+pub use battle::{ArenaBonusType, ArenaGuiType, Team};
 pub use garage::role::PlayerRole;
-pub use handover::ClientHandover;
 pub use garage::player::Player;
 pub use debug::DebugChannel;
 pub use global::GlobalName;
@@ -335,7 +326,7 @@ pub struct BaseServer {
     /// once out of their prebattle, see [`Self::leave_then_call_training`], and the
     /// lists sent, see [`Self::list_prebattles`].
     training_requests: TrainingRequests,
-    /// The random queue global, if it hosts it, see the `global` module.
+    /// The random queue global, if it hosts it, see [`GlobalName`].
     random_queue: Option<RandomQueue>,
     /// When that queue starts battles, and how big.
     random_queue_options: RandomQueueOptions,
@@ -402,7 +393,7 @@ struct LoginClient {
     /// The globals it is in, as the base app moving it knew them.
     globals_joined: Vec<GlobalName>,
     /// The battle it fights here, if moved for one.
-    fighter: Option<BattleFighter>,
+    fighter: Option<schema::BattleFighter>,
     /// What it is told once on its account, if anything.
     notice: Option<String>,
     /// When it was handed over, see [`LOGIN_WAIT`].
@@ -693,7 +684,7 @@ impl BaseServer {
                     // A client moved for its battle, see `fight`, gets its avatar once it
                     // enables its entities, others their account.
                     if let Some(fighter) = client.fighter {
-                        info!(addr = %login.addr, attempt = login.attempt_num, name = %client.player.name, battle = fighter.battle(), "Logged in for the battle");
+                        info!(addr = %login.addr, attempt = login.attempt_num, name = %client.player.name, battle = fighter.battle, "Logged in for the battle");
                         self.accept_fighter(login.addr, client, fighter);
                     } else {
                         info!(addr = %login.addr, attempt = login.attempt_num, name = %client.player.name, "Logged in");
@@ -968,7 +959,7 @@ impl BaseServer {
     fn client_lost(&mut self, account_id: AccountId) {
 
         if self.random_queue.as_ref().is_some_and(|queue| queue.has_player(account_id)) {
-            self.call_random_queue(RandomQueueCluster::Gone { account_id });
+            self.call_random_queue(schema::RandomQueueCluster::Gone { account_id });
         }
 
         let prebattle = self.prebattles.iter()
@@ -976,7 +967,7 @@ impl BaseServer {
             .map(|(&id, _)| id);
 
         if let Some(id) = prebattle {
-            self.call_prebattle(id, PrebattleCluster::Gone { account_id });
+            self.call_prebattle(id, schema::PrebattleCluster::Gone { account_id });
         }
 
     }
@@ -1051,7 +1042,7 @@ impl BaseServer {
     /// Host the random queue from this state, else empty.
     fn host_random_queue(&mut self, state: Option<&[u8]>) {
 
-        let queue = match state.map(|mut state| RandomQueueState::read(&mut state)).transpose() {
+        let queue = match state.map(|mut state| schema::RandomQueueState::read(&mut state)).transpose() {
             Ok(state) => state.map(RandomQueue::from_state).unwrap_or_default(),
             Err(e) => {
                 warn!("Failed to read the random queue moved here, hosted empty: {e}");
@@ -1068,7 +1059,7 @@ impl BaseServer {
     /// prebattles listed, those lost meanwhile are no longer listed.
     fn host_training(&mut self, state: Option<&[u8]>) {
 
-        let training = match state.map(|mut state| TrainingState::read(&mut state)).transpose() {
+        let training = match state.map(|mut state| schema::TrainingState::read(&mut state)).transpose() {
             Ok(state) => state.map(Training::from_state).unwrap_or_default(),
             Err(e) => {
                 warn!("Failed to read the training global moved here, hosted empty: {e}");
@@ -1089,10 +1080,10 @@ impl BaseServer {
     /// Host the prebattle of this id, moved here from this state: it goes on, its players told
     /// nothing. It is over if its state can't be read.
     fn host_prebattle(&mut self, id: EntityId, mut state: &[u8]) {
-        match Prebattle::read(&mut state) {
-            Ok(prebattle) => {
+        match schema::PrebattleState::read(&mut state) {
+            Ok(state) => {
                 info!(prebattle = %id, "Hosted a prebattle moved here");
-                self.prebattles.insert(id, prebattle);
+                self.prebattles.insert(id, Prebattle::from_state(id, state));
                 self.list_prebattle(id);
             }
             Err(e) => {
@@ -1107,16 +1098,16 @@ impl BaseServer {
 
         let read = match GlobalName::from_name(name) {
             Some(GlobalName::RandomQueue) => {
-                RandomQueueCluster::read(&mut data).map(|call| self.random_queue_call(call))
+                schema::RandomQueueCluster::read(&mut data).map(|call| self.random_queue_call(call))
             }
             Some(GlobalName::Training) => {
-                TrainingCluster::read(&mut data).map(|call| self.training_call(call))
+                schema::TrainingCluster::read(&mut data).map(|call| self.training_call(call))
             }
             Some(GlobalName::Prebattle(id)) => {
-                PrebattleCluster::read(&mut data).map(|call| self.prebattle_call(id, call))
+                schema::PrebattleCluster::read(&mut data).map(|call| self.prebattle_call(id, call))
             }
             Some(GlobalName::Battle(id)) => {
-                BattleCluster::read(&mut data).map(|call| self.battle_call(id, call))
+                schema::BattleCluster::read(&mut data).map(|call| self.battle_call(id, call))
             }
             None => Err(invalid_data("Unknown global")),
         };
@@ -1361,8 +1352,8 @@ impl BaseServer {
         let ids = self.prebattles.keys().copied().collect::<Vec<_>>();
         for id in ids {
             let launching = self.is_launching(GlobalName::Prebattle(id));
-            if let Some(prebattle) = self.prebattles.get(&id).filter(|_| !launching).cloned() {
-                self.move_global(GlobalName::Prebattle(id), &prebattle, false);
+            if let Some(state) = self.prebattles.get(&id).filter(|_| !launching).map(Prebattle::state) {
+                self.move_global(GlobalName::Prebattle(id), &state, false);
             }
         }
 
@@ -1412,7 +1403,7 @@ impl BaseServer {
 
     /// Move a client, handing it over, see [`Self::client_moved`]: a fighter to the base app
     /// of its battle, one leaving its battle to the least loaded base app, this one maybe.
-    fn move_client(&mut self, client: ClientKey, fighter: Option<BattleFighter>) {
+    fn move_client(&mut self, client: ClientKey, fighter: Option<schema::BattleFighter>) {
 
         // Asked again each tick by a battle that is done, see `tick_battles`.
         if self.app.is_moving_client(client) {
@@ -1422,17 +1413,17 @@ impl BaseServer {
         let Some(player) = self.players.get(&client) else { return };
         let Some(garage) = self.garages.get(&client) else { return };
 
-        let handover = ClientHandover::new(
-            player.clone(),
-            self.settings.get(&client).cloned().unwrap_or_default(),
-            garage.clone(),
-            self.globals_joined.get(&player.id).cloned().unwrap_or_default(),
+        let state = schema::ClientState {
+            player: player.clone(),
+            settings: self.settings.get(&client).cloned().unwrap_or_default(),
+            garage: garage.clone(),
+            globals_joined: self.globals_joined.get(&player.id).cloned().unwrap_or_default(),
             fighter,
-            self.notices.get(&player.id).cloned(),
-        );
-        let battle = fighter.map(|fighter| GlobalName::Battle(fighter.battle()).to_string());
+            notice: self.notices.get(&player.id).cloned(),
+        };
+        let battle = fighter.map(|fighter| GlobalName::Battle(fighter.battle).to_string());
 
-        match self.app.move_client(client, player.id, battle.as_deref(), &handover) {
+        match self.app.move_client(client, player.id, battle.as_deref(), &state) {
             Ok(true) => {}
             Ok(false) => self.client_moved(client, None),
             Err(e) => {
@@ -1531,12 +1522,12 @@ impl BaseServer {
 
     /// Accept the login of a client moved here to fight this battle, in its vehicle,
     /// see [`Self::accept_login`]: it gets its avatar once it enables its entities.
-    fn accept_fighter(&mut self, addr: SocketAddr, login_client: LoginClient, fighter: BattleFighter) {
+    fn accept_fighter(&mut self, addr: SocketAddr, login_client: LoginClient, fighter: schema::BattleFighter) {
 
-        let loadout = match self.vehicle_loadout(&login_client.garage, fighter.vehicle_id()) {
+        let loadout = match self.vehicle_loadout(&login_client.garage, fighter.vehicle_id) {
             Ok(loadout) => loadout,
             Err(e) => {
-                warn!(%addr, vehicle_id = fighter.vehicle_id(), "Failed to read the vehicle: {e}");
+                warn!(%addr, vehicle_id = fighter.vehicle_id, "Failed to read the vehicle: {e}");
                 let notice = Some(FAILED_VEHICLE_TEXT.to_string());
                 self.accept_login(addr, LoginClient { notice, ..login_client });
                 return;
@@ -1545,7 +1536,7 @@ impl BaseServer {
 
         if let Some(client) = self.accept_login(addr, login_client) {
             self.battle_clients.insert(client, BattleClient {
-                battle: fighter.battle(),
+                battle: fighter.battle,
                 loadout,
                 avatar: None,
             });
@@ -1827,7 +1818,7 @@ impl BaseServer {
                 let account_id = self.players.get(&client)
                     .ok_or_else(|| invalid_data("Asking the queue for no player"))?
                     .id;
-                self.call_random_queue(RandomQueueCluster::Info { account_id });
+                self.call_random_queue(schema::RandomQueueCluster::Info { account_id });
             }
             // `[queue type, vehicle inventory id, ...]`.
             schema::AccountBase::DoCmdIntArr { cmd: CMD_ENQUEUE_IN_BATTLE_QUEUE, args: queue_args, .. } => {
@@ -1848,7 +1839,7 @@ impl BaseServer {
                 let account_id = self.players.get(&client)
                     .ok_or_else(|| invalid_data("Dequeuing no player"))?
                     .id;
-                self.call_random_queue(RandomQueueCluster::Dequeue { account_id });
+                self.call_random_queue(schema::RandomQueueCluster::Dequeue { account_id });
             }
             // Only logged by the real server, but answered when asked.
             schema::AccountBase::DoCmdIntArrStrArr { request_id, cmd: CMD_LOG_CLIENT_XMPP_EVENTS, .. } => {
@@ -2143,14 +2134,14 @@ impl BaseServer {
         let id = OsRng.next_u32();
         let fighters = queue.launch(id, &self.random_queue_options) as u32;
         let map = self.maps.draw(MapModes::RANDOM);
-        let placement = BattlePlacement::new(
-            self.maps.def(map).type_id,
-            ArenaGameplay::Ctf,
-            PlacedLineup::Queue,
-            ArenaBonusType::Regular,
-            ArenaGuiType::Random,
+        let placement = schema::BattlePlacement {
+            arena_type_id: self.maps.def(map).type_id,
+            gameplay: ArenaGameplay::Ctf,
+            lineup: schema::PlacedLineup::Queue,
+            bonus_type: ArenaBonusType::Regular,
+            gui_type: ArenaGuiType::Random,
             fighters,
-        );
+        };
 
         info!(battle = id, fighters, "Launched a battle on {}", self.maps.def(map).name);
         self.place_battle(id, placement, BattleStarter::RandomQueue);
@@ -2175,7 +2166,7 @@ impl BaseServer {
         };
 
         self.enqueuing.insert(account_id, Instant::now());
-        self.call_random_queue(RandomQueueCluster::Enqueue { account_id, vehicle_id, vehicle_class });
+        self.call_random_queue(schema::RandomQueueCluster::Enqueue { account_id, vehicle_id, vehicle_class });
         Ok(())
 
     }
@@ -2192,7 +2183,7 @@ impl BaseServer {
         for account_id in unanswered {
 
             info!(%account_id, "Refused to enqueue a player: the random queue didn't answer");
-            self.call_random_queue(RandomQueueCluster::Gone { account_id });
+            self.call_random_queue(schema::RandomQueueCluster::Gone { account_id });
 
             let failure = QueueJoinFailure::QueueFailure as u8;
             let mut courier = AccountCourier::new(&mut self.app);
@@ -2205,7 +2196,7 @@ impl BaseServer {
     }
 
     /// Call the random queue global, wherever it is.
-    fn call_random_queue(&mut self, call: RandomQueueCluster) {
+    fn call_random_queue(&mut self, call: schema::RandomQueueCluster) {
         if let Err(e) = self.app.call_global(&GlobalName::RandomQueue.to_string(), &call) {
             warn!(?call, "Failed to call the random queue: {e}");
         }
@@ -2214,7 +2205,7 @@ impl BaseServer {
     /// A call to the random queue global, if it hosts it, see [`RandomQueue`]: the player
     /// is answered, and its base app told it entered or left it, see
     /// [`schema::AccountCluster::Joined`].
-    fn random_queue_call(&mut self, call: RandomQueueCluster) {
+    fn random_queue_call(&mut self, call: schema::RandomQueueCluster) {
 
         let Some(queue) = &mut self.random_queue else {
             debug!("Ignored a call to the random queue global: not hosted here");
@@ -2223,27 +2214,27 @@ impl BaseServer {
 
         let mut courier = AccountCourier::new(&mut self.app);
         let answered = match call {
-            RandomQueueCluster::Enqueue { account_id, vehicle_id, vehicle_class } => {
+            schema::RandomQueueCluster::Enqueue { account_id, vehicle_id, vehicle_class } => {
                 queue.enqueue(account_id, vehicle_id, vehicle_class);
                 info!(%account_id, vehicle_id, queued = queue.len(), "Enqueued a player");
                 courier.tell(account_id, schema::AccountCluster::Joined { global: GlobalName::RandomQueue });
                 courier.call([account_id], |account| account.onEnqueued(RANDOM_QUEUE_TYPE))
             }
-            RandomQueueCluster::Dequeue { account_id } => {
+            schema::RandomQueueCluster::Dequeue { account_id } => {
                 queue.dequeue(account_id);
                 info!(%account_id, queued = queue.len(), "Dequeued a player");
                 courier.tell(account_id, schema::AccountCluster::Left { global: GlobalName::RandomQueue });
                 courier.call([account_id], |account| account.onDequeued(RANDOM_QUEUE_TYPE))
             }
-            RandomQueueCluster::Info { account_id } => {
+            schema::RandomQueueCluster::Info { account_id } => {
                 courier.call([account_id], |account| account.receiveQueueInfo(queue.info()))
             }
-            RandomQueueCluster::Gone { account_id } => {
+            schema::RandomQueueCluster::Gone { account_id } => {
                 queue.dequeue(account_id);
                 info!(%account_id, queued = queue.len(), "Dequeued a player gone");
                 Ok(())
             }
-            RandomQueueCluster::BattlePlaced { battle, placed } => {
+            schema::RandomQueueCluster::BattlePlaced { battle, placed } => {
                 self.battle_placed(battle, placed);
                 Ok(())
             }
@@ -2580,7 +2571,7 @@ impl BaseServer {
     fn fight(&mut self, account_id: AccountId, battle: u32, vehicle_id: i64) {
         self.left_global(account_id, GlobalName::RandomQueue);
         if let Some(client) = self.account_client(account_id) {
-            self.move_client(client, Some(BattleFighter::new(battle, vehicle_id)));
+            self.move_client(client, Some(schema::BattleFighter { battle, vehicle_id }));
         } else {
             debug!(%account_id, battle, "Ignored a fight: its player isn't on its account here");
         }
@@ -2690,11 +2681,11 @@ impl BaseServer {
     /// [`Self::account_call`].
     fn ask_prebattle_list(&mut self, client: ClientKey, request_id: i16, args: Vec<i32>) {
         let Some(player) = self.players.get(&client) else { return };
-        self.call_training(TrainingCluster::List { account_id: player.id, request_id, args });
+        self.call_training(schema::TrainingCluster::List { account_id: player.id, request_id, args });
     }
 
     /// Call the training global, wherever it is.
-    fn call_training(&mut self, call: TrainingCluster) {
+    fn call_training(&mut self, call: schema::TrainingCluster) {
         if let Err(e) = self.app.call_global(&GlobalName::Training.to_string(), &call) {
             warn!(?call, "Failed to call the training global: {e}");
         }
@@ -2702,7 +2693,7 @@ impl BaseServer {
 
     /// Call the prebattle of this id, wherever it is. Its players here are out of it if it is
     /// no longer anywhere.
-    fn call_prebattle(&mut self, id: EntityId, call: PrebattleCluster) {
+    fn call_prebattle(&mut self, id: EntityId, call: schema::PrebattleCluster) {
         match self.app.call_hosted_global(&GlobalName::Prebattle(id).to_string(), &call) {
             Ok(true) => {}
             Ok(false) => self.prebattle_lost(id),
@@ -2722,7 +2713,7 @@ impl BaseServer {
         };
 
         let text = String::from_utf8_lossy(&args.strArg1.0).into_owned();
-        self.call_prebattle(prebattle, PrebattleCluster::Chat { account_id: player.id, request_id, text });
+        self.call_prebattle(prebattle, schema::PrebattleCluster::Chat { account_id: player.id, request_id, text });
 
     }
 
@@ -2746,7 +2737,7 @@ impl BaseServer {
             .ok_or_else(|| invalid_data("Creating a prebattle for no player"))?
             .clone();
         let account_id = player.id;
-        self.leave_then_call_training(account_id, TrainingCluster::Create { player, settings });
+        self.leave_then_call_training(account_id, schema::TrainingCluster::Create { player, settings });
 
         Ok(())
 
@@ -2755,11 +2746,11 @@ impl BaseServer {
     /// Make this call to the training global for the player of this account id, once it
     /// left its prebattle, if in one: the prebattle's global then tells the player it
     /// left before another tells it it joined, see [`Self::account_call`].
-    fn leave_then_call_training(&mut self, account_id: AccountId, call: TrainingCluster) {
+    fn leave_then_call_training(&mut self, account_id: AccountId, call: schema::TrainingCluster) {
         match self.prebattle_of(account_id) {
             Some(prebattle) => {
                 self.training_requests.add_after_leave(account_id, call);
-                self.call_prebattle(prebattle, PrebattleCluster::Leave { account_id });
+                self.call_prebattle(prebattle, schema::PrebattleCluster::Leave { account_id });
             }
             None => {
                 self.call_training(call);
@@ -2779,7 +2770,7 @@ impl BaseServer {
             return Ok(());
         }
 
-        self.leave_then_call_training(account_id, TrainingCluster::Join { player, prebattle: id });
+        self.leave_then_call_training(account_id, schema::TrainingCluster::Join { player, prebattle: id });
         Ok(())
 
     }
@@ -2788,7 +2779,7 @@ impl BaseServer {
     fn leave_prebattle(&mut self, client: ClientKey) {
         let Some(player) = self.players.get(&client) else { return };
         if let Some(prebattle) = self.prebattle_of(player.id) {
-            self.call_prebattle(prebattle, PrebattleCluster::Leave { account_id: player.id });
+            self.call_prebattle(prebattle, schema::PrebattleCluster::Leave { account_id: player.id });
         }
     }
 
@@ -2810,7 +2801,7 @@ impl BaseServer {
             return self.app.entity(account)?.onCmdResponse(request_id, RES_FAILURE, String::new());
         };
 
-        self.call_prebattle(prebattle, PrebattleCluster::Command { account_id, request_id, command });
+        self.call_prebattle(prebattle, schema::PrebattleCluster::Command { account_id, request_id, command });
 
         Ok(())
 
@@ -2849,7 +2840,7 @@ impl BaseServer {
             GlobalName::Training |
             GlobalName::Battle(_) => {}
             GlobalName::Prebattle(id) => {
-                self.call_prebattle(id, PrebattleCluster::Back { account_id });
+                self.call_prebattle(id, schema::PrebattleCluster::Back { account_id });
             }
         }
     }
@@ -2861,19 +2852,19 @@ impl BaseServer {
             GlobalName::Training |
             GlobalName::Battle(_) => {}
             GlobalName::RandomQueue => {
-                self.call_random_queue(RandomQueueCluster::Gone { account_id });
+                self.call_random_queue(schema::RandomQueueCluster::Gone { account_id });
             }
             GlobalName::Prebattle(id) => {
-                self.call_prebattle(id, PrebattleCluster::Gone { account_id });
+                self.call_prebattle(id, schema::PrebattleCluster::Gone { account_id });
             }
         }
     }
 
     /// A call to the battle of this id: its creation, see [`Self::host_battle`], what launched it
     /// told whether it is hosted here. It is over if it isn't.
-    fn battle_call(&mut self, id: u32, call: BattleCluster) {
+    fn battle_call(&mut self, id: u32, call: schema::BattleCluster) {
         match call {
-            BattleCluster::Create { starter, placement } => {
+            schema::BattleCluster::Create { starter, placement } => {
 
                 let placed = self.host_battle(id, &placement);
                 if !placed {
@@ -2882,10 +2873,10 @@ impl BaseServer {
 
                 match starter {
                     GlobalName::RandomQueue => {
-                        self.tell_starter(id, starter, &RandomQueueCluster::BattlePlaced { battle: id, placed });
+                        self.tell_starter(id, starter, &schema::RandomQueueCluster::BattlePlaced { battle: id, placed });
                     }
                     GlobalName::Prebattle(_) => {
-                        self.tell_starter(id, starter, &PrebattleCluster::BattlePlaced { battle: id, placed });
+                        self.tell_starter(id, starter, &schema::PrebattleCluster::BattlePlaced { battle: id, placed });
                     }
                     GlobalName::Training |
                     GlobalName::Battle(_) => warn!(battle = id, %starter, "Ignored what launched a battle: it can't"),
@@ -2897,13 +2888,13 @@ impl BaseServer {
 
     /// Host the battle of this id, from its placement: it gathers its fighters as their base
     /// apps switch them here, see [`Self::fight`]. Whether it hosts it.
-    fn host_battle(&mut self, id: u32, placement: &BattlePlacement) -> bool {
+    fn host_battle(&mut self, id: u32, placement: &schema::BattlePlacement) -> bool {
 
-        let Some(map) = self.maps.of_type(placement.arena_type_id()) else {
-            debug!(battle = id, arena_type_id = placement.arena_type_id(), "Refused to host a battle: its map isn't here");
+        let Some(map) = self.maps.of_type(placement.arena_type_id) else {
+            debug!(battle = id, arena_type_id = placement.arena_type_id, "Refused to host a battle: its map isn't here");
             return false;
         };
-        let lineup = match placement.lineup(&self.fs) {
+        let lineup = match Lineup::of_placed(&placement.lineup, &self.fs) {
             Ok(lineup) => lineup,
             Err(e) => {
                 warn!(battle = id, "Failed to read a battle's lineup: {e}");
@@ -2912,16 +2903,16 @@ impl BaseServer {
         };
 
         let gathering = Gathering::new(
-            placement.fighters() as usize,
+            placement.fighters as usize,
             map,
-            placement.gameplay(),
+            placement.gameplay,
             lineup,
-            placement.bonus_type(),
-            placement.gui_type(),
+            placement.bonus_type,
+            placement.gui_type,
         );
         self.gatherings.insert(id, gathering);
-        self.maps.load_space(map, placement.gameplay());
-        info!(battle = id, fighters = placement.fighters(), "Hosted a battle on {}", self.maps.def(map).name);
+        self.maps.load_space(map, placement.gameplay);
+        info!(battle = id, fighters = placement.fighters, "Hosted a battle on {}", self.maps.def(map).name);
         true
 
     }
@@ -2941,13 +2932,13 @@ impl BaseServer {
     fn list_prebattle(&mut self, id: EntityId) {
         let Some(prebattle) = self.prebattles.get(&id) else { return };
         let listing = prebattle.listing();
-        self.call_training(TrainingCluster::Listed { listing });
+        self.call_training(schema::TrainingCluster::Listed { listing });
     }
 
     /// A call to the training global, if it hosts it, see [`Training`]: a prebattle is created
     /// by the first call to its global, on the least loaded base app, and a join forwarded to
     /// its prebattle, if listed.
-    fn training_call(&mut self, call: TrainingCluster) {
+    fn training_call(&mut self, call: schema::TrainingCluster) {
 
         let Some(training) = &mut self.training else {
             debug!("Ignored a call to the training global: not hosted here");
@@ -2955,9 +2946,9 @@ impl BaseServer {
         };
 
         match call {
-            TrainingCluster::Create { player, settings } => {
+            schema::TrainingCluster::Create { player, settings } => {
                 let id = training.create(player.id);
-                let call = PrebattleCluster::Create {
+                let call = schema::PrebattleCluster::Create {
                     prebattle_type: PrebattleType::Training,
                     settings,
                     creator: player,
@@ -2967,14 +2958,14 @@ impl BaseServer {
                     self.unlist_prebattle(id);
                 }
             }
-            TrainingCluster::Join { player, prebattle } => {
+            schema::TrainingCluster::Join { player, prebattle } => {
 
                 let account_id = player.id;
                 let listed = training.is_listed(prebattle);
                 let name = GlobalName::Prebattle(prebattle).to_string();
                 let joining =
                     if listed {
-                        self.app.call_hosted_global(&name, &PrebattleCluster::Join { player })
+                        self.app.call_hosted_global(&name, &schema::PrebattleCluster::Join { player })
                     } else {
                         Ok(false)
                     };
@@ -2992,7 +2983,7 @@ impl BaseServer {
                 }
 
             }
-            TrainingCluster::List { account_id, request_id, args } => {
+            schema::TrainingCluster::List { account_id, request_id, args } => {
                 match training.list(&args) {
                     Ok(data) => {
                         let mut courier = AccountCourier::new(&mut self.app);
@@ -3003,7 +2994,7 @@ impl BaseServer {
                     }
                 }
             }
-            TrainingCluster::Listed { listing } => {
+            schema::TrainingCluster::Listed { listing } => {
                 let id = listing.id;
                 let known = training.is_listed(id);
                 training.listed(listing);
@@ -3011,7 +3002,7 @@ impl BaseServer {
                     self.follow_listed(id);
                 }
             }
-            TrainingCluster::Closed { prebattle } => {
+            schema::TrainingCluster::Closed { prebattle } => {
                 self.unlist_prebattle(prebattle);
             }
         }
@@ -3054,10 +3045,10 @@ impl BaseServer {
     /// training global is told what changed, its battle due starts here, see
     /// [`Self::start_prebattle_battle`], and it closes once its creator is gone, see
     /// [`Self::close_prebattle`].
-    fn prebattle_call(&mut self, id: EntityId, call: PrebattleCluster) {
+    fn prebattle_call(&mut self, id: EntityId, call: schema::PrebattleCluster) {
 
         let Some(prebattle) = self.prebattles.get_mut(&id) else {
-            if let PrebattleCluster::Create { prebattle_type, settings, creator } = call {
+            if let schema::PrebattleCluster::Create { prebattle_type, settings, creator } = call {
                 self.create_hosted_prebattle(id, prebattle_type, settings, creator);
             } else {
                 debug!(prebattle = %id, "Ignored a call to a prebattle: not created");
@@ -3103,7 +3094,7 @@ impl BaseServer {
             Err(e) => {
                 warn!(prebattle = %id, "Failed to create a prebattle: {e}");
                 self.end_global(GlobalName::Prebattle(id));
-                self.call_training(TrainingCluster::Closed { prebattle: id });
+                self.call_training(schema::TrainingCluster::Closed { prebattle: id });
             }
         }
 
@@ -3145,14 +3136,14 @@ impl BaseServer {
         }
 
         let battle = OsRng.next_u32();
-        let placement = BattlePlacement::new(
-            self.maps.def(map).type_id,
-            ArenaGameplay::Ctf,
+        let placement = schema::BattlePlacement {
+            arena_type_id: self.maps.def(map).type_id,
+            gameplay: ArenaGameplay::Ctf,
             lineup,
-            prebattle_type.arena_bonus_type(),
-            prebattle_type.arena_gui_type(),
-            players.len() as u32,
-        );
+            bonus_type: prebattle_type.arena_bonus_type(),
+            gui_type: prebattle_type.arena_gui_type(),
+            fighters: players.len() as u32,
+        };
 
         info!(prebattle = %id, battle, fighters = players.len(), "Launched a battle on {}", self.maps.def(map).name);
         self.place_battle(battle, placement, BattleStarter::Prebattle {
@@ -3164,9 +3155,9 @@ impl BaseServer {
 
     /// Create the battle of this id on the least loaded base app, see [`Self::battle_call`].
     /// What follows comes with its answer, or its loss, see [`Self::battle_placed`].
-    fn place_battle(&mut self, id: u32, placement: BattlePlacement, starter: BattleStarter) {
+    fn place_battle(&mut self, id: u32, placement: schema::BattlePlacement, starter: BattleStarter) {
 
-        let call = BattleCluster::Create {
+        let call = schema::BattleCluster::Create {
             starter: starter.global(),
             placement,
         };
@@ -3192,7 +3183,7 @@ impl BaseServer {
         }
 
         self.end_global(GlobalName::Prebattle(id));
-        self.call_training(TrainingCluster::Closed { prebattle: id });
+        self.call_training(schema::TrainingCluster::Closed { prebattle: id });
         info!(prebattle = %id, "Closed a prebattle");
 
     }
@@ -3294,7 +3285,7 @@ fn required_version(fs: &ResFilesystem) -> io::Result<String> {
 }
 
 /// An error of invalid data, saying this.
-fn invalid_data(message: &str) -> io::Error {
+pub fn invalid_data(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.to_string())
 }
 
@@ -3303,7 +3294,7 @@ fn account_entity_id(account_id: AccountId) -> EntityId {
     EntityId(FIRST_ACCOUNT_ENTITY_ID.wrapping_add(account_id.0 as u32))
 }
 
-/// The client at this address handed over in this state, a [`ClientHandover`], if it can be read
+/// The client at this address handed over in this state, a [`schema::ClientState`], if it can be read
 /// and its blowfish key is one.
 fn login_client(addr: SocketAddr, blowfish_key: Arc<[u8]>, mut state: &[u8]) -> Option<LoginClient> {
 
@@ -3312,8 +3303,8 @@ fn login_client(addr: SocketAddr, blowfish_key: Arc<[u8]>, mut state: &[u8]) -> 
         return None;
     }
 
-    let handover = match ClientHandover::read(&mut state) {
-        Ok(handover) => handover,
+    let state = match schema::ClientState::read(&mut state) {
+        Ok(state) => state,
         Err(e) => {
             warn!(%addr, "Refused a client handed over: {e}");
             return None;
@@ -3323,12 +3314,12 @@ fn login_client(addr: SocketAddr, blowfish_key: Arc<[u8]>, mut state: &[u8]) -> 
     Some(LoginClient {
         addr,
         blowfish_key,
-        player: handover.player().clone(),
-        settings: handover.settings().clone(),
-        garage: handover.garage().clone(),
-        globals_joined: handover.globals_joined().to_vec(),
-        fighter: handover.fighter(),
-        notice: handover.notice().map(str::to_string),
+        player: state.player,
+        settings: state.settings,
+        garage: state.garage,
+        globals_joined: state.globals_joined,
+        fighter: state.fighter,
+        notice: state.notice,
         handed_at: Instant::now(),
     })
 

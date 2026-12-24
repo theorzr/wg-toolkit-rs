@@ -11,7 +11,7 @@
 //!   empty        its gun loads as long as its first shell does
 //! ```
 
-use crate::game::item_def::AutoReloadDef;
+use crate::res::item_def::AutoReloadDef;
 
 use super::gun::GunReload;
 

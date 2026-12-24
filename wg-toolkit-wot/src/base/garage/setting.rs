@@ -8,7 +8,7 @@ use std::io;
 use wgtk::pickle::Value;
 use wgtk::struct_codec;
 
-use crate::game::account_command::{CMD_ADD_INT_USER_SETTINGS, CMD_DEL_INT_USER_SETTINGS};
+use crate::res::account_command::{CMD_ADD_INT_USER_SETTINGS, CMD_DEL_INT_USER_SETTINGS};
 use crate::base::invalid_data;
 
 

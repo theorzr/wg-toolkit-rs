@@ -9,7 +9,7 @@ use wgtk::space::terrain::GroundKind;
 use wgtk::space::water::Water;
 use wgtk::space::Space;
 
-use crate::game::item_def::{AimingDef, GeneralWheel, GeneralWheels, MobilityDef, PitchCurve, WheelDef, Wheels};
+use crate::res::item_def::{AimingDef, GeneralWheel, GeneralWheels, MobilityDef, PitchCurve, WheelDef, Wheels};
 
 use super::contact::HullContactShape;
 use super::{Hull, Rubble};

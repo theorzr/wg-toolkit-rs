@@ -12,8 +12,8 @@
 //! ```
 //!
 //! What only the base app of the account can handle, such as a stream for its client, is
-//! told it the same way, see [`schema::AccountCluster`]. A base app tells itself so too, for
-//! an account here, and handles it as one from another.
+//! told it the same way, see [`schema::AccountCluster`]. A base app tells itself so
+//! too, for an account here, and handles it as one from another.
 //!
 //! An account is found by its entity id, given by its account id, see
 //! [`account_entity_id`]. A call for a client no longer on its account, in a battle say,
@@ -29,7 +29,7 @@ use wgtk::app::entity::{EncodedCall, EntityKey};
 use wgtk::db::AccountId;
 use wgtk::app::base;
 
-use crate::game::schema;
+use crate::res::schema;
 
 use super::account_entity_id;
 

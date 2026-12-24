@@ -10,7 +10,7 @@
 //!   burst fired   not charged again, its charges counted from none
 //! ```
 
-use crate::game::item_def::ChargeableBurstDef;
+use crate::res::item_def::ChargeableBurstDef;
 
 
 /// A gun firing its bursts only once charged, see the module's documentation.

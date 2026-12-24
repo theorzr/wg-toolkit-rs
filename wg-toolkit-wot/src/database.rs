@@ -20,7 +20,7 @@ use tracing::warn;
 use wgtk::db::{AccountId, SqliteDatabase, SqliteOpenError};
 
 use crate::base::{ClientSettingChanges, ClientSettings, DeliveredVehicle, Garage, GarageVehicle, Money, PlayerRole};
-use crate::game::item_descr::DescrError;
+use crate::res::item_descr::DescrError;
 
 
 /// The statements making its tables, only ever added to, see [`SqliteDatabase::open`].
@@ -347,7 +347,7 @@ impl Drop for DatabaseWriter {
 #[cfg(test)]
 mod tests {
 
-    use crate::game::account_command::{CMD_ADD_INT_USER_SETTINGS, CMD_DEL_INT_USER_SETTINGS};
+    use crate::res::account_command::{CMD_ADD_INT_USER_SETTINGS, CMD_DEL_INT_USER_SETTINGS};
 
     use super::*;
 

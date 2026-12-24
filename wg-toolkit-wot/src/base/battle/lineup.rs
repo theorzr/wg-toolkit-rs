@@ -1,10 +1,15 @@
 //! Who fights a battle, see [`Lineup`].
 
 use std::collections::HashMap;
+use std::io;
 
+use wgtk::res::fs::ResFilesystem;
 use wgtk::db::AccountId;
 
-use crate::game::item_def::VehicleDef;
+use crate::res::item_descr::VehicleDescr;
+use crate::res::item_def::VehicleDef;
+use crate::base::invalid_data;
+use crate::res::schema;
 
 use super::Team;
 
@@ -39,6 +44,19 @@ pub struct LineupBot {
 
 impl Lineup {
 
+    /// The lineup of a battle placed here, its bots' vehicles read from these resources.
+    pub fn of_placed(lineup: &schema::PlacedLineup, fs: &ResFilesystem) -> io::Result<Self> {
+        match lineup {
+            schema::PlacedLineup::Queue => Ok(Self::Queue),
+            schema::PlacedLineup::Prebattle { teams, bots } => {
+                let bots = bots.iter()
+                    .map(|bot| LineupBot::of_placed(bot, fs))
+                    .collect::<io::Result<Vec<_>>>()?;
+                Ok(Self::Prebattle { teams: teams.clone(), bots })
+            }
+        }
+    }
+
     /// The team of a client entering the battle, the given one to enter, of this
     /// player's account id.
     pub fn team(&self, index: usize, player_id: AccountId) -> Team {
@@ -54,6 +72,26 @@ impl Lineup {
             Self::Queue => Vec::new(),
             Self::Prebattle { bots, .. } => bots,
         }
+    }
+
+}
+
+impl LineupBot {
+
+    /// The bot of a battle placed here, its vehicle read from these resources.
+    fn of_placed(bot: &schema::PlacedBot, fs: &ResFilesystem) -> io::Result<Self> {
+
+        let decoded = VehicleDescr::decode(&bot.vehicle_descr)
+            .map_err(|e| invalid_data(&format!("Invalid bot vehicle: {e}")))?;
+        let vehicle_def = VehicleDef::load_by_id(fs, decoded.nation, decoded.type_id)?;
+
+        Ok(Self {
+            team: bot.team,
+            name: bot.name.clone(),
+            vehicle_def,
+            vehicle_descr: bot.vehicle_descr.clone(),
+        })
+
     }
 
 }

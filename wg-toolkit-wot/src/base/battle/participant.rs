@@ -14,7 +14,7 @@ use wgtk::app::base::{self, ClientKey};
 use crate::base::garage::role::PlayerRole;
 use crate::base::{VehicleLoadout, TICK};
 use crate::base::physics::World;
-use crate::game::schema;
+use crate::res::schema;
 
 use super::period::{winner_wire, ArenaPeriod};
 use super::vehicle::BattleVehicle;

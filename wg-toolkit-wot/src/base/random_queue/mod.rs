@@ -1,6 +1,6 @@
 //! The `random_queue` global: the players of the cluster waiting for a random battle,
 //! whichever base app they are on. What they ask of it goes to it as a
-//! [`cluster::RandomQueueCluster`], from base app to base app, the least loaded one
+//! [`RandomQueueCluster`], from base app to base app, the least loaded one
 //! hosting it at the first call, see [`App::call_global`]. It places each battle once full,
 //! or once its first player has waited long enough and enough players are there, see
 //! [`RandomQueueOptions`], and each player's base app is told to switch it there, as it is
@@ -21,10 +21,9 @@
 //! starts again. If no other one takes it, it keeps it, or drops it once empty, the next
 //! call then hosting it again.
 //!
+//! [`RandomQueueCluster`]: crate::res::schema::RandomQueueCluster
 //! [`App::call_account`]: wgtk::app::base::App::call_account
 //! [`App::call_global`]: wgtk::app::base::App::call_global
-
-pub mod cluster;
 
 use std::time::{Duration, Instant};
 
@@ -32,7 +31,8 @@ use wgtk::pickle::Value as PickleValue;
 use wgtk::app::entity::Pickle;
 use wgtk::db::AccountId;
 
-use crate::game::item_def::VehicleClass;
+use crate::res::item_def::VehicleClass;
+use crate::res::schema;
 
 use super::pickle_dict;
 
@@ -84,7 +84,7 @@ struct QueuedPlayer {
 impl RandomQueue {
 
     /// The queue in this state, moved from the draining base app that hosted it.
-    pub fn from_state(state: cluster::RandomQueueState) -> Self {
+    pub fn from_state(state: schema::RandomQueueState) -> Self {
         let mut queue = Self::default();
         for player in state.players {
             queue.enqueue(player.account_id, player.vehicle_id, player.vehicle_class);
@@ -93,10 +93,10 @@ impl RandomQueue {
     }
 
     /// Its state, to move it to another base app.
-    pub fn state(&self) -> cluster::RandomQueueState {
-        cluster::RandomQueueState {
+    pub fn state(&self) -> schema::RandomQueueState {
+        schema::RandomQueueState {
             players: self.players.iter()
-                .map(|player| cluster::QueuedPlayerState {
+                .map(|player| schema::QueuedPlayerState {
                     account_id: player.account_id,
                     vehicle_id: player.vehicle_id,
                     vehicle_class: player.vehicle_class,
@@ -305,7 +305,7 @@ mod tests {
         let mut data = Vec::new();
         queue([2, 1]).state().write(&mut data).unwrap();
 
-        let mut moved = RandomQueue::from_state(cluster::RandomQueueState::read(&mut &data[..]).unwrap());
+        let mut moved = RandomQueue::from_state(schema::RandomQueueState::read(&mut &data[..]).unwrap());
         assert!(moved.players.iter().all(|player| player.vehicle_class == VehicleClass::HeavyTank));
         assert_eq!(moved.launch(5, &AT_ONCE), 2);
         assert_eq!(moved.take_fighters(5), fighters([2, 1]));

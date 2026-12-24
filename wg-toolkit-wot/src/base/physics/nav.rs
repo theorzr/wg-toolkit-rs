@@ -389,8 +389,8 @@ mod tests {
 
     use wgtk::res::fs::ResFilesystem;
 
-    use crate::game::arena_def::{self, ArenaGameplay, ArenaTypeDef, Spawn};
-    use crate::game::item_def;
+    use crate::res::arena_def::{self, ArenaGameplay, ArenaTypeDef, Spawn};
+    use crate::res::item_def;
 
     use super::super::body::blocking;
     use super::super::Rubble;
