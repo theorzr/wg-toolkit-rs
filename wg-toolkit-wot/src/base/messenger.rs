@@ -155,7 +155,7 @@ fn server_text(text: &str, error: bool) -> String {
 }
 
 /// A text escaped for HTML, as the client escapes its players' messages.
-fn escape(text: &str) -> String {
+pub fn escape(text: &str) -> String {
     text.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")

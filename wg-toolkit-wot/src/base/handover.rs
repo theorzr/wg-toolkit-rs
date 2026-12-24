@@ -20,6 +20,8 @@ pub struct ClientHandover {
     globals_joined: Vec<GlobalName>,
     /// The battle it fights, none for one going to its account.
     fighter: Option<BattleFighter>,
+    /// What it is told once on its account, why it is back there say.
+    notice: Option<String>,
 }
 
 /// A client fighting a battle, on the base app hosting it.
@@ -33,9 +35,20 @@ pub struct BattleFighter {
 
 impl ClientHandover {
 
-    /// A client of this player, in these globals, fighting this battle if any.
-    pub fn new(player: Player, globals_joined: Vec<GlobalName>, fighter: Option<BattleFighter>) -> Self {
-        Self { player, globals_joined, fighter }
+    /// A client of this player, in these globals, fighting this battle if any, told this
+    /// notice if any once on its account.
+    pub fn new(
+        player: Player,
+        globals_joined: Vec<GlobalName>,
+        fighter: Option<BattleFighter>,
+        notice: Option<String>,
+    ) -> Self {
+        Self {
+            player,
+            globals_joined,
+            fighter,
+            notice,
+        }
     }
 
     /// Read a hand-over from the app state of a `ClientState`.
@@ -61,6 +74,11 @@ impl ClientHandover {
     /// The battle it fights, if any.
     pub fn fighter(&self) -> Option<BattleFighter> {
         self.fighter
+    }
+
+    /// What it is told once on its account, if anything.
+    pub fn notice(&self) -> Option<&str> {
+        self.notice.as_deref()
     }
 
 }
@@ -100,6 +118,7 @@ mod tests {
             Player::new(7, "Player", PlayerRole::Dev),
             vec![GlobalName::Battle(3)],
             Some(BattleFighter::new(3, 12)),
+            Some("Back".to_string()),
         );
 
         let read = ClientHandover::from_bytes(&handover.to_bytes()).unwrap();
@@ -107,6 +126,7 @@ mod tests {
         assert_eq!(read.player().role, PlayerRole::Dev);
         assert_eq!(read.globals_joined(), [GlobalName::Battle(3)]);
         assert_eq!(read.fighter().map(|fighter| fighter.vehicle_id()), Some(12));
+        assert_eq!(read.notice(), Some("Back"));
 
     }
 

@@ -287,7 +287,7 @@ Write degree constants as `25.0f32.to_radians()`, and convert for display with
   module's files. Give a module's types methods rather than free functions over them.
 - Inside a private module, declare items plain `pub`. Use `pub(crate)` only for items of
   public modules that must stay inside the crate.
-- Keep the fields of the types holding the app's state private, `BaseThread`, `Battle`,
+- Keep the fields of the types holding the app's state private, `BaseServer`, `Battle`,
   `Map`…, read through getters named after them: `map.def()`, `spawn_slot.position()`.
   Plain data, such as what a codec reads and writes, may have public fields. What is kept per team, per kind…, is asked by that enum rather
   than indexed from outside: `map.spawn_slots(team)`, not `map.spawn_slots[team.index()]`.

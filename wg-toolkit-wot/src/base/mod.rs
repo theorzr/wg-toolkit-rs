@@ -40,6 +40,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::net::{SocketAddr, SocketAddrV4};
 use std::collections::{HashMap, HashSet};
+use std::ops::RangeInclusive;
 use std::path::Path;
 use std::sync::Arc;
 use std::{io, mem};
@@ -64,7 +65,8 @@ use wgtk::app::base;
 use wgtk::pxml;
 
 use crate::game::account_command::{
-    token_type, CMD_ADD_INT_USER_SETTINGS, CMD_DEQUEUE_FROM_BATTLE_QUEUE, CMD_ENQUEUE_IN_BATTLE_QUEUE, CMD_LOG_CLIENT_XMPP_EVENTS,
+    command_name, token_type, CMD_ADD_INT_USER_SETTINGS, CMD_DEL_INT_USER_SETTINGS, CMD_DEQUEUE_FROM_BATTLE_QUEUE,
+    CMD_ENQUEUE_IN_BATTLE_QUEUE, CMD_EQUIP, CMD_LOG_CLIENT_XMPP_EVENTS, CMD_SELL_MULTIPLE_ITEMS,
     CMD_PRB_ASSIGN, CMD_PRB_CH_ARENA, CMD_PRB_CH_ARENAVOIP, CMD_PRB_CH_COMMENT, CMD_PRB_CH_ROUND, CMD_PRB_JOIN, CMD_PRB_KICK,
     CMD_PRB_LEAVE, CMD_PRB_NOT_READY, CMD_PRB_OPEN, CMD_PRB_READY, CMD_PRB_SWAP_TEAM, CMD_PRB_TEAM_NOT_READY, CMD_PRB_TEAM_READY,
     CMD_REQ_PREBATTLES, CMD_REQ_QUEUE_INFO, CMD_REQ_SERVER_STATS, CMD_RESET_SESSION_STAT, CMD_SET_ACTIVE_VEH_SEASON, CMD_SYNC_DATA,
@@ -140,6 +142,9 @@ const KICKED_DRAINING: &str = "This server was replaced: log in again to play on
 /// shows. Our choice.
 const KICKED_UNPLACED: &str = "This server is draining and no other one could take you: \
     log in again in a moment";
+/// Why a client is kicked when its account fails to be created, what it shows. Our choice.
+const KICKED_FAILED_ACCOUNT: &str = "The server failed to open your garage: this is an error of the server, \
+    log in again in a moment";
 /// The reason a client is kicked for, as `onKickedFromServer` gives it:
 /// `ACCOUNT_KICK_REASONS.UNKNOWN`, which has the client show the text it comes with.
 const KICK_REASON_UNKNOWN: u8 = 0;
@@ -209,6 +214,21 @@ const PREBATTLE_LOST_TEXT: &str = "The server hosting your training room stopped
 const UNPLAYED_MAP_TEXT: &str = "This map or this game mode isn't played in training rooms \
     on this server: pick another map, in standard battle.";
 
+/// The commands changing a player's garage, from `CMD_EQUIP` to `CMD_SELL_MULTIPLE_ITEMS`:
+/// its vehicles, its crews, what it buys and sells. Those refused are told in its
+/// notification center too, see [`BaseServer::refuse_command`].
+const GARAGE_COMMANDS: RangeInclusive<i16> = CMD_EQUIP..=CMD_SELL_MULTIPLE_ITEMS;
+/// What a player sent back to its garage is told when its battle failed to start. Our
+/// choice.
+const FAILED_BATTLE_TEXT: &str = "The server failed to start your battle: this is an error of the \
+    server, you can try again.";
+/// What a player sent back to its garage is told when its vehicle failed to load for its
+/// battle. Our choice.
+const FAILED_VEHICLE_TEXT: &str = "The server failed to load your vehicle for the battle: this is an \
+    error of the server, try with another vehicle.";
+/// What a player sent back to its garage is told when it entered its battle too late. Our
+/// choice.
+const MISSED_BATTLE_TEXT: &str = "Your battle started without you: your game took too long to enter it.";
 /// What a prebattle's players are told when its battle can't start, no base app hosting
 /// it. Our choice.
 const UNPLACED_BATTLE_TEXT: &str = "No server could host the battle: get ready again to \
@@ -237,21 +257,6 @@ pub fn run(args: AppBaseArgs, game_dir: &Path) -> CliResult<()> {
 /// battles, and its link with the hub, see the module's documentation.
 #[derive(Debug)]
 pub struct BaseServer {
-    /// The client version required, the client's own.
-    required_version: String,
-    /// The game's resources, whose vehicle definitions complete what the account says,
-    /// and give the vehicles named in chats.
-    fs: ResFilesystem,
-    /// The shop, what the clients may buy and its prices, the same for every player.
-    shop: Shop,
-    /// The maps battles are on, a random battle's drawn among those played in random
-    /// battles, see [`Self::tick_random_queue`].
-    maps: MapRegistry,
-    /// Who the battles have besides the player.
-    battle_options: BattleOptions,
-    /// Every player's garage, until accounts are stored.
-    garage: Garage,
-
     /// The app talking with the clients, holding their entities.
     app: base::App,
     /// Where it is bound.
@@ -259,58 +264,69 @@ pub struct BaseServer {
     /// What address each client is told to reach it at, by the client's network, see
     /// the `advertise` module.
     advertise: Vec<AdvertiseRule>,
-    /// Its link with the hub, which hands it clients and globals,
-    /// and places its own.
+    /// Its link with the hub, which hands it clients and globals, and places its own.
     link: HubLink<PendingPlacement>,
+    /// How busy it is, as the hub is told.
+    load_meter: LoadMeter,
+    /// Set on SIGTERM, which has it drain, see [`Self::drain`].
+    drain_requested: Arc<AtomicBool>,
+    /// When it next moves its globals, once it drains.
+    next_move: Instant,
+    /// When it kicks the players still in their garage, none until it drains.
+    garage_kick_at: Option<Instant>,
+    /// The client version required, the client's own.
+    required_version: String,
+    /// The game's resources, whose vehicle definitions complete what the account says,
+    /// and give the vehicles named in chats.
+    fs: ResFilesystem,
+    /// The shop, what the clients may buy and its prices, the same for every player.
+    shop: Shop,
+    /// Every player's garage, until accounts are stored.
+    garage: Garage,
+    /// The maps battles are on, a random battle's drawn among those played in random
+    /// battles, see [`Self::tick_random_queue`].
+    maps: MapRegistry,
+    /// The roles of the players logging in.
+    player_roles: PlayerRoles,
+    /// Clients the hub handed over, by the login key they will log in with.
+    login_clients: HashMap<u32, LoginClient>,
     /// When it next forgets the clients that never logged in, see
     /// [`Self::forget_absent_clients`].
     next_forget: Instant,
-
-    /// How busy it is, as the hub is told.
-    load_meter: LoadMeter,
-
-    /// Set on SIGTERM, which has it drain, see [`Self::drain`].
-    drain_requested: Arc<AtomicBool>,
-
-    /// Clients the hub handed over, by the login key they will log in with.
-    login_clients: HashMap<u32, LoginClient>,
     /// Each logged in client's player.
     players: HashMap<ClientKey, Player>,
     /// Each client's account, outside of battles.
     accounts: HashMap<ClientKey, EntityKey<schema::Account>>,
-    /// Clients connected for a battle, which get a `schema::Avatar` rather than a
-    /// `schema::Account`.
-    battle_clients: HashMap<ClientKey, BattleClient>,
-
+    /// What the players not on their account yet are told once there, by account id: why
+    /// they are back from a battle, say.
+    notices: HashMap<u64, String>,
+    /// The globals each of its players is in, on its account or away in a battle, by
+    /// account id, as they tell it, see [`AccountMail::Joined`].
+    globals_joined: HashMap<u64, Vec<GlobalName>>,
+    /// Since when each player entering the random queue waits for its answer, by account id.
+    enqueuing: HashMap<u64, Instant>,
+    /// What it keeps of its players' requests to the training global: the calls made
+    /// once out of their prebattle, see [`Self::leave_then_call_training`], and the
+    /// lists sent, see [`Self::list_prebattles`].
+    training_requests: TrainingRequests,
+    /// The random queue global, if it hosts it, see the `global` module.
+    random_queue: Option<RandomQueue>,
+    /// When that queue starts battles, and how big.
+    random_queue_options: RandomQueueOptions,
+    /// The training global, if it hosts it.
+    training: Option<Training>,
+    /// The prebattles' globals it hosts, by id.
+    prebattles: HashMap<EntityId, Prebattle>,
+    /// How battles start, and what they draw to be debugged.
+    battle_options: BattleOptions,
     /// The battles' globals it hosts waiting for their fighters, by id, see
     /// [`Self::host_battle`].
     gatherings: HashMap<u32, Gathering>,
     /// The battles made from their gatherings, see [`Self::make_battles`], by id.
     battles: HashMap<u32, Battle>,
-
-    /// The random queue global, if it hosts it, see the `global` module.
-    random_queue: Option<RandomQueue>,
-    /// When that queue starts battles, and how big.
-    random_queue_options: RandomQueueOptions,
-    /// The roles of the players logging in.
-    player_roles: PlayerRoles,
-    /// The training global, if it hosts it.
-    training: Option<Training>,
-    /// The prebattles' globals it hosts, by id.
-    prebattles: HashMap<EntityId, Prebattle>,
-    /// When it next moves its globals, once it drains.
-    next_move: Instant,
-    /// When it kicks the players still in their garage, none until it drains.
-    garage_kick_at: Option<Instant>,
-    /// Since when each player entering the random queue waits for its answer, by account id.
-    enqueuing: HashMap<u64, Instant>,
-    /// The globals each of its players is in, on its account or away in a battle, by
-    /// account id, as they tell it, see [`AccountMail::Joined`].
-    globals_joined: HashMap<u64, Vec<GlobalName>>,
-    /// What it keeps of its players' requests to the training global: the calls made
-    /// once out of their prebattle, see [`Self::leave_then_call_training`], and the
-    /// lists sent, see [`Self::list_prebattles`].
-    training_requests: TrainingRequests,
+    /// Clients connected for a battle, which get a `schema::Avatar` rather than a
+    /// `schema::Account`.
+    battle_clients: HashMap<ClientKey, BattleClient>,
 }
 
 /// What it asked the hub to place, with what follows once placed.
@@ -379,8 +395,19 @@ struct LoginClient {
     globals_joined: Vec<GlobalName>,
     /// The battle it fights here, if placed for one.
     fighter: Option<BattleFighter>,
+    /// What it is told once on its account, if anything.
+    notice: Option<String>,
     /// When it was handed over, see [`LOGIN_WAIT`].
     handed_at: Instant,
+}
+
+/// A command of the client's account, one of its `doCmd…` requests.
+#[derive(Debug, Clone, Copy)]
+struct AccountCommand {
+    /// The id of the request, which its answer has, [`REQUEST_ID_NO_RESPONSE`] for none.
+    request_id: i16,
+    /// What it asks for, one of the `CMD_*` codes.
+    code: i16,
 }
 
 /// Why a client could not join a battle queue, numbered as the client's `JOIN_FAILURE`.
@@ -388,6 +415,30 @@ struct LoginClient {
 enum QueueJoinFailure {
     /// The queue takes nobody: no base app hosts it, or it doesn't exist.
     QueueFailure = 18,
+}
+
+impl AccountCommand {
+
+    /// The command this request is, if one.
+    fn of_request(request: &schema::AccountBase) -> Option<Self> {
+        match *request {
+            schema::AccountBase::DoCmdNoArgs { request_id, cmd } |
+            schema::AccountBase::DoCmdStr { request_id, cmd, .. } |
+            schema::AccountBase::DoCmdInt { request_id, cmd, .. } |
+            schema::AccountBase::DoCmdInt2 { request_id, cmd, .. } |
+            schema::AccountBase::DoCmdInt3 { request_id, cmd, .. } |
+            schema::AccountBase::DoCmdInt4 { request_id, cmd, .. } |
+            schema::AccountBase::DoCmdIntStr { request_id, cmd, .. } |
+            schema::AccountBase::DoCmdInt2Str { request_id, cmd, .. } |
+            schema::AccountBase::DoCmdInt3Str { request_id, cmd, .. } |
+            schema::AccountBase::DoCmdIntArr { request_id, cmd, .. } |
+            schema::AccountBase::DoCmdStrArr { request_id, cmd, .. } |
+            schema::AccountBase::DoCmdIntStrArr { request_id, cmd, .. } |
+            schema::AccountBase::DoCmdIntArrStrArr { request_id, cmd, .. } => Some(Self { request_id, code: cmd }),
+            _ => None,
+        }
+    }
+
 }
 
 impl PendingBattle {
@@ -441,6 +492,7 @@ impl BaseServer {
             min_players: args.random_queue_min_players as usize,
             max_players: 2 * args.random_queue_team_size as usize,
         };
+        
         if random_queue_options.min_players > random_queue_options.max_players {
             return Err(format!(
                 "Expected at most {} players for a random battle to start, its two teams full, got {}",
@@ -493,35 +545,36 @@ impl BaseServer {
         }
 
         Ok(Self {
-            required_version,
-            fs,
-            shop,
-            maps,
-            battle_options,
-            garage,
             app,
             addr,
             advertise: args.advertise.clone(),
             link,
-            next_forget: Instant::now(),
             load_meter: LoadMeter::new(),
             drain_requested,
-            login_clients: HashMap::new(),
-            players: HashMap::new(),
-            accounts: HashMap::new(),
-            battle_clients: HashMap::new(),
-            gatherings: HashMap::new(),
-            battles: HashMap::new(),
-            random_queue: None,
-            random_queue_options,
-            player_roles: PlayerRoles::new(args.default_role, &args.role),
-            training: None,
-            prebattles: HashMap::new(),
             next_move: Instant::now(),
             garage_kick_at: None,
-            enqueuing: HashMap::new(),
+            required_version,
+            fs,
+            shop,
+            garage,
+            maps,
+            player_roles: PlayerRoles::new(args.default_role, &args.role),
+            login_clients: HashMap::new(),
+            next_forget: Instant::now(),
+            players: HashMap::new(),
+            accounts: HashMap::new(),
+            notices: HashMap::new(),
             globals_joined: HashMap::new(),
+            enqueuing: HashMap::new(),
             training_requests: TrainingRequests::new(),
+            random_queue: None,
+            random_queue_options,
+            training: None,
+            prebattles: HashMap::new(),
+            battle_options,
+            gatherings: HashMap::new(),
+            battles: HashMap::new(),
+            battle_clients: HashMap::new(),
         })
 
     }
@@ -622,9 +675,11 @@ impl BaseServer {
                     if self.battle_clients.contains_key(&event.client) {
                         if let Err(e) = self.enter_battle(event.client) {
                             warn!(client = %event.client, "Failed to create the avatar: {e}");
+                            self.send_back(event.client, FAILED_BATTLE_TEXT);
                         }
                     } else if let Err(e) = self.enter_account(event.client) {
                         warn!(client = %event.client, "Failed to create the account: {e}");
+                        self.kick_client(event.client, KICKED_FAILED_ACCOUNT);
                     }
                 }
                 base::Event::BaseMethod(event) => {
@@ -650,9 +705,7 @@ impl BaseServer {
                         None => {
                             match self.app.decode::<schema::AccountBase>(event.entity, &event.call) {
                                 Some((account, request)) => {
-                                    if let Err(e) = self.account_request(event.client, account, request, name) {
-                                        warn!(client = %event.client, "Failed to answer {name}: {e}");
-                                    }
+                                    self.answer_account_request(event.client, account, request, name);
                                 }
                                 None => {
                                     warn!(client = %event.client, "Left a request unanswered: {name}");
@@ -1201,7 +1254,7 @@ impl BaseServer {
         let player = self.players.get(&client)?;
 
         let globals_joined = self.globals_joined.get(&player.id).cloned().unwrap_or_default();
-        let handover = ClientHandover::new(player.clone(), globals_joined, fighter);
+        let handover = ClientHandover::new(player.clone(), globals_joined, fighter, self.notices.get(&player.id).cloned());
 
         Some(ClientState {
             login_key: session_key,
@@ -1257,6 +1310,7 @@ impl BaseServer {
         if let Some(player) = self.players.remove(&client) {
             self.link.gone(HostedId::Client(player.id));
             self.globals_joined.remove(&player.id);
+            self.notices.remove(&player.id);
             self.training_requests.take_after_leave(player.id);
         }
         self.forget(client);
@@ -1286,6 +1340,9 @@ impl BaseServer {
         if !login_client.globals_joined.is_empty() {
             self.globals_joined.insert(login_client.player.id, login_client.globals_joined);
         }
+        if let Some(notice) = login_client.notice {
+            self.notices.insert(login_client.player.id, notice);
+        }
         self.players.insert(client, login_client.player);
         Some(client)
 
@@ -1299,6 +1356,8 @@ impl BaseServer {
             Ok(loadout) => loadout,
             Err(e) => {
                 warn!(%addr, vehicle_id = fighter.vehicle_id(), "Failed to read the vehicle: {e}");
+                let notice = Some(FAILED_VEHICLE_TEXT.to_string());
+                self.accept_login(addr, LoginClient { notice, ..login_client });
                 return;
             }
         };
@@ -1402,6 +1461,7 @@ impl BaseServer {
             self.link.gone(HostedId::Client(player.id));
             self.training_requests.take_after_leave(player.id);
             self.enqueuing.remove(&player.id);
+            self.notices.remove(&player.id);
             for name in self.globals_joined.remove(&player.id).unwrap_or_default() {
                 self.global_gone(name, player.id);
             }
@@ -1438,6 +1498,9 @@ impl BaseServer {
         info!(%client, %account, "Created the account");
 
         self.app.entity(account)?.showGUI(show_gui_ctx(id))?;
+        if let Some(notice) = self.notices.remove(&id) {
+            self.app.entity(account)?.receiveNotification(popup_notification("Back in your garage", &notice))?;
+        }
         self.back_to_globals(id);
 
         Ok(())
@@ -1455,8 +1518,41 @@ impl BaseServer {
         }
     }
 
-    /// A request of the client's account, those we don't know being left unanswered. The
-    /// arena is ready as soon as the client first asks how the queue is going.
+    /// Answer a request of the client's account, see [`Self::account_request`]. One that
+    /// fails is answered so, with why: the client waits for the answer of its commands,
+    /// some of them holding its garage until then.
+    fn answer_account_request(&mut self, client: ClientKey, account: EntityKey<schema::Account>, request: schema::AccountBase, name: &str) {
+
+        let command = AccountCommand::of_request(&request);
+        let Err(e) = self.account_request(client, account, request, name) else { return };
+        warn!(%client, "Failed to answer {name}: {e}");
+
+        let Some(command) = command else { return };
+        if let Err(e) = self.refuse_command(account, command, &format!("The server failed to do this: {e}")) {
+            warn!(%client, "Failed to refuse {name}: {e}");
+        }
+
+    }
+
+    /// Answer a command of the client's account as failed, with why. A player asking for a
+    /// change of its garage is told in its notification center too, as the client keeps
+    /// some of these failures to itself.
+    fn refuse_command(&mut self, account: EntityKey<schema::Account>, command: AccountCommand, why: &str) -> io::Result<()> {
+
+        let mut account = self.app.entity(account)?;
+        if command.request_id != REQUEST_ID_NO_RESPONSE {
+            account.onCmdResponse(command.request_id, RES_FAILURE, why.to_string())?;
+        }
+        if GARAGE_COMMANDS.contains(&command.code) {
+            account.receiveNotification(popup_notification("Not done", why))?;
+        }
+
+        Ok(())
+
+    }
+
+    /// A request of the client's account, its commands we don't know being refused, see
+    /// [`Self::refuse_command`].
     fn account_request(&mut self, client: ClientKey, account: EntityKey<schema::Account>, request: schema::AccountBase, name: &str) -> io::Result<()> {
         match request {
             schema::AccountBase::DoCmdInt3 { cmd: CMD_REQ_SERVER_STATS, .. } => {
@@ -1504,6 +1600,12 @@ impl BaseServer {
                 self.update(client, account, [("intUserSettings", PickleValue::Dict(settings.collect()))])?;
                 self.app.entity(account)?.onCmdResponse(request_id, RES_SUCCESS, String::new())?;
             }
+            // `[key, ...]` of the settings to delete.
+            schema::AccountBase::DoCmdIntArr { request_id, cmd: CMD_DEL_INT_USER_SETTINGS, args: keys, .. } => {
+                let deleted = keys.into_iter().map(|key| (PickleValue::from(key), PickleValue::None));
+                self.update(client, account, [("intUserSettings", PickleValue::Dict(deleted.collect()))])?;
+                self.app.entity(account)?.onCmdResponse(request_id, RES_SUCCESS, String::new())?;
+            }
             schema::AccountBase::DoCmdInt3 { cmd: CMD_REQ_QUEUE_INFO, arg0: queue_type, .. }
                 if queue_type == i64::from(RANDOM_QUEUE_TYPE) =>
             {
@@ -1522,7 +1624,7 @@ impl BaseServer {
                     self.app.entity(account)?.onEnqueueFailure(queue_type as u8, failure as u8, String::new())?;
                     info!(%client, queue_type, "Refused to enqueue a client: no such queue");
                 } else {
-                    self.enqueue_random(client, vehicle_id.into())?;
+                    self.enqueue_random(client, account, vehicle_id.into())?;
                 }
             }
             schema::AccountBase::DoCmdInt { cmd: CMD_DEQUEUE_FROM_BATTLE_QUEUE, arg: queue_type, .. }
@@ -1661,7 +1763,15 @@ impl BaseServer {
             | schema::AccountBase::DoCmdStr { request_id, cmd: CMD_RESET_SESSION_STAT, .. } => {
                 self.app.entity(account)?.onCmdResponse(request_id, RES_SUCCESS, String::new())?;
             }
-            _ => warn!(%client, "Left a request unanswered: {name}"),
+            request => {
+                if let Some(command) = AccountCommand::of_request(&request) {
+                    let command_name = command_name(command.code).unwrap_or("unknown command");
+                    info!(%client, code = command.code, "Refused a command: not supported, {command_name}");
+                    self.refuse_command(account, command, &format!("This server can't do this yet ({command_name})"))?;
+                } else {
+                    warn!(%client, "Left a request unanswered: {name}");
+                }
+            }
         }
         Ok(())
     }
@@ -1720,14 +1830,16 @@ impl BaseServer {
 
     /// Have the client's player enter the random queue, to fight in its vehicle of this
     /// inventory id: the queue answers it, see [`Self::random_queue_call`].
-    fn enqueue_random(&mut self, client: ClientKey, vehicle_id: i64) -> io::Result<()> {
+    fn enqueue_random(&mut self, client: ClientKey, account: EntityKey<schema::Account>, vehicle_id: i64) -> io::Result<()> {
 
         let account_id = self.players.get(&client)
             .ok_or_else(|| invalid_data("Enqueuing no player"))?
             .id;
-        let vehicle_class = self.garage.vehicle(vehicle_id)
-            .ok_or_else(|| invalid_data("Enqueuing in no such vehicle"))?
-            .class;
+        let Some(vehicle_class) = self.garage.vehicle(vehicle_id).map(|vehicle| vehicle.class) else {
+            info!(%client, vehicle_id, "Refused to enqueue a client: no such vehicle");
+            let failure = QueueJoinFailure::QueueFailure as u8;
+            return self.app.entity(account)?.onEnqueueFailure(RANDOM_QUEUE_TYPE, failure, "No such vehicle".to_string());
+        };
 
         let call = RandomQueueCall::Enqueue { account_id, vehicle_id, vehicle_class };
         self.enqueuing.insert(account_id, Instant::now());
@@ -1844,6 +1956,10 @@ impl BaseServer {
                 continue;
             }
             
+            let clients = gathering.arrivals.iter()
+                .map(|arrival| arrival.client)
+                .collect::<Vec<_>>();
+
             let made = self.make_battle(
                 id,
                 gathering.map,
@@ -1855,6 +1971,9 @@ impl BaseServer {
             if let Err(e) = made {
                 warn!(battle = id, "Failed to make a battle: {e}");
                 self.drop_global(GlobalName::Battle(id));
+                for client in clients {
+                    self.send_back(client, FAILED_BATTLE_TEXT);
+                }
             }
 
         }
@@ -1917,6 +2036,14 @@ impl BaseServer {
         self.place_client(client, None);
     }
 
+    /// Send a client back to its account, its battle not to be, told why once there.
+    fn send_back(&mut self, client: ClientKey, why: &str) {
+        if let Some(player) = self.players.get(&client) {
+            self.notices.insert(player.id, why.to_string());
+        }
+        self.leave_battle(client);
+    }
+
     /// Bring a client that reconnected for its battle to its avatar.
     fn enter_battle(&mut self, client: ClientKey) -> io::Result<()> {
 
@@ -1951,7 +2078,7 @@ impl BaseServer {
         let loadout = battle_client.loadout.clone();
         let Some(gathering) = self.gatherings.get_mut(&id) else {
             warn!(%client, battle = id, "Sent a client back: its battle was made without it");
-            self.leave_battle(client);
+            self.send_back(client, MISSED_BATTLE_TEXT);
             return Ok(());
         };
         gathering.arrivals.push(Arrival {
@@ -2893,6 +3020,7 @@ fn login_client(client: &ClientState, player_roles: &PlayerRoles) -> Option<Logi
             player: Player::new(client.account_id, &client.name, player_roles.role(&client.name)),
             globals_joined: Vec::new(),
             fighter: None,
+            notice: None,
             handed_at: Instant::now(),
         });
     }
@@ -2911,6 +3039,7 @@ fn login_client(client: &ClientState, player_roles: &PlayerRoles) -> Option<Logi
         player: handover.player().clone(),
         globals_joined: handover.globals_joined().to_vec(),
         fighter: handover.fighter(),
+        notice: handover.notice().map(str::to_string),
         handed_at: Instant::now(),
     })
 
@@ -3097,9 +3226,11 @@ fn pickle_dict(entries: impl IntoIterator<Item = (&'static str, PickleValue)>) -
 
 /// A notification center's notification telling a player this, with this topic: a
 /// pop-up, kept in the center, as the client's WGNC 2.0 parser (`gui.wgnc.xml`) reads
-/// it. Its id is the time it is made at, in milliseconds.
+/// it, both escaped. Its id is the time it is made at, in milliseconds.
 fn popup_notification(topic: &str, body: &str) -> String {
 
+    let topic = messenger::escape(topic);
+    let body = messenger::escape(body);
     let notification_id = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(1, |since| since.as_millis() as i64);

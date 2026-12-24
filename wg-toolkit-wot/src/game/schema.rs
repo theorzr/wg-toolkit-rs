@@ -89,11 +89,18 @@ entity_schema! {
             fn messenger_onActionByServer_chat2(action_id: i16, request_id: u16, args: ChatArgs);
         }
         base {
+            fn doCmdNoArgs(request_id: i16, cmd: i16);
             fn doCmdStr(request_id: i16, cmd: i16, arg: String);
             fn doCmdInt(request_id: i16, cmd: i16, arg: i64);
             fn doCmdInt2(request_id: i16, cmd: i16, arg0: i64, arg1: i64);
             fn doCmdInt3(request_id: i16, cmd: i16, arg0: i64, arg1: i64, arg2: i64);
+            fn doCmdInt4(request_id: i16, cmd: i16, arg0: i64, arg1: i64, arg2: i64, arg3: i64);
+            fn doCmdIntStr(request_id: i16, cmd: i16, int: i64, string: String);
+            fn doCmdInt2Str(request_id: i16, cmd: i16, int0: i64, int1: i64, string: String);
+            fn doCmdInt3Str(request_id: i16, cmd: i16, int0: i64, int1: i64, int2: i64, string: String);
             fn doCmdIntArr(request_id: i16, cmd: i16, args: Vec<i32>);
+            fn doCmdStrArr(request_id: i16, cmd: i16, args: Vec<String>);
+            fn doCmdIntStrArr(request_id: i16, cmd: i16, int: i64, strings: Vec<String>);
             fn doCmdIntArrStrArr(request_id: i16, cmd: i16, ints: Vec<i64>, strings: Vec<String>);
             fn requestToken(request_id: u16, token_type: u8);
             fn accountPrebattle_createTraining(arena_type_id: i32, round_length: i32, opened: bool, comment: String);
