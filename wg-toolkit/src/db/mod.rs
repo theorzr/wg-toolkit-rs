@@ -36,8 +36,6 @@ use std::net::SocketAddrV4;
 use std::fmt::{self, Debug};
 use std::time::Duration;
 
-use serde::{Deserialize, Serialize};
-
 use crate::util::io::{WgReadExt, WgWriteExt};
 use crate::net::codec::SimpleCodec;
 
@@ -68,10 +66,8 @@ pub struct BaseId(pub u32);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct GlobalId(pub u32);
 
-/// The id of an account, given by the game, `wgtk` only carrying it. Written as its number by
-/// serde.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
+/// The id of an account, given by the game, `wgtk` only carrying it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct AccountId(pub u64);
 
 /// How a base is doing, by which the others choose where to host something.

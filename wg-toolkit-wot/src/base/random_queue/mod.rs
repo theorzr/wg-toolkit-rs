@@ -77,7 +77,7 @@ struct QueuedPlayer {
     vehicle_class: VehicleClass,
     /// Since when it waits for a battle.
     waiting_since: Instant,
-    /// The id of its battle while the hub places it, none while it waits for one.
+    /// The id of its battle while its base app is awaited, none while it waits for one.
     battle: Option<u32>,
 }
 
@@ -158,7 +158,7 @@ impl RandomQueue {
 
     }
 
-    /// The hub is asked to place the battle of this id, for its first players waiting, as
+    /// The battle of this id is launched, for its first players waiting, as
     /// many as a battle has at most. How many they are.
     pub fn launch(&mut self, battle: u32, options: &RandomQueueOptions) -> usize {
         self.players.iter_mut()

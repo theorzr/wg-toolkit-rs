@@ -1,8 +1,6 @@
 //! The players, as the login app read their accounts from the database. Each has its
 //! own garage, see `Garage`.
 
-use serde::{Deserialize, Serialize};
-
 use wgtk::db::AccountId;
 use wgtk::struct_codec;
 
@@ -11,7 +9,7 @@ use super::role::PlayerRole;
 
 struct_codec! {
     /// A client's player.
-    #[derive(Debug, Clone, Serialize, Deserialize)]
+    #[derive(Debug, Clone)]
     pub struct Player {
         /// Its account's id, its `databaseID`.
         pub id: AccountId,

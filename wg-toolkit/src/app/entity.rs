@@ -27,7 +27,6 @@ use std::any::TypeId;
 use std::sync::Arc;
 use std::fmt;
 
-use serde::{Deserialize, Serialize};
 use glam::{Vec2, Vec3, Vec4};
 
 use crate::script::{PropertyFlags, PythonValue, StringValue, Ty, TyKind, Value};
@@ -677,9 +676,7 @@ impl<T> fmt::Display for EntityKey<T> {
 
 /// An entity's id as the protocol carries it, an `OBJECT_ID` say: in method arguments
 /// and properties, where a key cannot go since one cannot be read back from a value.
-/// Written as its number by serde.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct EntityId(pub u32);
 
 impl fmt::Display for EntityId {

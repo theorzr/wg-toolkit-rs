@@ -13,7 +13,7 @@ readme.workspace = true
 wg-toolkit = { workspace = true, features = ["sqlite"] }
 
 glam.workspace = true
-bitflags = { workspace = true, features = ["serde"] }
+bitflags.workspace = true
 rand.workspace = true
 smallvec.workspace = true
 tracing.workspace = true
@@ -28,7 +28,6 @@ argon2 = "0.5"
 rusqlite.workspace = true
 
 flate2.workspace = true
-serde.workspace = true
 serde_json.workspace = true
 
 clap = { version = "4.5", features = ["derive", "wrap_help", "env"] }

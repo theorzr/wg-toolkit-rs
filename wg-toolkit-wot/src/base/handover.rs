@@ -1,43 +1,46 @@
-//! What a base app hands over of a client it places on another, or on itself, as the
-//! app state of its `ClientState`, see [`ClientHandover`]: its player, its settings, its
-//! garage, the globals it is in, and the battle it goes to fight, if any. The login app hands over a client logging in
-//! the same way, only its player, its settings and its garage.
+//! What a base app hands over of a client it moves to another, or to itself, see
+//! [`ClientHandover`]: its player, its settings, its garage, the globals it is in, and the
+//! battle it goes to fight, if any. The login app hands over a client logging in the same
+//! way, in its `ClientState`, only its player, its settings and its garage.
 
-use std::io;
-
-use serde::{Deserialize, Serialize};
+use wgtk::struct_codec;
 
 use super::garage::setting::ClientSettings;
 use super::garage::account::Garage;
 use super::garage::player::Player;
 use super::global::GlobalName;
-use super::invalid_data;
 
 
-/// A client handed over by its base app, as JSON in its `ClientState`'s app state.
-#[derive(Debug, Serialize, Deserialize)]
-pub struct ClientHandover {
-    /// Its player.
-    player: Player,
-    /// Its settings.
-    settings: ClientSettings,
-    /// Its garage.
-    garage: Garage,
-    /// The globals it is in, as its base app knew them.
-    globals_joined: Vec<GlobalName>,
-    /// The battle it fights, none for one going to its account.
-    fighter: Option<BattleFighter>,
-    /// What it is told once on its account, why it is back there say.
-    notice: Option<String>,
+struct_codec! {
+    /// A client handed over by its base app, the state it is moved with, see [`App::move_client`].
+    ///
+    /// [`App::move_client`]: wgtk::app::base::App::move_client
+    #[derive(Debug)]
+    pub struct ClientHandover {
+        /// Its player.
+        player: Player,
+        /// Its settings.
+        settings: ClientSettings,
+        /// Its garage.
+        garage: Garage,
+        /// The globals it is in, as its base app knew them.
+        globals_joined: Vec<GlobalName>,
+        /// The battle it fights, none for one going to its account.
+        fighter: Option<BattleFighter>,
+        /// What it is told once on its account, why it is back there say.
+        notice: Option<String>,
+    }
 }
 
-/// A client fighting a battle, on the base app hosting it.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
-pub struct BattleFighter {
-    /// The battle's id, see [`GlobalName::Battle`].
-    battle: u32,
-    /// The inventory id of the vehicle it fights in, on every base app the same.
-    vehicle_id: i64,
+struct_codec! {
+    /// A client fighting a battle, on the base app hosting it.
+    #[derive(Debug, Clone, Copy)]
+    pub struct BattleFighter {
+        /// The battle's id, see [`GlobalName::Battle`].
+        battle: u32,
+        /// The inventory id of the vehicle it fights in, on every base app the same.
+        vehicle_id: i64,
+    }
 }
 
 impl ClientHandover {
@@ -65,16 +68,6 @@ impl ClientHandover {
     /// A client of this player, with these settings and this garage, just logged in.
     pub fn logged_in(player: Player, settings: ClientSettings, garage: Garage) -> Self {
         Self::new(player, settings, garage, Vec::new(), None, None)
-    }
-
-    /// Read a hand-over from the app state of a `ClientState`.
-    pub fn from_bytes(data: &[u8]) -> io::Result<Self> {
-        serde_json::from_slice(data).map_err(|e| invalid_data(&format!("Invalid client hand-over: {e}")))
-    }
-
-    /// Its bytes, as a `Place` carries them.
-    pub fn to_bytes(&self) -> Vec<u8> {
-        serde_json::to_vec(self).expect("a client hand-over is always written")
     }
 
     /// Its player.
@@ -134,6 +127,7 @@ mod tests {
 
     use std::collections::BTreeMap;
 
+    use wgtk::net::codec::SimpleCodec;
     use wgtk::db::AccountId;
 
     use crate::base::garage::account::{DeliveredVehicle, Money};
@@ -159,7 +153,9 @@ mod tests {
             Some("Back".to_string()),
         );
 
-        let read = ClientHandover::from_bytes(&handover.to_bytes()).unwrap();
+        let mut data = Vec::new();
+        handover.write(&mut data).unwrap();
+        let read = ClientHandover::read(&mut &data[..]).unwrap();
         assert_eq!(read.player().id, AccountId(7));
         assert_eq!(read.player().role, PlayerRole::Dev);
         assert_eq!(read.settings(), handover.settings());

@@ -1,5 +1,5 @@
-//! What a battle is hosted from, as the state of its global `battle:<id>`, see
-//! [`BattlePlacement`]: the base app starting it, a queue's or a prebattle's, places it
+//! What a battle is created from, by the first call to its global `battle:<id>`, see
+//! [`BattlePlacement`]: the base app launching it, a queue's or a prebattle's, places it
 //! on the least loaded base app, which gathers its fighters as their own base apps
 //! switch them there, see [`Gathering`].
 //!
@@ -8,8 +8,7 @@
 use std::collections::HashMap;
 use std::io;
 
-use serde::{Deserialize, Serialize};
-
+use wgtk::{enum_codec, struct_codec};
 use wgtk::res::fs::ResFilesystem;
 use wgtk::db::AccountId;
 
@@ -21,66 +20,70 @@ use crate::base::invalid_data;
 use super::{ArenaBonusType, ArenaGuiType, Lineup, LineupBot, Team};
 
 
-/// A battle placed on a base app, as JSON in its global's state.
-#[derive(Debug, Serialize, Deserialize)]
-pub struct BattlePlacement {
-    /// Its id, that of its global, see `GlobalName::Battle`.
-    id: u32,
-    /// The arena type id of its map.
-    arena_type_id: i32,
-    /// The gameplay it is of.
-    gameplay: ArenaGameplay,
-    /// Who fights it besides its fighters, and on which team.
-    lineup: PlacedLineup,
-    /// Its bonus type, as its clients know it.
-    bonus_type: ArenaBonusType,
-    /// How its clients show it.
-    gui_type: ArenaGuiType,
-    /// How many fighters are switched into it.
-    fighters: usize,
+struct_codec! {
+    /// A battle placed on a base app, by the first call to its global, see [`BattleCluster`].
+    ///
+    /// [`BattleCluster`]: super::cluster::BattleCluster
+    #[derive(Debug)]
+    pub struct BattlePlacement {
+        /// The arena type id of its map.
+        arena_type_id: i32,
+        /// The gameplay it is of.
+        gameplay: ArenaGameplay,
+        /// Who fights it besides its fighters, and on which team.
+        lineup: PlacedLineup,
+        /// Its bonus type, as its clients know it.
+        bonus_type: ArenaBonusType,
+        /// How its clients show it.
+        gui_type: ArenaGuiType,
+        /// How many fighters are switched into it.
+        fighters: u32,
+    }
 }
 
-/// A battle's lineup as it is placed, see [`Lineup`], its bots by their vehicle's
-/// descriptor, their definitions read again by the base app hosting it.
-#[derive(Debug, Serialize, Deserialize)]
-pub enum PlacedLineup {
-    /// A battle of a queue, see [`Lineup::Queue`].
-    Queue,
-    /// A battle of a prebattle, see [`Lineup::Prebattle`].
-    Prebattle {
-        /// Each player's team, by its account id.
-        teams: HashMap<AccountId, Team>,
-        /// Its bots.
-        bots: Vec<PlacedBot>,
-    },
+enum_codec! {
+    /// A battle's lineup as it is placed, see [`Lineup`], its bots by their vehicle's
+    /// descriptor, their definitions read again by the base app hosting it.
+    #[derive(Debug)]
+    pub enum PlacedLineup {
+        /// A battle of a queue, see [`Lineup::Queue`].
+        Queue,
+        /// A battle of a prebattle, see [`Lineup::Prebattle`].
+        Prebattle {
+            /// Each player's team, by its account id.
+            teams: HashMap<AccountId, Team>,
+            /// Its bots.
+            bots: Vec<PlacedBot>,
+        },
+    }
 }
 
-/// A bot of a placed battle, see [`LineupBot`].
-#[derive(Debug, Serialize, Deserialize)]
-pub struct PlacedBot {
-    /// Its team.
-    pub team: Team,
-    /// Its name, which the others see.
-    pub name: String,
-    /// Its vehicle's descriptor, with its modules.
-    pub vehicle_descr: Vec<u8>,
+struct_codec! {
+    /// A bot of a placed battle, see [`LineupBot`].
+    #[derive(Debug)]
+    pub struct PlacedBot {
+        /// Its team.
+        pub team: Team,
+        /// Its name, which the others see.
+        pub name: String,
+        /// Its vehicle's descriptor, with its modules.
+        pub vehicle_descr: Vec<u8>,
+    }
 }
 
 impl BattlePlacement {
 
-    /// The battle of this id, on the map of this arena type id, of this gameplay, with
+    /// A battle on the map of this arena type id, of this gameplay, with
     /// this lineup, of these bonus and GUI types, for this many fighters.
     pub fn new(
-        id: u32,
         arena_type_id: i32,
         gameplay: ArenaGameplay,
         lineup: PlacedLineup,
         bonus_type: ArenaBonusType,
         gui_type: ArenaGuiType,
-        fighters: usize,
+        fighters: u32,
     ) -> Self {
         Self {
-            id,
             arena_type_id,
             gameplay,
             lineup,
@@ -88,21 +91,6 @@ impl BattlePlacement {
             gui_type,
             fighters,
         }
-    }
-
-    /// Read a placement from the state of a `Host`.
-    pub fn from_bytes(data: &[u8]) -> io::Result<Self> {
-        serde_json::from_slice(data).map_err(|e| invalid_data(&format!("Invalid battle placement: {e}")))
-    }
-
-    /// Its bytes, as a `Place` carries them.
-    pub fn to_bytes(&self) -> Vec<u8> {
-        serde_json::to_vec(self).expect("a battle placement is always written")
-    }
-
-    /// Its id.
-    pub fn id(&self) -> u32 {
-        self.id
     }
 
     /// The arena type id of its map.
@@ -139,7 +127,7 @@ impl BattlePlacement {
     }
 
     /// How many fighters are switched into it.
-    pub fn fighters(&self) -> usize {
+    pub fn fighters(&self) -> u32 {
         self.fighters
     }
 
@@ -169,6 +157,8 @@ impl PlacedBot {
 #[cfg(test)]
 mod tests {
 
+    use wgtk::net::codec::SimpleCodec;
+
     use super::*;
 
     /// A placement reads back as it was written.
@@ -177,7 +167,6 @@ mod tests {
 
         let lineup = PlacedLineup::Prebattle { teams: HashMap::from([(AccountId(7), Team::Two)]), bots: Vec::new() };
         let placement = BattlePlacement::new(
-            3,
             42,
             ArenaGameplay::Ctf,
             lineup,
@@ -186,8 +175,9 @@ mod tests {
             1,
         );
 
-        let read = BattlePlacement::from_bytes(&placement.to_bytes()).unwrap();
-        assert_eq!(read.id(), 3);
+        let mut data = Vec::new();
+        placement.write(&mut data).unwrap();
+        let read = BattlePlacement::read(&mut &data[..]).unwrap();
         assert_eq!(read.arena_type_id(), 42);
         assert_eq!(read.fighters(), 1);
         assert!(matches!(read.lineup, PlacedLineup::Prebattle { ref teams, .. } if teams[&AccountId(7)] == Team::Two));

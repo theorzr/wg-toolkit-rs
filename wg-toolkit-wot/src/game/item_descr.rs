@@ -7,9 +7,10 @@
 // used yet.
 #![allow(dead_code)]
 
+use std::io::{self, Read, Write};
 use std::fmt;
 
-use serde::{Deserialize, Serialize};
+use wgtk::net::codec::{Codec, SimpleCodec};
 
 
 /// An item's type, numbered as the clients know it, its index in `ITEM_TYPE_NAMES`.
@@ -74,8 +75,7 @@ impl ItemType {
 }
 
 /// An item's integer compact descriptor: its type, nation and id within both.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(try_from = "i64", into = "i64")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct IntCompactDescr {
     /// Its type.
     pub item_type: ItemType,
@@ -122,10 +122,18 @@ impl TryFrom<i64> for IntCompactDescr {
 
 }
 
-impl From<IntCompactDescr> for i64 {
-    fn from(descr: IntCompactDescr) -> Self {
-        descr.to_int()
+/// As its integer, between base apps.
+impl SimpleCodec for IntCompactDescr {
+
+    fn write(&self, write: &mut dyn Write) -> io::Result<()> {
+        Codec::write(&self.to_int(), write, &())
     }
+
+    fn read(read: &mut dyn Read) -> io::Result<Self> {
+        let descr = <i64 as Codec<()>>::read(read, &())?;
+        Self::try_from(descr).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))
+    }
+
 }
 
 /// A malformed compact descriptor.
@@ -183,8 +191,7 @@ const VEHICLE_EXTENDED_TYPE_ID: u8 = 2;
 /// The number of turrets is a property of the vehicle type, which the descriptor
 /// doesn't carry; every vehicle of the current game has one (turretless ones included),
 /// so one is assumed.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(try_from = "Vec<u8>", into = "Vec<u8>")]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VehicleDescr {
     pub nation: u8,
     pub type_id: u16,
@@ -218,10 +225,18 @@ impl TryFrom<Vec<u8>> for VehicleDescr {
 
 }
 
-impl From<VehicleDescr> for Vec<u8> {
-    fn from(descr: VehicleDescr) -> Self {
-        descr.encode()
+/// As its compact descriptor, between base apps.
+impl SimpleCodec for VehicleDescr {
+
+    fn write(&self, write: &mut dyn Write) -> io::Result<()> {
+        Codec::write(&self.encode(), write, &())
     }
+
+    fn read(read: &mut dyn Read) -> io::Result<Self> {
+        let descr = <Vec<u8> as Codec<()>>::read(read, &())?;
+        Self::decode(&descr).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))
+    }
+
 }
 
 impl VehicleDescr {
@@ -351,8 +366,7 @@ pub mod tankman_flag {
 
 /// A tankman's compact descriptor (`TankmanDescr.makeCompactDescr`). Skills and roles
 /// are indices into `SKILL_NAMES` (`common/items/tankmen.py`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(try_from = "Vec<u8>", into = "Vec<u8>")]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TankmanDescr {
     pub nation: u8,
     /// The flags bytes, see [`tankman_flag`]; the extended vehicle type id, free skills
@@ -385,10 +399,18 @@ impl TryFrom<Vec<u8>> for TankmanDescr {
 
 }
 
-impl From<TankmanDescr> for Vec<u8> {
-    fn from(descr: TankmanDescr) -> Self {
-        descr.encode()
+/// As its compact descriptor, between base apps.
+impl SimpleCodec for TankmanDescr {
+
+    fn write(&self, write: &mut dyn Write) -> io::Result<()> {
+        Codec::write(&self.encode(), write, &())
     }
+
+    fn read(read: &mut dyn Read) -> io::Result<Self> {
+        let descr = <Vec<u8> as Codec<()>>::read(read, &())?;
+        Self::decode(&descr).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))
+    }
+
 }
 
 impl TankmanDescr {

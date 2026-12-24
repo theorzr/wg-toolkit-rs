@@ -283,6 +283,13 @@ impl<P> HubLink<P> {
 
     // -- Its status --
 
+    /// Tell the hub it hosts what has this id, though the hub didn't ask, until [`Self::gone`]: a
+    /// client that another base app gave it, say.
+    pub fn here(&mut self, id: HostedId) {
+        *self.hosted.entry(id.clone()).or_default() += 1;
+        self.tell(&Message::Here { id });
+    }
+
     /// Tell the hub its number of players and its load, see [`Message::Status`]. To be
     /// called often: the hub is told every [`STATUS_PERIOD`], and at once when the number of
     /// players changes or the link comes back.

@@ -4,7 +4,6 @@
 
 use std::fmt;
 
-use serde::{Deserialize, Serialize};
 use clap::ValueEnum;
 
 use wgtk::enum_codec;
@@ -12,7 +11,7 @@ use wgtk::enum_codec;
 
 enum_codec! {
     /// What a player is on the server, each role being allowed all that those before it are.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, ValueEnum)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, ValueEnum)]
     pub enum PlayerRole {
         /// Plays, with no command changing how battles go.
         Player,

@@ -8,7 +8,7 @@
 //!   map           the maps battles are on, in which modes, their spaces loaded as needed
 //!   messenger     the chat protocol of battles and prebattles
 //!   courier       how calls reach players' accounts, here or on other base apps
-//!   handover      what a base app hands over of a client it places on another
+//!   handover      what a base app hands over of a client it moves to another
 //!   global        the names of what lives once in the cluster, its globals
 //!   random_queue  the players waiting for a random battle, a global
 //!   training      the training prebattles' list, and their ids, a global
@@ -51,7 +51,7 @@ use blowfish::cipher::KeyInit;
 use blowfish::Blowfish;
 use glam::Vec2;
 
-use wgtk::hub::{ClientState, GlobalState, HostedId, HostedState, HubLink, HubLinkEvent, Role};
+use wgtk::hub::{ClientState, HostedId, HostedState, HubLink, HubLinkEvent, Role};
 use wgtk::app::entity::{AnyComponent, AnyEntity, ComponentKey, EntityId, EntityKey, Pickle};
 use wgtk::db::{AccountId, BaseStatus, PublishAddr};
 use wgtk::pickle::{self, Value as PickleValue};
@@ -103,6 +103,7 @@ use training::{Training, TrainingRequests};
 use garage::shop::{Shop, VehiclePurchase};
 use prebattle::cluster::PrebattleCluster;
 use map::{MapId, MapModes, MapRegistry};
+use battle::cluster::BattleCluster;
 use handover::BattleFighter;
 use courier::AccountCourier;
 use ballistics::gun::Gun;
@@ -286,10 +287,8 @@ pub struct BaseServer {
     poll_events: Events,
     /// The app talking with the clients, holding their entities.
     app: base::App,
-    /// Where it is bound.
-    addr: SocketAddrV4,
-    /// Its link with the hub, which hands it clients and globals, and places its own.
-    link: HubLink<PendingPlacement>,
+    /// Its link with the hub, which hands it the clients of the login app.
+    link: HubLink<()>,
     /// How busy it is, as the hub and the database are told.
     load_meter: LoadMeter,
     /// Set on SIGTERM, which has it drain, see [`Self::drain`].
@@ -310,7 +309,8 @@ pub struct BaseServer {
     /// The maps battles are on, a random battle's drawn among those played in random
     /// battles, see [`Self::tick_random_queue`].
     maps: MapRegistry,
-    /// Clients the hub handed over, by the login key they will log in with.
+    /// Clients the login app or another base app handed over, by the login key they will log
+    /// in with.
     login_clients: HashMap<u32, LoginClient>,
     /// When it next forgets the clients that never logged in, see
     /// [`Self::forget_absent_clients`].
@@ -345,6 +345,9 @@ pub struct BaseServer {
     prebattles: HashMap<EntityId, Prebattle>,
     /// How battles start, and what they draw to be debugged.
     battle_options: BattleOptions,
+    /// What launched each battle whose base app hasn't answered yet, by battle id, see
+    /// [`Self::battle_placed`].
+    launched_battles: HashMap<u32, BattleStarter>,
     /// The battles' globals it hosts waiting for their fighters, by id, see
     /// [`Self::host_battle`].
     gatherings: HashMap<u32, Gathering>,
@@ -353,24 +356,6 @@ pub struct BaseServer {
     /// Clients connected for a battle, which get a `schema::Avatar` rather than a
     /// `schema::Account`.
     battle_clients: HashMap<ClientKey, BattleClient>,
-}
-
-/// What it asked the hub to place, with what follows once placed.
-#[derive(Debug)]
-pub enum PendingPlacement {
-    /// A client, switched there once placed.
-    Client(ClientKey),
-    /// A battle, whose fighters are switched there once placed.
-    Battle(PendingBattle),
-}
-
-/// A battle it asked the hub to place.
-#[derive(Debug)]
-pub struct PendingBattle {
-    /// Its id.
-    id: u32,
-    /// What starts it.
-    starter: BattleStarter,
 }
 
 /// What starts a battle.
@@ -400,8 +385,8 @@ struct BattleClient {
     avatar: Option<EntityKey<schema::Avatar>>,
 }
 
-/// A client the hub handed over, or another base app placed here, see
-/// [`HubLinkEvent::Host`].
+/// A client the login app handed over, see [`HubLinkEvent::Host`], or another base app, see
+/// [`base::Event::ClientHosted`].
 #[derive(Debug)]
 struct LoginClient {
     /// Where it is, whose IP its login must come from.
@@ -414,9 +399,9 @@ struct LoginClient {
     settings: ClientSettings,
     /// Its garage.
     garage: Garage,
-    /// The globals it is in, as the base app placing it knew them.
+    /// The globals it is in, as the base app moving it knew them.
     globals_joined: Vec<GlobalName>,
-    /// The battle it fights here, if placed for one.
+    /// The battle it fights here, if moved for one.
     fighter: Option<BattleFighter>,
     /// What it is told once on its account, if anything.
     notice: Option<String>,
@@ -464,16 +449,14 @@ impl AccountCommand {
 
 }
 
-impl PendingBattle {
+impl BattleStarter {
 
-    /// Whether the random queue starts it.
-    fn is_of_random_queue(&self) -> bool {
-        matches!(self.starter, BattleStarter::RandomQueue)
-    }
-
-    /// Whether the prebattle of this id starts it.
-    fn is_of_prebattle(&self, prebattle: EntityId) -> bool {
-        matches!(self.starter, BattleStarter::Prebattle { id, .. } if id == prebattle)
+    /// The name of the global launching it.
+    fn global(&self) -> GlobalName {
+        match self {
+            Self::RandomQueue => GlobalName::RandomQueue,
+            Self::Prebattle { id, .. } => GlobalName::Prebattle(*id),
+        }
     }
 
 }
@@ -489,11 +472,10 @@ impl BaseServer {
         script: Script,
         game_dir: &Path,
         args: &BaseArgs,
-        mut link: HubLink<PendingPlacement>,
+        mut link: HubLink<()>,
         database: WotDatabase,
     ) -> CliResult<Self> {
 
-        let addr = app_addr(&socket)?;
         let drain_requested = Arc::new(AtomicBool::new(false));
         signal_hook::flag::register(SIGTERM, Arc::clone(&drain_requested))
             .map_err(|e| format!("Failed to handle SIGTERM: {e}"))?;
@@ -582,7 +564,6 @@ impl BaseServer {
             poll,
             poll_events: Events::with_capacity(POLL_EVENTS),
             app,
-            addr,
             link,
             load_meter: LoadMeter::new(),
             drain_requested,
@@ -608,6 +589,7 @@ impl BaseServer {
             training: None,
             prebattles: HashMap::new(),
             battle_options,
+            launched_battles: HashMap::new(),
             gatherings: HashMap::new(),
             battles: HashMap::new(),
             battle_clients: HashMap::new(),
@@ -701,14 +683,14 @@ impl BaseServer {
                         continue;
                     };
 
-                    // Its IP only: a client placed here from another base app may come
+                    // Its IP only: a client moved here from another base app may come
                     // from another port.
                     if client.addr.ip() != login.addr.ip() {
                         warn!(addr = %login.addr, attempt = login.attempt_num, "Refused a login: invalid address");
                         continue;
                     }
 
-                    // A client placed for its battle, see `fight`, gets its avatar once it
+                    // A client moved for its battle, see `fight`, gets its avatar once it
                     // enables its entities, others their account.
                     if let Some(fighter) = client.fighter {
                         info!(addr = %login.addr, attempt = login.attempt_num, name = %client.player.name, battle = fighter.battle(), "Logged in for the battle");
@@ -797,17 +779,23 @@ impl BaseServer {
                 }
                 base::Event::GlobalMoved(event) => {
                     info!(name = event.name, base = %event.base, "Moved a global to another base app");
-                    if let Some(name) = GlobalName::from_hub_name(&event.name) {
+                    if let Some(name) = GlobalName::from_name(&event.name) {
                         self.forget_global(name);
                     }
                 }
                 base::Event::GlobalLost(event) => {
-                    if let Some(name) = GlobalName::from_hub_name(&event.name) {
+                    if let Some(name) = GlobalName::from_name(&event.name) {
                         self.global_lost(name);
                     }
                 }
                 base::Event::AccountCall(event) => {
                     self.account_call(event.account_id, &event.data);
+                }
+                base::Event::ClientHosted(event) => {
+                    self.client_hosted(event);
+                }
+                base::Event::ClientMoved(event) => {
+                    self.client_moved(event.client, event.base_addr);
                 }
                 base::Event::BaseLost(event) => {
                     info!(base = %event.base, "Lost another base app");
@@ -828,26 +816,17 @@ impl BaseServer {
                 HubLinkEvent::Host { request_id, state } => {
                     self.host(request_id, state);
                 }
-                HubLinkEvent::Placed { pending, base_app, .. } => {
-                    match pending {
-                        PendingPlacement::Client(client) => self.client_placed(client, base_app),
-                        PendingPlacement::Battle(battle) => self.battle_placed(battle, base_app.is_some()),
-                    }
+                // From the login app, which is not in the cluster.
+                HubLinkEvent::Call { id: HostedId::Client(account_id), data } => {
+                    self.account_call(AccountId(account_id), &data);
                 }
-                HubLinkEvent::Call { id, data } => {
-                    match id {
-                        // From the login app, which is not in the cluster.
-                        HostedId::Client(account_id) => self.account_call(AccountId(account_id), &data),
-                        HostedId::Global(name) => debug!(name, "Ignored a call to a global: battles take none"),
-                    }
+                HubLinkEvent::Lost { id: HostedId::Client(account_id) } => {
+                    self.client_lost(AccountId(account_id));
                 }
-                HubLinkEvent::Lost { id } => {
-                    match id {
-                        HostedId::Client(account_id) => self.client_lost(AccountId(account_id)),
-                        // A battle: its fighters were on its base app, gone too.
-                        HostedId::Global(_) => {}
-                    }
-                }
+                // It places nothing, and the globals aren't the hub's.
+                HubLinkEvent::Placed { .. } |
+                HubLinkEvent::Call { .. } |
+                HubLinkEvent::Lost { .. } => {}
                 HubLinkEvent::GivenUp => {
                     self.given_up();
                 }
@@ -856,16 +835,14 @@ impl BaseServer {
 
     }
 
-    /// Host a client or a global the hub asks, as its request of this id, see
-    /// [`Self::host_global`], its link refusing those asked while it drains.
+    /// Host a client the hub asks, as its request of this id, its link refusing those asked
+    /// while it drains.
     fn host(&mut self, request_id: u32, state: HostedState) {
 
         let id = state.id();
         let base_app = match state {
             HostedState::Client(client) => self.host_client(&client),
-            HostedState::Global(global) => {
-                self.host_global(&global).then_some(self.addr)
-            }
+            HostedState::Global(_) => None,
         };
 
         if let Err(e) = self.link.hosted(request_id, id, base_app) {
@@ -874,12 +851,12 @@ impl BaseServer {
 
     }
 
-    /// Host a client the hub hands over, its account called here from now on. The address it is
-    /// to come to, or none if refused.
+    /// Host a client the login app hands over, its account called here from now on. The address
+    /// it is to come to, or none if refused.
     fn host_client(&mut self, client: &ClientState) -> Option<SocketAddrV4> {
 
         let told_addr = PublishAddr::told_addr(self.app.publish_addrs(), client.addr)?;
-        let login_client = login_client(client).filter(|login_client| self.takes_client(login_client))?;
+        let login_client = login_client(client.addr, Arc::from(client.blowfish_key.as_slice()), &client.app_state)?;
 
         if let Err(e) = self.app.host_account(login_client.player.id) {
             warn!(account_id = %login_client.player.id, "Refused a client: failed to tell the database it is here: {e}");
@@ -889,6 +866,17 @@ impl BaseServer {
         self.login_clients.insert(client.login_key, login_client);
         Some(told_addr)
 
+    }
+
+    /// A client is moved here by another base app, or by this one, see [`Self::move_client`],
+    /// its account called here already: it is awaited, the hub told it is here.
+    fn client_hosted(&mut self, event: base::ClientHostedEvent) {
+        if let Some(login_client) = login_client(event.addr.into(), event.blowfish_key, &event.state) {
+            self.link.here(HostedId::Client(event.account_id.0));
+            self.login_clients.insert(event.login_key, login_client);
+        } else {
+            self.app.leave_account(event.account_id);
+        }
     }
 
     /// A call to the account of this account id, from another base app or from itself, see
@@ -1015,13 +1003,21 @@ impl BaseServer {
                 self.prebattle_lost(id);
                 self.unlist_prebattle(id);
             }
-            GlobalName::Battle(_) => {}
+            GlobalName::Battle(id) => {
+                if self.launched_battles.contains_key(&id) {
+                    self.battle_placed(id, false);
+                }
+            }
         }
 
     }
 
-    /// The global of this name is no longer hosted here.
+    /// The global of this name is no longer hosted here, the battles it launched no longer
+    /// awaited.
     fn forget_global(&mut self, name: GlobalName) {
+
+        self.launched_battles.retain(|_, starter| starter.global() != name);
+
         match name {
             GlobalName::RandomQueue => {
                 self.random_queue = None;
@@ -1034,17 +1030,21 @@ impl BaseServer {
             }
             GlobalName::Battle(_) => {}
         }
+
     }
 
     /// This base app now hosts the global of this name: moved here from this state, else
-    /// started. A prebattle started is created by its first call, see [`Self::prebattle_call`].
+    /// started. A prebattle or a battle started is created by its first call, see
+    /// [`Self::prebattle_call`] and [`Self::battle_call`].
     fn global_hosted(&mut self, name: &str, state: Option<&[u8]>) {
-        match (GlobalName::from_hub_name(name), state) {
+        match (GlobalName::from_name(name), state) {
             (Some(GlobalName::RandomQueue), state) => self.host_random_queue(state),
             (Some(GlobalName::Training), state) => self.host_training(state),
             (Some(GlobalName::Prebattle(id)), Some(state)) => self.host_prebattle(id, state),
-            (Some(GlobalName::Prebattle(_)), None) => {}
-            (Some(GlobalName::Battle(_)) | None, _) => warn!(name, "Ignored a global to host: unknown"),
+            (Some(GlobalName::Prebattle(_)), None) |
+            (Some(GlobalName::Battle(_)), None) => {}
+            (Some(GlobalName::Battle(_)), Some(_)) |
+            (None, _) => warn!(name, "Ignored a global to host: unknown"),
         }
     }
 
@@ -1102,10 +1102,10 @@ impl BaseServer {
         }
     }
 
-    /// A call to a global hosted here, off the hub, read for its kind.
+    /// A call to a global hosted here, read for its kind.
     fn cluster_global_call(&mut self, name: &str, mut data: &[u8]) {
 
-        let read = match GlobalName::from_hub_name(name) {
+        let read = match GlobalName::from_name(name) {
             Some(GlobalName::RandomQueue) => {
                 RandomQueueCluster::read(&mut data).map(|call| self.random_queue_call(call))
             }
@@ -1115,8 +1115,10 @@ impl BaseServer {
             Some(GlobalName::Prebattle(id)) => {
                 PrebattleCluster::read(&mut data).map(|call| self.prebattle_call(id, call))
             }
-            Some(GlobalName::Battle(_)) |
-            None => Err(invalid_data("Not a global called")),
+            Some(GlobalName::Battle(id)) => {
+                BattleCluster::read(&mut data).map(|call| self.battle_call(id, call))
+            }
+            None => Err(invalid_data("Unknown global")),
         };
 
         if let Err(e) = read {
@@ -1127,7 +1129,7 @@ impl BaseServer {
 
     /// The global of this name, hosted here, is over.
     fn end_global(&mut self, name: GlobalName) {
-        if let Err(e) = self.app.remove_global(&name.hub_name()) {
+        if let Err(e) = self.app.remove_global(&name.to_string()) {
             warn!(%name, "Failed to end a global: {e}");
         }
     }
@@ -1135,7 +1137,7 @@ impl BaseServer {
     /// Be told if the global of this name is lost, a player here having joined it, see
     /// [`Self::global_lost`]: it already may be.
     fn follow_joined(&mut self, name: GlobalName) {
-        match self.app.follow_global(&name.hub_name()) {
+        match self.app.follow_global(&name.to_string()) {
             Ok(true) => {}
             Ok(false) => self.global_lost(name),
             Err(e) => warn!(%name, "Failed to follow a global: {e}"),
@@ -1148,7 +1150,7 @@ impl BaseServer {
         let listed = self.training.as_ref()
             .is_some_and(|training| matches!(name, GlobalName::Prebattle(id) if training.is_listed(id)));
         if !listed && self.players_in(name).is_empty() {
-            self.app.unfollow_global(&name.hub_name());
+            self.app.unfollow_global(&name.to_string());
         }
     }
 
@@ -1270,8 +1272,8 @@ impl BaseServer {
     /// Take no more clients, keeping those it has: it unregisters from the hub, which
     /// no longer hands it any. Those in their garage go on as before, their battles on
     /// other base apps, but those still there after [`GARAGE_DRAIN_WAIT`] are kicked, see
-    /// [`Self::kick_garage`]. Those leaving their battle are placed on other base apps, see
-    /// [`Self::place_client`], as are its globals, see [`Self::move_globals`]. It stops
+    /// [`Self::kick_garage`]. Those leaving their battle are moved to other base apps, see
+    /// [`Self::move_client`], as are its globals, see [`Self::move_globals`]. It stops
     /// once they all left, see [`Self::drained`].
     fn drain(&mut self) {
 
@@ -1324,14 +1326,14 @@ impl BaseServer {
 
     }
 
-    /// Kick the clients in their garage, but those being placed for their battle, see
+    /// Kick the clients in their garage, but those moving for their battle, see
     /// [`KICKED_DRAINING`]: the client hangs when switched to another base app from its
     /// garage, resetting its entities, and logs off when switched without.
     fn kick_garage(&mut self) {
 
         let clients = self.accounts.keys()
             .copied()
-            .filter(|client| !self.link.is_placing(|pending| matches!(pending, PendingPlacement::Client(placed) if placed == client)))
+            .filter(|&client| !self.app.is_moving_client(client))
             .collect::<Vec<_>>();
 
         for client in clients {
@@ -1346,10 +1348,7 @@ impl BaseServer {
     /// for a battle of theirs to be placed, or for a prebattle to be created, are left for later.
     fn move_globals(&mut self) {
 
-        let launching = self.link.is_placing(|pending| {
-            matches!(pending, PendingPlacement::Battle(battle) if battle.is_of_random_queue())
-        });
-        if let Some(queue) = self.random_queue.as_ref().filter(|_| !launching) {
+        if let Some(queue) = self.random_queue.as_ref().filter(|_| !self.is_launching(GlobalName::RandomQueue)) {
             let (state, empty) = (queue.state(), queue.is_empty());
             self.move_global(GlobalName::RandomQueue, &state, empty);
         }
@@ -1361,26 +1360,30 @@ impl BaseServer {
 
         let ids = self.prebattles.keys().copied().collect::<Vec<_>>();
         for id in ids {
-            let starting = self.link.is_placing(|pending| {
-                matches!(pending, PendingPlacement::Battle(battle) if battle.is_of_prebattle(id))
-            });
-            if let Some(prebattle) = self.prebattles.get(&id).filter(|_| !starting).cloned() {
+            let launching = self.is_launching(GlobalName::Prebattle(id));
+            if let Some(prebattle) = self.prebattles.get(&id).filter(|_| !launching).cloned() {
                 self.move_global(GlobalName::Prebattle(id), &prebattle, false);
             }
         }
 
     }
 
+    /// Whether the global of this name, hosted here, waits for the base app of a battle it
+    /// launched to answer.
+    fn is_launching(&self, name: GlobalName) -> bool {
+        self.launched_battles.values().any(|starter| starter.global() == name)
+    }
+
     /// Ask another base app to host the global of this name, from this state, unless already
     /// asked. With no other to ask, it stays, to be moved again later, or is dropped if empty.
     fn move_global(&mut self, name: GlobalName, state: &impl SimpleCodec, empty: bool) {
 
-        let hub_name = name.hub_name();
-        if self.app.is_moving_global(&hub_name) {
+        let global_name = name.to_string();
+        if self.app.is_moving_global(&global_name) {
             return;
         }
 
-        match self.app.move_global(&hub_name, state) {
+        match self.app.move_global(&global_name, state) {
             Ok(true) => {}
             Ok(false) if empty => {
                 self.forget_global(name);
@@ -1393,16 +1396,12 @@ impl BaseServer {
 
     }
 
-    /// Tell the hub it no longer hosts the battle of this id.
-    fn drop_battle(&mut self, id: u32) {
-        self.link.gone(HostedId::Global(GlobalName::Battle(id).hub_name()));
-    }
-
     /// Whether it has no client left, nor any switching to it, those it switched to
     /// another base app have their switch, and it no longer hosts any global, see
     /// [`Self::move_globals`], the other base apps having all it told them.
     fn drained(&self) -> bool {
         self.players.is_empty()
+            && self.login_clients.is_empty()
             && self.gatherings.is_empty()
             && self.random_queue.is_none()
             && self.training.is_none()
@@ -1411,54 +1410,45 @@ impl BaseServer {
             && !self.app.calls_unacknowledged()
     }
 
-    /// Ask the hub to place a client, handing it over, see [`Self::client_placed`]:
-    /// a fighter on the base app of its battle, one leaving its battle on the least loaded
-    /// base app, this one maybe.
-    fn place_client(&mut self, client: ClientKey, fighter: Option<BattleFighter>) {
+    /// Move a client, handing it over, see [`Self::client_moved`]: a fighter to the base app
+    /// of its battle, one leaving its battle to the least loaded base app, this one maybe.
+    fn move_client(&mut self, client: ClientKey, fighter: Option<BattleFighter>) {
 
-        let Some(host) = self.client_host(client, fighter) else { return };
-        let global = fighter.map(|fighter| GlobalName::Battle(fighter.battle()).hub_name());
-        self.link.place(HostedState::Client(host), global, PendingPlacement::Client(client));
+        // Asked again each tick by a battle that is done, see `tick_battles`.
+        if self.app.is_moving_client(client) {
+            return;
+        }
 
-    }
+        let Some(player) = self.players.get(&client) else { return };
+        let Some(garage) = self.garages.get(&client) else { return };
 
-    /// The client as the hub is asked to place it, logging in with its session
-    /// key, handed over with its player, its settings, its garage, its globals, and the
-    /// battle it fights if any, see [`ClientHandover`].
-    fn client_host(&self, client: ClientKey, fighter: Option<BattleFighter>) -> Option<ClientState> {
-
-        let session_key = self.app.session_key(client)?;
-        let blowfish_key = self.app.blowfish_key(client)?;
-        let player = self.players.get(&client)?;
-
-        let globals_joined = self.globals_joined.get(&player.id).cloned().unwrap_or_default();
         let handover = ClientHandover::new(
             player.clone(),
             self.settings.get(&client).cloned().unwrap_or_default(),
-            self.garages.get(&client)?.clone(),
-            globals_joined,
+            garage.clone(),
+            self.globals_joined.get(&player.id).cloned().unwrap_or_default(),
             fighter,
             self.notices.get(&player.id).cloned(),
         );
+        let battle = fighter.map(|fighter| GlobalName::Battle(fighter.battle()).to_string());
 
-        Some(ClientState {
-            login_key: session_key,
-            addr: client.addr(),
-            blowfish_key: blowfish_key.to_vec(),
-            name: player.name.clone(),
-            real_base_app: None,
-            account_id: player.id.0,
-            app_state: handover.to_bytes(),
-        })
+        match self.app.move_client(client, player.id, battle.as_deref(), &handover) {
+            Ok(true) => {}
+            Ok(false) => self.client_moved(client, None),
+            Err(e) => {
+                warn!(%client, "Failed to move a client: {e}");
+                self.client_moved(client, None);
+            }
+        }
 
     }
 
-    /// A client placed on the base app at this address, or on none: handed over and
+    /// A client is awaited by the base app at this address, or by none: handed over and
     /// switched to it, see [`Self::switch_handed_over`], its account first told its
-    /// arena is created if it goes to fight, as the captured server did. Placed nowhere,
+    /// arena is created if it goes to fight, as the captured server did. Taken by none,
     /// a fighter stays, back from the battle for its globals, or out of the queue it came
     /// from, and one leaving its battle is kicked.
-    fn client_placed(&mut self, client: ClientKey, base_app: Option<SocketAddrV4>) {
+    fn client_moved(&mut self, client: ClientKey, base_app: Option<SocketAddrV4>) {
 
         let Some(player_id) = self.players.get(&client).map(|player| player.id) else { return };
         let account = self.accounts.get(&client).copied();
@@ -1509,7 +1499,7 @@ impl BaseServer {
 
     // -- Its clients --
 
-    /// Accept the login of a client the hub handed over: it gets the update
+    /// Accept the login of a client handed over: it gets the update
     /// frequency, plays as its player, and is in the globals it was.
     fn accept_login(&mut self, addr: SocketAddr, login_client: LoginClient) -> Option<ClientKey> {
 
@@ -1539,7 +1529,7 @@ impl BaseServer {
 
     }
 
-    /// Accept the login of a client placed here to fight this battle, in its vehicle,
+    /// Accept the login of a client moved here to fight this battle, in its vehicle,
     /// see [`Self::accept_login`]: it gets its avatar once it enables its entities.
     fn accept_fighter(&mut self, addr: SocketAddr, login_client: LoginClient, fighter: BattleFighter) {
 
@@ -1572,13 +1562,7 @@ impl BaseServer {
         }
     }
 
-    /// Whether it takes this client the hub hands over: any going to its account,
-    /// a fighter only for a battle it hosts.
-    fn takes_client(&self, login_client: &LoginClient) -> bool {
-        login_client.fighter.is_none_or(|fighter| self.gatherings.contains_key(&fighter.battle()))
-    }
-
-    /// The client the hub handed over with this login key.
+    /// The client handed over with this login key.
     fn login_client(&mut self, login_key: u32) -> Option<LoginClient> {
         self.login_clients.remove(&login_key)
     }
@@ -2075,9 +2059,7 @@ impl BaseServer {
     fn purchase_refusal(&self, client: ClientKey, purchase: &VehiclePurchase) -> io::Result<Option<&'static str>> {
 
         // Handed over already, its garage there wouldn't have the vehicle.
-        let leaving = self.link.is_placing(|pending| {
-            matches!(pending, PendingPlacement::Client(leaving) if *leaving == client)
-        });
+        let leaving = self.app.is_moving_client(client);
 
         let garage = self.garage(client)?;
         Ok(if leaving {
@@ -2159,10 +2141,9 @@ impl BaseServer {
         }
 
         let id = OsRng.next_u32();
-        let fighters = queue.launch(id, &self.random_queue_options);
+        let fighters = queue.launch(id, &self.random_queue_options) as u32;
         let map = self.maps.draw(MapModes::RANDOM);
         let placement = BattlePlacement::new(
-            id,
             self.maps.def(map).type_id,
             ArenaGameplay::Ctf,
             PlacedLineup::Queue,
@@ -2172,8 +2153,7 @@ impl BaseServer {
         );
 
         info!(battle = id, fighters, "Launched a battle on {}", self.maps.def(map).name);
-        let pending = PendingBattle { id, starter: BattleStarter::RandomQueue };
-        self.place_battle(&placement, pending);
+        self.place_battle(id, placement, BattleStarter::RandomQueue);
 
     }
 
@@ -2226,7 +2206,7 @@ impl BaseServer {
 
     /// Call the random queue global, wherever it is.
     fn call_random_queue(&mut self, call: RandomQueueCluster) {
-        if let Err(e) = self.app.call_global(&GlobalName::RandomQueue.hub_name(), &call) {
+        if let Err(e) = self.app.call_global(&GlobalName::RandomQueue.to_string(), &call) {
             warn!(?call, "Failed to call the random queue: {e}");
         }
     }
@@ -2261,6 +2241,10 @@ impl BaseServer {
             RandomQueueCluster::Gone { account_id } => {
                 queue.dequeue(account_id);
                 info!(%account_id, queued = queue.len(), "Dequeued a player gone");
+                Ok(())
+            }
+            RandomQueueCluster::BattlePlaced { battle, placed } => {
+                self.battle_placed(battle, placed);
                 Ok(())
             }
         };
@@ -2311,7 +2295,7 @@ impl BaseServer {
             let Some(gathering) = self.gatherings.remove(&id) else { continue };
             if gathering.arrivals.is_empty() {
                 warn!(battle = id, expected = gathering.expected, "Dropped a battle: none of its clients entered it");
-                self.drop_battle(id);
+                self.end_global(GlobalName::Battle(id));
                 continue;
             }
             
@@ -2329,7 +2313,7 @@ impl BaseServer {
             );
             if let Err(e) = made {
                 warn!(battle = id, "Failed to make a battle: {e}");
-                self.drop_battle(id);
+                self.end_global(GlobalName::Battle(id));
                 for client in clients {
                     self.send_back(client, FAILED_BATTLE_TEXT);
                 }
@@ -2389,10 +2373,10 @@ impl BaseServer {
     }
 
     /// Leave the client's battle, as the captured server does: switch it to a base app
-    /// again, where it logs in back to its account, the least loaded one, which the login
-    /// app places it on, see [`Self::place_client`].
+    /// again, the least loaded one, where it logs in back to its account, see
+    /// [`Self::move_client`].
     fn leave_battle(&mut self, client: ClientKey) {
-        self.place_client(client, None);
+        self.move_client(client, None);
     }
 
     /// Send a client back to its account, its battle not to be, told why once there.
@@ -2522,32 +2506,38 @@ impl BaseServer {
         }
     }
 
-    /// The hub answered the placement of this battle: each fighter's base app is
+    /// The base app of the battle of this id, launched here, answered: each fighter's is
     /// told to switch it there, see [`schema::AccountCluster::Fight`], its prebattle that they are
     /// away in it. Placed nowhere, the queue's fighters wait for another one, a prebattle's
     /// teams are not ready.
-    fn battle_placed(&mut self, pending: PendingBattle, placed: bool) {
+    fn battle_placed(&mut self, battle: u32, placed: bool) {
 
+        let Some(starter) = self.launched_battles.remove(&battle) else {
+            debug!(battle, placed, "Ignored the answer of a battle: not launched here");
+            return;
+        };
+
+        self.unfollow_global(GlobalName::Battle(battle));
         if !placed {
-            info!(battle = pending.id, "Refused a battle: no base app hosts it");
+            info!(battle, "Refused a battle: no base app hosts it");
         }
 
-        match pending.starter {
+        match starter {
             BattleStarter::RandomQueue => {
 
                 let Some(queue) = &mut self.random_queue else { return };
                 if placed {
-                    let fighters = queue.take_fighters(pending.id);
-                    self.send_fighters(pending.id, fighters);
+                    let fighters = queue.take_fighters(battle);
+                    self.send_fighters(battle, fighters);
                 } else {
-                    queue.battle_refused(pending.id);
+                    queue.battle_refused(battle);
                 }
 
             }
             BattleStarter::Prebattle { id, fighters } => {
 
                 if placed {
-                    self.send_fighters(pending.id, fighters.iter().map(|(&account_id, &vehicle_id)| (account_id, vehicle_id)));
+                    self.send_fighters(battle, fighters.iter().map(|(&account_id, &vehicle_id)| (account_id, vehicle_id)));
                 }
 
                 let Some(prebattle) = self.prebattles.get_mut(&id) else { return };
@@ -2561,7 +2551,7 @@ impl BaseServer {
                     };
 
                 if let Err(e) = told {
-                    warn!(battle = pending.id, placed, "Failed to tell a prebattle of its battle: {e}");
+                    warn!(battle, placed, "Failed to tell a prebattle of its battle: {e}");
                 }
 
             }
@@ -2585,12 +2575,12 @@ impl BaseServer {
     }
 
     /// The player of this account id fights the battle of this id in its vehicle of this
-    /// inventory id, if on its account here: placed on the battle's base app, see
-    /// [`Self::place_client`]. It is out of the queue, if it comes from it.
+    /// inventory id, if on its account here: moved to the battle's base app, see
+    /// [`Self::move_client`]. It is out of the queue, if it comes from it.
     fn fight(&mut self, account_id: AccountId, battle: u32, vehicle_id: i64) {
         self.left_global(account_id, GlobalName::RandomQueue);
         if let Some(client) = self.account_client(account_id) {
-            self.place_client(client, Some(BattleFighter::new(battle, vehicle_id)));
+            self.move_client(client, Some(BattleFighter::new(battle, vehicle_id)));
         } else {
             debug!(%account_id, battle, "Ignored a fight: its player isn't on its account here");
         }
@@ -2648,7 +2638,7 @@ impl BaseServer {
             let space = battle.space();
             self.battles.remove(&id);
             self.app.destroy_space(space);
-            self.drop_battle(id);
+            self.end_global(GlobalName::Battle(id));
             info!(battle = id, "Ended a battle: its last client left");
 
             self.maps.unload_unused_spaces(|map, gameplay| {
@@ -2705,7 +2695,7 @@ impl BaseServer {
 
     /// Call the training global, wherever it is.
     fn call_training(&mut self, call: TrainingCluster) {
-        if let Err(e) = self.app.call_global(&GlobalName::Training.hub_name(), &call) {
+        if let Err(e) = self.app.call_global(&GlobalName::Training.to_string(), &call) {
             warn!(?call, "Failed to call the training global: {e}");
         }
     }
@@ -2713,7 +2703,7 @@ impl BaseServer {
     /// Call the prebattle of this id, wherever it is. Its players here are out of it if it is
     /// no longer anywhere.
     fn call_prebattle(&mut self, id: EntityId, call: PrebattleCluster) {
-        match self.app.call_hosted_global(&GlobalName::Prebattle(id).hub_name(), &call) {
+        match self.app.call_hosted_global(&GlobalName::Prebattle(id).to_string(), &call) {
             Ok(true) => {}
             Ok(false) => self.prebattle_lost(id),
             Err(e) => warn!(prebattle = %id, ?call, "Failed to call a prebattle: {e}"),
@@ -2879,34 +2869,36 @@ impl BaseServer {
         }
     }
 
-    /// Host this global from its state, a battle. Whether it hosts it. Hosting one again
-    /// keeps it: the hub forgets its globals when their link is lost.
-    fn host_global(&mut self, global: &GlobalState) -> bool {
-        if let Some(GlobalName::Battle(id)) = GlobalName::from_hub_name(&global.name) {
-            self.host_battle(id, &global.app_state)
-        } else {
-            debug!(name = global.name, "Refused to host a global: not one the hub places");
-            false
+    /// A call to the battle of this id: its creation, see [`Self::host_battle`], what launched it
+    /// told whether it is hosted here. It is over if it isn't.
+    fn battle_call(&mut self, id: u32, call: BattleCluster) {
+        match call {
+            BattleCluster::Create { starter, placement } => {
+
+                let placed = self.host_battle(id, &placement);
+                if !placed {
+                    self.end_global(GlobalName::Battle(id));
+                }
+
+                match starter {
+                    GlobalName::RandomQueue => {
+                        self.tell_starter(id, starter, &RandomQueueCluster::BattlePlaced { battle: id, placed });
+                    }
+                    GlobalName::Prebattle(_) => {
+                        self.tell_starter(id, starter, &PrebattleCluster::BattlePlaced { battle: id, placed });
+                    }
+                    GlobalName::Training |
+                    GlobalName::Battle(_) => warn!(battle = id, %starter, "Ignored what launched a battle: it can't"),
+                }
+
+            }
         }
     }
 
-    /// Host the battle of this id, from its placement as this state, see
-    /// [`BattlePlacement`], if not hosting it already: it gathers its fighters as their
-    /// base apps switch them here, see [`Self::fight`]. Whether it hosts it.
-    fn host_battle(&mut self, id: u32, state: &[u8]) -> bool {
+    /// Host the battle of this id, from its placement: it gathers its fighters as their base
+    /// apps switch them here, see [`Self::fight`]. Whether it hosts it.
+    fn host_battle(&mut self, id: u32, placement: &BattlePlacement) -> bool {
 
-        if self.gatherings.contains_key(&id) || self.battles.contains_key(&id) {
-            return true;
-        }
-
-        let placement = match BattlePlacement::from_bytes(state) {
-            Ok(placement) if placement.id() == id => placement,
-            Ok(_) |
-            Err(_) => {
-                debug!(battle = id, "Refused to host a battle: no placement of its id");
-                return false;
-            }
-        };
         let Some(map) = self.maps.of_type(placement.arena_type_id()) else {
             debug!(battle = id, arena_type_id = placement.arena_type_id(), "Refused to host a battle: its map isn't here");
             return false;
@@ -2920,7 +2912,7 @@ impl BaseServer {
         };
 
         let gathering = Gathering::new(
-            placement.fighters(),
+            placement.fighters() as usize,
             map,
             placement.gameplay(),
             lineup,
@@ -2932,6 +2924,16 @@ impl BaseServer {
         info!(battle = id, fighters = placement.fighters(), "Hosted a battle on {}", self.maps.def(map).name);
         true
 
+    }
+
+    /// Tell the global that launched the battle of this id whether it is hosted here. If that
+    /// one is gone, no fighter comes, and the battle is dropped, see [`Self::make_battles`].
+    fn tell_starter(&mut self, battle: u32, starter: GlobalName, call: &impl SimpleCodec) {
+        match self.app.call_hosted_global(&starter.to_string(), call) {
+            Ok(true) => {}
+            Ok(false) => info!(battle, %starter, "Told nothing of a battle: what launched it is gone"),
+            Err(e) => warn!(battle, %starter, "Failed to tell what launched a battle: {e}"),
+        }
     }
 
     /// Tell the training global what its list shows of the prebattle of this id, see
@@ -2960,7 +2962,7 @@ impl BaseServer {
                     settings,
                     creator: player,
                 };
-                if let Err(e) = self.app.call_global(&GlobalName::Prebattle(id).hub_name(), &call) {
+                if let Err(e) = self.app.call_global(&GlobalName::Prebattle(id).to_string(), &call) {
                     warn!(prebattle = %id, "Failed to have a prebattle created: {e}");
                     self.unlist_prebattle(id);
                 }
@@ -2969,7 +2971,7 @@ impl BaseServer {
 
                 let account_id = player.id;
                 let listed = training.is_listed(prebattle);
-                let name = GlobalName::Prebattle(prebattle).hub_name();
+                let name = GlobalName::Prebattle(prebattle).to_string();
                 let joining =
                     if listed {
                         self.app.call_hosted_global(&name, &PrebattleCluster::Join { player })
@@ -3019,7 +3021,7 @@ impl BaseServer {
     /// Be told if the prebattle of this id is lost, listed by the training global here: it
     /// already may be, and is then no longer listed.
     fn follow_listed(&mut self, id: EntityId) {
-        match self.app.follow_global(&GlobalName::Prebattle(id).hub_name()) {
+        match self.app.follow_global(&GlobalName::Prebattle(id).to_string()) {
             Ok(true) => {}
             Ok(false) => self.unlist_prebattle(id),
             Err(e) => warn!(prebattle = %id, "Failed to follow a prebattle listed: {e}"),
@@ -3070,6 +3072,10 @@ impl BaseServer {
             }
             Ok(PrebattleCallOutcome::BattleDue) => {
                 self.start_prebattle_battle(id);
+                self.list_prebattle(id);
+            }
+            Ok(PrebattleCallOutcome::BattlePlaced { battle, placed }) => {
+                self.battle_placed(battle, placed);
                 self.list_prebattle(id);
             }
             Ok(PrebattleCallOutcome::Closing) => {
@@ -3140,35 +3146,37 @@ impl BaseServer {
 
         let battle = OsRng.next_u32();
         let placement = BattlePlacement::new(
-            battle,
             self.maps.def(map).type_id,
             ArenaGameplay::Ctf,
             lineup,
             prebattle_type.arena_bonus_type(),
             prebattle_type.arena_gui_type(),
-            players.len(),
+            players.len() as u32,
         );
 
         info!(prebattle = %id, battle, fighters = players.len(), "Launched a battle on {}", self.maps.def(map).name);
-        let pending = PendingBattle {
-            id: battle,
-            starter: BattleStarter::Prebattle {
-                id,
-                fighters: players.into_iter().collect(),
-            },
-        };
-        self.place_battle(&placement, pending);
+        self.place_battle(battle, placement, BattleStarter::Prebattle {
+            id,
+            fighters: players.into_iter().collect(),
+        });
 
     }
 
-    /// Ask the hub to place this battle on its least loaded base app, see
-    /// [`Self::host_battle`]. What follows comes with its reply, see [`Self::battle_placed`].
-    fn place_battle(&mut self, placement: &BattlePlacement, pending: PendingBattle) {
-        let global = GlobalState {
-            name: GlobalName::Battle(placement.id()).hub_name(),
-            app_state: placement.to_bytes(),
+    /// Create the battle of this id on the least loaded base app, see [`Self::battle_call`].
+    /// What follows comes with its answer, or its loss, see [`Self::battle_placed`].
+    fn place_battle(&mut self, id: u32, placement: BattlePlacement, starter: BattleStarter) {
+
+        let call = BattleCluster::Create {
+            starter: starter.global(),
+            placement,
         };
-        self.link.place(HostedState::Global(global), None, PendingPlacement::Battle(pending));
+        self.launched_battles.insert(id, starter);
+
+        if let Err(e) = self.app.call_global(&GlobalName::Battle(id).to_string(), &call) {
+            warn!(battle = id, "Failed to have a battle created: {e}");
+            self.battle_placed(id, false);
+        }
+
     }
 
     /// Close the prebattle of this id, its creator gone, see [`Prebattle::close`]: it is
@@ -3176,6 +3184,7 @@ impl BaseServer {
     fn close_prebattle(&mut self, id: EntityId) {
 
         let Some(prebattle) = self.prebattles.remove(&id) else { return };
+        self.forget_global(GlobalName::Prebattle(id));
 
         let mut courier = AccountCourier::new(&mut self.app);
         if let Err(e) = prebattle.close(&mut courier) {
@@ -3294,26 +3303,25 @@ fn account_entity_id(account_id: AccountId) -> EntityId {
     EntityId(FIRST_ACCOUNT_ENTITY_ID.wrapping_add(account_id.0 as u32))
 }
 
-/// The client the hub handed over, by a login app or a base app, if its blowfish key is
-/// one.
-fn login_client(client: &ClientState) -> Option<LoginClient> {
+/// The client at this address handed over in this state, a [`ClientHandover`], if it can be read
+/// and its blowfish key is one.
+fn login_client(addr: SocketAddr, blowfish_key: Arc<[u8]>, mut state: &[u8]) -> Option<LoginClient> {
 
-    if <Blowfish as KeyInit>::new_from_slice(&client.blowfish_key).is_err() {
-        warn!(addr = %client.addr, "Refused a client with an invalid blowfish key: {:?}", client.blowfish_key);
+    if <Blowfish as KeyInit>::new_from_slice(&blowfish_key).is_err() {
+        warn!(%addr, "Refused a client with an invalid blowfish key: {blowfish_key:?}");
         return None;
     }
 
-    let blowfish_key = Arc::from(client.blowfish_key.as_slice());
-    let handover = match ClientHandover::from_bytes(&client.app_state) {
+    let handover = match ClientHandover::read(&mut state) {
         Ok(handover) => handover,
         Err(e) => {
-            warn!(addr = %client.addr, "Refused a client handed over: {e}");
+            warn!(%addr, "Refused a client handed over: {e}");
             return None;
         }
     };
 
     Some(LoginClient {
-        addr: client.addr,
+        addr,
         blowfish_key,
         player: handover.player().clone(),
         settings: handover.settings().clone(),

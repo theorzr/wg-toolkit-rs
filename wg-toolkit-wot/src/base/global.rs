@@ -7,18 +7,17 @@
 //!   random_queue     the players waiting for a random battle
 //!   training         the training prebattles' list, and their ids
 //!   prebattle:<id>   a prebattle, created by the first call to it, of `training`
-//!   battle:<id>      a battle, placed by its queue or its prebattle, see `battle`
+//!   battle:<id>      a battle, created by the first call to it, of its queue or prebattle
 //! ```
 //!
-//! The base apps host them among themselves, see [`App::call_global`], but for the battles,
-//! which the hub places, see `Message::Host`.
+//! The base apps host them among themselves, see [`App::call_global`].
 //!
 //! Each kind is a module of the base app, `random_queue`, `training`, `prebattle` and
-//! `battle`, kept in a field of its own, a name only meeting the link or the app.
+//! `battle`, kept in a field of its own, a name only meeting the app.
 //! A draining base app moves its `random_queue`, its `training` and its prebattles to
 //! other ones, their state whole, see `BaseServer::move_globals`: found by name, they are called the same.
-//! A battle takes no calls: its fighters are switched to its base app, which they then
-//! talk to as avatars, see `Message::Place`. It ends where it was placed.
+//! A battle takes no call but its creation: its fighters are switched to its base app, which
+//! they then talk to as avatars, see [`App::move_client`]. It ends where it was placed.
 //!
 //! A global tells the base app of each of its players that it joined or left it, see
 //! [`AccountCluster::Joined`], so that the base app knows which globals to tell when the
@@ -26,13 +25,12 @@
 //! [`App::follow_global`]: the players here in one that is lost are out of it.
 //!
 //! [`AccountCluster::Joined`]: crate::game::schema::AccountCluster::Joined
+//! [`App::move_client`]: wgtk::app::base::App::move_client
 //! [`App::call_global`]: wgtk::app::base::App::call_global
 //! [`App::follow_global`]: wgtk::app::base::App::follow_global
 
 use std::io::{self, Read, Write};
 use std::fmt;
-
-use serde::{Deserialize, Serialize};
 
 use wgtk::net::codec::SimpleCodec;
 use wgtk::app::entity::EntityId;
@@ -40,8 +38,8 @@ use wgtk::app::entity::EntityId;
 use super::invalid_data;
 
 
-/// What separates the kind of a global from its id in its name, as the hub and the app know
-/// it: `prebattle:12`. Our choice.
+/// What separates the kind of a global from its id in its name, as the app knows it:
+/// `prebattle:12`. Our choice.
 const ID_SEPARATOR: char = ':';
 /// The kind of the [`GlobalName::RandomQueue`] global, its whole name.
 const RANDOM_QUEUE_KIND: &str = "random_queue";
@@ -54,7 +52,7 @@ const BATTLE_KIND: &str = "battle";
 
 
 /// The name of a global, see the module's documentation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum GlobalName {
     /// The players waiting for a random battle, see [`RandomQueue`].
     ///
@@ -74,9 +72,9 @@ pub enum GlobalName {
 
 impl GlobalName {
 
-    /// The global of this name, as the hub and the app know it, if one of ours: its kind,
+    /// The global of this name, as the app knows it, if one of ours: its kind,
     /// then its id after [`ID_SEPARATOR`] for the kinds that have one.
-    pub fn from_hub_name(name: &str) -> Option<Self> {
+    pub fn from_name(name: &str) -> Option<Self> {
 
         let id_start = name.find(ID_SEPARATOR);
         let kind = &name[..id_start.unwrap_or(name.len())];
@@ -93,14 +91,6 @@ impl GlobalName {
             _ => None,
         }
 
-    }
-
-    /// Its name as the hub and the app know it, see [`Self::from_hub_name`].
-    pub fn hub_name(self) -> String {
-        match self.id() {
-            Some(id) => format!("{}{ID_SEPARATOR}{id}", self.kind()),
-            None => self.kind().to_string(),
-        }
     }
 
     /// Its kind, the start of its name.
@@ -125,21 +115,25 @@ impl GlobalName {
 
 }
 
+/// As the app knows it, see [`GlobalName::from_name`].
 impl fmt::Display for GlobalName {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.hub_name())
+        match self.id() {
+            Some(id) => write!(f, "{}{ID_SEPARATOR}{id}", self.kind()),
+            None => f.write_str(self.kind()),
+        }
     }
 }
 
-/// As its name, see [`GlobalName::hub_name`].
+/// As its name, see [`GlobalName::from_name`].
 impl SimpleCodec for GlobalName {
 
     fn write(&self, write: &mut dyn Write) -> io::Result<()> {
-        SimpleCodec::write(&self.hub_name(), write)
+        SimpleCodec::write(&self.to_string(), write)
     }
 
     fn read(read: &mut dyn Read) -> io::Result<Self> {
-        Self::from_hub_name(&<String as SimpleCodec>::read(read)?).ok_or_else(|| invalid_data("Not the name of a global of ours"))
+        Self::from_name(&<String as SimpleCodec>::read(read)?).ok_or_else(|| invalid_data("Not the name of a global of ours"))
     }
 
 }
@@ -181,14 +175,14 @@ mod tests {
             GlobalName::Battle(3),
         ];
         for name in names {
-            assert_eq!(GlobalName::from_hub_name(&name.hub_name()), Some(name));
+            assert_eq!(GlobalName::from_name(&name.to_string()), Some(name));
         }
 
-        assert_eq!(GlobalName::from_hub_name("prebattle:"), None);
-        assert_eq!(GlobalName::from_hub_name("prebattle"), None);
-        assert_eq!(GlobalName::from_hub_name("training:1"), None);
-        assert_eq!(GlobalName::from_hub_name("battle"), None);
-        assert_eq!(GlobalName::from_hub_name("random_queue:3"), None);
+        assert_eq!(GlobalName::from_name("prebattle:"), None);
+        assert_eq!(GlobalName::from_name("prebattle"), None);
+        assert_eq!(GlobalName::from_name("training:1"), None);
+        assert_eq!(GlobalName::from_name("battle"), None);
+        assert_eq!(GlobalName::from_name("random_queue:3"), None);
 
     }
 

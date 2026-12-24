@@ -1,9 +1,11 @@
 //! The elements that the bases of a cluster exchange, over their peer sockets: the calls of the
-//! globals and of the accounts, and the moves of the globals. See the `cluster` parts of [`App`].
+//! globals and of the accounts, and the moves of the globals and of the clients. See the
+//! `cluster` parts of [`App`].
 //!
 //! [`App`]: super::App
 
 use crate::net::element::{ElementLength, SimpleElement};
+use crate::net::codec::WgSocketAddrV4;
 use crate::db::AccountId;
 
 
@@ -76,4 +78,46 @@ crate::struct_codec! {
 impl SimpleElement for ClusterAccountCall {
     const ID: u8 = 0x03;
     const LEN: ElementLength = ElementLength::Variable32;
+}
+
+
+crate::struct_codec! {
+    /// A base asks the one it tells to take a client of its own, which stays until answered.
+    #[derive(Debug)]
+    pub struct ClusterClientMove {
+        /// The id of its account.
+        pub account_id: AccountId,
+        /// Where it is.
+        pub addr: WgSocketAddrV4,
+        /// The key it is to log in with, its session key.
+        pub login_key: u32,
+        /// The key its channel is encrypted with.
+        pub blowfish_key: Vec<u8>,
+        /// The name of the global it goes to, if any, to be refused if not hosted there.
+        pub global: Option<String>,
+        /// Its state, encoded.
+        pub state: Vec<u8>,
+    }
+}
+
+impl SimpleElement for ClusterClientMove {
+    const ID: u8 = 0x04;
+    const LEN: ElementLength = ElementLength::Variable32;
+}
+
+
+crate::struct_codec! {
+    /// The answer to a [`ClusterClientMove`].
+    #[derive(Debug)]
+    pub struct ClusterClientMoveAnswer {
+        /// The key the client is to log in with.
+        pub login_key: u32,
+        /// The address to tell the client to go to, none if refused.
+        pub base_addr: Option<WgSocketAddrV4>,
+    }
+}
+
+impl SimpleElement for ClusterClientMoveAnswer {
+    const ID: u8 = 0x05;
+    const LEN: ElementLength = ElementLength::Variable16;
 }

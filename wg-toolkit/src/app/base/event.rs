@@ -1,6 +1,7 @@
 //! What happens in a base app, given by its work, see [`Event`].
 
-use std::net::SocketAddr;
+use std::net::{SocketAddr, SocketAddrV4};
+use std::sync::Arc;
 use std::io;
 
 use glam::Vec3;
@@ -47,6 +48,10 @@ pub enum Event {
     GlobalLost(GlobalLostEvent),
     /// A base of the cluster, maybe this one, called an account whose client is here.
     AccountCall(AccountCallEvent),
+    /// Another base, maybe this one, moves a client of its own here, which is to log in.
+    ClientHosted(ClientHostedEvent),
+    /// Another base answered the move of a client.
+    ClientMoved(ClientMovedEvent),
     /// Another base that this one talked with is gone, or can no longer be talked with.
     BaseLost(BaseLostEvent),
 }
@@ -232,6 +237,42 @@ pub struct AccountCallEvent {
     pub account_id: AccountId,
     /// The call, encoded.
     pub data: Vec<u8>,
+}
+
+/// A base moves a client here, see [`App::move_client`]: it is to log in with this key, from
+/// this IP, unless it goes away meanwhile. Its account is hosted already, once, as by
+/// [`App::host_account`].
+///
+/// [`App::move_client`]: super::App::move_client
+/// [`App::host_account`]: super::App::host_account
+#[derive(Debug)]
+pub struct ClientHostedEvent {
+    /// The id of its account.
+    pub account_id: AccountId,
+    /// Where it was, maybe on another port as it comes.
+    pub addr: SocketAddrV4,
+    /// The key it logs in with.
+    pub login_key: u32,
+    /// The key its channel is encrypted with, to be given to [`App::answer_login_success`].
+    ///
+    /// [`App::answer_login_success`]: super::App::answer_login_success
+    pub blowfish_key: Arc<[u8]>,
+    /// What it was moved with, encoded.
+    pub state: Vec<u8>,
+}
+
+/// The move of a client ended, see [`App::move_client`].
+///
+/// [`App::move_client`]: super::App::move_client
+#[derive(Debug)]
+pub struct ClientMovedEvent {
+    /// The client, still here.
+    pub client: ClientKey,
+    /// Where the base expecting it is for it, to be switched there with
+    /// [`App::switch_base_app`]. None if that base refused it, or is gone.
+    ///
+    /// [`App::switch_base_app`]: super::App::switch_base_app
+    pub base_addr: Option<SocketAddrV4>,
 }
 
 /// Another base that this one talked with is gone: its lease ended, or that of this base, which is then

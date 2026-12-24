@@ -251,6 +251,13 @@ impl LoginThread {
         }
 
         let player = Player::new(account.id, &account.name, account.role);
+        let mut app_state = Vec::new();
+        if let Err(e) = ClientHandover::logged_in(player, settings, garage).write(&mut app_state) {
+            warn!(account_id = %account.id, "Refused a login: failed to write what is handed over: {e}");
+            self.app.answer_login_error(checked.addr, LoginError::DatabaseNotReady, String::new());
+            return;
+        }
+
         let client = ClientState {
             login_key: OsRng.next_u32(),
             addr: checked.addr,
@@ -258,7 +265,7 @@ impl LoginThread {
             account_id: account.id.0,
             name: account.name,
             real_base_app: None,
-            app_state: ClientHandover::logged_in(player, settings, garage).to_bytes(),
+            app_state,
         };
 
         info!(addr = %client.addr, name = %client.name, account_id = %client.account_id, "Accepted a login, handing the client to a base app");

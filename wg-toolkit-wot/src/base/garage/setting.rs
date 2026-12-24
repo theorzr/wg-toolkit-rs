@@ -5,9 +5,8 @@
 use std::collections::BTreeMap;
 use std::io;
 
-use serde::{Deserialize, Serialize};
-
 use wgtk::pickle::Value;
+use wgtk::struct_codec;
 
 use crate::game::account_command::{CMD_ADD_INT_USER_SETTINGS, CMD_DEL_INT_USER_SETTINGS};
 use crate::base::invalid_data;
@@ -18,11 +17,13 @@ use crate::base::invalid_data;
 const SETTINGS_MAX: usize = 4096;
 
 
-/// The settings of a client's player.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ClientSettings {
-    /// Their values, by key.
-    values: BTreeMap<i32, i32>,
+struct_codec! {
+    /// The settings of a client's player.
+    #[derive(Debug, Clone, Default, PartialEq, Eq)]
+    pub struct ClientSettings {
+        /// Their values, by key.
+        values: BTreeMap<i32, i32>,
+    }
 }
 
 /// Settings changed by a client.
@@ -101,8 +102,7 @@ mod tests {
 
     use super::*;
 
-    /// Settings are set and deleted as the client's commands ask, and read back from a
-    /// hand-over's JSON.
+    /// Settings are set and deleted as the client's commands ask.
     #[test]
     fn changed_settings() {
 
@@ -111,9 +111,6 @@ mod tests {
         settings.change(&ClientSettingChanges::of_command(CMD_DEL_INT_USER_SETTINGS, &[0, 3]).unwrap()).unwrap();
         assert_eq!(settings, ClientSettings::new(BTreeMap::from([(59, -7)])));
         assert_eq!(ClientSettingChanges::of_command(0, &[1]), None);
-
-        let json = serde_json::to_vec(&settings).unwrap();
-        assert_eq!(serde_json::from_slice::<ClientSettings>(&json).unwrap(), settings);
 
     }
 

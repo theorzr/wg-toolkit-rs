@@ -19,7 +19,7 @@
 //! In the diagrams below:
 //!
 //! - `──▶` is a message from a base to another, an element sent over UDP on their peer sockets:
-//!   `ClusterCall`, `ClusterMove` or `ClusterMoveAnswer`.
+//!   `ClusterCall`, `ClusterMove`…
 //! - `╌╌▶` is a query to the database, with its answer.
 //! - `event …` is an [`Event`] that [`App::work`] gives the program on that base. Nothing is sent.
 //! - `call_global(…)` and `move_global(…)` are the program calling its [`App`].
@@ -96,6 +96,32 @@
 //!        ├╌ is "queue", of this id, still there? no ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌▶│
 //!        │ event GlobalLost {"queue"}         │                                     │
 //! ```
+//!
+//! # Clients
+//!
+//! A client is moved to another base by the one it is on, to the base hosting a global say, or away
+//! from one that drains. The program gives its state to [`App::move_client`], and the base asked
+//! awaits the client before it is told to go there. In the diagram below, with the notation of the
+//! globals, `switch_base_app` sends the client to B:
+//!
+//! ```text
+//!   ┌────────┐                                   ┌────────┐                            ┌──────────┐
+//!   │ Base A │                                   │ Base B │                            │ Database │
+//!   └────┬───┘                                   └────┬───┘                            └─────┬────┘
+//!        │ move_client(client, "battle", state)       │                                      │
+//!        ├╌ where is "battle"? on B ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌▶│
+//!        ├─ ClusterClientMove {key, "battle", state} ▶│                                      │
+//!        │                                            ├╌ the client's account is on B ╌╌╌╌╌╌▶│
+//!        │                                            │ event ClientHosted {key, state}      │
+//!        │◀─ ClusterClientMoveAnswer {key, address} ──┤                                      │
+//!        │ event ClientMoved {client, address}        │                                      │
+//!        │ switch_base_app(client, address)           │                                      │
+//!        │                                            │ event Login {key}, from the client   │
+//! ```
+//!
+//! B refuses a client going to a global that it doesn't host, or going to none while B drains. The
+//! client is then still on A, told by an [`Event::ClientMoved`] without address, as when B dies
+//! before it answers. A client that never comes is for the program on B to forget.
 
 pub mod element;
 mod cluster;
@@ -125,7 +151,7 @@ use crate::db::{
 };
 use crate::net::bundle::{Bundle, NextElementReader, ElementReader};
 use crate::net::element::{Element, ElementLength, SimpleElement};
-use crate::net::codec::{Codec, SimpleCodec};
+use crate::net::codec::{Codec, SimpleCodec, WgSocketAddrV4};
 use crate::net::socket::PacketSocket;
 use crate::net::packet::PacketConfig;
 use crate::script::{Script, Value};
@@ -144,13 +170,15 @@ use super::slot::{SlotKey, Slots};
 use super::io_invalid_data;
 use super::client;
 
-use cluster::{ClusterAccountCall, ClusterCall, ClusterMove, ClusterMoveAnswer};
+use cluster::{
+    ClusterAccountCall, ClusterCall, ClusterClientMove, ClusterClientMoveAnswer, ClusterMove, ClusterMoveAnswer,
+};
 use element::{LoginKey, SessionKey};
 
 pub use event::{
-    Event, IoErrorEvent, LoginEvent, DisconnectedEvent, Disconnection, EnableEntitiesEvent, BaseMethodEvent,
-    CellMethodEvent, AvatarUpdateEvent, EnteredEvent, ComponentMethodEvent, NrlToCellEvent, GlobalHostedEvent,
-    GlobalCallEvent, GlobalMovedEvent, GlobalLostEvent, AccountCallEvent, BaseLostEvent,
+    AccountCallEvent, AvatarUpdateEvent, BaseLostEvent, BaseMethodEvent, CellMethodEvent, ClientHostedEvent,
+    ClientMovedEvent, ComponentMethodEvent, DisconnectedEvent, Disconnection, EnableEntitiesEvent, EnteredEvent, Event,
+    GlobalCallEvent, GlobalHostedEvent, GlobalLostEvent, GlobalMovedEvent, IoErrorEvent, LoginEvent, NrlToCellEvent,
 };
 
 
@@ -271,6 +299,8 @@ pub struct App {
     /// The accounts whose client is here or on its way, by id, each with how many times it was
     /// hosted without leaving since.
     cluster_accounts: HashMap<AccountId, u32>,
+    /// The base each client moving waits for, until it answers.
+    cluster_client_moves: HashMap<ClientKey, BaseId>,
     /// The other bases that it told something, or that did, by their address.
     cluster_peers: HashMap<SocketAddr, ClusterPeer>,
     /// The socket the bases talk on.
@@ -366,6 +396,7 @@ impl App {
             cluster_globals: HashMap::new(),
             cluster_hosted: HashMap::new(),
             cluster_accounts: HashMap::new(),
+            cluster_client_moves: HashMap::new(),
             cluster_peers: HashMap::new(),
             cluster_socket: peer_socket,
             cluster_protocol: Protocol::new(),
@@ -1015,6 +1046,7 @@ impl App {
     /// Forget a client and its entities.
     fn remove_client(&mut self, key: ClientKey) {
         self.clients.remove(key.slot);
+        self.cluster_client_moves.remove(&key);
         self.outbox.remove(key.addr);
         self.remove_entities(|_, state| state.client == Some(key));
     }
@@ -2816,7 +2848,13 @@ impl App {
     /// The base at this address is lost, see [`Event::BaseLost`].
     fn cluster_lose_peer(&mut self, addr: SocketAddr) {
         if let Some(peer) = self.cluster_peers.remove(&addr) {
+
             self.cluster_protocol.forget(addr);
+
+            let unanswered = self.cluster_client_moves.extract_if(|_, base| *base == peer.base)
+                .map(|(client, _)| Event::ClientMoved(ClientMovedEvent { client, base_addr: None }));
+            self.events.extend(unanswered);
+
             self.events.push_back(Event::BaseLost(BaseLostEvent { base: peer.base }));
         }
     }
@@ -2965,6 +3003,16 @@ impl App {
                     if let Some(host) = if answer.moved { Some(base) } else { self.cluster_id } {
                         self.cluster_end_move(&answer.name, host);
                     }
+                }
+                NextElementReader::Element(element) if element.id() == ClusterClientMove::ID => {
+                    let client_move = element.read_simple::<ClusterClientMove>()?.element;
+                    let login_key = client_move.login_key;
+                    let base_addr = self.cluster_take_client(client_move).map(WgSocketAddrV4::from);
+                    self.cluster_send(base, ClusterClientMoveAnswer { login_key, base_addr })?;
+                }
+                NextElementReader::Element(element) if element.id() == ClusterClientMoveAnswer::ID => {
+                    let answer = element.read_simple::<ClusterClientMoveAnswer>()?.element;
+                    self.cluster_end_client_move(base, answer);
                 }
                 NextElementReader::Element(element) if element.id() == ClusterAccountCall::ID => {
                     let call = element.read_simple::<ClusterAccountCall>()?.element;
@@ -3237,6 +3285,119 @@ impl App {
         self.bundle.element_writer().write_simple(element)?;
         self.cluster_protocol.channel(addr, Some(peer.channel)).prepare(&mut self.bundle, true);
         self.cluster_socket.send_bundle(&self.bundle, addr).map(|_| ())
+
+    }
+
+}
+
+/// The clients moved from a base to another, each asked with its state before it is switched there,
+/// so that it is expected as it comes. How is in the module's documentation.
+impl App {
+
+    /// Ask another base to take this client, of this account, with this state: the one hosting the
+    /// global of the name it goes to, if any, else the least loaded, maybe this one. False if
+    /// there is none to ask.
+    ///
+    /// The client stays here until [`Event::ClientMoved`] tells how it went, and is then to be
+    /// switched with [`Self::switch_base_app`], and its account left with
+    /// [`Self::leave_account`]. The base taking it gets an [`Event::ClientHosted`].
+    pub fn move_client(
+        &mut self,
+        client: ClientKey,
+        account_id: AccountId,
+        global: Option<&str>,
+        state: &impl SimpleCodec,
+    ) -> io::Result<bool> {
+
+        let SocketAddr::V4(addr) = client.addr else {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "only clients over IPv4 can be moved"));
+        };
+        if self.is_moving_client(client) {
+            return Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("the client {} is moving", client.addr)));
+        }
+
+        let client_state = self.client(client)?;
+        let client_move = ClusterClientMove {
+            account_id,
+            addr: addr.into(),
+            login_key: client_state.session_key,
+            blowfish_key: client_state.blowfish_key.to_vec(),
+            global: global.map(str::to_string),
+            state: encode_cluster_data(state)?,
+        };
+
+        let base = match global {
+            Some(name) => self.database.global_record(name)?.map(|global| global.base),
+            None => self.cluster_least_loaded()?,
+        };
+        let Some(base) = base else { return Ok(false) };
+
+        if Some(base) == self.cluster_id {
+            let base_addr = self.cluster_take_client(client_move);
+            self.events.push_back(Event::ClientMoved(ClientMovedEvent { client, base_addr }));
+        } else {
+            self.cluster_send(base, client_move)?;
+            self.cluster_client_moves.insert(client, base);
+        }
+
+        Ok(true)
+
+    }
+
+    /// Whether this client waits for another base to take it, see [`Self::move_client`], until
+    /// [`Event::ClientMoved`] is given.
+    pub fn is_moving_client(&self, client: ClientKey) -> bool {
+        self.cluster_client_moves.contains_key(&client)
+            || self.events.iter().any(|event| matches!(event, Event::ClientMoved(moved) if moved.client == client))
+    }
+
+    /// A base moves a client here. The address to tell it, none if refused: going to a global not
+    /// hosted here, or to none while this base drains.
+    fn cluster_take_client(&mut self, client_move: ClusterClientMove) -> Option<SocketAddrV4> {
+
+        let taken = match &client_move.global {
+            Some(name) => self.cluster_hosted.contains_key(name),
+            None => !self.cluster_status.draining,
+        };
+        if !taken {
+            debug!(account_id = %client_move.account_id, global = client_move.global, "Refused a client moved here");
+            return None;
+        }
+
+        let addr = SocketAddrV4::from(client_move.addr);
+        let base_addr = PublishAddr::told_addr(self.publish_addrs(), addr.into())?;
+        if let Err(e) = self.host_account(client_move.account_id) {
+            warn!(account_id = %client_move.account_id, "Refused a client moved here: failed to host its account: {e}");
+            return None;
+        }
+
+        self.events.push_back(Event::ClientHosted(ClientHostedEvent {
+            account_id: client_move.account_id,
+            addr,
+            login_key: client_move.login_key,
+            blowfish_key: Arc::from(client_move.blowfish_key),
+            state: client_move.state,
+        }));
+
+        Some(base_addr)
+
+    }
+
+    /// This base answered the move of a client, maybe gone since.
+    fn cluster_end_client_move(&mut self, base: BaseId, answer: ClusterClientMoveAnswer) {
+
+        let client = self.cluster_client_moves.iter()
+            .filter(|(_, to)| **to == base)
+            .map(|(&client, _)| client)
+            .find(|&client| self.session_key(client) == Some(answer.login_key));
+
+        if let Some(client) = client {
+            self.cluster_client_moves.remove(&client);
+            self.events.push_back(Event::ClientMoved(ClientMovedEvent {
+                client,
+                base_addr: answer.base_addr.map(SocketAddrV4::from),
+            }));
+        }
 
     }
 
@@ -3644,6 +3805,72 @@ mod tests {
         assert!(matches!(next_event(&mut [&mut first], &mut second), Event::GlobalMoved(_)));
         second.cluster_next_renewal = Instant::now();
         assert!(second.work().is_none());
+
+    }
+
+    /// A client logged in to this app from this port, as answered.
+    fn logged_in(app: &mut App, port: u16) -> ClientKey {
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        app.pending_clients.insert(addr, 1);
+        app.answer_login_success(addr, Arc::from([port as u8; 16])).unwrap().unwrap()
+    }
+
+    /// The address the last app is told to switch a client to, as a base answered its move.
+    fn next_moved(others: &mut [&mut App], app: &mut App, client: ClientKey) -> Option<SocketAddrV4> {
+        let Event::ClientMoved(event) = next_event(others, app) else { panic!("not moved") };
+        assert_eq!(event.client, client);
+        assert!(!app.is_moving_client(client));
+        event.base_addr
+    }
+
+    /// A client moves to the least loaded base, or to the one hosting a global, expected there with
+    /// its state and its account. It stays when that one refuses it, or is lost.
+    #[test]
+    fn moved_client() {
+
+        let mut database = MemoryDatabase::new();
+        let mut first = start(&database, 0);
+        let mut second = start(&database, 0);
+        let second_base = base_at(&database, port(&second));
+        tell(&mut first, 0.5, false);
+        let client = logged_in(&mut first, 4000);
+        first.host_account(AccountId(7)).unwrap();
+
+        assert!(first.move_client(client, AccountId(7), None, &"state".to_string()).unwrap());
+        assert!(first.is_moving_client(client));
+        let Event::ClientHosted(event) = next_event(&mut [], &mut second) else { panic!("not hosted") };
+        assert_eq!((event.account_id, SocketAddr::V4(event.addr)), (AccountId(7), client.addr()));
+        assert_eq!((Some(event.login_key), Some(event.blowfish_key)), (first.session_key(client), first.blowfish_key(client)));
+        assert_eq!(<String as SimpleCodec>::read(&mut &event.state[..]).unwrap(), "state");
+        assert_eq!(next_moved(&mut [], &mut first, client), PublishAddr::told_addr(second.publish_addrs(), client.addr()));
+        first.leave_account(AccountId(7));
+        assert_eq!(database.client_base(AccountId(7)).unwrap(), Some(second_base));
+
+        assert!(!first.move_client(client, AccountId(7), Some("queue"), &()).unwrap());
+        first.call_global("queue", &"a".to_string()).unwrap();
+        assert_eq!(next_hosted(&mut [], &mut second), None);
+        assert_eq!(next_call(&mut [], &mut second), "a");
+        tell(&mut second, 0.0, true);
+        assert!(first.move_client(client, AccountId(7), Some("queue"), &()).unwrap());
+        assert!(matches!(next_event(&mut [], &mut second), Event::ClientHosted(_)));
+        assert!(next_moved(&mut [], &mut first, client).is_some());
+
+        assert!(first.move_client(client, AccountId(7), None, &()).unwrap());
+        assert!(first.is_moving_client(client));
+        assert!(first.move_client(client, AccountId(7), None, &()).is_err());
+        assert!(matches!(next_event(&mut [], &mut first), Event::ClientHosted(_)));
+        assert!(next_moved(&mut [], &mut first, client).is_some());
+
+        tell(&mut second, 0.0, false);
+        second.cluster_status.draining = true;
+        assert!(first.move_client(client, AccountId(7), None, &()).unwrap());
+        assert_eq!(next_moved(&mut [&mut second], &mut first, client), None);
+
+        assert!(first.move_client(client, AccountId(7), None, &()).unwrap());
+        drop(second);
+        first.cluster_next_renewal = Instant::now();
+        assert_eq!(next_moved(&mut [], &mut first, client), None);
+        assert!(matches!(next_event(&mut [], &mut first), Event::BaseLost(_)));
 
     }
 

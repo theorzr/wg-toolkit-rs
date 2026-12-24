@@ -35,6 +35,13 @@ entity_schema! {
                 /// The player's account id.
                 account_id: AccountId,
             );
+            /// A battle it launched is ready for its fighters, or can't be hosted.
+            fn battle_placed(
+                /// The battle's id.
+                battle: u32,
+                /// Whether it is ready.
+                placed: bool,
+            );
             /// The players in it, the first to enter it first.
             players: Vec<QueuedPlayerState>,
         }

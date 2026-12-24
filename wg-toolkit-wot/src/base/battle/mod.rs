@@ -38,6 +38,7 @@
 //!   chat         its clients' messages, and the server's commands
 //! ```
 
+pub mod cluster;
 mod participant;
 mod lineup;
 mod placement;

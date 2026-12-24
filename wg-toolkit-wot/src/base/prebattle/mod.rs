@@ -256,6 +256,13 @@ pub enum PrebattleCallOutcome {
     Done,
     /// Its battle is to start, both teams ready.
     BattleDue,
+    /// A battle it launched is ready for its fighters, or can't be hosted.
+    BattlePlaced {
+        /// The battle's id.
+        battle: u32,
+        /// Whether it is ready.
+        placed: bool,
+    },
     /// It is to close, its creator gone, see [`Prebattle::close`].
     Closing,
 }
@@ -605,6 +612,9 @@ impl Prebattle {
             PrebattleCluster::Create { .. } => {
                 warn!(prebattle = %self.id, "Ignored the creation of a prebattle: it exists");
                 Ok(PrebattleCallOutcome::Done)
+            }
+            PrebattleCluster::BattlePlaced { battle, placed } => {
+                Ok(PrebattleCallOutcome::BattlePlaced { battle, placed })
             }
             PrebattleCluster::Join { player } => self.join_call(courier, player),
             PrebattleCluster::Leave { account_id } => self.leave_call(courier, account_id),

@@ -13,13 +13,13 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
 
 use flate2::write::ZlibEncoder;
-use serde::{Deserialize, Serialize};
 use flate2::Compression;
 use bitflags::bitflags;
 
 use wgtk::res::fs::ResFilesystem;
 use wgtk::pickle::{self, Value};
 use wgtk::pxml::Element;
+use wgtk::struct_codec;
 
 use crate::game::item_descr::{IntCompactDescr, ItemType, TankmanDescr, VehicleDescr};
 use crate::game::item_def::{self, VehicleDef, NATIONS};
@@ -81,37 +81,43 @@ bitflags! {
 
 }
 
-/// A player's garage, kept in the database.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Garage {
-    /// Its money.
-    pub money: Money,
-    /// Its vehicles, by inventory id, from 1.
-    pub vehicles: BTreeMap<i64, GarageVehicle>,
-    /// Its tankmen, by inventory id, from 1: those in no vehicle's crew are in the barracks.
-    pub tankmen: BTreeMap<i64, TankmanDescr>,
-    /// Its shells in the depot, how many of each: the others are held by its vehicles.
-    pub depot_shells: HashMap<IntCompactDescr, u32>,
+struct_codec! {
+    /// A player's garage, kept in the database.
+    #[derive(Debug, Clone, Default, PartialEq, Eq)]
+    pub struct Garage {
+        /// Its money.
+        pub money: Money,
+        /// Its vehicles, by inventory id, from 1.
+        pub vehicles: BTreeMap<i64, GarageVehicle>,
+        /// Its tankmen, by inventory id, from 1: those in no vehicle's crew are in the barracks.
+        pub tankmen: BTreeMap<i64, TankmanDescr>,
+        /// Its shells in the depot, how many of each: the others are held by its vehicles.
+        pub depot_shells: HashMap<IntCompactDescr, u32>,
+    }
 }
 
-/// An amount of the game's money, a price or what an account has.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Money {
-    /// Credits.
-    pub credits: i64,
-    /// Gold.
-    pub gold: i64,
+struct_codec! {
+    /// An amount of the game's money, a price or what an account has.
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    pub struct Money {
+        /// Credits.
+        pub credits: i64,
+        /// Gold.
+        pub gold: i64,
+    }
 }
 
-/// A vehicle of the account, no equipment on it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GarageVehicle {
-    /// Its descriptor: nation, type and modules.
-    pub descr: VehicleDescr,
-    /// The inventory id of the tankman in each place of its crew, none in an empty one.
-    pub crew: Vec<Option<i64>>,
-    /// The shells in it, by integer descriptor, and how many of each.
-    pub shells: Vec<(IntCompactDescr, u32)>,
+struct_codec! {
+    /// A vehicle of the account, no equipment on it.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct GarageVehicle {
+        /// Its descriptor: nation, type and modules.
+        pub descr: VehicleDescr,
+        /// The inventory id of the tankman in each place of its crew, none in an empty one.
+        pub crew: Vec<Option<i64>>,
+        /// The shells in it, by integer descriptor, and how many of each.
+        pub shells: Vec<(IntCompactDescr, u32)>,
+    }
 }
 
 /// A vehicle just bought, with the tankmen of its crew.

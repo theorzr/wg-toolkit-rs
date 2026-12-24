@@ -1,11 +1,11 @@
 //! This module contains the network codec trait and builtin implementations for trivial
 //! types that are commonly used, such as ints, floats and various common blobs.
 
-
+use std::collections::{BTreeMap, HashMap};
 use std::net::{SocketAddr, SocketAddrV4, Ipv4Addr};
 use std::io::{self, Read, Write};
-use std::collections::BTreeMap;
 use std::borrow::Cow;
+use std::hash::Hash;
 use std::ops::Deref;
 use std::fmt;
 
@@ -125,6 +125,56 @@ impl<const LEN: usize, C: ?Sized, D: Codec<C>> Codec<C> for Box<[D; LEN]> {
 
     }
     
+}
+
+/// One, then the other.
+impl<C: ?Sized, A: Codec<C>, B: Codec<C>> Codec<C> for (A, B) {
+
+    fn write(&self, write: &mut dyn Write, config: &C) -> io::Result<()> {
+        self.0.write(&mut *write, config)?;
+        self.1.write(write, config)
+    }
+
+    fn read(read: &mut dyn Read, config: &C) -> io::Result<Self> {
+        Ok((A::read(&mut *read, config)?, B::read(read, config)?))
+    }
+
+}
+
+/// As its entries in a [`Vec`], in any order.
+impl<C: ?Sized, K: Codec<C> + Eq + Hash, V: Codec<C>> Codec<C> for HashMap<K, V> {
+
+    fn write(&self, write: &mut dyn Write, config: &C) -> io::Result<()> {
+        write.write_packed_u24(self.len() as u32)?;
+        for (key, value) in self {
+            key.write(&mut *write, config)?;
+            value.write(&mut *write, config)?;
+        }
+        Ok(())
+    }
+
+    fn read(read: &mut dyn Read, config: &C) -> io::Result<Self> {
+        <Vec<(K, V)> as Codec<C>>::read(read, config).map(Self::from_iter)
+    }
+
+}
+
+/// As its entries in a [`Vec`], by key.
+impl<C: ?Sized, K: Codec<C> + Ord, V: Codec<C>> Codec<C> for BTreeMap<K, V> {
+
+    fn write(&self, write: &mut dyn Write, config: &C) -> io::Result<()> {
+        write.write_packed_u24(self.len() as u32)?;
+        for (key, value) in self {
+            key.write(&mut *write, config)?;
+            value.write(&mut *write, config)?;
+        }
+        Ok(())
+    }
+
+    fn read(read: &mut dyn Read, config: &C) -> io::Result<Self> {
+        <Vec<(K, V)> as Codec<C>>::read(read, config).map(Self::from_iter)
+    }
+
 }
 
 /// Whether there is a value, then that value.
@@ -634,6 +684,23 @@ mod tests {
             /// Team two.
             Two = 2,
         }
+    }
+
+    /// Maps are written as their entries, and read back.
+    #[test]
+    fn maps_round_trip() {
+
+        let sorted = BTreeMap::from([(2u8, "b".to_string()), (1, "a".to_string())]);
+        let mut data = Vec::new();
+        Codec::write(&sorted, &mut data, &()).unwrap();
+        assert_eq!(data, [2, 1, 1, b'a', 2, 1, b'b']);
+        assert_eq!(<BTreeMap<u8, String> as Codec<()>>::read(&mut &data[..], &()).unwrap(), sorted);
+
+        let map = HashMap::from_iter(sorted);
+        data.clear();
+        Codec::write(&map, &mut data, &()).unwrap();
+        assert_eq!(<HashMap<u8, String> as Codec<()>>::read(&mut &data[..], &()).unwrap(), map);
+
     }
 
     /// Enumerations are written as the index of their variant, whatever its number, then its

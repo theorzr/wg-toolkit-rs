@@ -4,11 +4,11 @@
 
 use std::io;
 
-use serde::{Deserialize, Serialize};
 use glam::Vec2;
 
 use wgtk::res::fs::ResFilesystem;
 use wgtk::pxml::Element;
+use wgtk::enum_codec;
 
 use super::item_def::{invalid, read_xml};
 
@@ -17,20 +17,22 @@ use super::item_def::{invalid, read_xml};
 /// client's `ArenaType.parseTypeID` reads it.
 const ARENA_TYPE_GAMEPLAY_SHIFT: i32 = 16;
 
-/// A gameplay of the game's battles, among those its client offers in training rooms
-/// (`ENABLED_ARENA_GAMEPLAY_NAMES`), its id in the client's `ARENA_GAMEPLAY_NAMES` as its
-/// discriminant.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[repr(u8)]
-pub enum ArenaGameplay {
-    /// Standard battles, each team capturing the other's base: `ctf`.
-    Ctf = 0,
-    /// Encounter battles, both teams capturing one base: `domination`.
-    Domination = 1,
-    /// Assault battles, one team defending its base from the other: `assault`.
-    Assault = 2,
-    /// Assault battles on the maps of their second layout: `assault2`.
-    Assault2 = 6,
+enum_codec! {
+    /// A gameplay of the game's battles, among those its client offers in training rooms
+    /// (`ENABLED_ARENA_GAMEPLAY_NAMES`), its id in the client's `ARENA_GAMEPLAY_NAMES` as its
+    /// discriminant.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    #[repr(u8)]
+    pub enum ArenaGameplay {
+        /// Standard battles, each team capturing the other's base: `ctf`.
+        Ctf = 0,
+        /// Encounter battles, both teams capturing one base: `domination`.
+        Domination = 1,
+        /// Assault battles, one team defending its base from the other: `assault`.
+        Assault = 2,
+        /// Assault battles on the maps of their second layout: `assault2`.
+        Assault2 = 6,
+    }
 }
 
 
