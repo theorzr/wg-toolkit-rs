@@ -14,14 +14,14 @@ mod event;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{SocketAddr, SocketAddrV4};
 use std::time::{Duration, Instant};
+use std::num::{NonZero, Wrapping};
 use std::io::{self, Read, Write};
-use std::num::Wrapping;
 use std::borrow::Cow;
 use std::sync::Arc;
 use std::fmt;
 
 use blowfish::cipher::KeyInit;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 use mio::event::Source;
 use blowfish::Blowfish;
 use rand::rngs::OsRng;
@@ -29,12 +29,15 @@ use rand::RngCore;
 use mio::Token;
 use glam::Vec3;
 
+use crate::db::{BaseId, BasePublication, BaseStatus, Database, PublishAddr, RENEW_PERIOD};
 use crate::net::bundle::{Bundle, NextElementReader, ElementReader};
 use crate::net::element::{Element, ElementLength, SimpleElement};
+use crate::util::io::{WgReadExt, WgWriteExt};
+use crate::net::codec::{Codec, SimpleCodec};
 use crate::net::socket::PacketSocket;
+use crate::net::packet::PacketConfig;
 use crate::script::{Script, Value};
 use crate::net::proto::Protocol;
-use crate::net::codec::Codec;
 
 use super::entity::{
     self, AnyComponent, AnyEntity, BindError, Component, ComponentKey, ComponentSchema, ComponentState, EncodedCall, Entity,
@@ -53,7 +56,8 @@ use element::{LoginKey, SessionKey};
 
 pub use event::{
     Event, IoErrorEvent, LoginEvent, DisconnectedEvent, Disconnection, EnableEntitiesEvent, BaseMethodEvent,
-    CellMethodEvent, AvatarUpdateEvent, EnteredEvent, ComponentMethodEvent, NrlToCellEvent,
+    CellMethodEvent, AvatarUpdateEvent, EnteredEvent, ComponentMethodEvent, NrlToCellEvent, BaseCallEvent,
+    BaseLostEvent,
 };
 
 
@@ -79,6 +83,19 @@ const FIRST_LOCAL_ENTITY_ID: u32 = 0x7F00_0000;
 /// [`App::push_resource`]. Like the captured server's, whose fragments go up to 9.8 KB.
 const RESOURCE_FRAGMENT_SIZE: usize = 8192;
 
+/// The id of the [`BaseCall`] element, the bases having elements of their own.
+const CLUSTER_CALL_ID: u8 = 0x00;
+
+/// The most bytes the arguments of a call may take, a bundle being sent at once with no
+/// flow control. Our choice.
+const CLUSTER_CALL_ARGS_MAX_LEN: usize = 1 << 20;
+
+/// How long a base tries to join a database that is busy before it fails. Our choice.
+const CLUSTER_JOIN_WAIT: Duration = Duration::from_secs(5);
+/// How long after a renewal that failed another one is tried, the lease lasting much longer.
+/// Our choice.
+const CLUSTER_RENEW_RETRY: Duration = Duration::from_millis(500);
+
 // ========= //
 //    APP    //
 // ========= //
@@ -96,6 +113,8 @@ const RESOURCE_FRAGMENT_SIZE: usize = 8192;
 /// [`SpaceKey`], which go stale once what they name is gone.
 #[derive(Debug)]
 pub struct App {
+    /// The database saying which bases there are, and what each hosts.
+    database: Box<dyn Database>,
     /// The scripting model for this app, and its per entity-type dispatch tables
     /// computed from it at construction time.
     dispatch: ScriptDispatch,
@@ -112,7 +131,8 @@ pub struct App {
     /// What waits to be sent to each client, until the next poll.
     outbox: Outbox,
     /// A bundle for what is sent right away rather than through the outbox: the login
-    /// reply, before the client has a channel, and resource fragments.
+    /// reply, before the client has a channel, resource fragments, and what goes to the
+    /// other bases.
     bundle: Bundle,
     /// Clients that have made an initial client connection, associated to the request id.
     pending_clients: HashMap<SocketAddr, u32>,
@@ -143,15 +163,81 @@ pub struct App {
     /// The ticks ended since it started, see [`Self::end_tick`]: its game time, which
     /// clients get as they log in and count on from the tick syncs.
     game_time: u32,
+    /// What it publishes in the database.
+    cluster_publication: BasePublication,
+    /// Its id in the database, none once its lease ended, until it joins again.
+    cluster_id: Option<BaseId>,
+    /// How it is doing, which the other bases know once its lease is next renewed.
+    cluster_status: BaseStatus,
+    /// When its lease is next renewed, and the other bases read.
+    cluster_next_renewal: Instant,
+    /// The other bases, by their address.
+    cluster_peers: HashMap<SocketAddr, ClusterPeer>,
+    /// The socket the bases talk on.
+    cluster_socket: PacketSocket,
+    /// The channels with the other bases.
+    cluster_protocol: Protocol,
 }
 
 /// How it starts, and the script model its entities follow, with the schemas giving typed access
 /// to them.
 impl App {
 
-    /// Start an app on this bound socket, its entities following this script model.
-    pub fn start(socket: PacketSocket, script: Script) -> io::Result<Self> {
+    /// Start an app talking with its clients on this bound socket, its entities following this
+    /// script model. It joins the other bases of this database, which it can then call, see
+    /// [`Self::call_base`]: one alone may have a [`MemoryDatabase`] of its own.
+    ///
+    /// The bases talk on the second socket, bound to an address of a network which only they
+    /// reach, the loopback say if they are all on one computer. What this one tells the others
+    /// has this version, and it fails while bases of another one are alive.
+    ///
+    /// Whoever sends it clients tells them one of these addresses. It publishes them with
+    /// its port where they have none, and one more telling the address it is bound to where none
+    /// applies, see [`PublishAddr::complete`].
+    ///
+    /// The others take it for idle until its status is told, see [`Self::tell_status`], so it
+    /// is to be made once ready to host something. Dropped, it leaves the database.
+    ///
+    /// [`MemoryDatabase`]: crate::db::MemoryDatabase
+    pub fn start(
+        socket: PacketSocket,
+        peer_socket: PacketSocket,
+        script: Script,
+        mut database: Box<dyn Database>,
+        version: u32,
+        publish_addrs: Box<[PublishAddr]>,
+    ) -> io::Result<Self> {
+
+        let SocketAddr::V4(bound) = socket.addr()? else {
+            return Err(io::Error::new(io::ErrorKind::Unsupported, "clients reach a base app at an IPv4 address"));
+        };
+
+        let peer_addr = match peer_socket.addr()? {
+            SocketAddr::V4(peer_addr) if !peer_addr.ip().is_unspecified() => peer_addr,
+            peer_addr => return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("the other bases can't be told to reach this one at {peer_addr}: an IPv4 address is needed"),
+            )),
+        };
+
+        let publication = BasePublication {
+            publish_addrs: PublishAddr::complete(publish_addrs, bound),
+            peer_addr,
+            version,
+        };
+
+        let start = Instant::now();
+        let base = loop {
+            match database.join(&publication) {
+                Err(e) if e.kind() == io::ErrorKind::ResourceBusy && start.elapsed() < CLUSTER_JOIN_WAIT => {}
+                joined => break joined?,
+            }
+        };
+
+        info!(%base, "Joined the database, reached by the other bases on: {peer_addr}");
+
         Ok(Self {
+            database,
             dispatch: ScriptDispatch::new(script),
             entity_schemas: Registry::default(),
             component_schemas: Registry::default(),
@@ -172,7 +258,15 @@ impl App {
             space_keys: HashMap::new(),
             spaces_next_id: Wrapping(1),
             game_time: 0,
+            cluster_publication: publication,
+            cluster_id: Some(base),
+            cluster_status: BaseStatus::default(),
+            cluster_next_renewal: start,
+            cluster_peers: HashMap::new(),
+            cluster_socket: peer_socket,
+            cluster_protocol: Protocol::new(),
         })
+
     }
 
     /// The dispatch tables of the script model this app was created with.
@@ -217,25 +311,45 @@ impl App {
 /// the events.
 impl App {
 
-    /// The next event of this app, none once every packet received is read. To be called
-    /// now and then anyway, for what goes with time: the packets to send again, the clients
-    /// gone quiet.
+    /// Do what the app has to, until an event comes, none once every packet received is read.
+    /// To be called now and then anyway, for what goes with time: the packets to send again,
+    /// the clients gone quiet, its lease in the database to renew.
     ///
-    /// What was written to clients since the last call is sent first, one bundle per client.
+    /// While events are left to give, it gives the next one and does nothing else. Then what
+    /// was written to clients is sent, one bundle per client, before more packets are read.
     ///
-    /// It reads and sends on the app's socket without ever blocking. It must be called until
-    /// it gives none before waiting on the [`mio::Poll`] the app is registered with, which
-    /// only tells of packets coming, not of those left unread.
+    /// It reads and sends on the app's sockets without ever blocking, only waiting for the
+    /// database when renewing its lease, see [`Database`]. It must be called until it gives
+    /// none before waiting on the [`mio::Poll`] the app is registered with, which only tells
+    /// of packets coming, not of those left unread.
     pub fn work(&mut self) -> Option<Event> {
+
+        if let Some(event) = self.events.pop_front() {
+            return Some(event);
+        }
 
         for (addr, error) in self.outbox.flush_all(&mut self.protocol, &self.socket) {
             self.events.push_back(Event::IoError(IoErrorEvent { error, addr: Some(addr) }));
         }
 
+        if self.cluster_next_renewal <= Instant::now() {
+            self.cluster_renew_lease();
+            self.cluster_read_peers();
+        }
+
+        // Never given up: those of a base gone are forgotten with it.
+        for (addr, packet) in self.cluster_protocol.take_resends(RESEND_TIMEOUT, Duration::MAX) {
+            if let Err(e) = self.cluster_socket.send(&packet, addr) {
+                warn!(%addr, "Failed to send a packet again to another base: {e}");
+            }
+        }
+
+        self.cluster_receive();
+        self.cluster_acknowledge();
+        self.time_out_clients();
+
         loop {
 
-            // Empty the events before, those of clients gone quiet among them.
-            self.time_out_clients();
             if let Some(event) = self.events.pop_front() {
                 return Some(event);
             }
@@ -245,6 +359,7 @@ impl App {
             if !resends.is_empty() {
                 debug!("Resending {} unacknowledged packets", resends.len());
             }
+
             for (addr, packet) in resends {
                 if let Err(error) = self.socket.send(&packet, addr) {
                     return Some(Event::IoError(IoErrorEvent { error, addr: Some(addr) }));
@@ -266,29 +381,34 @@ impl App {
                 continue;
             };
 
-            let Some(bundle) = channel.next_bundle() else {
-                continue;
-            };
-
-            // Fully read the bundle to determine how to handle that client.
-            let mut reader = bundle.element_reader();
-            while let Some(reader) = reader.next() {
-                match reader {
-                    NextElementReader::Element(elt) => {
-                        if let Err(error) = self.handle_element(addr, elt) {
-                            return Some(Event::IoError(IoErrorEvent { error, addr: Some(addr) }));
-                        }
-                    }
-                    NextElementReader::Reply(reply) => {
-                        return Some(Event::IoError(IoErrorEvent {
-                            error: io_invalid_data(format_args!("unexpected reply #{}", reply.request_id())),
-                            addr: Some(addr),
-                        }));
-                    }
+            // A packet lost then received again may complete several at once.
+            for bundle in channel.pop_bundles() {
+                if let Err(error) = self.handle_bundle(addr, &bundle) {
+                    self.events.push_back(Event::IoError(IoErrorEvent { error, addr: Some(addr) }));
                 }
             }
 
         }
+
+    }
+
+    /// Handle a bundle received from the given address, up to its first element
+    /// failing to be read.
+    fn handle_bundle(&mut self, addr: SocketAddr, bundle: &Bundle) -> io::Result<()> {
+
+        let mut reader = bundle.element_reader();
+        while let Some(reader) = reader.next() {
+            match reader {
+                NextElementReader::Element(element) => {
+                    self.handle_element(addr, element)?;
+                }
+                NextElementReader::Reply(reply) => {
+                    return Err(io_invalid_data(format_args!("unexpected reply #{}", reply.request_id())));
+                }
+            }
+        }
+
+        Ok(())
 
     }
 
@@ -533,15 +653,18 @@ impl App {
 impl Source for App {
 
     fn register(&mut self, registry: &mio::Registry, token: Token, interests: mio::Interest) -> io::Result<()> {
-        self.socket.register(registry, token, interests)
+        self.socket.register(registry, token, interests)?;
+        self.cluster_socket.register(registry, token, interests)
     }
 
     fn reregister(&mut self, registry: &mio::Registry, token: Token, interests: mio::Interest) -> io::Result<()> {
-        self.socket.reregister(registry, token, interests)
+        self.socket.reregister(registry, token, interests)?;
+        self.cluster_socket.reregister(registry, token, interests)
     }
 
     fn deregister(&mut self, registry: &mio::Registry) -> io::Result<()> {
-        self.socket.deregister(registry)
+        self.socket.deregister(registry)?;
+        self.cluster_socket.deregister(registry)
     }
 
 }
@@ -2380,10 +2503,301 @@ const NO_ALIAS: u8 = 255;
 const RESOURCE_NAME: &str = "bw.default";
 
 
+// ============= //
+//    CLUSTER    //
+// ============= //
+
+/// Another base of the cluster, one this app talks with over its peer socket.
+///
+/// Two bases talk over a reliable channel, whose index is the greater of their ids: one that
+/// joins again, or another one started at the same address, has a greater id than all before,
+/// so that nothing left of an older channel is taken for the new one's.
+///
+/// Nothing is encrypted nor checked but the address and the index: no one else is to reach that
+/// network.
+///
+/// ```text
+///   base 3 ◀── channel 5 ──▶ base 5
+///     ▲                        ▲
+///     └── channel 7 ──▶ base 7 ┘ channel 7
+/// ```
+///
+/// What was sent on a channel is sent again until acknowledged, as long as the database says
+/// that the other base is alive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ClusterPeer {
+    /// Its id.
+    base: BaseId,
+    /// The index of the channel with it.
+    channel: NonZero<u32>,
+}
+
+/// A call of an entity hosted by another base.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BaseCall {
+    /// The name of the entity in the cluster.
+    pub entity: String,
+    /// The number of the method called, in its type.
+    pub method_id: u16,
+    /// Its arguments, encoded.
+    pub args: Vec<u8>,
+}
+
+/// The cluster it is in: its lease in the database, renewed as it works, and the calls between its
+/// bases.
+impl App {
+
+    /// The addresses clients are told to reach it at, as it published them.
+    pub fn publish_addrs(&self) -> &[PublishAddr] {
+        &self.cluster_publication.publish_addrs
+    }
+
+    /// The database of its cluster, telling which bases there are, and what each hosts. Its
+    /// own lease is renewed as it works, see [`Self::work`].
+    pub fn database(&mut self) -> &mut dyn Database {
+        &mut *self.database
+    }
+
+    /// Tell the other bases of its cluster how it is doing, which they know within
+    /// [`RENEW_PERIOD`].
+    ///
+    /// [`RENEW_PERIOD`]: crate::db::RENEW_PERIOD
+    pub fn tell_status(&mut self, status: BaseStatus) {
+        self.cluster_status = status;
+    }
+
+    /// Call an entity of another base of its cluster, which gets an [`Event::BaseCall`].
+    ///
+    /// The calls of a base arrive in order, each at most once: those it hadn't received are
+    /// lost with it, see [`Event::BaseLost`]. It never blocks, and fails if the base isn't
+    /// known, or if the call is too large.
+    pub fn call_base(&mut self, base: BaseId, call: BaseCall) -> io::Result<()> {
+
+        if call.args.len() > CLUSTER_CALL_ARGS_MAX_LEN {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("the arguments take {} bytes, more than {CLUSTER_CALL_ARGS_MAX_LEN}", call.args.len()),
+            ));
+        }
+
+        let Some((&addr, peer)) = self.cluster_peers.iter().find(|(_, peer)| peer.base == base) else {
+            return Err(io::Error::new(io::ErrorKind::NotConnected, format!("the base {base} isn't known")));
+        };
+
+        self.bundle.clear();
+        self.bundle.element_writer().write_simple(call)?;
+        self.cluster_protocol.channel(addr, Some(peer.channel)).prepare(&mut self.bundle, true);
+        self.cluster_socket.send_bundle(&self.bundle, addr).map(|_| ())
+
+    }
+
+    /// Renew the lease, or join again if it ended.
+    fn cluster_renew_lease(&mut self) {
+
+        self.cluster_next_renewal = Instant::now() + RENEW_PERIOD;
+
+        let Some(base) = self.cluster_id else {
+            self.cluster_join_again();
+            return;
+        };
+
+        match self.database.renew(base, &self.cluster_status) {
+            Ok(true) => {}
+            Ok(false) => {
+                warn!(%base, "Lost the lease in the database: it wasn't renewed in time");
+                self.cluster_id = None;
+                self.cluster_join_again();
+            }
+            Err(e) => {
+                warn!(%base, "Failed to renew the lease in the database: {e}");
+                self.cluster_next_renewal = Instant::now() + CLUSTER_RENEW_RETRY;
+            }
+        }
+
+    }
+
+    /// Join as another base, its lease renewed at once for the others to know its status: it
+    /// may be draining.
+    fn cluster_join_again(&mut self) {
+        match self.database.join(&self.cluster_publication) {
+            Ok(base) => {
+                info!(%base, "Joined the database again");
+                self.cluster_id = Some(base);
+                if let Err(e) = self.database.renew(base, &self.cluster_status) {
+                    warn!(%base, "Failed to tell the database the status: {e}");
+                    self.cluster_next_renewal = Instant::now() + CLUSTER_RENEW_RETRY;
+                }
+            }
+            Err(e) => {
+                warn!("Failed to join the database again: {e}");
+                self.cluster_next_renewal = Instant::now() + CLUSTER_RENEW_RETRY;
+            }
+        }
+    }
+
+    /// Read the other bases, if this one is in the database: the channels with those gone are
+    /// closed, each with an [`Event::BaseLost`].
+    ///
+    /// One at the same address as another, or as this one, is what ran there before, its
+    /// lease not ended yet: the last to join is the one there.
+    fn cluster_read_peers(&mut self) {
+
+        let Some(own) = self.cluster_id else { return };
+        let bases = match self.database.bases() {
+            Ok(bases) => bases,
+            Err(e) => {
+                warn!(base = %own, "Failed to read the other bases: {e}");
+                return;
+            }
+        };
+
+        // They are by id, the last one at an address replacing those before.
+        let peers = bases.iter()
+            .filter(|other| other.id != own && other.peer_addr != self.cluster_publication.peer_addr)
+            .map(|other| {
+                let channel = NonZero::new(other.id.max(own).0).unwrap_or(NonZero::<u32>::MIN);
+                (SocketAddr::V4(other.peer_addr), ClusterPeer { base: other.id, channel })
+            })
+            .collect::<HashMap<_, _>>();
+
+        for (addr, peer) in &self.cluster_peers {
+            if peers.get(addr) != Some(peer) {
+                self.cluster_protocol.forget(*addr);
+                self.events.push_back(Event::BaseLost(BaseLostEvent { base: peer.base }));
+            }
+        }
+
+        self.cluster_peers = peers;
+
+    }
+
+    /// Read every packet the other bases sent.
+    ///
+    /// That of a base unknown yet is ignored: it joined since the bases were last read, and
+    /// sends it again until this one knows it.
+    fn cluster_receive(&mut self) {
+        loop {
+
+            let (packet, addr) = match self.cluster_socket.recv() {
+                Ok(received) => received,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return,
+                Err(error) => {
+                    self.events.push_back(Event::IoError(IoErrorEvent { error, addr: None }));
+                    return;
+                }
+            };
+
+            let mut config = PacketConfig::new();
+            let channel = packet.read_config(&mut config).ok()
+                .and_then(|()| config.indexed_channel())
+                .map(|(index, _)| index);
+
+            let peer = self.cluster_peers.get(&addr)
+                .copied()
+                .filter(|peer| channel == Some(peer.channel));
+            let Some(peer) = peer else {
+                debug!(%addr, "Ignored a packet: from a base unknown yet, or no longer there");
+                continue;
+            };
+
+            let Ok(mut channel) = self.cluster_protocol.accept(packet, addr) else { continue };
+            for bundle in channel.pop_bundles() {
+                if let Err(error) = self.cluster_read_bundle(peer.base, &bundle) {
+                    self.events.push_back(Event::IoError(IoErrorEvent { error, addr: Some(addr) }));
+                }
+            }
+
+        }
+    }
+
+    /// Read what a base sent in this bundle, each call giving an [`Event::BaseCall`].
+    fn cluster_read_bundle(&mut self, base: BaseId, bundle: &Bundle) -> io::Result<()> {
+
+        let mut reader = bundle.element_reader();
+        while let Some(reader) = reader.next() {
+            match reader {
+                NextElementReader::Element(element) if element.id() == CLUSTER_CALL_ID => {
+                    let call = element.read_simple::<BaseCall>()?.element;
+                    self.events.push_back(Event::BaseCall(BaseCallEvent { base, call }));
+                }
+                NextElementReader::Element(element) => {
+                    return Err(io_invalid_data(format_args!("unexpected element #{} from the base {base}", element.id())));
+                }
+                NextElementReader::Reply(reply) => {
+                    return Err(io_invalid_data(format_args!("unexpected reply #{} from the base {base}", reply.request_id())));
+                }
+            }
+        }
+
+        Ok(())
+
+    }
+
+    /// Acknowledge what the other bases sent, on its own: nothing else may go to them to carry
+    /// it.
+    fn cluster_acknowledge(&mut self) {
+        for (&addr, peer) in &self.cluster_peers {
+            while self.cluster_protocol.owes_acknowledgment(addr, Some(peer.channel)) {
+                self.bundle.clear();
+                self.bundle.push_empty();
+                self.cluster_protocol.channel(addr, Some(peer.channel)).prepare(&mut self.bundle, false);
+                if let Err(e) = self.cluster_socket.send_bundle(&self.bundle, addr) {
+                    warn!(base = %peer.base, "Failed to acknowledge what a base sent: {e}");
+                }
+            }
+        }
+    }
+
+}
+
+impl Drop for App {
+    /// It leaves the database, if in it.
+    fn drop(&mut self) {
+        if let Some(base) = self.cluster_id {
+            match self.database.leave(base) {
+                Ok(()) => info!(%base, "Left the database"),
+                Err(e) => warn!(%base, "Failed to leave the database: {e}"),
+            }
+        }
+    }
+}
+
+impl SimpleCodec for BaseCall {
+
+    fn write(&self, write: &mut dyn Write) -> io::Result<()> {
+        write.write_string_variable(&self.entity)?;
+        write.write_u16(self.method_id)?;
+        write.write_blob(&self.args)
+    }
+
+    fn read(read: &mut dyn Read) -> io::Result<Self> {
+        Ok(Self {
+            entity: read.read_string_variable()?,
+            method_id: read.read_u16()?,
+            args: read.read_blob_to_end()?,
+        })
+    }
+
+}
+
+impl SimpleElement for BaseCall {
+    const ID: u8 = CLUSTER_CALL_ID;
+    const LEN: ElementLength = ElementLength::Variable32;
+}
+
+
 #[cfg(test)]
 mod tests {
 
+    use std::net::Ipv4Addr;
+    use std::thread;
+
+    use crate::db::MemoryDatabase;
+
     use super::*;
+
+    /// How long a test waits for something to happen.
+    const SETTLE: Duration = Duration::from_secs(5);
 
     /// An entity of this space, this far from its origin along X.
     fn cell_at(space: SpaceKey, x: f32) -> EntityCell {
@@ -2417,6 +2831,209 @@ mod tests {
         let mut always = cell_at(space, 1000.0);
         always.visibility = Visibility::Always;
         assert!(witness.sees(Vec3::ZERO, player, &always, false));
+
+    }
+
+    // -- Cluster --
+
+    /// A base app in the cluster of this database, the others reaching it at this port.
+    fn start(database: &MemoryDatabase, port: u16) -> App {
+        try_start(database, SocketAddr::from((Ipv4Addr::LOCALHOST, port)), 1).unwrap()
+    }
+
+    /// Same as [`start`], at this address and of this version, or why it can't.
+    fn try_start(database: &MemoryDatabase, peer_addr: SocketAddr, version: u32) -> io::Result<App> {
+        let socket = PacketSocket::bind("127.0.0.1:0").unwrap();
+        let peer_socket = PacketSocket::bind(peer_addr).unwrap();
+        App::start(socket, peer_socket, Script::default(), Box::new(database.clone()), version, Box::new([]))
+    }
+
+    /// The port the others reach an app at.
+    fn port(app: &App) -> u16 {
+        app.cluster_publication.peer_addr.port()
+    }
+
+    /// The id of the app at this port, the last to have joined.
+    fn base_at(database: &MemoryDatabase, port: u16) -> BaseId {
+        database.clone().bases().unwrap().iter()
+            .rfind(|base| base.peer_addr.port() == port)
+            .unwrap()
+            .id
+    }
+
+    /// A call of this number, with this many bytes.
+    fn call(method_id: u16, len: usize) -> BaseCall {
+        BaseCall { entity: "random_queue".to_string(), method_id, args: vec![method_id as u8; len] }
+    }
+
+    /// Run these apps until the last gives an event.
+    fn next_event(others: &mut [&mut App], app: &mut App) -> Event {
+        let start = Instant::now();
+        loop {
+            for other in others.iter_mut() {
+                assert!(other.work().is_none());
+            }
+            if let Some(event) = app.work() {
+                return event;
+            }
+            assert!(start.elapsed() < SETTLE, "no event");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Run this app until it knows this many other bases.
+    fn know(app: &mut App, others: usize) {
+        let start = Instant::now();
+        while app.cluster_peers.len() != others {
+            app.cluster_next_renewal = Instant::now();
+            let _ = app.work();
+            assert!(start.elapsed() < SETTLE, "no such number of bases");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Calls arrive in order, large ones too, from a base the other doesn't know at first, and
+    /// nothing waits for an acknowledgment then.
+    #[test]
+    fn calls() {
+
+        let database = MemoryDatabase::new();
+        let mut first = start(&database, 0);
+        know(&mut first, 0);
+        let mut second = start(&database, 0);
+        know(&mut second, 1);
+
+        let first_base = base_at(&database, port(&first));
+        let second_base = base_at(&database, port(&second));
+        let calls = [call(1, 0), call(2, 600_000), call(3, 10)];
+        for call in &calls {
+            second.call_base(first_base, call.clone()).unwrap();
+        }
+
+        for call in &calls {
+            let Event::BaseCall(event) = next_event(&mut [&mut second], &mut first) else { panic!("not a call") };
+            assert_eq!(event.base, second_base);
+            assert!(event.call == *call);
+        }
+
+        first.call_base(second_base, call(4, 1)).unwrap();
+        assert!(matches!(next_event(&mut [&mut first], &mut second), Event::BaseCall(event) if event.call.method_id == 4));
+
+        let start = Instant::now();
+        while first.cluster_protocol.awaits_acknowledgment(second.cluster_socket.addr().unwrap()) ||
+            second.cluster_protocol.awaits_acknowledgment(first.cluster_socket.addr().unwrap()) {
+            assert!(first.work().is_none() && second.work().is_none());
+            assert!(start.elapsed() < SETTLE, "never acknowledged");
+        }
+
+    }
+
+    /// A call too large, or of a base that isn't there, is refused.
+    #[test]
+    fn refused_calls() {
+        let database = MemoryDatabase::new();
+        let mut first = start(&database, 0);
+        let second = start(&database, 0);
+        know(&mut first, 1);
+        let base = base_at(&database, port(&second));
+        assert!(first.call_base(base, call(1, CLUSTER_CALL_ARGS_MAX_LEN + 1)).is_err());
+        assert!(first.call_base(BaseId(1000), call(1, 1)).is_err());
+    }
+
+    /// The status told is that of the next renewal, and of the base joining again once its
+    /// lease ended.
+    #[test]
+    fn told_status() {
+
+        let mut database = MemoryDatabase::new();
+        let mut app = start(&database, 0);
+        let base = base_at(&database, port(&app));
+        assert_eq!(database.bases().unwrap()[0].status, BaseStatus::default());
+
+        let status = BaseStatus { players: 2, draining: true, ..BaseStatus::default() };
+        app.tell_status(status);
+        app.cluster_next_renewal = Instant::now();
+        assert!(app.work().is_none());
+        assert_eq!(database.bases().unwrap()[0].status, status);
+
+        database.leave(base).unwrap();
+        app.cluster_next_renewal = Instant::now();
+        assert!(app.work().is_none());
+        let bases = database.bases().unwrap();
+        assert_ne!(bases[0].id, base);
+        assert_eq!(bases[0].status, status);
+
+        drop(app);
+        assert_eq!(database.bases().unwrap(), []);
+
+    }
+
+    /// A base publishes complete addresses, the same as it joins again.
+    #[test]
+    fn published_addrs() {
+
+        let mut database = MemoryDatabase::new();
+        let mut app = start(&database, 0);
+
+        let port = app.socket.addr().unwrap().port();
+        let addrs = [format!("0.0.0.0/0=127.0.0.1:{port}").parse().unwrap()];
+        assert_eq!(app.publish_addrs(), addrs);
+        assert_eq!(*database.bases().unwrap()[0].publish_addrs, addrs);
+
+        let base = base_at(&database, self::port(&app));
+        database.leave(base).unwrap();
+        app.cluster_next_renewal = Instant::now();
+        assert!(app.work().is_none());
+        assert_eq!(*database.bases().unwrap()[0].publish_addrs, addrs);
+
+    }
+
+    /// The other bases are known each once, without what ran before at an address, and one of
+    /// another version, or bound to every address, doesn't start.
+    #[test]
+    fn known_peers() {
+
+        let database = MemoryDatabase::new();
+        let mut first = start(&database, 0);
+        let second = start(&database, 0);
+        let replacing = database.clone().join(&second.cluster_publication).unwrap();
+        database.clone().join(&first.cluster_publication).unwrap();
+        know(&mut first, 1);
+        assert!(first.cluster_peers.values().all(|peer| peer.base == replacing));
+
+        assert!(try_start(&database, "127.0.0.1:0".parse().unwrap(), 2).is_err());
+        assert!(try_start(&database, "0.0.0.0:0".parse().unwrap(), 1).is_err());
+
+    }
+
+    /// A base stopped is lost, and one started again at its address is another, whose calls
+    /// aren't mistaken for the former's.
+    #[test]
+    fn restarted_base() {
+
+        let database = MemoryDatabase::new();
+        let mut first = start(&database, 0);
+        let mut second = start(&database, 0);
+        let first_base = base_at(&database, port(&first));
+        let second_port = port(&second);
+        let second_base = base_at(&database, second_port);
+        know(&mut second, 1);
+
+        for method_id in 0..3 {
+            second.call_base(first_base, call(method_id, 1)).unwrap();
+            assert!(matches!(next_event(&mut [&mut second], &mut first), Event::BaseCall(_)));
+        }
+
+        drop(second);
+        let mut third = start(&database, second_port);
+        let third_base = base_at(&database, second_port);
+        assert_ne!(third_base, second_base);
+        know(&mut third, 1);
+        third.call_base(first_base, call(9, 1)).unwrap();
+
+        assert!(matches!(next_event(&mut [&mut third], &mut first), Event::BaseLost(event) if event.base == second_base));
+        let Event::BaseCall(event) = next_event(&mut [&mut third], &mut first) else { panic!("not a call") };
+        assert_eq!((event.base, event.call.method_id), (third_base, 9));
 
     }
 

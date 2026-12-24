@@ -1,15 +1,16 @@
-//! The database the apps of a cluster share: which bases are running, where they are, and
-//! which one hosts each global and each client. Every app uses it by itself, no other process
-//! being between them. A game may keep its own data in it too, see [`SqliteDatabase`].
+//! The database the apps of a cluster share, a cluster being the bases of one database: which
+//! bases are running, where they are, and which one hosts each global and each client. Every
+//! app uses it by itself, no other process being between them. A game may keep its own data
+//! in it too, see [`SqliteDatabase`].
 //!
 //! A [`Database`] only says where things are, what they hold staying on their base. Its
 //! implementations are [`MemoryDatabase`], for the apps of a single process, and the
 //! reference of what each method does, and [`SqliteDatabase`], with the `sqlite` feature,
 //! for the processes of a single computer.
 //!
-//! A base is alive for [`LEASE_DURATION`] at a time, which it renews every [`RENEW_PERIOD`], see
-//! [`BaseLease`]. One that stops renewing it, crashed or cut from the database, is dead
-//! for the others once it ends, and what it hosted may be hosted by another:
+//! A base is alive for [`LEASE_DURATION`] at a time, its lease, which its app renews every
+//! [`RENEW_PERIOD`]. One that stops renewing it, crashed, stuck or cut from the database, is
+//! dead for the others once it ends, and what it hosted may be hosted by another:
 //!
 //! ```text
 //!   base A                     database                   base B
@@ -25,17 +26,18 @@
 //!                             on B │                          │
 //! ```
 
-mod lease;
+mod publish;
 mod memory;
 #[cfg(feature = "sqlite")]
 mod sqlite;
 
 use std::net::SocketAddrV4;
 use std::time::Duration;
+use std::fmt::Debug;
 use std::{fmt, io};
 
+pub use publish::PublishAddr;
 pub use memory::MemoryDatabase;
-pub use lease::BaseLease;
 #[cfg(feature = "sqlite")]
 pub use sqlite::{SqliteDatabase, SqliteOpenError};
 
@@ -57,7 +59,7 @@ const DEAD_BASE_WAIT: Duration = Duration::from_secs(60);
 pub struct BaseId(pub u32);
 
 /// How a base is doing, by which the others choose where to host something.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct BaseStatus {
     /// How busy it is: the time its work took, compared to the time it should have taken at
     /// most. It is above 1 when it is late.
@@ -68,12 +70,27 @@ pub struct BaseStatus {
     pub draining: bool,
 }
 
+/// What a base publishes as it joins a database.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BasePublication {
+    /// Where clients reach it, each told an address by its own, see
+    /// [`PublishAddr::told_addr`].
+    pub publish_addrs: Box<[PublishAddr]>,
+    /// Where the other bases reach it, on their private network.
+    pub peer_addr: SocketAddrV4,
+    /// The version of what it tells the other bases.
+    pub version: u32,
+}
+
 /// A base, as its database knows it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BaseRecord {
     /// Its id.
     pub id: BaseId,
-    /// Where the other bases reach it.
+    /// Where clients reach it, each told an address by its own, see
+    /// [`PublishAddr::told_addr`].
+    pub publish_addrs: Box<[PublishAddr]>,
+    /// Where the other bases reach it, on their private network.
     pub peer_addr: SocketAddrV4,
     /// How it is doing, as it last told.
     pub status: BaseStatus,
@@ -82,15 +99,20 @@ pub struct BaseRecord {
 /// What a cluster's bases share to know each other, and what each hosts, see the module's
 /// documentation. Its clones, if any, are the same database.
 ///
-/// Its methods may block, for the disk or the network: an app calls them away from its loop.
+/// An app calls its methods from its loop: they may block, for the disk say, but well below a
+/// tick. One that can't be done for now fails with [`io::ErrorKind::ResourceBusy`], to be
+/// tried again.
+///
 /// Each is done whole or not at all, whatever the other bases do meanwhile. A dead base is as
 /// good as gone, with all it hosted.
-pub trait Database: Send + 'static {
+pub trait Database: Debug + Send + 'static {
 
     // -- Bases --
 
-    /// Add a base, which the others reach there, alive for [`LEASE_DURATION`].
-    fn join(&mut self, peer_addr: SocketAddrV4, status: &BaseStatus) -> io::Result<BaseId>;
+    /// Add a base publishing this. It is alive for [`LEASE_DURATION`], and idle until its first
+    /// renewal says otherwise, see [`BaseStatus::default`]. It fails while bases of another
+    /// version are alive.
+    fn join(&mut self, publication: &BasePublication) -> io::Result<BaseId>;
 
     /// Tell how a base is doing, alive for [`LEASE_DURATION`] again. False if it is dead, others
     /// maybe hosting what it did: it can only join again, as another base.
@@ -138,6 +160,14 @@ impl fmt::Display for BaseId {
     }
 }
 
+/// The error of joining a database whose bases alive have another version.
+fn other_version(version: u32, alive_version: u32) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        format!("the bases of the cluster have the version {alive_version}, this one has the version {version}"),
+    )
+}
+
 /// The error of having a dead base host something.
 fn dead_base(base: BaseId) -> io::Error {
     io::Error::new(io::ErrorKind::NotFound, format!("the base {base} is dead"))
@@ -147,6 +177,7 @@ fn dead_base(base: BaseId) -> io::Error {
 #[cfg(test)]
 mod tests {
 
+    use std::net::Ipv4Addr;
     use std::thread;
 
     use super::*;
@@ -154,22 +185,45 @@ mod tests {
     /// The lease of the databases tested, for it to end soon.
     pub const TEST_LEASE: Duration = Duration::from_millis(300);
 
-    /// The status of an idle base.
-    pub fn idle() -> BaseStatus {
-        BaseStatus { load: 0.0, players: 0, draining: false }
+    /// What a base publishes, the others reaching it at this port.
+    pub fn publication(port: u16) -> BasePublication {
+        BasePublication {
+            publish_addrs: Box::new(["0.0.0.0/0=203.0.113.7".parse().unwrap(), "10.0.0.0/8=10.0.0.7:7".parse().unwrap()]),
+            peer_addr: SocketAddrV4::new(Ipv4Addr::LOCALHOST, port),
+            version: 1,
+        }
     }
 
     /// Have a base of this port join.
     fn join(database: &mut impl Database, port: u16) -> BaseId {
-        database.join(SocketAddrV4::new([127, 0, 0, 1].into(), port), &idle()).unwrap()
+        database.join(&publication(port)).unwrap()
     }
 
     /// What every database does, this one being empty, its leases being [`TEST_LEASE`].
     pub fn check(mut database: impl Database) {
+        check_versions(&mut database);
         check_bases(&mut database);
         check_globals(&mut database);
         check_clients(&mut database);
         check_dead(&mut database);
+    }
+
+    /// Bases of a single version are alive at once.
+    fn check_versions(database: &mut impl Database) {
+
+        let other = BasePublication { version: 2, ..publication(3) };
+        let first = join(database, 1);
+        let second = join(database, 2);
+        assert!(database.join(&other).is_err());
+
+        database.leave(first).unwrap();
+        assert!(database.join(&other).is_err());
+        database.leave(second).unwrap();
+
+        let third = database.join(&other).unwrap();
+        assert!(database.join(&publication(1)).is_err());
+        database.leave(third).unwrap();
+
     }
 
     /// Bases are listed with their last status, until they leave.
@@ -185,8 +239,9 @@ mod tests {
         let bases = database.bases().unwrap();
         assert_eq!(bases.iter().map(|base| base.id).collect::<Vec<_>>(), [first, second]);
         assert_eq!(bases[0].status, status);
-        assert_eq!(bases[1].status, idle());
+        assert_eq!(bases[1].status, BaseStatus::default());
         assert_eq!(bases[1].peer_addr.port(), 2);
+        assert_eq!(bases[1].publish_addrs, publication(2).publish_addrs);
 
         database.leave(first).unwrap();
         database.leave(second).unwrap();
@@ -250,10 +305,10 @@ mod tests {
 
         for _ in 0..4 {
             thread::sleep(TEST_LEASE / 3);
-            assert!(database.renew(alive, &idle()).unwrap());
+            assert!(database.renew(alive, &BaseStatus::default()).unwrap());
         }
 
-        assert!(!database.renew(dead, &idle()).unwrap());
+        assert!(!database.renew(dead, &BaseStatus::default()).unwrap());
         assert_eq!(database.bases().unwrap().iter().map(|base| base.id).collect::<Vec<_>>(), [alive]);
         assert_eq!(database.global("queue").unwrap(), None);
         assert_eq!(database.client(7).unwrap(), None);

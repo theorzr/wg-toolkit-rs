@@ -6,14 +6,19 @@
 CREATE TABLE bases (
     -- Never given again.
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    -- Where the other bases reach it, as `ip:port`.
+    -- The addresses its clients are told, by their network, as `network/prefix=ip:port`,
+    -- separated by spaces, one of them for every client: `0.0.0.0/0`.
+    publish_addrs TEXT NOT NULL,
+    -- Where the other bases reach it, on their private network, as `ip:port`.
     peer_addr TEXT NOT NULL,
+    -- The version of what it tells the others, all alive being of the same.
+    version INTEGER NOT NULL,
     -- How busy it is, above 1 when it is late.
-    load REAL NOT NULL,
+    load REAL NOT NULL DEFAULT 0,
     -- Its number of players.
-    players INTEGER NOT NULL,
+    players INTEGER NOT NULL DEFAULT 0,
     -- Whether it takes nothing new, 0 or 1.
-    draining INTEGER NOT NULL,
+    draining INTEGER NOT NULL DEFAULT 0,
     -- Until when it is alive, unless it renews it, in milliseconds since 1970: past it, all
     -- it hosts is lost.
     alive_until INTEGER NOT NULL

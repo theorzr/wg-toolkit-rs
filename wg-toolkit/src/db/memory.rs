@@ -3,10 +3,11 @@
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, Instant};
-use std::net::SocketAddrV4;
 use std::io;
 
-use super::{dead_base, BaseId, BaseRecord, BaseStatus, Database, DEAD_BASE_WAIT, LEASE_DURATION};
+use super::{
+    dead_base, other_version, BaseId, BasePublication, BaseRecord, BaseStatus, Database, DEAD_BASE_WAIT, LEASE_DURATION,
+};
 
 
 /// A database in memory, for bases in a single process, each with a clone of it. It is the
@@ -37,6 +38,8 @@ struct MemoryState {
 struct MemoryBase {
     /// What the others know of it.
     record: BaseRecord,
+    /// The version of what it tells them.
+    version: u32,
     /// Until when it is alive.
     alive_until: Instant,
 }
@@ -66,16 +69,28 @@ impl Default for MemoryDatabase {
 
 impl Database for MemoryDatabase {
 
-    fn join(&mut self, peer_addr: SocketAddrV4, status: &BaseStatus) -> io::Result<BaseId> {
+    fn join(&mut self, publication: &BasePublication) -> io::Result<BaseId> {
 
         let now = Instant::now();
         let mut state = self.state();
         state.remove_bases(|base| base.alive_until + DEAD_BASE_WAIT > now);
 
+        let other = state.bases.values()
+            .find(|base| base.alive_until > now && base.version != publication.version);
+        if let Some(other) = other {
+            return Err(other_version(publication.version, other.version));
+        }
+
         state.joined += 1;
         let id = BaseId(state.joined);
         state.bases.insert(id, MemoryBase {
-            record: BaseRecord { id, peer_addr, status: *status },
+            record: BaseRecord {
+                id,
+                publish_addrs: publication.publish_addrs.clone(),
+                peer_addr: publication.peer_addr,
+                status: BaseStatus::default(),
+            },
+            version: publication.version,
             alive_until: now + self.lease,
         });
 

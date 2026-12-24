@@ -4,7 +4,6 @@
 //!
 //! ```text
 //!   (here)        its clients, in their garage or in a battle
-//!   advertise     the address each client is told to reach it at
 //!   garage        who a player is, their account and its vehicles, the shop
 //!   map           the maps battles are on, in which modes, their spaces loaded as needed
 //!   messenger     the chat protocol of battles and prebattles
@@ -20,7 +19,6 @@
 //!   debug         what a battle draws in its clients' world to be debugged, as it computes
 //! ```
 
-mod advertise;
 mod garage;
 mod map;
 mod messenger;
@@ -37,8 +35,8 @@ mod ballistics;
 mod debug;
 
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::net::{SocketAddr, SocketAddrV4};
 use std::collections::{HashMap, HashSet};
 use std::ops::RangeInclusive;
 use std::path::Path;
@@ -56,7 +54,7 @@ use glam::Vec2;
 use wgtk::hub::{ClientState, GlobalState, HostedId, HostedState, HubLink, HubLinkEvent, Role};
 use wgtk::app::entity::{AnyComponent, AnyEntity, ComponentKey, EntityId, EntityKey, Pickle};
 use wgtk::pickle::{self, Value as PickleValue};
-use wgtk::db::{BaseLease, BaseStatus};
+use wgtk::db::{BaseStatus, PublishAddr};
 use wgtk::app::dispatch::MethodCall;
 use wgtk::net::socket::PacketSocket;
 use wgtk::res::fs::ResFilesystem;
@@ -113,10 +111,13 @@ pub use garage::setting::{ClientSettingChanges, ClientSettings};
 pub use garage::role::PlayerRole;
 pub use handover::ClientHandover;
 pub use courier::AccountMail;
-pub use advertise::AdvertiseRule;
 pub use garage::player::Player;
 pub use debug::DebugChannel;
 
+
+/// The version of what base apps tell each other: those of a cluster all have the same, a
+/// base app of another one refusing to start. To increase with each change of it.
+const CLUSTER_VERSION: u32 = 1;
 
 /// The token of its app's sockets on its poll. All it waits on is looked at each time it
 /// wakes, whichever woke it.
@@ -255,32 +256,20 @@ const UNPLACED_BATTLE_TEXT: &str = "No server could host the battle: get ready a
 pub fn run(args: AppBaseArgs, game_dir: &Path) -> CliResult<()> {
 
     let socket = bind_app(args.bind)?;
+    let peer_socket = bind_app(args.peer_bind)?;
     let port = app_addr(&socket)?.port().to_string();
     init_tracing(&format!("base-{port}-trace.jsonl"), Some(&port))?;
 
     let database = WotDatabase::open(&args.database)
         .map_err(|e| format!("Failed to open the database {}: {e}", args.database.display()))?;
-    let base_lease = BaseLease::start(database.sqlite_database().clone(), peer_addr(&socket)?)
-        .map_err(|e| format!("Failed to start the thread renewing the lease: {e}"))?;
-    let database_writer = DatabaseWriter::start(database)
-        .map_err(|e| format!("Failed to start the thread writing in the database: {e}"))?;
 
     let script = load_script(game_dir)?;
     let link = HubLink::connect(args.hub, Role::Base, app_addr(&socket)?)
         .map_err(|e| format!("Failed to link with the hub: {e}"))?;
-    BaseServer::new(socket, script, game_dir, &args.base, link, base_lease, database_writer)?.run();
+    BaseServer::new(socket, peer_socket, script, game_dir, &args.base, link, database)?.run();
 
     Ok(())
 
-}
-
-
-/// Where the other bases of its computer reach a base app on this socket: through the
-/// loopback if it is bound to every address.
-fn peer_addr(socket: &PacketSocket) -> CliResult<SocketAddrV4> {
-    let addr = app_addr(socket)?;
-    let ip = if addr.ip().is_unspecified() { Ipv4Addr::LOCALHOST } else { *addr.ip() };
-    Ok(SocketAddrV4::new(ip, addr.port()))
 }
 
 
@@ -296,13 +285,8 @@ pub struct BaseServer {
     app: base::App,
     /// Where it is bound.
     addr: SocketAddrV4,
-    /// What address each client is told to reach it at, by the client's network, see
-    /// the `advertise` module.
-    advertise: Vec<AdvertiseRule>,
     /// Its link with the hub, which hands it clients and globals, and places its own.
     link: HubLink<PendingPlacement>,
-    /// Its lease in the database, by which the other bases know it.
-    base_lease: BaseLease,
     /// How busy it is, as the hub and the database are told.
     load_meter: LoadMeter,
     /// Set on SIGTERM, which has it drain, see [`Self::drain`].
@@ -500,33 +484,20 @@ impl PendingBattle {
 
 impl BaseServer {
 
-    /// The base app, on this socket, taking the clients of the hub it is
-    /// linked with, what they change written by this writer.
+    /// The base app, on this socket, the other base apps calling it on the second one. It
+    /// takes the clients of the hub it is linked with, what they change written in this
+    /// database, by which it joins the others.
     pub fn new(
         socket: PacketSocket,
+        peer_socket: PacketSocket,
         script: Script,
         game_dir: &Path,
         args: &BaseArgs,
         mut link: HubLink<PendingPlacement>,
-        base_lease: BaseLease,
-        database_writer: DatabaseWriter,
+        database: WotDatabase,
     ) -> CliResult<Self> {
 
         let addr = app_addr(&socket)?;
-        let mut app = base::App::start(socket, script)
-            .map_err(|e| format!("Failed to create the base app: {e}"))?;
-
-        let poll = Poll::new()
-            .and_then(|poll| {
-                poll.registry().register(&mut app, APP_TOKEN, Interest::READABLE)?;
-                poll.registry().register(&mut link, HUB_TOKEN, Interest::READABLE)?;
-                Ok(poll)
-            })
-            .map_err(|e| format!("Failed to wait on the base app and its link: {e}"))?;
-        schema::register(&mut app)
-            .map_err(|e| format!("Failed to bind the entity schemas: {e}"))?;
-        app.reserve_entity_ids(EntityId(FIRST_ACCOUNT_ENTITY_ID));
-
         let drain_requested = Arc::new(AtomicBool::new(false));
         signal_hook::flag::register(SIGTERM, Arc::clone(&drain_requested))
             .map_err(|e| format!("Failed to handle SIGTERM: {e}"))?;
@@ -582,18 +553,41 @@ impl BaseServer {
         
         let shop = Shop::new(&prices).map_err(|e| format!("Failed to encode the shop: {e}"))?;
 
-        if !args.advertise.is_empty() {
-            info!(rules = ?args.advertise, "Set up the addresses told to clients");
+        // Once all is loaded: the others may have it host something from then on.
+        let cluster_database = Box::new(database.sqlite_database().clone());
+        let mut app = base::App::start(
+            socket,
+            peer_socket,
+            script,
+            cluster_database,
+            CLUSTER_VERSION,
+            args.publish_addr.clone().into_boxed_slice(),
+        ).map_err(|e| format!("Failed to create the base app: {e}"))?;
+
+        for addr in app.publish_addrs() {
+            info!("Set up an address told to clients: {addr}");
         }
+
+        let poll = Poll::new()
+            .and_then(|poll| {
+                poll.registry().register(&mut app, APP_TOKEN, Interest::READABLE)?;
+                poll.registry().register(&mut link, HUB_TOKEN, Interest::READABLE)?;
+                Ok(poll)
+            })
+            .map_err(|e| format!("Failed to wait on the base app and its link: {e}"))?;
+        schema::register(&mut app)
+            .map_err(|e| format!("Failed to bind the entity schemas: {e}"))?;
+        app.reserve_entity_ids(EntityId(FIRST_ACCOUNT_ENTITY_ID));
+
+        let database_writer = DatabaseWriter::start(database)
+            .map_err(|e| format!("Failed to start the thread writing in the database: {e}"))?;
 
         Ok(Self {
             poll,
             poll_events: Events::with_capacity(POLL_EVENTS),
             app,
             addr,
-            advertise: args.advertise.clone(),
             link,
-            base_lease,
             load_meter: LoadMeter::new(),
             drain_requested,
             next_move: Instant::now(),
@@ -799,6 +793,12 @@ impl BaseServer {
                     info!(client = %event.client, reason = ?event.reason, ?name, "Disconnected a client");
                     self.forget(event.client);
                 }
+                base::Event::BaseCall(event) => {
+                    warn!(base = %event.base, entity = event.call.entity, method_id = event.call.method_id, "Ignored a call from another base app: unknown entity");
+                }
+                base::Event::BaseLost(event) => {
+                    info!(base = %event.base, "Lost another base app");
+                }
             }
 
         }
@@ -851,12 +851,14 @@ impl BaseServer {
         let base_app = match state {
             HostedState::Client(client) => {
 
-                let hosted = login_client(&client)
+                let told_addr = PublishAddr::told_addr(self.app.publish_addrs(), client.addr);
+                login_client(&client)
                     .filter(|login_client| self.takes_client(login_client))
-                    .map(|login_client| self.login_clients.insert(client.login_key, login_client))
-                    .is_some();
-
-                hosted.then(|| advertise::advertised(&self.advertise, self.addr, client.addr))
+                    .zip(told_addr)
+                    .map(|(login_client, told_addr)| {
+                        self.login_clients.insert(client.login_key, login_client);
+                        told_addr
+                    })
 
             }
             HostedState::Global(global) => {
@@ -1095,14 +1097,14 @@ impl BaseServer {
     }
 
     /// Tell the hub and the database its status, if it changed, see
-    /// [`HubLink::tell_status`] and [`BaseLease::tell_status`].
+    /// [`HubLink::tell_status`] and [`base::App::tell_status`].
     fn tell_status(&mut self) {
 
         let load = self.load_meter.load();
         let players = self.players.len() as u32;
 
         self.link.tell_status(players, load);
-        self.base_lease.tell_status(BaseStatus {
+        self.app.tell_status(BaseStatus {
             load,
             players,
             draining: self.link.draining(),

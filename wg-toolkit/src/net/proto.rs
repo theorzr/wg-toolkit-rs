@@ -115,6 +115,20 @@ impl Protocol {
 
     }
 
+    /// Whether a reliable packet received on this channel, of this index if any, still has to
+    /// be acknowledged, by the next bundle prepared on it.
+    pub fn owes_acknowledgment(&self, addr: SocketAddr, index: Option<NonZero<u32>>) -> bool {
+        self.channels.get(&(addr, index))
+            .is_some_and(|channel| !channel.off.in_reliable_packets.is_empty())
+    }
+
+    /// Forget all exchanged with this address, on any channel, what waits for its
+    /// acknowledgment included.
+    pub fn forget(&mut self, addr: SocketAddr) {
+        self.off_channels.remove(&addr);
+        self.channels.retain(|(channel_addr, _), _| *channel_addr != addr);
+    }
+
     /// Return a handle to a channel associated with the given address, optionally 
     /// indexed if desired, the channel is created if not already existing with initial
     /// version of 1.
@@ -898,8 +912,8 @@ impl OnChannelData {
             Ordering::Greater => {
 
                 // Warning if we get many buffered packets which indicate that we probably
-                // lost track of one of the
-                if self.in_reliable_packets.len() > 50 {
+                // lost track of one of them, once each time so many are.
+                if self.in_reliable_packets.len() == 50 {
                     warn!("Buffered too many in reliable packets: {}", self.in_reliable_packets.len());
                 }
 

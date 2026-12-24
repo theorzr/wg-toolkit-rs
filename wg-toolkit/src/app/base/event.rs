@@ -8,8 +8,9 @@ use glam::Vec3;
 use crate::app::entity::{AnyComponent, AnyEntity, ComponentKey, EntityId, EntityKey};
 use crate::app::client::element::NrlStream;
 use crate::app::dispatch::MethodCall;
+use crate::db::BaseId;
 
-use super::ClientKey;
+use super::{BaseCall, ClientKey};
 
 
 /// An event that happened in the base app.
@@ -36,6 +37,10 @@ pub enum Event {
     NrlToCell(NrlToCellEvent),
     /// A logged in client is gone.
     Disconnected(DisconnectedEvent),
+    /// Another base of the cluster called an entity of this one.
+    BaseCall(BaseCallEvent),
+    /// Another base of the cluster is gone, or can no longer be talked with.
+    BaseLost(BaseLostEvent),
 }
 
 /// Some IO error happened internally and optionally related to a client.
@@ -166,4 +171,23 @@ pub struct NrlToCellEvent {
     pub client: ClientKey,
     /// The messages it sent, framed only.
     pub stream: NrlStream,
+}
+
+/// Another base of the cluster called an entity of this one, see [`App::call_base`].
+///
+/// [`App::call_base`]: super::App::call_base
+#[derive(Debug)]
+pub struct BaseCallEvent {
+    /// The base calling.
+    pub base: BaseId,
+    /// The call.
+    pub call: BaseCall,
+}
+
+/// Another base of the cluster is gone: its lease ended, or that of this base, which is then
+/// another one for it. The calls not received yet, both ways, are lost.
+#[derive(Debug)]
+pub struct BaseLostEvent {
+    /// The base.
+    pub base: BaseId,
 }

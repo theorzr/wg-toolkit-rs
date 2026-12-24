@@ -31,8 +31,9 @@ use wgtk::util::socket::RangeSocketAddr;
 use wgtk::net::socket::PacketSocket;
 use wgtk::res::fs::ResFilesystem;
 use wgtk::script::{self, Script};
+use wgtk::db::PublishAddr;
 
-use crate::base::{AdvertiseRule, DebugChannel};
+use crate::base::DebugChannel;
 
 
 /// World of Tanks server tools.
@@ -119,6 +120,11 @@ pub struct AppBaseArgs {
     /// ports, as 127.0.0.1:20017-20020, it takes a free one at random.
     #[arg(long, default_value = "127.0.0.1:20017")]
     pub bind: RangeSocketAddr,
+    /// The address where the other base apps of the cluster reach this one, on a free port by
+    /// default. Their calls aren't encrypted: it has to be on a private network, that of the
+    /// computer itself unless they run on several.
+    #[arg(long, default_value = "127.0.0.1:0")]
+    pub peer_bind: RangeSocketAddr,
     /// The hub to link with, `wgtk hub run`'s `--bind`.
     #[arg(long, default_value = "127.0.0.1:20019", env = "WGTK_HUB")]
     pub hub: SocketAddr,
@@ -420,11 +426,11 @@ pub struct BaseArgs {
     pub start_loaded: bool,
     /// Tell the clients of a network to reach the base app at this address, as
     /// `<network>/<prefix>=<host>[:<port>]` (`192.168.1.0/24=192.168.1.10:20017`), the port
-    /// the base app's if none, and a host name resolved as the server starts. The most
-    /// specific rule matching a client's address wins, else it is told the base app's own
-    /// address: the one its traffic comes in on, bound to `0.0.0.0`. Can be repeated.
-    #[arg(long, value_name = "NETWORK/PREFIX=HOST[:PORT]")]
-    pub advertise: Vec<AdvertiseRule>,
+    /// the base app's if none, and a host name resolved as the server starts. That of the
+    /// most specific network a client is in wins, else it is told the address the base app is
+    /// bound to, or its computer's main one if bound to `0.0.0.0`. Can be repeated.
+    #[arg(long, alias = "advertise", value_name = "NETWORK/PREFIX=HOST[:PORT]")]
+    pub publish_addr: Vec<PublishAddr>,
     /// How long the players in the random queue wait, in seconds, for others to fill their
     /// battle, which starts before if full. The queue is the cluster's: the options of the
     /// base app hosting it count.
