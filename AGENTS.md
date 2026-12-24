@@ -337,6 +337,11 @@ use crate::game::schema::{GunMarker, OwnVehicle};
 use crate::game::schema;
 ```
 
+### Codec types
+
+A type written by `struct_codec!` or `enum_codec!` has its own call of the macro, never several
+types in one call, as in the `element` modules of `wgtk::app`.
+
 ### Enums over integers
 
 A value from a closed set, a team, a state, a kind, is an enum in our own model, with

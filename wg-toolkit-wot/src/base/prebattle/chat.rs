@@ -23,14 +23,12 @@
 //! account id, wherever their accounts are, see [`AccountCourier`]. The client shows the
 //! messages once it has its contacts, see `garage::contact`.
 
-use std::collections::VecDeque;
 use std::io;
-
-use serde::{Deserialize, Serialize};
 
 use wgtk::pickle::Value as PickleValue;
 use wgtk::app::entity::Bytes;
 use wgtk::db::AccountId;
+use wgtk::struct_codec;
 
 use crate::base::messenger::{
     self, ChatAction, BROADCAST_UNIT_MESSAGE, DEINIT_UNIT_CHAT, INIT_UNIT_CHAT,
@@ -48,24 +46,28 @@ use super::{unix_now, PrebattleType};
 const HISTORY_LEN: usize = 20;
 
 
-/// A prebattle's chat: its last messages.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct PrebattleChat {
-    /// Its last messages, oldest first.
-    history: VecDeque<PrebattleChatMessage>,
+struct_codec! {
+    /// A prebattle's chat: its last messages.
+    #[derive(Debug, Clone, Default)]
+    pub struct PrebattleChat {
+        /// Its last messages, oldest first.
+        history: Vec<PrebattleChatMessage>,
+    }
 }
 
-/// A message in a prebattle's chat.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct PrebattleChatMessage {
-    /// When it was sent, in seconds since the Unix epoch.
-    sent: f64,
-    /// The account id of who sent it.
-    sender_id: AccountId,
-    /// The name of who sent it.
-    sender_name: String,
-    /// Its text.
-    text: String,
+struct_codec! {
+    /// A message in a prebattle's chat.
+    #[derive(Debug, Clone)]
+    struct PrebattleChatMessage {
+        /// When it was sent, in seconds since the Unix epoch.
+        sent: f64,
+        /// The account id of who sent it.
+        sender_id: AccountId,
+        /// The name of who sent it.
+        sender_name: String,
+        /// Its text.
+        text: String,
+    }
 }
 
 impl PrebattleChat {
@@ -113,9 +115,9 @@ impl PrebattleChat {
         action.send_to_accounts(courier, account_ids)?;
 
         if self.history.len() == HISTORY_LEN {
-            self.history.pop_front();
+            self.history.remove(0);
         }
-        self.history.push_back(message);
+        self.history.push(message);
 
         Ok(())
 

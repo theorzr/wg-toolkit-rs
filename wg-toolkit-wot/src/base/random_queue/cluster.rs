@@ -1,7 +1,7 @@
 //! What the base apps tell each other of the `random_queue` global, see
 //! [`entity_schema!`].
 
-use wgtk::{entity_schema, __struct_simple_codec};
+use wgtk::{entity_schema, struct_codec};
 use wgtk::db::AccountId;
 
 use crate::game::item_def::VehicleClass;
@@ -41,7 +41,7 @@ entity_schema! {
     }
 }
 
-__struct_simple_codec! {
+struct_codec! {
     /// A player in the queue, moved with it: it then waits as if it just entered it.
     #[derive(Debug)]
     pub struct QueuedPlayerState {

@@ -244,7 +244,7 @@ pub fn known_length(id: u8) -> Option<ElementLength> {
 // Connection handshake & session bookkeeping
 // =============================================================================
 
-crate::__struct_simple_codec! {
+crate::struct_codec! {
     #[derive(Debug, Clone)]
     pub struct Authenticate {
         pub key: u32,
@@ -257,7 +257,7 @@ impl SimpleElement for Authenticate {
 }
 
 
-crate::__struct_simple_codec! {
+crate::struct_codec! {
     #[derive(Debug, Clone)]
     pub struct BandwidthNotification {
         pub bps: u32,
@@ -270,7 +270,7 @@ impl SimpleElement for BandwidthNotification {
 }
 
 
-crate::__struct_simple_codec! {
+crate::struct_codec! {
     /// The server informs us how frequently it is going to send update
     /// the the client, and also give the server game time (exactly the
     /// same as [`SetGameTime`] element, but inlined here).
@@ -291,7 +291,7 @@ impl SimpleElement for UpdateFrequencyNotification {
 }
 
 
-crate::__struct_simple_codec! {
+crate::struct_codec! {
     /// The server informs us of the current (server) game time.
     #[derive(Debug, Clone)]
     pub struct SetGameTime {
@@ -306,7 +306,7 @@ impl SimpleElement for SetGameTime {
 }
 
 
-crate::__struct_simple_codec! {
+crate::struct_codec! {
     /// The server wants to resets the entities in the Area of Interest (AoI).
     #[derive(Debug, Clone)]
     pub struct ResetEntities {
@@ -898,7 +898,7 @@ impl SimpleElement for CreateEntityDetailed {
 // [`ClientSuspensionDetectionEnabled`]'s single field is a plausible reading rather than
 // an established one.
 
-crate::__struct_simple_codec! {
+crate::struct_codec! {
     /// Sent by the cell when it is about to be suspended (e.g. for a space/cell
     /// hand-off) -- the client is presumably expected to stop predicting/simulating
     /// entity movement until a matching [`CellAppResumed`] arrives. No fields: this is
@@ -912,7 +912,7 @@ impl SimpleElement for CellAppSuspended {
     const LEN: ElementLength = ElementLength::ZERO;
 }
 
-crate::__struct_simple_codec! {
+crate::struct_codec! {
     /// Counterpart to [`CellAppSuspended`]: sent when the cell resumes normal operation.
     #[derive(Debug, Default, Clone, Copy)]
     pub struct CellAppResumed {}
@@ -923,7 +923,7 @@ impl SimpleElement for CellAppResumed {
     const LEN: ElementLength = ElementLength::ZERO;
 }
 
-crate::__struct_simple_codec! {
+crate::struct_codec! {
     /// Enables or configures the client's "suspension detection" -- likely a mechanism
     /// for the client to notice when *itself* has been stalled (OS-level pause, a
     /// debugger breakpoint, a long GC/loading hitch, ...) for long enough that the
@@ -942,7 +942,7 @@ impl SimpleElement for ClientSuspensionDetectionEnabled {
     const LEN: ElementLength = ElementLength::Fixed(4);
 }
 
-crate::__struct_simple_codec! {
+crate::struct_codec! {
     /// Sent when an entity enters the client's Area of Interest -- see [`CreateEntity`]
     /// for the companion message carrying its initial snapshot. Layout confirmed against
     /// the leaked BigWorld 14.4.1 SDK (`connection/client_interface.hpp`'s `enterAoI`
@@ -960,7 +960,7 @@ impl SimpleElement for EnterAoi {
     const LEN: ElementLength = ElementLength::Fixed(5);
 }
 
-crate::__struct_simple_codec! {
+crate::struct_codec! {
     /// Like [`EnterAoi`], but for an entity that enters while riding a vehicle (a
     /// passenger). Layout confirmed against the leaked BigWorld 14.4.1 SDK
     /// (`connection/client_interface.hpp`'s `enterAoIOnVehicle` message: `EntityID id;
@@ -1024,7 +1024,7 @@ impl SimpleElement for LeaveAoi {
 // Timing, positioning references & entity selection
 // =============================================================================
 
-crate::__struct_simple_codec! {
+crate::struct_codec! {
     /// It is used as a timestamp for the elements in a bundle.
     #[derive(Debug, Clone)]
     pub struct TickSync {
@@ -1044,7 +1044,7 @@ impl SimpleElement for TickSync {
 /// [`TickSync`] instead.
 pub type TickSyncPeriodic = DebugElementFixed<{ id::TICK_SYNC_PERIODIC }, 2>;
 
-crate::__struct_simple_codec! {
+crate::struct_codec! {
     /// Sets the base position that subsequent *relative* volatile updates
     /// (`AVATAR_UPDATE_*`) are measured from, naming it indirectly: the client is told to
     /// reuse a position **it previously sent to the server itself**, identified by the
@@ -1070,7 +1070,7 @@ impl SimpleElement for RelativePositionReference {
     const LEN: ElementLength = ElementLength::Fixed(1);
 }
 
-crate::__struct_simple_codec! {
+crate::struct_codec! {
     /// Sets the base position for subsequent relative volatile updates directly, rather
     /// than by reference to something the client sent (see
     /// [`RelativePositionReference`]).
@@ -1090,7 +1090,7 @@ impl SimpleElement for RelativePosition {
     const LEN: ElementLength = ElementLength::Fixed(12);
 }
 
-crate::__struct_simple_codec! {
+crate::struct_codec! {
     /// Announces which vehicle an entity is riding, which decides how that entity's
     /// volatile positions are interpreted: BigWorld's `AVATAR_UPDATE_GET_POS_ORIGIN` uses
     /// the connection's reference position as the origin only when the entity is *not* on
@@ -1111,7 +1111,7 @@ impl SimpleElement for SetVehicle {
     const LEN: ElementLength = ElementLength::Fixed(8);
 }
 
-crate::__struct_simple_codec! {
+crate::struct_codec! {
     /// Sent by the server to inform that subsequent elements will target another entity's
     /// property/method updates, referenced directly by its full id.
     ///
@@ -1131,7 +1131,7 @@ impl SimpleElement for SelectEntity {
     const LEN: ElementLength = ElementLength::Fixed(4);
 }
 
-crate::__struct_simple_codec! {
+crate::struct_codec! {
     /// Sent by the server to re-target subsequent property/method elements at a nearby
     /// entity, naming it by its one-byte Area-of-Interest alias rather than its full id.
     ///
@@ -1152,7 +1152,7 @@ impl SimpleElement for SelectAliasedEntity {
 }
 
 
-crate::__struct_simple_codec! {
+crate::struct_codec! {
     /// Sent by the server to inform that subsequent elements will target
     /// the player entity.
     #[derive(Debug, Default, Clone, Copy)]
@@ -1165,7 +1165,7 @@ impl SimpleElement for SelectPlayerEntity {
 }
 
 
-crate::__struct_simple_codec! {
+crate::struct_codec! {
     /// This is when an update is being forced back for an (ordinarily)
     /// client controlled entity, including for the player. Usually this is
     /// due to a physics correction from the server, but it could be for any
@@ -1223,7 +1223,7 @@ impl SimpleElement for ForcedPosition {
 // plausible battle values. Under the old trailing layout the same bytes gave
 // `position: Vec3(-0.00014, 0.119, -4.4e-32)` and made *every* id_alias read as 0, which
 // is what stranded ~2000 property updates per battle on the "no entity selected" path.
-crate::__struct_simple_codec! {
+crate::struct_codec! {
     #[derive(Debug, Clone, Copy)]
     pub struct AvatarUpdateNoAliasDetailed {
         /// Reference-position sequence number, and the *first* field on the wire.
@@ -1246,7 +1246,7 @@ impl SimpleElement for AvatarUpdateNoAliasDetailed {
     const LEN: ElementLength = ElementLength::Fixed(29);
 }
 
-crate::__struct_simple_codec! {
+crate::struct_codec! {
     /// See [`AvatarUpdateNoAliasDetailed`].
     #[derive(Debug, Clone, Copy)]
     pub struct AvatarUpdateAliasDetailed {
@@ -1268,7 +1268,7 @@ impl SimpleElement for AvatarUpdateAliasDetailed {
     const LEN: ElementLength = ElementLength::Fixed(26);
 }
 
-crate::__struct_simple_codec! {
+crate::struct_codec! {
     /// See [`AvatarUpdateNoAliasDetailed`]. Always targets the client's own player
     /// entity, so there's no id field at all -- confirmed by this being the only one of
     /// the three actually used as a reference position (per the same doc comment on
@@ -2371,7 +2371,7 @@ impl SimpleElement for NrlUnreliableMsgToClient {
 // Entity control, voice & session hand-off
 // =============================================================================
 
-crate::__struct_simple_codec! {
+crate::struct_codec! {
     /// Sent by the server to tell the client whether it now has (`on = true`) or has
     /// lost (`on = false`) control authority over an entity -- while controlled, the
     /// client is expected to locally predict/simulate the entity's movement and report
@@ -2406,7 +2406,7 @@ pub type VoiceData = DebugElementVariable16<{ id::VOICE_DATA }>;
 pub type RestoreClient = DebugElementVariable16<{ id::RESTORE_CLIENT }>;
 
 
-crate::__struct_simple_codec! {
+crate::struct_codec! {
     /// This is used to tell the client to switch control to a new base app address.
     #[derive(Debug, Clone)]
     pub struct SwitchBaseApp {
@@ -2514,7 +2514,7 @@ impl fmt::Debug for ResourceFragment {
 // Session teardown & raw entity property/position streaming
 // =============================================================================
 
-crate::__struct_simple_codec! {
+crate::struct_codec! {
     /// Sent by the server to inform that subsequent elements will target
     /// the player entity.
     #[derive(Debug, Default, Clone, Copy)]
@@ -2529,7 +2529,7 @@ impl SimpleElement for LoggedOff {
 }
 
 
-crate::__struct_simple_codec! {
+crate::struct_codec! {
     /// Sent for the currently-selected entity (see [`SelectEntity`]/[`SelectPlayerEntity`]/
     /// [`SelectAliasedEntity`] -- no id field of its own) when its volatile position
     /// becomes "less volatile" or it teleports, i.e. an accurate, uncompressed correction

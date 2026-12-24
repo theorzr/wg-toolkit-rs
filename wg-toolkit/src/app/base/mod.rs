@@ -2981,6 +2981,26 @@ impl App {
     /// the call is too large.
     pub fn call_global(&mut self, name: &str, call: &impl SimpleCodec) -> io::Result<()> {
 
+        if self.call_hosted_global(name, call)? {
+            return Ok(());
+        }
+
+        let base = self.cluster_least_loaded()?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "every base is draining"))?;
+        self.database.global_claim(name, base)?;
+
+        if self.call_hosted_global(name, call)? {
+            Ok(())
+        } else {
+            Err(io::Error::new(io::ErrorKind::NotConnected, format!("the global {name} is gone as it started")))
+        }
+
+    }
+
+    /// Same as [`Self::call_global`], but for a global that only some calls start: false if no
+    /// base hosts it, the call then dropped.
+    pub fn call_hosted_global(&mut self, name: &str, call: &impl SimpleCodec) -> io::Result<bool> {
+
         let call = ClusterCall {
             name: name.to_string(),
             forwarded: false,
@@ -2989,28 +3009,40 @@ impl App {
 
         if self.cluster_hosted.contains_key(name) {
             self.cluster_take_call(call);
-            return Ok(());
+            return Ok(true);
         }
 
-        let global = match self.database.global_record(name)? {
-            Some(global) => global,
-            None => {
-                let base = self.cluster_least_loaded()?
-                    .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "every base is draining"))?;
-                self.database.global_claim(name, base)?
-            }
-        };
-
+        let Some(global) = self.database.global_record(name)? else { return Ok(false) };
         if Some(global.base) == self.cluster_id {
             self.cluster_host(global, None);
             self.cluster_take_call(call);
-            Ok(())
         } else {
             let base = global.base;
             self.cluster_know_global(global);
-            self.cluster_send(base, call)
+            self.cluster_send(base, call)?;
         }
 
+        Ok(true)
+
+    }
+
+    /// Have this base told if the global of this name is lost, see [`Event::GlobalLost`], as if
+    /// it called it. False if no base hosts it.
+    pub fn follow_global(&mut self, name: &str) -> io::Result<bool> {
+        let global = self.database.global_record(name)?;
+        let hosted = global.is_some();
+        if let Some(global) = global {
+            self.cluster_know_global(global);
+        }
+        Ok(hosted)
+    }
+
+    /// This base no longer needs to be told if the global of this name is lost, until it calls or
+    /// follows it again. One hosted here still is.
+    pub fn unfollow_global(&mut self, name: &str) {
+        if !self.cluster_hosted.contains_key(name) {
+            self.cluster_globals.retain(|_, known| known != name);
+        }
     }
 
     /// Ask the least loaded of the other bases to host the global of this name, hosted here, from
@@ -3470,6 +3502,37 @@ mod tests {
         first.cluster_next_renewal = Instant::now();
         assert!(matches!(next_event(&mut [], &mut first), Event::BaseLost(_)));
         assert_eq!(next_call(&mut [], &mut first), "c");
+
+    }
+
+    /// A call that doesn't start a global is dropped once it is over. A base following a global is
+    /// told of its end.
+    #[test]
+    fn followed_global() {
+
+        let database = MemoryDatabase::new();
+        let mut first = start(&database, 0);
+        let mut second = start(&database, 0);
+        tell(&mut second, 0.5, false);
+        assert!(!second.call_hosted_global("queue", &"a".to_string()).unwrap());
+        assert!(!second.follow_global("queue").unwrap());
+        assert_eq!(database.clone().global_records().unwrap(), []);
+
+        first.call_global("queue", &"b".to_string()).unwrap();
+        assert_eq!(next_hosted(&mut [], &mut first), None);
+        assert_eq!(next_call(&mut [], &mut first), "b");
+        assert!(second.call_hosted_global("queue", &"c".to_string()).unwrap());
+        assert_eq!(next_call(&mut [&mut second], &mut first), "c");
+
+        second.unfollow_global("queue");
+        first.unfollow_global("queue");
+        assert_eq!([&first, &second].map(|app| app.cluster_globals.len()), [1, 0]);
+        assert!(second.follow_global("queue").unwrap());
+
+        first.remove_global("queue").unwrap();
+        second.cluster_next_renewal = Instant::now();
+        assert!(matches!(next_event(&mut [], &mut second), Event::GlobalLost(event) if event.name == "queue"));
+        assert!(!second.call_hosted_global("queue", &"d".to_string()).unwrap());
 
     }
 

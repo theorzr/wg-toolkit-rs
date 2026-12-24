@@ -45,7 +45,7 @@ pub mod id {
 // Connectivity probing
 // =============================================================================
 
-crate::__struct_simple_codec! {
+crate::struct_codec! {
     /// A ping sent from the client to the login app or replied from the
     /// login app to the client.
     #[derive(Debug, Clone, Copy)]

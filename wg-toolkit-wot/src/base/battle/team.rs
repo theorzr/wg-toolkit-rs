@@ -2,15 +2,19 @@
 
 use serde::{Deserialize, Serialize};
 
+use wgtk::enum_codec;
 
-/// One of a battle's two teams, numbered as the clients know them: a vehicle's `team`
-/// in `vehiclesInfo`, the arena's `team1` and `team2` spawns, a battle's winner.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum Team {
-    /// Team one.
-    One = 1,
-    /// Team two.
-    Two = 2,
+
+enum_codec! {
+    /// One of a battle's two teams, numbered as the clients know them: a vehicle's `team`
+    /// in `vehiclesInfo`, the arena's `team1` and `team2` spawns, a battle's winner.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+    pub enum Team {
+        /// Team one.
+        One = 1,
+        /// Team two.
+        Two = 2,
+    }
 }
 
 impl Team {

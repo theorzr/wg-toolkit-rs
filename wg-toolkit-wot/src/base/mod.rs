@@ -41,7 +41,7 @@ use std::collections::{HashMap, HashSet};
 use std::ops::RangeInclusive;
 use std::path::Path;
 use std::sync::Arc;
-use std::{io, mem};
+use std::io;
 
 use tracing::{debug, error, info, instrument, warn};
 use mio::{Events, Interest, Poll, Token};
@@ -53,12 +53,12 @@ use glam::Vec2;
 
 use wgtk::hub::{ClientState, GlobalState, HostedId, HostedState, HubLink, HubLinkEvent, Role};
 use wgtk::app::entity::{AnyComponent, AnyEntity, ComponentKey, EntityId, EntityKey, Pickle};
-use wgtk::pickle::{self, Value as PickleValue};
 use wgtk::db::{AccountId, BaseStatus, PublishAddr};
+use wgtk::pickle::{self, Value as PickleValue};
 use wgtk::app::dispatch::MethodCall;
 use wgtk::net::socket::PacketSocket;
-use wgtk::res::fs::ResFilesystem;
 use wgtk::net::codec::SimpleCodec;
+use wgtk::res::fs::ResFilesystem;
 use wgtk::util::load::LoadMeter;
 use wgtk::app::base::ClientKey;
 use wgtk::script::Script;
@@ -87,19 +87,21 @@ use crate::game::item_price::ItemPrices;
 use crate::game::schema;
 
 use prebattle::{
-    Prebattle, PrebattleArenaVoip, PrebattleCall, PrebattleCallOutcome, PrebattleCommand, PrebattleJoinFailure,
-    PrebattleRoster, PrebattleSettingChange, PrebattleSettings, PrebattleState,
+    Prebattle, PrebattleArenaVoip, PrebattleCallOutcome, PrebattleCommand, PrebattleJoinFailure, PrebattleRoster,
+    PrebattleSettingChange, PrebattleSettings, PrebattleType,
 };
 use battle::{
     ArenaBonusType, ArenaGuiType, Arrival, Battle, BattleOptions, BattlePlacement, BattleSetup, Gathering,
     Lineup, PlacedLineup, Team,
 };
-use random_queue::schema::{RandomQueueCluster, RandomQueueState};
 use random_queue::{RandomQueue, RandomQueueOptions, RANDOM_QUEUE_TYPE};
 use messenger::{BattleChannel, ChatAction, BROADCAST_UNIT_MESSAGE};
+use random_queue::cluster::{RandomQueueCluster, RandomQueueState};
 use garage::contact::{self, REQUEST_USERS_ROSTER_COMMAND};
-use training::{Training, TrainingCall, TrainingRequests};
+use training::cluster::{TrainingCluster, TrainingState};
+use training::{Training, TrainingRequests};
 use garage::shop::{Shop, VehiclePurchase};
+use prebattle::cluster::PrebattleCluster;
 use map::{MapId, MapModes, MapRegistry};
 use handover::BattleFighter;
 use courier::AccountCourier;
@@ -358,15 +360,8 @@ pub struct BaseServer {
 pub enum PendingPlacement {
     /// A client, switched there once placed.
     Client(ClientKey),
-    /// A prebattle the training global created, whose creator is told if none hosts it.
-    Prebattle {
-        /// Its creator's account id.
-        creator_id: AccountId,
-    },
     /// A battle, whose fighters are switched there once placed.
     Battle(PendingBattle),
-    /// A global it hosts, moved to another base app, and no longer here once placed.
-    Move(GlobalName),
 }
 
 /// A battle it asked the hub to place.
@@ -802,15 +797,13 @@ impl BaseServer {
                 }
                 base::Event::GlobalMoved(event) => {
                     info!(name = event.name, base = %event.base, "Moved a global to another base app");
-                    if GlobalName::from_hub_name(&event.name) == Some(GlobalName::RandomQueue) {
-                        self.random_queue = None;
+                    if let Some(name) = GlobalName::from_hub_name(&event.name) {
+                        self.forget_global(name);
                     }
                 }
                 base::Event::GlobalLost(event) => {
-                    info!(name = event.name, "Lost a global");
-                    if GlobalName::from_hub_name(&event.name) == Some(GlobalName::RandomQueue) {
-                        self.random_queue = None;
-                        self.random_queue_lost();
+                    if let Some(name) = GlobalName::from_hub_name(&event.name) {
+                        self.global_lost(name);
                     }
                 }
                 base::Event::AccountCall(event) => {
@@ -838,22 +831,21 @@ impl BaseServer {
                 HubLinkEvent::Placed { pending, base_app, .. } => {
                     match pending {
                         PendingPlacement::Client(client) => self.client_placed(client, base_app),
-                        PendingPlacement::Prebattle { creator_id } => self.prebattle_placed(creator_id, base_app.is_some()),
                         PendingPlacement::Battle(battle) => self.battle_placed(battle, base_app.is_some()),
-                        PendingPlacement::Move(name) => self.global_moved(name, base_app),
                     }
                 }
                 HubLinkEvent::Call { id, data } => {
                     match id {
                         // From the login app, which is not in the cluster.
                         HostedId::Client(account_id) => self.account_call(AccountId(account_id), &data),
-                        HostedId::Global(name) => self.global_call(&name, &data),
+                        HostedId::Global(name) => debug!(name, "Ignored a call to a global: battles take none"),
                     }
                 }
                 HubLinkEvent::Lost { id } => {
                     match id {
                         HostedId::Client(account_id) => self.client_lost(AccountId(account_id)),
-                        HostedId::Global(name) => self.global_lost(&name),
+                        // A battle: its fighters were on its base app, gone too.
+                        HostedId::Global(_) => {}
                     }
                 }
                 HubLinkEvent::GivenUp => {
@@ -939,6 +931,7 @@ impl BaseServer {
                     if !joined.contains(&name) {
                         joined.push(name);
                     }
+                    self.follow_joined(name);
                 } else {
                     self.global_gone(name, account_id);
                 }
@@ -956,9 +949,15 @@ impl BaseServer {
 
     }
 
-    /// The player of this account id is no longer in the global of this name: out of its
-    /// prebattle, it makes the call it left it for, if any.
+    /// The player of this account id is no longer in the global of this name, its client maybe
+    /// still on its way here: out of its prebattle, it makes the call it left it for, if any.
     fn left_global(&mut self, account_id: AccountId, name: GlobalName) {
+
+        for login_client in self.login_clients.values_mut() {
+            if login_client.player.id == account_id {
+                login_client.globals_joined.retain(|joined_name| *joined_name != name);
+            }
+        }
 
         if let Some(joined) = self.globals_joined.get_mut(&account_id) {
             joined.retain(|joined_name| *joined_name != name);
@@ -966,10 +965,11 @@ impl BaseServer {
                 self.globals_joined.remove(&account_id);
             }
         }
+        self.unfollow_global(name);
 
         if matches!(name, GlobalName::Prebattle(_)) {
             if let Some(call) = self.training_requests.take_after_leave(account_id) {
-                self.call_global(GlobalName::Training, call.to_bytes());
+                self.call_training(call);
             }
         }
 
@@ -988,40 +988,68 @@ impl BaseServer {
             .map(|(&id, _)| id);
 
         if let Some(id) = prebattle {
-            self.call_global(GlobalName::Prebattle(id), PrebattleCall::Gone { account_id }.to_bytes());
+            self.call_prebattle(id, PrebattleCluster::Gone { account_id });
         }
 
     }
 
-    /// The global of this name is gone with its base app. The training list starts again
-    /// empty on another one, so it is told of the prebattles here.
-    fn global_lost(&mut self, name: &str) {
-        match GlobalName::from_hub_name(name) {
-            Some(GlobalName::Training) => {
+    /// The global of this name is gone with its base app, maybe this one if it could no longer
+    /// tell the database it is alive, or is over. The training list starts again empty on
+    /// another base app, so it is told of the prebattles here.
+    fn global_lost(&mut self, name: GlobalName) {
+
+        debug!(%name, "Lost a global");
+        self.forget_global(name);
+
+        match name {
+            GlobalName::RandomQueue => {
+                self.random_queue_lost();
+            }
+            GlobalName::Training => {
                 let ids = self.prebattles.keys().copied().collect::<Vec<_>>();
                 for id in ids {
                     self.list_prebattle(id);
                 }
             }
-            Some(GlobalName::Prebattle(id)) => {
+            GlobalName::Prebattle(id) => {
                 self.prebattle_lost(id);
+                self.unlist_prebattle(id);
             }
-            // Not the hub's.
-            Some(GlobalName::RandomQueue) |
-            // Its fighters were on its base app, gone too.
-            Some(GlobalName::Battle(_)) |
-            None => {}
+            GlobalName::Battle(_) => {}
+        }
+
+    }
+
+    /// The global of this name is no longer hosted here.
+    fn forget_global(&mut self, name: GlobalName) {
+        match name {
+            GlobalName::RandomQueue => {
+                self.random_queue = None;
+            }
+            GlobalName::Training => {
+                self.training = None;
+            }
+            GlobalName::Prebattle(id) => {
+                self.prebattles.remove(&id);
+            }
+            GlobalName::Battle(_) => {}
         }
     }
 
-    /// This base app now hosts a global off the hub: moved here from this state, else started
-    /// empty.
+    /// This base app now hosts the global of this name: moved here from this state, else
+    /// started. A prebattle started is created by its first call, see [`Self::prebattle_call`].
     fn global_hosted(&mut self, name: &str, state: Option<&[u8]>) {
-
-        if GlobalName::from_hub_name(name) != Some(GlobalName::RandomQueue) {
-            warn!(name, "Ignored a global to host: unknown");
-            return;
+        match (GlobalName::from_hub_name(name), state) {
+            (Some(GlobalName::RandomQueue), state) => self.host_random_queue(state),
+            (Some(GlobalName::Training), state) => self.host_training(state),
+            (Some(GlobalName::Prebattle(id)), Some(state)) => self.host_prebattle(id, state),
+            (Some(GlobalName::Prebattle(_)), None) => {}
+            (Some(GlobalName::Battle(_)) | None, _) => warn!(name, "Ignored a global to host: unknown"),
         }
+    }
+
+    /// Host the random queue from this state, else empty.
+    fn host_random_queue(&mut self, state: Option<&[u8]>) {
 
         let queue = match state.map(|mut state| RandomQueueState::read(&mut state)).transpose() {
             Ok(state) => state.map(RandomQueue::from_state).unwrap_or_default(),
@@ -1036,19 +1064,92 @@ impl BaseServer {
 
     }
 
-    /// A call to a global hosted here, off the hub.
+    /// Host the training global from this state, else empty: told of the loss of the
+    /// prebattles listed, those lost meanwhile are no longer listed.
+    fn host_training(&mut self, state: Option<&[u8]>) {
+
+        let training = match state.map(|mut state| TrainingState::read(&mut state)).transpose() {
+            Ok(state) => state.map(Training::from_state).unwrap_or_default(),
+            Err(e) => {
+                warn!("Failed to read the training global moved here, hosted empty: {e}");
+                Training::default()
+            }
+        };
+
+        let ids = training.ids();
+        info!(prebattles = ids.len(), "Hosted the training global");
+        self.training = Some(training);
+
+        for id in ids {
+            self.follow_listed(id);
+        }
+
+    }
+
+    /// Host the prebattle of this id, moved here from this state: it goes on, its players told
+    /// nothing. It is over if its state can't be read.
+    fn host_prebattle(&mut self, id: EntityId, mut state: &[u8]) {
+        match Prebattle::read(&mut state) {
+            Ok(prebattle) => {
+                info!(prebattle = %id, "Hosted a prebattle moved here");
+                self.prebattles.insert(id, prebattle);
+                self.list_prebattle(id);
+            }
+            Err(e) => {
+                warn!(prebattle = %id, "Failed to read a prebattle moved here: {e}");
+                self.end_global(GlobalName::Prebattle(id));
+            }
+        }
+    }
+
+    /// A call to a global hosted here, off the hub, read for its kind.
     fn cluster_global_call(&mut self, name: &str, mut data: &[u8]) {
 
-        if GlobalName::from_hub_name(name) != Some(GlobalName::RandomQueue) {
-            warn!(name, "Ignored a call to a global: unknown");
-            return;
+        let read = match GlobalName::from_hub_name(name) {
+            Some(GlobalName::RandomQueue) => {
+                RandomQueueCluster::read(&mut data).map(|call| self.random_queue_call(call))
+            }
+            Some(GlobalName::Training) => {
+                TrainingCluster::read(&mut data).map(|call| self.training_call(call))
+            }
+            Some(GlobalName::Prebattle(id)) => {
+                PrebattleCluster::read(&mut data).map(|call| self.prebattle_call(id, call))
+            }
+            Some(GlobalName::Battle(_)) |
+            None => Err(invalid_data("Not a global called")),
+        };
+
+        if let Err(e) = read {
+            warn!(name, "Failed to read a call to a global: {e}");
         }
 
-        match RandomQueueCluster::read(&mut data) {
-            Ok(call) => self.random_queue_call(call),
-            Err(e) => warn!("Failed to read a call to the random queue global: {e}"),
-        }
+    }
 
+    /// The global of this name, hosted here, is over.
+    fn end_global(&mut self, name: GlobalName) {
+        if let Err(e) = self.app.remove_global(&name.hub_name()) {
+            warn!(%name, "Failed to end a global: {e}");
+        }
+    }
+
+    /// Be told if the global of this name is lost, a player here having joined it, see
+    /// [`Self::global_lost`]: it already may be.
+    fn follow_joined(&mut self, name: GlobalName) {
+        match self.app.follow_global(&name.hub_name()) {
+            Ok(true) => {}
+            Ok(false) => self.global_lost(name),
+            Err(e) => warn!(%name, "Failed to follow a global: {e}"),
+        }
+    }
+
+    /// No longer be told if the global of this name is lost, unless it still matters here: a
+    /// player here is in it, or the training list has it.
+    fn unfollow_global(&mut self, name: GlobalName) {
+        let listed = self.training.as_ref()
+            .is_some_and(|training| matches!(name, GlobalName::Prebattle(id) if training.is_listed(id)));
+        if !listed && self.players_in(name).is_empty() {
+            self.app.unfollow_global(&name.hub_name());
+        }
     }
 
     /// The random queue is gone with its base app: its players here are out of it, their
@@ -1085,15 +1186,11 @@ impl BaseServer {
 
     }
 
-    /// The prebattle of this id is gone with its base app: it is no longer listed, and its
-    /// players here are out of it, told why.
+    /// The prebattle of this id is gone, with its base app say: its players here are out of it,
+    /// told why.
     fn prebattle_lost(&mut self, id: EntityId) {
 
         let name = GlobalName::Prebattle(id);
-        if self.training.is_some() {
-            self.call_global(GlobalName::Training, TrainingCall::Closed { prebattle: id }.to_bytes());
-        }
-
         for login_client in self.login_clients.values_mut() {
             login_client.globals_joined.retain(|joined_name| *joined_name != name);
         }
@@ -1108,21 +1205,12 @@ impl BaseServer {
 
     }
 
-    /// The hub dropped this base app for a while, the others told that all here is lost: the
-    /// training list and the prebattles here are dropped, their players elsewhere out of them
-    /// already, and the players here are out of the queue, wherever it is, and of every
-    /// prebattle. Its battles go on, their fighters being here.
+    /// The hub dropped this base app for a while, the others told that the clients here are
+    /// gone: they took them out of the queue and of the prebattles they host, so those here do
+    /// too, and the players here are out of them. Its battles go on, their fighters being here.
     fn given_up(&mut self) {
 
-        warn!(prebattles = self.prebattles.len(), "Gave up every prebattle: the hub had dropped this base app");
-
-        if self.training.take().is_some() {
-            self.drop_global(GlobalName::Training);
-        }
-
-        for id in mem::take(&mut self.prebattles).into_keys() {
-            self.drop_global(GlobalName::Prebattle(id));
-        }
+        warn!("Took every player out of the queue and the prebattles: the hub had dropped this base app");
 
         let joined = self.globals_joined.values()
             .chain(self.login_clients.values().map(|login_client| &login_client.globals_joined))
@@ -1130,17 +1218,18 @@ impl BaseServer {
             .copied()
             .collect::<HashSet<_>>();
         for name in joined {
+
+            for account_id in self.players_in(name) {
+                self.global_gone(name, account_id);
+            }
+
             match name {
-                GlobalName::RandomQueue => {
-                    for account_id in self.players_in(name) {
-                        self.call_random_queue(RandomQueueCluster::Gone { account_id });
-                    }
-                    self.random_queue_lost();
-                }
+                GlobalName::RandomQueue => self.random_queue_lost(),
                 GlobalName::Prebattle(id) => self.prebattle_lost(id),
                 GlobalName::Training |
                 GlobalName::Battle(_) => {}
             }
+
         }
 
     }
@@ -1253,133 +1342,60 @@ impl BaseServer {
     }
 
     /// Move the random queue, the training global and the prebattles to other base apps,
-    /// draining, their players staying where they are, see [`Self::move_random_queue`] and
-    /// [`Self::global_moved`]: those moving already, and those waiting for a battle of theirs
-    /// to be placed, are left.
+    /// draining, their players staying where they are, see [`Self::move_global`]: those waiting
+    /// for a battle of theirs to be placed, or for a prebattle to be created, are left for later.
     fn move_globals(&mut self) {
 
-        self.move_random_queue();
-
-        let training = self.training.as_ref()
-            .map(|_| GlobalName::Training);
-        let names = self.prebattles.keys()
-            .map(|&id| GlobalName::Prebattle(id))
-            .chain(training)
-            .filter(|name| !self.link.is_moving(&name.hub_name()))
-            .collect::<Vec<_>>();
-
-        for name in names {
-            self.move_global(name);
-        }
-
-    }
-
-    /// Ask another base app to host the random queue, if it is here, unless one of its battles is
-    /// being placed. With no other to ask, it stays, to be moved again later, or is dropped if
-    /// empty.
-    fn move_random_queue(&mut self) {
-
-        let name = GlobalName::RandomQueue.hub_name();
         let launching = self.link.is_placing(|pending| {
             matches!(pending, PendingPlacement::Battle(battle) if battle.is_of_random_queue())
         });
-        let Some(queue) = &self.random_queue else { return };
-        if launching || self.app.is_moving_global(&name) {
+        if let Some(queue) = self.random_queue.as_ref().filter(|_| !launching) {
+            let (state, empty) = (queue.state(), queue.is_empty());
+            self.move_global(GlobalName::RandomQueue, &state, empty);
+        }
+
+        if let Some(training) = self.training.as_ref().filter(|training| !training.is_creating()) {
+            let (state, empty) = (training.state(), training.is_empty());
+            self.move_global(GlobalName::Training, &state, empty);
+        }
+
+        let ids = self.prebattles.keys().copied().collect::<Vec<_>>();
+        for id in ids {
+            let starting = self.link.is_placing(|pending| {
+                matches!(pending, PendingPlacement::Battle(battle) if battle.is_of_prebattle(id))
+            });
+            if let Some(prebattle) = self.prebattles.get(&id).filter(|_| !starting).cloned() {
+                self.move_global(GlobalName::Prebattle(id), &prebattle, false);
+            }
+        }
+
+    }
+
+    /// Ask another base app to host the global of this name, from this state, unless already
+    /// asked. With no other to ask, it stays, to be moved again later, or is dropped if empty.
+    fn move_global(&mut self, name: GlobalName, state: &impl SimpleCodec, empty: bool) {
+
+        let hub_name = name.hub_name();
+        if self.app.is_moving_global(&hub_name) {
             return;
         }
 
-        let empty = queue.is_empty();
-        match self.app.move_global(&name, &queue.state()) {
+        match self.app.move_global(&hub_name, state) {
             Ok(true) => {}
             Ok(false) if empty => {
-                self.random_queue = None;
-                match self.app.remove_global(&name) {
-                    Ok(()) => info!("Dropped the empty random queue: no other base app to host it"),
-                    Err(e) => warn!("Failed to remove the random queue: {e}"),
-                }
+                self.forget_global(name);
+                self.end_global(name);
+                info!(%name, "Dropped an empty global: no other base app to host it");
             }
-            Ok(false) => debug!("Kept the random queue: no other base app to host it"),
-            Err(e) => warn!("Failed to move the random queue: {e}"),
+            Ok(false) => debug!(%name, "Kept a global: no other base app to host it"),
+            Err(e) => warn!(%name, "Failed to move a global: {e}"),
         }
 
     }
 
-    /// Ask the hub to place this global on another base app, from its state here, see
-    /// [`Self::move_globals`].
-    fn move_global(&mut self, name: GlobalName) {
-
-        let app_state = match name {
-            GlobalName::Training => {
-                let Some(training) = &self.training else { return };
-                training.to_bytes()
-            }
-            GlobalName::Prebattle(id) => {
-
-                let starting = self.link.is_placing(|pending| {
-                    matches!(pending, PendingPlacement::Battle(battle) if battle.is_of_prebattle(id))
-                });
-                if starting {
-                    return;
-                }
-
-                let Some(prebattle) = self.prebattles.get(&id) else { return };
-                PrebattleState::Moved(prebattle.clone()).to_bytes()
-
-            }
-            // Moved off the hub, see `move_random_queue`.
-            GlobalName::RandomQueue |
-            // Its fighters are here with it.
-            GlobalName::Battle(_) => return,
-        };
-
-        self.place_global(name, app_state, PendingPlacement::Move(name));
-
-    }
-
-    /// The hub answered the move of this global: it is no longer here if a base app hosts
-    /// it, nor if none does and it is empty, see [`Self::is_global_empty`]. Otherwise it
-    /// stays, to be moved again later.
-    fn global_moved(&mut self, name: GlobalName, base_app: Option<SocketAddrV4>) {
-
-        if base_app.is_none() && !self.is_global_empty(name) {
-            debug!(name = name.hub_name(), "Failed to move a global: no other base app hosts it");
-            return;
-        }
-
-        match name {
-            GlobalName::Training => {
-                self.training = None;
-            }
-            GlobalName::Prebattle(id) => {
-                self.prebattles.remove(&id);
-            }
-            GlobalName::RandomQueue |
-            GlobalName::Battle(_) => {}
-        }
-
-        if let Some(base_app) = base_app {
-            info!(name = name.hub_name(), %base_app, "Moved a global to another base app");
-        } else {
-            self.drop_global(name);
-            info!(name = name.hub_name(), "Dropped an empty global: no other base app hosts it");
-        }
-
-    }
-
-    /// Whether this global holds nothing worth keeping: hosted again by the next call to it,
-    /// it would be the same.
-    fn is_global_empty(&self, name: GlobalName) -> bool {
-        match name {
-            GlobalName::Training => self.training.as_ref().is_none_or(Training::is_empty),
-            GlobalName::RandomQueue |
-            GlobalName::Prebattle(_) |
-            GlobalName::Battle(_) => false,
-        }
-    }
-
-    /// Tell the hub it no longer hosts the global of this name.
-    fn drop_global(&mut self, name: GlobalName) {
-        self.link.gone(HostedId::Global(name.hub_name()));
+    /// Tell the hub it no longer hosts the battle of this id.
+    fn drop_battle(&mut self, id: u32) {
+        self.link.gone(HostedId::Global(GlobalName::Battle(id).hub_name()));
     }
 
     /// Whether it has no client left, nor any switching to it, those it switched to
@@ -1506,8 +1522,9 @@ impl BaseServer {
         };
 
         self.send_update_frequency(client);
-        if !login_client.globals_joined.is_empty() {
-            self.globals_joined.insert(login_client.player.id, login_client.globals_joined);
+        let joined = login_client.globals_joined;
+        if !joined.is_empty() {
+            self.globals_joined.insert(login_client.player.id, joined.clone());
         }
         if let Some(notice) = login_client.notice {
             self.notices.insert(login_client.player.id, notice);
@@ -1515,6 +1532,9 @@ impl BaseServer {
         self.settings.insert(client, login_client.settings);
         self.garages.insert(client, login_client.garage);
         self.players.insert(client, login_client.player);
+        for name in joined {
+            self.follow_joined(name);
+        }
         Some(client)
 
     }
@@ -1666,6 +1686,7 @@ impl BaseServer {
             self.notices.remove(&player.id);
             for name in self.globals_joined.remove(&player.id).unwrap_or_default() {
                 self.global_gone(name, player.id);
+                self.unfollow_global(name);
             }
 
         }
@@ -1939,30 +1960,30 @@ impl BaseServer {
             schema::AccountBase::DoCmdInt3 { request_id, cmd: CMD_PRB_CH_ARENA, arg0: arena_type_id, .. } => {
                 let arena_type_id = arena_type_id as i32;
                 if self.training_map(arena_type_id).is_some() {
-                    let change = PrebattleSettingChange::Arena(arena_type_id);
-                    self.prebattle_command(client, account, request_id, PrebattleCommand::ChangeSetting(change))?;
+                    let change = PrebattleSettingChange::Arena { arena_type_id };
+                    self.prebattle_command(client, account, request_id, PrebattleCommand::ChangeSetting { change })?;
                 } else {
                     self.refuse_training_map(client, account, arena_type_id)?;
                     self.app.entity(account)?.onCmdResponse(request_id, RES_FAILURE, String::new())?;
                 }
             }
             schema::AccountBase::DoCmdInt3 { request_id, cmd: CMD_PRB_CH_ROUND, arg0: round_length, .. } => {
-                let change = PrebattleSettingChange::RoundLength(round_length as i32);
-                self.prebattle_command(client, account, request_id, PrebattleCommand::ChangeSetting(change))?;
+                let change = PrebattleSettingChange::RoundLength { round_length: round_length as i32 };
+                self.prebattle_command(client, account, request_id, PrebattleCommand::ChangeSetting { change })?;
             }
             schema::AccountBase::DoCmdInt3 { request_id, cmd: CMD_PRB_OPEN, arg0: opened, .. } => {
-                let change = PrebattleSettingChange::Opened(opened != 0);
-                self.prebattle_command(client, account, request_id, PrebattleCommand::ChangeSetting(change))?;
+                let change = PrebattleSettingChange::Opened { opened: opened != 0 };
+                self.prebattle_command(client, account, request_id, PrebattleCommand::ChangeSetting { change })?;
             }
             schema::AccountBase::DoCmdStr { request_id, cmd: CMD_PRB_CH_COMMENT, arg: comment } => {
-                let change = PrebattleSettingChange::Comment(comment);
-                self.prebattle_command(client, account, request_id, PrebattleCommand::ChangeSetting(change))?;
+                let change = PrebattleSettingChange::Comment { comment };
+                self.prebattle_command(client, account, request_id, PrebattleCommand::ChangeSetting { change })?;
             }
             schema::AccountBase::DoCmdInt3 { request_id, cmd: CMD_PRB_CH_ARENAVOIP, arg0: arena_voip, .. } => {
                 let arena_voip = PrebattleArenaVoip::from_wire(arena_voip)
                     .ok_or_else(|| invalid_data("Choosing no such voice channels"))?;
-                let change = PrebattleSettingChange::ArenaVoip(arena_voip);
-                self.prebattle_command(client, account, request_id, PrebattleCommand::ChangeSetting(change))?;
+                let change = PrebattleSettingChange::ArenaVoip { arena_voip };
+                self.prebattle_command(client, account, request_id, PrebattleCommand::ChangeSetting { change })?;
             }
             schema::AccountBase::DoCmdInt3 { request_id, cmd: CMD_PRB_LEAVE, .. } => {
                 self.app.entity(account)?.onCmdResponse(request_id, RES_SUCCESS, String::new())?;
@@ -2152,7 +2173,7 @@ impl BaseServer {
 
         info!(battle = id, fighters, "Launched a battle on {}", self.maps.def(map).name);
         let pending = PendingBattle { id, starter: BattleStarter::RandomQueue };
-        self.place_global(GlobalName::Battle(id), placement.to_bytes(), PendingPlacement::Battle(pending));
+        self.place_battle(&placement, pending);
 
     }
 
@@ -2290,7 +2311,7 @@ impl BaseServer {
             let Some(gathering) = self.gatherings.remove(&id) else { continue };
             if gathering.arrivals.is_empty() {
                 warn!(battle = id, expected = gathering.expected, "Dropped a battle: none of its clients entered it");
-                self.drop_global(GlobalName::Battle(id));
+                self.drop_battle(id);
                 continue;
             }
             
@@ -2308,7 +2329,7 @@ impl BaseServer {
             );
             if let Err(e) = made {
                 warn!(battle = id, "Failed to make a battle: {e}");
-                self.drop_global(GlobalName::Battle(id));
+                self.drop_battle(id);
                 for client in clients {
                     self.send_back(client, FAILED_BATTLE_TEXT);
                 }
@@ -2627,7 +2648,7 @@ impl BaseServer {
             let space = battle.space();
             self.battles.remove(&id);
             self.app.destroy_space(space);
-            self.drop_global(GlobalName::Battle(id));
+            self.drop_battle(id);
             info!(battle = id, "Ended a battle: its last client left");
 
             self.maps.unload_unused_spaces(|map, gameplay| {
@@ -2676,18 +2697,26 @@ impl BaseServer {
 
     /// Ask the training global the list of the prebattles for the client, see
     /// [`Training::list`], which comes back as a stream for its account, see
-    /// [`Self::receive_mail`].
+    /// [`Self::account_call`].
     fn ask_prebattle_list(&mut self, client: ClientKey, request_id: i16, args: Vec<i32>) {
         let Some(player) = self.players.get(&client) else { return };
-        let call = TrainingCall::List { account_id: player.id, request_id, args };
-        self.call_global(GlobalName::Training, call.to_bytes());
+        self.call_training(TrainingCluster::List { account_id: player.id, request_id, args });
     }
 
-    /// Send a call to the global of this name, wherever the hub placed it. The random queue is
-    /// called with [`Self::call_random_queue`].
-    fn call_global(&mut self, name: GlobalName, data: Vec<u8>) {
-        if let Err(e) = self.link.call(HostedId::Global(name.hub_name()), data) {
-            warn!(?name, "Failed to call a global: {e}");
+    /// Call the training global, wherever it is.
+    fn call_training(&mut self, call: TrainingCluster) {
+        if let Err(e) = self.app.call_global(&GlobalName::Training.hub_name(), &call) {
+            warn!(?call, "Failed to call the training global: {e}");
+        }
+    }
+
+    /// Call the prebattle of this id, wherever it is. Its players here are out of it if it is
+    /// no longer anywhere.
+    fn call_prebattle(&mut self, id: EntityId, call: PrebattleCluster) {
+        match self.app.call_hosted_global(&GlobalName::Prebattle(id).hub_name(), &call) {
+            Ok(true) => {}
+            Ok(false) => self.prebattle_lost(id),
+            Err(e) => warn!(prebattle = %id, ?call, "Failed to call a prebattle: {e}"),
         }
     }
 
@@ -2703,8 +2732,7 @@ impl BaseServer {
         };
 
         let text = String::from_utf8_lossy(&args.strArg1.0).into_owned();
-        let call = PrebattleCall::Chat { account_id: player.id, request_id, text };
-        self.call_global(GlobalName::Prebattle(prebattle), call.to_bytes());
+        self.call_prebattle(prebattle, PrebattleCluster::Chat { account_id: player.id, request_id, text });
 
     }
 
@@ -2728,7 +2756,7 @@ impl BaseServer {
             .ok_or_else(|| invalid_data("Creating a prebattle for no player"))?
             .clone();
         let account_id = player.id;
-        self.leave_then_call_training(account_id, TrainingCall::Create { player, settings });
+        self.leave_then_call_training(account_id, TrainingCluster::Create { player, settings });
 
         Ok(())
 
@@ -2736,15 +2764,15 @@ impl BaseServer {
 
     /// Make this call to the training global for the player of this account id, once it
     /// left its prebattle, if in one: the prebattle's global then tells the player it
-    /// left before another tells it it joined, see [`Self::receive_mail`].
-    fn leave_then_call_training(&mut self, account_id: AccountId, call: TrainingCall) {
+    /// left before another tells it it joined, see [`Self::account_call`].
+    fn leave_then_call_training(&mut self, account_id: AccountId, call: TrainingCluster) {
         match self.prebattle_of(account_id) {
             Some(prebattle) => {
-                self.call_global(GlobalName::Prebattle(prebattle), PrebattleCall::Leave { account_id }.to_bytes());
                 self.training_requests.add_after_leave(account_id, call);
+                self.call_prebattle(prebattle, PrebattleCluster::Leave { account_id });
             }
             None => {
-                self.call_global(GlobalName::Training, call.to_bytes());
+                self.call_training(call);
             }
         }
     }
@@ -2761,7 +2789,7 @@ impl BaseServer {
             return Ok(());
         }
 
-        self.leave_then_call_training(account_id, TrainingCall::Join { player, prebattle: id });
+        self.leave_then_call_training(account_id, TrainingCluster::Join { player, prebattle: id });
         Ok(())
 
     }
@@ -2770,7 +2798,7 @@ impl BaseServer {
     fn leave_prebattle(&mut self, client: ClientKey) {
         let Some(player) = self.players.get(&client) else { return };
         if let Some(prebattle) = self.prebattle_of(player.id) {
-            self.call_global(GlobalName::Prebattle(prebattle), PrebattleCall::Leave { account_id: player.id }.to_bytes());
+            self.call_prebattle(prebattle, PrebattleCluster::Leave { account_id: player.id });
         }
     }
 
@@ -2792,8 +2820,7 @@ impl BaseServer {
             return self.app.entity(account)?.onCmdResponse(request_id, RES_FAILURE, String::new());
         };
 
-        let call = PrebattleCall::Command { account_id, request_id, command };
-        self.call_global(GlobalName::Prebattle(prebattle), call.to_bytes());
+        self.call_prebattle(prebattle, PrebattleCluster::Command { account_id, request_id, command });
 
         Ok(())
 
@@ -2831,8 +2858,8 @@ impl BaseServer {
             GlobalName::RandomQueue |
             GlobalName::Training |
             GlobalName::Battle(_) => {}
-            GlobalName::Prebattle(_) => {
-                self.call_global(name, PrebattleCall::Back { account_id }.to_bytes());
+            GlobalName::Prebattle(id) => {
+                self.call_prebattle(id, PrebattleCluster::Back { account_id });
             }
         }
     }
@@ -2846,100 +2873,21 @@ impl BaseServer {
             GlobalName::RandomQueue => {
                 self.call_random_queue(RandomQueueCluster::Gone { account_id });
             }
-            GlobalName::Prebattle(_) => {
-                self.call_global(name, PrebattleCall::Gone { account_id }.to_bytes());
+            GlobalName::Prebattle(id) => {
+                self.call_prebattle(id, PrebattleCluster::Gone { account_id });
             }
         }
     }
 
-    /// Host this global from its state. Whether it hosts it. Hosting one again
+    /// Host this global from its state, a battle. Whether it hosts it. Hosting one again
     /// keeps it: the hub forgets its globals when their link is lost.
     fn host_global(&mut self, global: &GlobalState) -> bool {
-        match GlobalName::from_hub_name(&global.name) {
-            Some(GlobalName::Training) => {
-                self.host_training(&global.app_state)
-            }
-            Some(GlobalName::Prebattle(id)) => {
-                self.host_prebattle(id, &global.app_state)
-            }
-            Some(GlobalName::Battle(id)) => {
-                self.host_battle(id, &global.app_state)
-            }
-            Some(GlobalName::RandomQueue) |
-            None => {
-                debug!(name = global.name, "Refused to host a global: not one the hub places");
-                false
-            }
+        if let Some(GlobalName::Battle(id)) = GlobalName::from_hub_name(&global.name) {
+            self.host_battle(id, &global.app_state)
+        } else {
+            debug!(name = global.name, "Refused to host a global: not one the hub places");
+            false
         }
-    }
-
-    /// Host the training global from this state, see [`Training::from_bytes`], if not
-    /// hosting it already. Whether it hosts it.
-    fn host_training(&mut self, state: &[u8]) -> bool {
-
-        if self.training.is_some() {
-            return true;
-        }
-
-        match Training::from_bytes(state) {
-            Ok(training) => {
-                self.training = Some(training);
-                info!("Hosted the training global");
-                true
-            }
-            Err(e) => {
-                warn!("Failed to host the training global: {e}");
-                false
-            }
-        }
-
-    }
-
-    /// Host the prebattle of this id from this state, see [`PrebattleState`], if not
-    /// hosting it already: a new one is created, see [`Prebattle::create`], and one moved
-    /// from another base app goes on, its players told nothing. Whether it hosts it.
-    fn host_prebattle(&mut self, id: EntityId, state: &[u8]) -> bool {
-
-        if self.prebattles.contains_key(&id) {
-            return true;
-        }
-
-        if state.is_empty() {
-            debug!(prebattle = %id, "Refused to host a prebattle: a late call for it, closed");
-            return false;
-        }
-
-        let setup = match PrebattleState::from_bytes(state) {
-            Ok(PrebattleState::Setup(setup)) if setup.id() == id => setup,
-            Ok(PrebattleState::Moved(prebattle)) if prebattle.id == id => {
-                self.prebattles.insert(id, prebattle);
-                info!(prebattle = %id, "Hosted a prebattle moved here");
-                return true;
-            }
-            Ok(state) => {
-                warn!(prebattle = %id, "Refused to host a prebattle: its state is of {}", state.id());
-                return false;
-            }
-            Err(e) => {
-                warn!(prebattle = %id, "Failed to host a prebattle: {e}");
-                return false;
-            }
-        };
-
-        let mut courier = AccountCourier::new(&mut self.app);
-        match Prebattle::create(&mut courier, &setup) {
-            Ok(prebattle) => {
-                self.prebattles.insert(id, prebattle);
-                self.list_prebattle(id);
-                info!(prebattle = %id, creator = %setup.creator().id, "Created a prebattle");
-                true
-            }
-            Err(e) => {
-                warn!(prebattle = %id, "Failed to create a prebattle: {e}");
-                false
-            }
-        }
-
     }
 
     /// Host the battle of this id, from its placement as this state, see
@@ -2990,39 +2938,14 @@ impl BaseServer {
     /// [`Prebattle::listing`].
     fn list_prebattle(&mut self, id: EntityId) {
         let Some(prebattle) = self.prebattles.get(&id) else { return };
-        self.call_global(GlobalName::Training, TrainingCall::Listed(prebattle.listing()).to_bytes());
+        let listing = prebattle.listing();
+        self.call_training(TrainingCluster::Listed { listing });
     }
 
-    /// A call to a global of the hub, by its name: read for its kind, see
-    /// [`Self::training_call`] and [`Self::prebattle_call`], and else ignored.
-    fn global_call(&mut self, name: &str, data: &[u8]) {
-        match GlobalName::from_hub_name(name) {
-            Some(GlobalName::Training) => {
-                match TrainingCall::from_bytes(data) {
-                    Ok(call) => self.training_call(call),
-                    Err(e) => warn!("Failed to read a call to the training global: {e}"),
-                }
-            }
-            Some(GlobalName::Prebattle(id)) => {
-                match PrebattleCall::from_bytes(data) {
-                    Ok(call) => self.prebattle_call(id, call),
-                    Err(e) => warn!(prebattle = %id, "Failed to read a call to a prebattle: {e}"),
-                }
-            }
-            Some(GlobalName::Battle(id)) => {
-                debug!(battle = id, "Ignored a call to a battle: battles take none");
-            }
-            Some(GlobalName::RandomQueue) |
-            None => {
-                debug!(name, "Ignored a call to a global: not one of the hub's");
-            }
-        }
-    }
-
-    /// A call to the training global, if it hosts it, see [`Training`]: a prebattle
-    /// created is placed by the hub, see [`Self::place_global`], and a join
-    /// forwarded to its prebattle, if listed.
-    fn training_call(&mut self, call: TrainingCall) {
+    /// A call to the training global, if it hosts it, see [`Training`]: a prebattle is created
+    /// by the first call to its global, on the least loaded base app, and a join forwarded to
+    /// its prebattle, if listed.
+    fn training_call(&mut self, call: TrainingCluster) {
 
         let Some(training) = &mut self.training else {
             debug!("Ignored a call to the training global: not hosted here");
@@ -3030,26 +2953,44 @@ impl BaseServer {
         };
 
         match call {
-            TrainingCall::Create { player, settings } => {
-                let setup = training.create(player, settings);
-                let pending = PendingPlacement::Prebattle { creator_id: setup.creator().id };
-                let name = GlobalName::Prebattle(setup.id());
-                let app_state = PrebattleState::Setup(setup).to_bytes();
-                self.place_global(name, app_state, pending);
-            }
-            TrainingCall::Join { player, prebattle } => {
-                if training.is_listed(prebattle) {
-                    self.call_global(GlobalName::Prebattle(prebattle), PrebattleCall::Join { player }.to_bytes());
-                } else {
-                    info!(account_id = %player.id, %prebattle, "Refused a prebattle join: not listed");
-                    let failure = PrebattleJoinFailure::NotFound as u8;
-                    let mut courier = AccountCourier::new(&mut self.app);
-                    if let Err(e) = courier.call([player.id], |account| account.onPrebattleJoinFailure(failure)) {
-                        warn!(account_id = %player.id, "Failed to refuse a prebattle join: {e}");
-                    }
+            TrainingCluster::Create { player, settings } => {
+                let id = training.create(player.id);
+                let call = PrebattleCluster::Create {
+                    prebattle_type: PrebattleType::Training,
+                    settings,
+                    creator: player,
+                };
+                if let Err(e) = self.app.call_global(&GlobalName::Prebattle(id).hub_name(), &call) {
+                    warn!(prebattle = %id, "Failed to have a prebattle created: {e}");
+                    self.unlist_prebattle(id);
                 }
             }
-            TrainingCall::List { account_id, request_id, args } => {
+            TrainingCluster::Join { player, prebattle } => {
+
+                let account_id = player.id;
+                let listed = training.is_listed(prebattle);
+                let name = GlobalName::Prebattle(prebattle).hub_name();
+                let joining =
+                    if listed {
+                        self.app.call_hosted_global(&name, &PrebattleCluster::Join { player })
+                    } else {
+                        Ok(false)
+                    };
+
+                match joining {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        info!(%account_id, %prebattle, "Refused a prebattle join: not listed, or closed");
+                        self.tell_join_failure(account_id, PrebattleJoinFailure::NotFound);
+                    }
+                    Err(e) => {
+                        warn!(%account_id, %prebattle, "Failed to have a player join a prebattle: {e}");
+                        self.tell_join_failure(account_id, PrebattleJoinFailure::NotFound);
+                    }
+                }
+
+            }
+            TrainingCluster::List { account_id, request_id, args } => {
                 match training.list(&args) {
                     Ok(data) => {
                         let mut courier = AccountCourier::new(&mut self.app);
@@ -3060,49 +3001,65 @@ impl BaseServer {
                     }
                 }
             }
-            TrainingCall::Listed(listing) => {
+            TrainingCluster::Listed { listing } => {
+                let id = listing.id;
+                let known = training.is_listed(id);
                 training.listed(listing);
+                if !known {
+                    self.follow_listed(id);
+                }
             }
-            TrainingCall::Closed { prebattle } => {
-                training.closed(prebattle);
+            TrainingCluster::Closed { prebattle } => {
+                self.unlist_prebattle(prebattle);
             }
         }
 
     }
 
-    /// Ask the hub to place a global of this name, hosted from this state on its least
-    /// loaded base app, see [`Self::host_global`]. What follows once placed comes with its
-    /// reply, see [`Self::prebattle_placed`] and [`Self::battle_placed`].
-    fn place_global(&mut self, name: GlobalName, app_state: Vec<u8>, pending: PendingPlacement) {
-        let global = GlobalState { name: name.hub_name(), app_state };
-        self.link.place(HostedState::Global(global), None, pending);
+    /// Be told if the prebattle of this id is lost, listed by the training global here: it
+    /// already may be, and is then no longer listed.
+    fn follow_listed(&mut self, id: EntityId) {
+        match self.app.follow_global(&GlobalName::Prebattle(id).hub_name()) {
+            Ok(true) => {}
+            Ok(false) => self.unlist_prebattle(id),
+            Err(e) => warn!(prebattle = %id, "Failed to follow a prebattle listed: {e}"),
+        }
     }
 
-    /// The hub answered the placement of the prebattle of this creator's account
-    /// id: its creator is told if none hosts it.
-    fn prebattle_placed(&mut self, creator_id: AccountId, placed: bool) {
+    /// The prebattle of this id closed, is lost, or couldn't be created, which its creator is
+    /// told: the training global no longer lists it, if hosted here.
+    fn unlist_prebattle(&mut self, id: EntityId) {
 
-        if placed {
-            return;
+        let Some(training) = &mut self.training else { return };
+
+        if let Some(creator_id) = training.closed(id) {
+            info!(%creator_id, prebattle = %id, "Refused a prebattle creation: no base app hosts it");
+            self.tell_join_failure(creator_id, PrebattleJoinFailure::CannotCreate);
         }
+        self.unfollow_global(GlobalName::Prebattle(id));
 
-        info!(%creator_id, "Refused a prebattle creation: no base app hosts it");
-        let failure = PrebattleJoinFailure::CannotCreate as u8;
+    }
+
+    /// Tell the player of this account id why it is in no prebattle.
+    fn tell_join_failure(&mut self, account_id: AccountId, failure: PrebattleJoinFailure) {
         let mut courier = AccountCourier::new(&mut self.app);
-        if let Err(e) = courier.call([creator_id], |account| account.onPrebattleJoinFailure(failure)) {
-            warn!(%creator_id, "Failed to refuse a prebattle creation: {e}");
+        if let Err(e) = courier.call([account_id], |account| account.onPrebattleJoinFailure(failure as u8)) {
+            warn!(%account_id, "Failed to tell a player why it is in no prebattle: {e}");
         }
-
     }
 
     /// A call to the prebattle of this id, if it hosts it, see [`Prebattle::call`]: the
     /// training global is told what changed, its battle due starts here, see
     /// [`Self::start_prebattle_battle`], and it closes once its creator is gone, see
     /// [`Self::close_prebattle`].
-    fn prebattle_call(&mut self, id: EntityId, call: PrebattleCall) {
+    fn prebattle_call(&mut self, id: EntityId, call: PrebattleCluster) {
 
         let Some(prebattle) = self.prebattles.get_mut(&id) else {
-            debug!(prebattle = %id, "Ignored a call to a prebattle: not hosted here");
+            if let PrebattleCluster::Create { prebattle_type, settings, creator } = call {
+                self.create_hosted_prebattle(id, prebattle_type, settings, creator);
+            } else {
+                debug!(prebattle = %id, "Ignored a call to a prebattle: not created");
+            }
             return;
         };
 
@@ -3125,8 +3082,29 @@ impl BaseServer {
 
     }
 
+    /// Create the prebattle of this id, hosted here, see [`Prebattle::create`]. It is over if it
+    /// can't be, the training global then telling its creator.
+    fn create_hosted_prebattle(&mut self, id: EntityId, prebattle_type: PrebattleType, settings: PrebattleSettings, creator: Player) {
+
+        let creator_id = creator.id;
+        let mut courier = AccountCourier::new(&mut self.app);
+        match Prebattle::create(&mut courier, id, prebattle_type, settings, creator) {
+            Ok(prebattle) => {
+                self.prebattles.insert(id, prebattle);
+                self.list_prebattle(id);
+                info!(prebattle = %id, creator = %creator_id, "Created a prebattle");
+            }
+            Err(e) => {
+                warn!(prebattle = %id, "Failed to create a prebattle: {e}");
+                self.end_global(GlobalName::Prebattle(id));
+                self.call_training(TrainingCluster::Closed { prebattle: id });
+            }
+        }
+
+    }
+
     /// Launch the battle of the prebattle of this id, placed on the least loaded base app,
-    /// see [`Self::place_global`], with its players ready and its bots, on its map,
+    /// see [`Self::place_battle`], with its players ready and its bots, on its map,
     /// drawn at random if that map or its gameplay isn't played in training rooms, which
     /// its players are told. The prebattle stays, its players in the battle away from it,
     /// see [`Prebattle::battle_started`].
@@ -3179,8 +3157,18 @@ impl BaseServer {
                 fighters: players.into_iter().collect(),
             },
         };
-        self.place_global(GlobalName::Battle(battle), placement.to_bytes(), PendingPlacement::Battle(pending));
+        self.place_battle(&placement, pending);
 
+    }
+
+    /// Ask the hub to place this battle on its least loaded base app, see
+    /// [`Self::host_battle`]. What follows comes with its reply, see [`Self::battle_placed`].
+    fn place_battle(&mut self, placement: &BattlePlacement, pending: PendingBattle) {
+        let global = GlobalState {
+            name: GlobalName::Battle(placement.id()).hub_name(),
+            app_state: placement.to_bytes(),
+        };
+        self.link.place(HostedState::Global(global), None, PendingPlacement::Battle(pending));
     }
 
     /// Close the prebattle of this id, its creator gone, see [`Prebattle::close`]: it is
@@ -3194,8 +3182,8 @@ impl BaseServer {
             warn!(prebattle = %id, "Failed to close a prebattle: {e}");
         }
 
-        self.drop_global(GlobalName::Prebattle(id));
-        self.call_global(GlobalName::Training, TrainingCall::Closed { prebattle: id }.to_bytes());
+        self.end_global(GlobalName::Prebattle(id));
+        self.call_training(TrainingCluster::Closed { prebattle: id });
         info!(prebattle = %id, "Closed a prebattle");
 
     }

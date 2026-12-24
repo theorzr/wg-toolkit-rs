@@ -43,7 +43,7 @@ pub enum Event {
     GlobalCall(GlobalCallEvent),
     /// A global hosted here is now on another base.
     GlobalMoved(GlobalMovedEvent),
-    /// A global that this base called or hosted is lost.
+    /// A global that this base called, followed or hosted is lost, or over.
     GlobalLost(GlobalLostEvent),
     /// A base of the cluster, maybe this one, called an account whose client is here.
     AccountCall(AccountCallEvent),

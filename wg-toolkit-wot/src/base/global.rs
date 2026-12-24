@@ -6,12 +6,12 @@
 //! ```text
 //!   random_queue     the players waiting for a random battle
 //!   training         the training prebattles' list, and their ids
-//!   prebattle:<id>   a prebattle, placed by `training` as it is created
+//!   prebattle:<id>   a prebattle, created by the first call to it, of `training`
 //!   battle:<id>      a battle, placed by its queue or its prebattle, see `battle`
 //! ```
 //!
-//! The base apps host the random queue among themselves, see [`App::call_global`]. The hub
-//! hosts the others, see `Message::Host` and `Message::Call`.
+//! The base apps host them among themselves, see [`App::call_global`], but for the battles,
+//! which the hub places, see `Message::Host`.
 //!
 //! Each kind is a module of the base app, `random_queue`, `training`, `prebattle` and
 //! `battle`, kept in a field of its own, a name only meeting the link or the app.
@@ -22,17 +22,20 @@
 //!
 //! A global tells the base app of each of its players that it joined or left it, see
 //! [`AccountCluster::Joined`], so that the base app knows which globals to tell when the
-//! player goes, and whom to keep while draining.
+//! player goes, and whom to keep while draining. It also follows them, see
+//! [`App::follow_global`]: the players here in one that is lost are out of it.
 //!
 //! [`AccountCluster::Joined`]: crate::game::schema::AccountCluster::Joined
 //! [`App::call_global`]: wgtk::app::base::App::call_global
+//! [`App::follow_global`]: wgtk::app::base::App::follow_global
 
 use std::io::{self, Read, Write};
+use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use wgtk::app::entity::EntityId;
 use wgtk::net::codec::SimpleCodec;
+use wgtk::app::entity::EntityId;
 
 use super::invalid_data;
 
@@ -120,6 +123,12 @@ impl GlobalName {
         }
     }
 
+}
+
+impl fmt::Display for GlobalName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.hub_name())
+    }
 }
 
 /// As its name, see [`GlobalName::hub_name`].

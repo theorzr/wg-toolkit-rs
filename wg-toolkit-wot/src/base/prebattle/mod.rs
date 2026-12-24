@@ -12,13 +12,12 @@
 //! while shown. Each prebattle has its chat, see [`chat`], where its members also give
 //! the server's commands, adding bots say.
 //!
-//! Each prebattle is a global of its own, `prebattle:<id>`, on the base app the hub
-//! picks by load, see the `global` module: created from its setup, see
-//! [`PrebattleSetup`], and called by its players' base apps, see [`PrebattleCall`]. When
-//! its base app drains, it moves whole to another one, see [`PrebattleState`]. Its
-//! players are known by their account id, and what they are told goes to their accounts
-//! wherever they are, see [`AccountCourier`]. It tells the `training` global what its
-//! kind's list shows of it, see [`PrebattleListing`].
+//! Each prebattle is a global of its own, `prebattle:<id>`, on the least loaded base app
+//! when it is created, see the `global` module: its first call creates it, and those of
+//! its players' base apps follow, see [`PrebattleCluster`]. When its base app drains, it
+//! moves whole to another one. Its players are known by their account id, and what they
+//! are told goes to their accounts wherever they are, see [`AccountCourier`]. It tells the
+//! `training` global what its kind's list shows of it, see [`PrebattleListing`].
 //!
 //! Its members are players, or bots of ours that the battle gets as they are. Once its
 //! creator sets both teams ready, its battle starts with the members assigned and
@@ -26,19 +25,20 @@
 //! battle are away from it, and come back to it with their new account, see
 //! [`Prebattle::rejoin`].
 
+pub mod cluster;
 mod chat;
-mod call;
 
 use std::time::{SystemTime, UNIX_EPOCH};
+use std::io::{self, Read, Write};
 use std::collections::HashMap;
-use std::io;
 
-use serde::{Deserialize, Serialize};
+use tracing::{info, warn};
 use bitflags::bitflags;
-use tracing::info;
 
 use wgtk::pickle::{self, Value as PickleValue};
 use wgtk::app::entity::{Bytes, EntityId};
+use wgtk::{enum_codec, struct_codec};
+use wgtk::net::codec::SimpleCodec;
 use wgtk::res::fs::ResFilesystem;
 use wgtk::db::AccountId;
 
@@ -46,9 +46,9 @@ use crate::base::battle::{ArenaBonusType, ArenaGuiType, PlacedBot, PlacedLineup,
 use crate::base::messenger::{ChatAction, BROADCAST_UNIT_MESSAGE};
 use crate::base::chat_command::{ChatCommand, ChatCommandLine};
 use crate::game::account_command::{RES_FAILURE, RES_SUCCESS};
-use crate::base::courier::AccountCourier;
 use crate::game::item_descr::VehicleDescr;
 use crate::base::garage::role::PlayerRole;
+use crate::base::courier::AccountCourier;
 use crate::base::garage::player::Player;
 use crate::game::item_def::VehicleDef;
 use crate::base::account_entity_id;
@@ -56,9 +56,9 @@ use crate::game::schema;
 
 use super::global::GlobalName;
 
+use cluster::PrebattleCluster;
 use chat::PrebattleChat;
 
-pub use call::{PrebattleCall, PrebattleSetup, PrebattleState};
 
 
 /// How many players a training room's team fights with at most. Our choice: the random
@@ -80,141 +80,173 @@ const COMMANDS: [ChatCommand; 1] = [
 /// How the `/bot` chat command is written, told to those writing it wrong.
 const BOT_COMMAND_USAGE: &str = "Usage: /bot add <team> [<nation>:<name>]";
 
-/// A prebattle.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Prebattle {
-    /// Its id, the client's prebattle id.
-    pub id: EntityId,
-    /// Its kind.
-    pub prebattle_type: PrebattleType,
-    /// What its creator chose for it.
-    pub settings: PrebattleSettings,
-    /// When it was created, in seconds since the Unix epoch.
-    pub created: f64,
-    /// Its creator's player.
-    pub creator: Player,
-    /// Those in it, its creator first.
-    pub members: Vec<PrebattleMember>,
-    /// Each team's state, team one's first.
-    team_states: [PrebattleTeamState; 2],
-    /// The number the next bot added is named after.
-    next_bot: u32,
-    /// Its chat.
-    chat: PrebattleChat,
+struct_codec! {
+    /// A prebattle.
+    #[derive(Debug, Clone)]
+    pub struct Prebattle {
+        /// Its id, the client's prebattle id.
+        pub id: EntityId,
+        /// Its kind.
+        pub prebattle_type: PrebattleType,
+        /// What its creator chose for it.
+        pub settings: PrebattleSettings,
+        /// When it was created, in seconds since the Unix epoch.
+        pub created: f64,
+        /// Its creator's player.
+        pub creator: Player,
+        /// Those in it, its creator first.
+        pub members: Vec<PrebattleMember>,
+        /// Each team's state, team one's first.
+        team_states: [PrebattleTeamState; 2],
+        /// The number the next bot added is named after.
+        next_bot: u32,
+        /// Its chat.
+        chat: PrebattleChat,
+    }
 }
 
-/// A kind of prebattle, numbered as the client's `PREBATTLE_TYPE`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum PrebattleType {
-    /// A training room.
-    Training = 2,
+enum_codec! {
+    /// A kind of prebattle, numbered as the client's `PREBATTLE_TYPE`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum PrebattleType {
+        /// A training room.
+        Training = 2,
+    }
 }
 
-/// What a prebattle's creator chose for it.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PrebattleSettings {
-    /// Its map, an arena type id.
-    pub arena_type_id: i32,
-    /// How long its battles last, in seconds.
-    pub round_length: i32,
-    /// Whether anyone may join it, rather than only those invited.
-    pub opened: bool,
-    /// Its creator's comment, shown in its kind's list.
-    pub comment: String,
-    /// The voice channels of its battles.
-    pub arena_voip: PrebattleArenaVoip,
+struct_codec! {
+    /// What a prebattle's creator chose for it.
+    #[derive(Debug, Clone)]
+    pub struct PrebattleSettings {
+        /// Its map, an arena type id.
+        pub arena_type_id: i32,
+        /// How long its battles last, in seconds.
+        pub round_length: i32,
+        /// Whether anyone may join it, rather than only those invited.
+        pub opened: bool,
+        /// Its creator's comment, shown in its kind's list.
+        pub comment: String,
+        /// The voice channels of its battles.
+        pub arena_voip: PrebattleArenaVoip,
+    }
 }
 
-/// The voice channels of a prebattle's battles, numbered as the client's training room
-/// shows them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub enum PrebattleArenaVoip {
-    /// One channel for both teams.
-    #[default]
-    Common = 0,
-    /// A channel for each team.
-    Separate = 1,
+enum_codec! {
+    /// The voice channels of a prebattle's battles, numbered as the client's training room
+    /// shows them.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    pub enum PrebattleArenaVoip {
+        /// One channel for both teams.
+        #[default]
+        Common = 0,
+        /// A channel for each team.
+        Separate = 1,
+    }
 }
 
-/// A change of one of a prebattle's settings, each by its `CMD_PRB_CH_*` command.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub enum PrebattleSettingChange {
-    /// Its map, an arena type id.
-    Arena(i32),
-    /// How long its battles last, in seconds.
-    RoundLength(i32),
-    /// Whether anyone may join it.
-    Opened(bool),
-    /// Its creator's comment.
-    Comment(String),
-    /// The voice channels of its battles.
-    ArenaVoip(PrebattleArenaVoip),
+enum_codec! {
+    /// A change of one of a prebattle's settings, each by its `CMD_PRB_CH_*` command.
+    #[derive(Debug, Clone)]
+    pub enum PrebattleSettingChange {
+        /// Its map.
+        Arena {
+            /// The arena type id.
+            arena_type_id: i32,
+        },
+        /// How long its battles last.
+        RoundLength {
+            /// How long, in seconds.
+            round_length: i32,
+        },
+        /// Whether anyone may join it.
+        Opened {
+            /// Whether anyone may.
+            opened: bool,
+        },
+        /// Its creator's comment.
+        Comment {
+            /// The comment.
+            comment: String,
+        },
+        /// The voice channels of its battles.
+        ArenaVoip {
+            /// The voice channels.
+            arena_voip: PrebattleArenaVoip,
+        },
+    }
 }
 
-/// A command of a member on its prebattle.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub enum PrebattleCommand {
-    /// It is ready to fight with a vehicle.
-    Ready {
-        /// The vehicle's inventory id.
-        vehicle_id: i64,
-        /// The vehicle's descriptor.
-        vehicle_descr: Vec<u8>,
-    },
-    /// It is no longer ready, keeping its vehicle.
-    NotReady,
-    /// Put a member in a roster.
-    Assign {
-        /// The member's id.
-        member: EntityId,
-        /// Where to put it.
-        roster: PrebattleRoster,
-    },
-    /// Swap the teams, each member going to the other team.
-    SwapTeams,
-    /// Kick out a member.
-    Kick {
-        /// The member's id.
-        member: EntityId,
-    },
-    /// Change one of its settings.
-    ChangeSetting(PrebattleSettingChange),
-    /// Set a team ready to fight, its battle starting once both are.
-    TeamReady {
-        /// The team.
-        team: Team,
-    },
-    /// Set a team no longer ready.
-    TeamNotReady {
-        /// The team.
-        team: Team,
-    },
+enum_codec! {
+    /// A command of a member on its prebattle.
+    #[derive(Debug, Clone)]
+    pub enum PrebattleCommand {
+        /// It is ready to fight with a vehicle.
+        Ready {
+            /// The vehicle's inventory id.
+            vehicle_id: i64,
+            /// The vehicle's descriptor.
+            vehicle_descr: Vec<u8>,
+        },
+        /// It is no longer ready, keeping its vehicle.
+        NotReady,
+        /// Put a member in a roster.
+        Assign {
+            /// The member's id.
+            member: EntityId,
+            /// Where to put it.
+            roster: PrebattleRoster,
+        },
+        /// Swap the teams, each member going to the other team.
+        SwapTeams,
+        /// Kick out a member.
+        Kick {
+            /// The member's id.
+            member: EntityId,
+        },
+        /// Change one of its settings.
+        ChangeSetting {
+            /// The change.
+            change: PrebattleSettingChange,
+        },
+        /// Set a team ready to fight, its battle starting once both are.
+        TeamReady {
+            /// The team.
+            team: Team,
+        },
+        /// Set a team no longer ready.
+        TeamNotReady {
+            /// The team.
+            team: Team,
+        },
+    }
 }
 
-/// What a prebattle's kind's list shows of it, see [`Prebattle::listing`], as it tells
-/// the `training` global after every change.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PrebattleListing {
-    /// Its id.
-    id: EntityId,
-    /// Its kind.
-    prebattle_type: PrebattleType,
-    /// Whether anyone may join it.
-    opened: bool,
-    /// How many members it has.
-    members: usize,
-    /// Its creator's name.
-    creator_name: String,
-    /// Its creator's account id.
-    creator_id: AccountId,
-    /// When it was created, in seconds since the Unix epoch.
-    created: f64,
-    /// Its creator's comment.
-    comment: String,
-    /// Its map, an arena type id.
-    arena_type_id: i32,
-    /// How long its battles last, in seconds.
-    round_length: i32,
+struct_codec! {
+    /// What a prebattle's kind's list shows of it, see [`Prebattle::listing`], as it tells
+    /// the `training` global after every change.
+    #[derive(Debug, Clone)]
+    pub struct PrebattleListing {
+        /// Its id.
+        pub id: EntityId,
+        /// Its kind.
+        pub prebattle_type: PrebattleType,
+        /// Whether anyone may join it.
+        pub opened: bool,
+        /// How many members it has.
+        pub members: u32,
+        /// Its creator's name.
+        pub creator_name: String,
+        /// Its creator's account id.
+        pub creator_id: AccountId,
+        /// When it was created, in seconds since the Unix epoch.
+        pub created: f64,
+        /// Its creator's comment.
+        pub comment: String,
+        /// Its map, an arena type id.
+        pub arena_type_id: i32,
+        /// How long its battles last, in seconds.
+        pub round_length: i32,
+    }
 }
 
 /// What follows a call to a prebattle, see [`Prebattle::call`].
@@ -241,50 +273,56 @@ pub enum PrebattleCommandOutcome {
     Refused(&'static str),
 }
 
-/// A member of a prebattle, a player or a bot.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PrebattleMember {
-    /// Its id in the prebattle: its account's, or one spared for a bot.
-    pub id: EntityId,
-    /// Who plays it.
-    pub control: PrebattleMemberControl,
-    /// Its player, a bot's being its own name and its id as account id.
-    pub player: Player,
-    /// Where it is in the prebattle.
-    pub roster: PrebattleRoster,
-    /// Its state in the prebattle.
-    pub state: PrebattleAccountState,
-    /// What it may do in the prebattle.
-    pub roles: PrebattleRoles,
-    /// When it joined, in seconds since the Unix epoch.
-    pub joined: f64,
-    /// The inventory id of the vehicle it readied with last, if any.
-    pub vehicle_id: Option<i64>,
-    /// That vehicle's descriptor, empty without one.
-    pub vehicle_descr: Vec<u8>,
+struct_codec! {
+    /// A member of a prebattle, a player or a bot.
+    #[derive(Debug, Clone)]
+    pub struct PrebattleMember {
+        /// Its id in the prebattle: its account's, or one spared for a bot.
+        pub id: EntityId,
+        /// Who plays it.
+        pub control: PrebattleMemberControl,
+        /// Its player, a bot's being its own name and its id as account id.
+        pub player: Player,
+        /// Where it is in the prebattle.
+        pub roster: PrebattleRoster,
+        /// Its state in the prebattle.
+        pub state: PrebattleAccountState,
+        /// What it may do in the prebattle.
+        pub roles: PrebattleRoles,
+        /// When it joined, in seconds since the Unix epoch.
+        pub joined: f64,
+        /// The inventory id of the vehicle it readied with last, if any.
+        pub vehicle_id: Option<i64>,
+        /// That vehicle's descriptor, empty without one.
+        pub vehicle_descr: Vec<u8>,
+    }
 }
 
-/// Who plays a prebattle's member.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum PrebattleMemberControl {
-    /// A player, on its account, wherever it is: the member's id is its account's
-    /// entity id, see [`account_entity_id`].
-    Player,
-    /// A player away in the prebattle's battle, its account gone with its switch to it,
-    /// until it comes back, see [`Prebattle::rejoin`].
-    InBattle,
-    /// A bot of ours, ready in its vehicle.
-    Bot,
+enum_codec! {
+    /// Who plays a prebattle's member.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum PrebattleMemberControl {
+        /// A player, on its account, wherever it is: the member's id is its account's
+        /// entity id, see [`account_entity_id`].
+        Player,
+        /// A player away in the prebattle's battle, its account gone with its switch to it,
+        /// until it comes back, see [`Prebattle::rejoin`].
+        InBattle,
+        /// A bot of ours, ready in its vehicle.
+        Bot,
+    }
 }
 
-/// Where a member is in a prebattle: its team, and whether assigned to it or only
-/// waiting, unassigned, with the prebattle's other players.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PrebattleRoster {
-    /// Its team.
-    pub team: Team,
-    /// Whether it is assigned to its team, set to fight in it.
-    pub assigned: bool,
+struct_codec! {
+    /// Where a member is in a prebattle: its team, and whether assigned to it or only
+    /// waiting, unassigned, with the prebattle's other players.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct PrebattleRoster {
+        /// Its team.
+        pub team: Team,
+        /// Whether it is assigned to its team, set to fight in it.
+        pub assigned: bool,
+    }
 }
 
 /// What a client's prebattle is told by `updatePrebattle`, numbered as the client's
@@ -309,13 +347,15 @@ pub enum PrebattleUpdate {
     Setting = 8,
 }
 
-/// A prebattle team's state, numbered as the client's `PREBATTLE_TEAM_STATE`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum PrebattleTeamState {
-    /// Not set ready.
-    NotReady = 1,
-    /// Set ready, waiting for its battle.
-    Ready = 2,
+enum_codec! {
+    /// A prebattle team's state, numbered as the client's `PREBATTLE_TEAM_STATE`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum PrebattleTeamState {
+        /// Not set ready.
+        NotReady = 1,
+        /// Set ready, waiting for its battle.
+        Ready = 2,
+    }
 }
 
 /// Why a player could not join a prebattle, numbered as the client's `JOIN_FAILURE`.
@@ -342,7 +382,7 @@ bitflags! {
 
     /// A member's state in a prebattle, numbered as the client's
     /// `PREBATTLE_ACCOUNT_STATE`.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub struct PrebattleAccountState: u8 {
         /// Not ready to fight.
         const NOT_READY = 1;
@@ -353,7 +393,7 @@ bitflags! {
     }
 
     /// What a member may do in a prebattle, numbered as the client's `PREBATTLE_ROLE`.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub struct PrebattleRoles: u32 {
         /// Set team one ready, starting the battle once both are.
         const TEAM_READY_1 = 1;
@@ -403,19 +443,49 @@ bitflags! {
 
 }
 
+/// As its flags, between base apps.
+impl SimpleCodec for PrebattleAccountState {
+
+    fn write(&self, write: &mut dyn Write) -> io::Result<()> {
+        SimpleCodec::write(&self.bits(), write)
+    }
+
+    fn read(read: &mut dyn Read) -> io::Result<Self> {
+        SimpleCodec::read(read).map(Self::from_bits_truncate)
+    }
+
+}
+
+/// As its flags, between base apps.
+impl SimpleCodec for PrebattleRoles {
+
+    fn write(&self, write: &mut dyn Write) -> io::Result<()> {
+        SimpleCodec::write(&self.bits(), write)
+    }
+
+    fn read(read: &mut dyn Read) -> io::Result<Self> {
+        SimpleCodec::read(read).map(Self::from_bits_truncate)
+    }
+
+}
+
 impl Prebattle {
 
-    /// A prebattle that a player creates from its account, from its setup: the player is
-    /// in it, where its kind puts its creator, and told so.
-    pub fn create(courier: &mut AccountCourier<'_>, setup: &PrebattleSetup) -> io::Result<Self> {
+    /// The prebattle of this id and kind that a player creates from its account, with the
+    /// settings it chose: the player is in it, where its kind puts its creator, and told so.
+    pub fn create(
+        courier: &mut AccountCourier<'_>,
+        id: EntityId,
+        prebattle_type: PrebattleType,
+        settings: PrebattleSettings,
+        creator: Player,
+    ) -> io::Result<Self> {
 
         let now = unix_now();
-        let prebattle_type = setup.prebattle_type();
-        let creator = setup.creator().clone();
         let mut prebattle = Self {
-            id: setup.id(),
+            id,
             prebattle_type,
-            settings: setup.settings().clone(),
+            settings,
             created: now,
             creator: creator.clone(),
             members: Vec::new(),
@@ -513,7 +583,7 @@ impl Prebattle {
             id: self.id,
             prebattle_type: self.prebattle_type,
             opened: self.settings.opened,
-            members: self.members.len(),
+            members: self.members.len() as u32,
             creator_name: self.creator.name.clone(),
             creator_id: self.creator.id,
             created: self.created,
@@ -523,26 +593,30 @@ impl Prebattle {
         }
     }
 
-    /// A call from the base app of one of its players, see [`PrebattleCall`], answered
+    /// A call from the base app of one of its players, see [`PrebattleCluster`], answered
     /// here. What follows it.
     pub fn call(
         &mut self,
         courier: &mut AccountCourier<'_>,
         fs: &ResFilesystem,
-        call: PrebattleCall,
+        call: PrebattleCluster,
     ) -> io::Result<PrebattleCallOutcome> {
         match call {
-            PrebattleCall::Join { player } => self.join_call(courier, player),
-            PrebattleCall::Leave { account_id } => self.leave_call(courier, account_id),
-            PrebattleCall::Command { account_id, request_id, command } => {
+            PrebattleCluster::Create { .. } => {
+                warn!(prebattle = %self.id, "Ignored the creation of a prebattle: it exists");
+                Ok(PrebattleCallOutcome::Done)
+            }
+            PrebattleCluster::Join { player } => self.join_call(courier, player),
+            PrebattleCluster::Leave { account_id } => self.leave_call(courier, account_id),
+            PrebattleCluster::Command { account_id, request_id, command } => {
                 self.command_call(courier, account_id, request_id, command)
             }
-            PrebattleCall::Chat { account_id, request_id, text } => {
+            PrebattleCluster::Chat { account_id, request_id, text } => {
                 self.chat(courier, fs, account_id, request_id, text)?;
                 Ok(PrebattleCallOutcome::Done)
             }
-            PrebattleCall::Back { account_id } => self.back_call(courier, account_id),
-            PrebattleCall::Gone { account_id } => self.gone_call(courier, account_id),
+            PrebattleCluster::Back { account_id } => self.back_call(courier, account_id),
+            PrebattleCluster::Gone { account_id } => self.gone_call(courier, account_id),
         }
     }
 
@@ -704,7 +778,7 @@ impl Prebattle {
             PrebattleCommand::Assign { member, roster } => self.assign(courier, account_id, roles, member, roster),
             PrebattleCommand::SwapTeams => self.swap_teams(courier, roles),
             PrebattleCommand::Kick { member } => self.kick(courier, account_id, roles, member),
-            PrebattleCommand::ChangeSetting(change) => self.change_setting(courier, roles, change),
+            PrebattleCommand::ChangeSetting { change } => self.change_setting(courier, roles, change),
             PrebattleCommand::TeamReady { team } => self.team_ready(roles, team),
             PrebattleCommand::TeamNotReady { team } => self.team_not_ready(roles, team),
         }
@@ -1381,22 +1455,22 @@ impl PrebattleSettingChange {
     /// The role a member needs to make the change.
     fn needed_role(&self) -> PrebattleRoles {
         match self {
-            Self::Arena(_) |
-            Self::RoundLength(_) => PrebattleRoles::CHANGE_ARENA,
-            Self::Opened(_) => PrebattleRoles::OPEN_CLOSE,
-            Self::Comment(_) => PrebattleRoles::CHANGE_COMMENT,
-            Self::ArenaVoip(_) => PrebattleRoles::CHANGE_ARENA_VOIP,
+            Self::Arena { .. } |
+            Self::RoundLength { .. } => PrebattleRoles::CHANGE_ARENA,
+            Self::Opened { .. } => PrebattleRoles::OPEN_CLOSE,
+            Self::Comment { .. } => PrebattleRoles::CHANGE_COMMENT,
+            Self::ArenaVoip { .. } => PrebattleRoles::CHANGE_ARENA_VOIP,
         }
     }
 
     /// The changed setting, as the client's prebattle reads it: `(name, value)`.
     fn entry(&self) -> PickleValue {
         let (name, value) = match self {
-            Self::Arena(arena_type_id) => ("arenaTypeID", PickleValue::from(*arena_type_id)),
-            Self::RoundLength(round_length) => ("roundLength", PickleValue::from(*round_length)),
-            Self::Opened(opened) => ("isOpened", PickleValue::Bool(*opened)),
-            Self::Comment(comment) => ("comment", PickleValue::from(comment.as_str())),
-            Self::ArenaVoip(arena_voip) => ("arenaVoipChannels", PickleValue::I64(*arena_voip as i64)),
+            Self::Arena { arena_type_id } => ("arenaTypeID", PickleValue::from(*arena_type_id)),
+            Self::RoundLength { round_length } => ("roundLength", PickleValue::from(*round_length)),
+            Self::Opened { opened } => ("isOpened", PickleValue::Bool(*opened)),
+            Self::Comment { comment } => ("comment", PickleValue::from(comment.as_str())),
+            Self::ArenaVoip { arena_voip } => ("arenaVoipChannels", PickleValue::I64(*arena_voip as i64)),
         };
         PickleValue::Tuple(vec![PickleValue::from(name), value])
     }
@@ -1404,11 +1478,11 @@ impl PrebattleSettingChange {
     /// Make the change in these settings.
     fn apply(self, settings: &mut PrebattleSettings) {
         match self {
-            Self::Arena(arena_type_id) => settings.arena_type_id = arena_type_id,
-            Self::RoundLength(round_length) => settings.round_length = round_length,
-            Self::Opened(opened) => settings.opened = opened,
-            Self::Comment(comment) => settings.comment = comment,
-            Self::ArenaVoip(arena_voip) => settings.arena_voip = arena_voip,
+            Self::Arena { arena_type_id } => settings.arena_type_id = arena_type_id,
+            Self::RoundLength { round_length } => settings.round_length = round_length,
+            Self::Opened { opened } => settings.opened = opened,
+            Self::Comment { comment } => settings.comment = comment,
+            Self::ArenaVoip { arena_voip } => settings.arena_voip = arena_voip,
         }
     }
 
@@ -1416,23 +1490,13 @@ impl PrebattleSettingChange {
 
 impl PrebattleListing {
 
-    /// Its prebattle's id.
-    pub fn id(&self) -> EntityId {
-        self.id
-    }
-
-    /// Its prebattle's kind.
-    pub fn prebattle_type(&self) -> PrebattleType {
-        self.prebattle_type
-    }
-
     /// Its entry in its kind's list: `(created, id, info)`, the info by the client's
     /// `PREBATTLE_CACHE_KEY`.
     pub fn list_entry(&self) -> PickleValue {
         let info = PickleValue::Dict([
             (1, PickleValue::I64(self.prebattle_type as i64)),
             (2, PickleValue::Bool(self.opened)),
-            (5, PickleValue::I64(self.members as i64)),
+            (5, PickleValue::from(self.members)),
             (6, PickleValue::from(self.creator_name.as_str())),
             (7, PickleValue::F64(self.created)),
             (9, PickleValue::from(self.comment.as_str())),
@@ -1618,12 +1682,14 @@ mod tests {
             chat: PrebattleChat::default(),
         };
 
-        let bytes = PrebattleState::Moved(prebattle).to_bytes();
-        let state = PrebattleState::from_bytes(&bytes).unwrap();
-        assert_eq!(state.id(), EntityId(7));
-        assert_eq!(state.to_bytes(), bytes);
+        let mut data = Vec::new();
+        prebattle.write(&mut data).unwrap();
+        let moved = Prebattle::read(&mut &data[..]).unwrap();
+        let mut moved_data = Vec::new();
+        moved.write(&mut moved_data).unwrap();
+        assert_eq!(moved_data, data);
+        assert_eq!(moved.id, EntityId(7));
 
-        let PrebattleState::Moved(moved) = state else { panic!("not moved") };
         assert!(moved.is_away(AccountId(4)) && !moved.is_away(AccountId(5)));
         assert_eq!(moved.members[0].roles, PrebattleRoles::TRAINING_CREATOR);
         assert_eq!(moved.team_states, [PrebattleTeamState::Ready, PrebattleTeamState::NotReady]);

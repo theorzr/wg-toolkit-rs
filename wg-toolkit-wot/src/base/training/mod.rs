@@ -1,41 +1,47 @@
 //! The `training` global: the list of the training prebattles of the cluster, and their
 //! ids, each prebattle being a global of its own, see the `prebattle` module. What the
-//! players ask of it goes to it as a [`TrainingCall`], through the hub, which
-//! hosts it on its least loaded base app at the first call:
+//! players ask of it goes to it as a [`TrainingCluster`], from base app to base app, the
+//! least loaded one hosting it at the first call, see [`App::call_global`]:
 //!
 //! ```text
-//!   player's base app           hub                training's base app
-//!   Create, Join, List    ->    Call         ->    Training
-//!                                 "training"         creates a prebattle by placing
-//!                                                    its global, forwards a join
+//!   player's base app                              training's base app
+//!   Create, Join, List    ->    call_global  ->    Training
+//!                                 "training"         creates a prebattle with the first
+//!                                                    call to its global, forwards a join
 //!   prebattle's base app
-//!   Listed, Closed        ->    Call         ->      its list kept up to date
+//!   Listed, Closed        ->    call_global  ->      its list kept up to date
 //! ```
+//!
+//! It is told of the prebattles lost, see [`App::follow_global`]: they are no longer listed,
+//! and one lost before it was ever listed couldn't be created, which its creator is told.
 //!
 //! A draining base app moves the global to another one with its list. If no other one takes
 //! it, it keeps it, or drops it once its list is empty, the next call then hosting it again.
+//!
+//! [`TrainingCluster`]: cluster::TrainingCluster
+//! [`App::call_global`]: wgtk::app::base::App::call_global
+//! [`App::follow_global`]: wgtk::app::base::App::follow_global
 
-mod call;
+pub mod cluster;
 mod request;
 
 use std::collections::HashMap;
 use std::io;
 
 use rsa::rand_core::OsRng;
-use serde::{Deserialize, Serialize};
 use rand::Rng;
 
 use wgtk::pickle::Value as PickleValue;
 use wgtk::app::entity::EntityId;
+use wgtk::db::AccountId;
 
-use crate::base::garage::player::Player;
 use crate::base::garage::account;
-use crate::base::invalid_data;
 
-use super::prebattle::{PrebattleListing, PrebattleSettings, PrebattleSetup, PrebattleType};
+use super::prebattle::{PrebattleListing, PrebattleType};
+
+use cluster::TrainingState;
 
 pub use request::TrainingRequests;
-pub use call::TrainingCall;
 
 
 /// What the ids of the prebattles are below, drawn at random: a list hosted again
@@ -46,34 +52,31 @@ const MAX_PREBATTLE_ID: u32 = 0x4000_0000;
 
 /// The training prebattles' list, on the base app hosting the global, see the module's
 /// documentation.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Default)]
 pub struct Training {
     /// What the list shows of each prebattle, by id, as each tells it.
     listings: HashMap<EntityId, PrebattleListing>,
+    /// The account id of the creator of each prebattle that didn't tell what the list shows of
+    /// it yet, by the prebattle's id.
+    creators: HashMap<EntityId, AccountId>,
 }
 
 impl Training {
 
-    /// The global with an empty list.
-    pub fn new() -> Self {
-        Self {
-            listings: HashMap::new(),
+    /// The list in this state, moved from the draining base app that hosted it.
+    pub fn from_state(state: TrainingState) -> Self {
+        let mut training = Self::default();
+        for listing in state.listings {
+            training.listed(listing);
         }
+        training
     }
 
-    /// Read the global from its state: empty when a call has it hosted, else its list,
-    /// moved from the draining base app that hosted it.
-    pub fn from_bytes(data: &[u8]) -> io::Result<Self> {
-        if data.is_empty() {
-            Ok(Self::new())
-        } else {
-            serde_json::from_slice(data).map_err(|e| invalid_data(&format!("Invalid training state: {e}")))
+    /// Its state, to move it to another base app.
+    pub fn state(&self) -> TrainingState {
+        TrainingState {
+            listings: self.listings.values().cloned().collect(),
         }
-    }
-
-    /// Its bytes, as its global's state.
-    pub fn to_bytes(&self) -> Vec<u8> {
-        serde_json::to_vec(self).expect("a training state is always written")
     }
 
     /// Whether its list is empty.
@@ -81,11 +84,21 @@ impl Training {
         self.listings.is_empty()
     }
 
-    /// The setup of the training prebattle the player creates with these settings, of
-    /// a random id, its global to be placed from it.
-    pub fn create(&self, player: Player, settings: PrebattleSettings) -> PrebattleSetup {
+    /// Whether some prebattles are being created, their creators to be told if they can't be.
+    pub fn is_creating(&self) -> bool {
+        !self.creators.is_empty()
+    }
+
+    /// The ids of the prebattles listed.
+    pub fn ids(&self) -> Vec<EntityId> {
+        self.listings.keys().copied().collect()
+    }
+
+    /// The random id of a prebattle that the player of this account id creates.
+    pub fn create(&mut self, creator_id: AccountId) -> EntityId {
         let id = EntityId(OsRng.gen_range(1..MAX_PREBATTLE_ID));
-        PrebattleSetup::new(id, PrebattleType::Training, settings, player)
+        self.creators.insert(id, creator_id);
+        id
     }
 
     /// Whether the prebattle of this id is listed.
@@ -100,7 +113,7 @@ impl Training {
         let prebattle_type = args.first().copied().unwrap_or_default();
         let wanted_type = PrebattleType::from_wire(prebattle_type.into());
         let entries = self.listings.values()
-            .filter(|listing| Some(listing.prebattle_type()) == wanted_type)
+            .filter(|listing| Some(listing.prebattle_type) == wanted_type)
             .map(PrebattleListing::list_entry)
             .collect::<Vec<_>>();
 
@@ -115,12 +128,58 @@ impl Training {
 
     /// What the list shows of a prebattle changed.
     pub fn listed(&mut self, listing: PrebattleListing) {
-        self.listings.insert(listing.id(), listing);
+        self.creators.remove(&listing.id);
+        self.listings.insert(listing.id, listing);
     }
 
-    /// The prebattle of this id closed, or couldn't be placed.
-    pub fn closed(&mut self, id: EntityId) {
+    /// The prebattle of this id closed, or is lost. The account id of its creator, if it was
+    /// still being created.
+    pub fn closed(&mut self, id: EntityId) -> Option<AccountId> {
         self.listings.remove(&id);
+        self.creators.remove(&id)
+    }
+
+}
+
+
+#[cfg(test)]
+mod tests {
+
+    use wgtk::net::codec::SimpleCodec;
+
+    use super::*;
+
+    /// The creator of a prebattle is known until the prebattle is listed, and the list moves
+    /// whole.
+    #[test]
+    fn listed_prebattles() {
+
+        let mut training = Training::default();
+        let refused = training.create(AccountId(4));
+        let created = training.create(AccountId(5));
+        training.listed(PrebattleListing {
+            id: created,
+            prebattle_type: PrebattleType::Training,
+            opened: true,
+            members: 1,
+            creator_name: "Creator".to_string(),
+            creator_id: AccountId(5),
+            created: 1766533326.5,
+            comment: String::new(),
+            arena_type_id: 23,
+            round_length: 900,
+        });
+        assert!(training.is_creating() && training.is_listed(created) && !training.is_listed(refused));
+        assert_eq!(training.closed(refused), Some(AccountId(4)));
+        assert!(!training.is_creating());
+
+        let mut data = Vec::new();
+        training.state().write(&mut data).unwrap();
+        let mut moved = Training::from_state(TrainingState::read(&mut &data[..]).unwrap());
+        assert_eq!(moved.ids(), [created]);
+        assert_eq!(moved.closed(created), None);
+        assert!(moved.is_empty());
+
     }
 
 }

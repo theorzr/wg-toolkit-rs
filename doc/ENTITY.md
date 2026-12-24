@@ -173,7 +173,7 @@ Two related concepts, both parsed in `wg-toolkit-cli/src/bootstrap/`:
 ### Properties: components are inlined, in declaration order
 
 Each interface (whether the entity's own or a component's) becomes a plain data struct via
-`__struct_simple_codec!` in `interface.rs` (e.g. `Wheels`, `VehicleObserver`,
+`struct_codec!` in `interface.rs` (e.g. `Wheels`, `VehicleObserver`,
 `Perks_Vehicle`). An entity's own struct in `entity.rs` embeds each implemented interface as
 a single field, named `i_<InterfaceName>`, placed *before* the entity's own directly
 declared properties:

@@ -30,6 +30,10 @@ pub trait Codec<C: ?Sized>: Sized {
 
 /// Alternate trait to [`Codec`] without config value, automatically implementing the
 /// [`Codec`] trait for any implementor, therefore it's not possible to impl both.
+/// [`struct_codec!`] and [`enum_codec!`] implement it.
+///
+/// [`struct_codec!`]: crate::struct_codec
+/// [`enum_codec!`]: crate::enum_codec
 pub trait SimpleCodec: Sized {
     
     /// Write the data onto the given writer.
@@ -82,6 +86,21 @@ impl SimpleCodec for String {
 
 }
 
+impl<const LEN: usize, C: ?Sized, D: Codec<C>> Codec<C> for [D; LEN] {
+
+    fn write(&self, write: &mut dyn Write, config: &C) -> io::Result<()> {
+        for comp in self {
+            comp.write(&mut *write, config)?;
+        }
+        Ok(())
+    }
+
+    fn read(read: &mut dyn Read, config: &C) -> io::Result<Self> {
+        <Box<Self> as Codec<C>>::read(read, config).map(|array| *array)
+    }
+
+}
+
 impl<const LEN: usize, C: ?Sized, D: Codec<C>> Codec<C> for Box<[D; LEN]> {
 
     fn write(&self, write: &mut dyn Write, config: &C) -> io::Result<()> {
@@ -106,6 +125,27 @@ impl<const LEN: usize, C: ?Sized, D: Codec<C>> Codec<C> for Box<[D; LEN]> {
 
     }
     
+}
+
+/// Whether there is a value, then that value.
+impl<C: ?Sized, D: Codec<C>> Codec<C> for Option<D> {
+
+    fn write(&self, write: &mut dyn Write, config: &C) -> io::Result<()> {
+        write.write_bool(self.is_some())?;
+        if let Some(value) = self {
+            value.write(&mut *write, config)?;
+        }
+        Ok(())
+    }
+
+    fn read(read: &mut dyn Read, config: &C) -> io::Result<Self> {
+        if read.read_bool()? {
+            D::read(read, config).map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+
 }
 
 impl<C: ?Sized, D: Codec<C>> Codec<C> for Vec<D> {
@@ -400,39 +440,222 @@ impl Codec<Ty> for Value {
 
 }
 
-/// This macro can be used to create simple aggregation of structures with all fields of
-/// type [`Codec<()>`], the structure is both defined and trait is implemented.
+/// Define an enumeration and implement [`SimpleCodec`] for it: it is written as the index of its
+/// variant, on one byte, whatever number that variant is given, then the fields of that variant
+/// in order.
+///
+/// ```
+/// use wgtk::enum_codec;
+/// use wgtk::net::codec::SimpleCodec;
+///
+/// enum_codec! {
+///     /// An order given to a player.
+///     #[derive(Debug, PartialEq)]
+///     pub enum Order {
+///         /// Stop there.
+///         Stop,
+///         /// Go somewhere.
+///         Go {
+///             /// Where to.
+///             x: u16,
+///             /// Through where, if anywhere.
+///             through: Option<u16>,
+///         },
+///     }
+/// }
+///
+/// let order = Order::Go { x: 3, through: None };
+/// let mut data = Vec::new();
+/// order.write(&mut data).unwrap();
+/// assert_eq!(data, [1, 3, 0, 0]);
+/// assert_eq!(Order::read(&mut &data[..]).unwrap(), order);
+/// ```
+///
+/// A variant is alone or has named fields, not a tuple's, each of a [`Codec<()>`] type, which
+/// every [`SimpleCodec`] is. An index of no variant fails to be read. So variants must keep
+/// their order for what was written to be read back.
+///
+/// For structures, see [`struct_codec!`].
+///
+/// [`struct_codec!`]: crate::struct_codec
+/// [`SimpleCodec`]: crate::net::codec::SimpleCodec
+/// [`Codec<()>`]: crate::net::codec::Codec
 #[macro_export]
-macro_rules! __struct_simple_codec {
+macro_rules! enum_codec {
     (
-        $(
-            $(#[$attr:meta])* 
-            $struct_vis:vis struct $struct_name:ident {
-                $( $(#[$field_attr:meta])* $field_vis:vis $field_name:ident : $field_ty:ty ),*
-                $(,)?
-            }
-        )*
+        $(#[$attr:meta])*
+        $enum_vis:vis enum $enum_name:ident {
+            $(
+                $(#[$variant_attr:meta])*
+                $variant_name:ident
+                $( { $( $(#[$field_attr:meta])* $field_name:ident : $field_ty:ty ),* $(,)? } )?
+                $( = $discriminant:expr )?
+            ),*
+            $(,)?
+        }
     ) => {
-        $(
-            $(#[$attr])* 
-            $struct_vis struct $struct_name {
-                $( $(#[$field_attr])* $field_vis $field_name : $field_ty,)*
-            }
+        $(#[$attr])*
+        $enum_vis enum $enum_name {
+            $(
+                $(#[$variant_attr])*
+                $variant_name $( { $( $(#[$field_attr])* $field_name : $field_ty, )* } )? $( = $discriminant )?,
+            )*
+        }
 
-            #[allow(unused_imports, unused_variables)]
-            impl $crate::net::codec::SimpleCodec for $struct_name {
-                fn write(&self, write: &mut dyn std::io::Write) -> std::io::Result<()> {
+        const _: () = {
+
+            /// The variants, numbered in their order.
+            enum Index { $( $variant_name, )* }
+
+            #[allow(unused_imports)]
+            impl $crate::net::codec::SimpleCodec for $enum_name {
+                fn write(&self, write: &mut dyn ::std::io::Write) -> ::std::io::Result<()> {
                     use $crate::net::codec::Codec;
-                    $( Codec::<()>::write(&self.$field_name, &mut *write, &())?; )*
+                    match self {
+                        $(
+                            Self::$variant_name $( { $( $field_name, )* } )? => {
+                                Codec::<()>::write(&(Index::$variant_name as u8), &mut *write, &())?;
+                                $( $( Codec::<()>::write($field_name, &mut *write, &())?; )* )?
+                            }
+                        )*
+                    }
                     Ok(())
                 }
-                fn read(read: &mut dyn std::io::Read) -> std::io::Result<Self> {
+                fn read(read: &mut dyn ::std::io::Read) -> ::std::io::Result<Self> {
                     use $crate::net::codec::Codec;
-                    Ok(Self {
-                        $( $field_name: Codec::<()>::read(&mut *read, &())?, )*
-                    })
+                    let index = <u8 as Codec<()>>::read(&mut *read, &())?;
+                    $(
+                        if index == Index::$variant_name as u8 {
+                            return Ok(Self::$variant_name $( { $( $field_name: Codec::<()>::read(&mut *read, &())?, )* } )?);
+                        }
+                    )*
+                    Err(::std::io::Error::new(
+                        ::std::io::ErrorKind::InvalidData,
+                        format!("no such {}: {index}", stringify!($enum_name)),
+                    ))
                 }
             }
-        )*
+
+        };
     };
+}
+
+/// Define a structure and implement [`SimpleCodec`] for it: it is written as its fields, in
+/// order, with nothing between them.
+///
+/// ```
+/// use wgtk::struct_codec;
+/// use wgtk::net::codec::SimpleCodec;
+///
+/// struct_codec! {
+///     /// A player waiting for a battle.
+///     #[derive(Debug, PartialEq)]
+///     pub struct QueuedPlayer {
+///         /// Its account's id.
+///         pub account_id: u32,
+///         /// Its name.
+///         pub name: String,
+///     }
+/// }
+///
+/// let player = QueuedPlayer { account_id: 7, name: "Bob".to_string() };
+/// let mut data = Vec::new();
+/// player.write(&mut data).unwrap();
+/// assert_eq!(data, [7, 0, 0, 0, 3, b'B', b'o', b'b']);
+/// assert_eq!(QueuedPlayer::read(&mut &data[..]).unwrap(), player);
+/// ```
+///
+/// Its fields are named, each of a [`Codec<()>`] type, which every [`SimpleCodec`] is.
+///
+/// For enumerations, see [`enum_codec!`].
+///
+/// [`enum_codec!`]: crate::enum_codec
+/// [`SimpleCodec`]: crate::net::codec::SimpleCodec
+/// [`Codec<()>`]: crate::net::codec::Codec
+#[macro_export]
+macro_rules! struct_codec {
+    (
+        $(#[$attr:meta])*
+        $struct_vis:vis struct $struct_name:ident {
+            $( $(#[$field_attr:meta])* $field_vis:vis $field_name:ident : $field_ty:ty ),*
+            $(,)?
+        }
+    ) => {
+        $(#[$attr])*
+        $struct_vis struct $struct_name {
+            $( $(#[$field_attr])* $field_vis $field_name : $field_ty,)*
+        }
+
+        #[allow(unused_imports, unused_variables)]
+        impl $crate::net::codec::SimpleCodec for $struct_name {
+            fn write(&self, write: &mut dyn ::std::io::Write) -> ::std::io::Result<()> {
+                use $crate::net::codec::Codec;
+                $( Codec::<()>::write(&self.$field_name, &mut *write, &())?; )*
+                Ok(())
+            }
+            fn read(read: &mut dyn ::std::io::Read) -> ::std::io::Result<Self> {
+                use $crate::net::codec::Codec;
+                Ok(Self {
+                    $( $field_name: Codec::<()>::read(&mut *read, &())?, )*
+                })
+            }
+        }
+    };
+}
+
+
+#[cfg(test)]
+mod tests {
+
+    use super::*;
+
+    crate::enum_codec! {
+        /// An enumeration with both kinds of variants.
+        #[derive(Debug, PartialEq)]
+        enum Shape {
+            /// Alone.
+            Point,
+            /// With fields.
+            Box {
+                /// How wide it is.
+                width: u16,
+                /// Its name, if any.
+                name: Option<String>,
+            },
+        }
+    }
+
+    crate::enum_codec! {
+        /// An enumeration with numbers of its own.
+        #[derive(Debug, PartialEq)]
+        enum Team {
+            /// Team one.
+            One = 1,
+            /// Team two.
+            Two = 2,
+        }
+    }
+
+    /// Enumerations are written as the index of their variant, whatever its number, then its
+    /// fields, and read back. An index too large isn't read.
+    #[test]
+    fn enums_round_trip() {
+
+        let mut data = Vec::new();
+        SimpleCodec::write(&Shape::Point, &mut data).unwrap();
+        SimpleCodec::write(&Shape::Box { width: 3, name: None }, &mut data).unwrap();
+        SimpleCodec::write(&Shape::Box { width: 4, name: Some("a".to_string()) }, &mut data).unwrap();
+        SimpleCodec::write(&Team::Two, &mut data).unwrap();
+        assert_eq!(data, [0, 1, 3, 0, 0, 1, 4, 0, 1, 1, b'a', 1]);
+
+        let read = &mut &data[..];
+        assert_eq!(<Shape as SimpleCodec>::read(read).unwrap(), Shape::Point);
+        assert_eq!(<Shape as SimpleCodec>::read(read).unwrap(), Shape::Box { width: 3, name: None });
+        assert_eq!(<Shape as SimpleCodec>::read(read).unwrap(), Shape::Box { width: 4, name: Some("a".to_string()) });
+        assert_eq!(<Team as SimpleCodec>::read(read).unwrap(), Team::Two);
+        assert_eq!(Team::One as u8, 1);
+        assert!(<Team as SimpleCodec>::read(&mut &[2][..]).is_err());
+
+    }
+
 }

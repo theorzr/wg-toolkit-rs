@@ -2,13 +2,13 @@
 //! [`TrainingRequests`]: the calls each makes once out of its prebattle, and the lists
 //! each client is sent, no more often than [`PREBATTLE_LIST_INTERVAL`].
 
-use std::collections::HashMap;
 use std::time::{Duration, Instant};
+use std::collections::HashMap;
 
 use wgtk::app::base::ClientKey;
 use wgtk::db::AccountId;
 
-use super::TrainingCall;
+use super::cluster::TrainingCluster;
 
 
 /// The least time between two prebattle lists sent to a client, a request sooner being
@@ -25,7 +25,7 @@ const PREBATTLE_LIST_INTERVAL: Duration = Duration::from_secs(1);
 pub struct TrainingRequests {
     /// The call to the training global each player makes once out of its prebattle,
     /// which it leaves first, by account id.
-    after_leave: HashMap<AccountId, TrainingCall>,
+    after_leave: HashMap<AccountId, TrainingCluster>,
     /// When each client was last sent a prebattle list.
     listed: HashMap<ClientKey, Instant>,
     /// The prebattle list requests each client made too soon after its last list, one
@@ -55,13 +55,13 @@ impl TrainingRequests {
     }
 
     /// The player of this account id makes this call once out of its prebattle.
-    pub fn add_after_leave(&mut self, account_id: AccountId, call: TrainingCall) {
+    pub fn add_after_leave(&mut self, account_id: AccountId, call: TrainingCluster) {
         self.after_leave.insert(account_id, call);
     }
 
     /// Take out the call the player of this account id makes once out of its
     /// prebattle, if any.
-    pub fn take_after_leave(&mut self, account_id: AccountId) -> Option<TrainingCall> {
+    pub fn take_after_leave(&mut self, account_id: AccountId) -> Option<TrainingCluster> {
         self.after_leave.remove(&account_id)
     }
 

@@ -63,7 +63,7 @@ pub mod id {
 // Login/session handshake
 // =============================================================================
 
-crate::__struct_simple_codec! {
+crate::struct_codec! {
     /// Sent by the client to the server without encryption in order to authenticate,
     /// the server then compares with its internal login keys from past successful
     /// logins on the login app.
@@ -88,7 +88,7 @@ impl SimpleElement for LoginKey {
 }
 
 
-crate::__struct_simple_codec! {
+crate::struct_codec! {
     /// This element can be used in two cases:
     /// - As a reply to [`LoginKey`] from the server to the client in order to give it
     ///   the initial session key.
@@ -107,7 +107,7 @@ impl SimpleElement for SessionKey {
 }
 
 
-crate::__struct_simple_codec! {
+crate::struct_codec! {
     /// This is sent by the client to the base application as an acknowledgment of a
     /// reset entity request sent to the client.
     #[derive(Debug, Clone)]
@@ -120,7 +120,7 @@ impl SimpleElement for EnableEntities {
 }
 
 
-crate::__struct_simple_codec! {
+crate::struct_codec! {
     /// This is sent by the client to the base application as an acknowledgment of a
     /// reset entity request sent to the client.
     #[derive(Debug, Clone)]
@@ -156,7 +156,7 @@ pub type PingDatacenter = DebugElementFixed<{ id::PING_DATACENTER }, 10>;
 // trailing is an assumption. A like extra byte follows the packed yaw/pitch/roll in
 // the `*_YAW_PITCH_ROLL` avatar updates, and in `CreateEntity` belongs to the direction,
 // see `PackedCreationYawPitchRoll`, so it may here too.
-crate::__struct_simple_codec! {
+crate::struct_codec! {
     /// Sent by the client to report an update to its own position/direction, without
     /// stating which vehicle it's on -- see [`AvatarUpdateExplicit`] for the version that
     /// does, and this type's enclosing doc comment for the `+1` byte caveat.
@@ -178,7 +178,7 @@ impl SimpleElement for AvatarUpdateImplicit {
     const LEN: ElementLength = ElementLength::Fixed(17);
 }
 
-crate::__struct_simple_codec! {
+crate::struct_codec! {
     /// Sent by the client to report an update to its own position/direction while
     /// explicitly stating which vehicle it's mounted on/in -- unlike
     /// [`AvatarUpdateImplicit`], which omits vehicle context entirely (implicitly
@@ -210,7 +210,7 @@ impl SimpleElement for AvatarUpdateExplicit {
     const LEN: ElementLength = ElementLength::Fixed(22);
 }
 
-crate::__struct_simple_codec! {
+crate::struct_codec! {
     /// Acknowledges a physics correction applied to the client's controlled entity (see
     /// [`super::super::client::element::ForcedPosition`], the server-directed message
     /// this replies to). No fields: confirmed against the leaked BigWorld 14.4.1 SDK

@@ -688,6 +688,18 @@ impl fmt::Display for EntityId {
     }
 }
 
+impl codec::SimpleCodec for EntityId {
+
+    fn write(&self, write: &mut dyn Write) -> io::Result<()> {
+        codec::SimpleCodec::write(&self.0, write)
+    }
+
+    fn read(read: &mut dyn Read) -> io::Result<Self> {
+        codec::SimpleCodec::read(read).map(Self)
+    }
+
+}
+
 /// An `INT32` or a `UINT32`.
 impl ScriptType for EntityId {
     fn check(ty: &Ty) -> bool {
@@ -1696,8 +1708,8 @@ macro_rules! script_dict {
 ///
 /// A last section, `cluster`, declares members of ours, which the game doesn't know:
 /// nothing is checked against the script, and clients neither call nor see them. Its types
-/// are [`SimpleCodec`]s, structs being declared with [`__struct_simple_codec!`]. Its methods make an
-/// enum, `RandomQueueCluster`, sent whole from a base to another, see
+/// are [`SimpleCodec`]s, declared with [`struct_codec!`] and [`enum_codec!`]. Its
+/// methods make an enum, `RandomQueueCluster`, sent whole from a base to another, see
 /// `base::App::call_global`, and its properties a struct, `RandomQueueState`, what the
 /// entity is moved with from a base to another. Unlike the other sections, it is named after
 /// who calls its methods, which run on the base hosting the entity. Its members are numbered
@@ -1717,7 +1729,8 @@ macro_rules! script_dict {
 /// app.call_global("random_queue", &RandomQueueCluster::Enqueue { account_id, vehicle_id })?;
 /// ```
 ///
-/// [`__struct_simple_codec!`]: crate::__struct_simple_codec
+/// [`struct_codec!`]: crate::struct_codec
+/// [`enum_codec!`]: crate::enum_codec
 /// [`SimpleCodec`]: crate::net::codec::SimpleCodec
 #[macro_export]
 macro_rules! entity_schema {
@@ -1997,7 +2010,7 @@ macro_rules! entity_schema {
     (@cluster_state [ $vis:vis $name:ident ]
         [ $( { $(#[$prop_meta:meta])* $prop:ident : $ty:ty } )+ ]
     ) => { $crate::app::entity::__paste! {
-        $crate::__struct_simple_codec! {
+        $crate::struct_codec! {
             #[doc = concat!("The cluster properties of `", stringify!($name), "`, moved with it.")]
             #[derive(Debug, Default)]
             $vis struct [<$name State>] {

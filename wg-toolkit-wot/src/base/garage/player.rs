@@ -4,21 +4,24 @@
 use serde::{Deserialize, Serialize};
 
 use wgtk::db::AccountId;
+use wgtk::struct_codec;
 
 use super::role::PlayerRole;
 
 
-/// A client's player.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Player {
-    /// Its account's id, its `databaseID`.
-    pub id: AccountId,
-    /// Its account's name, which it logs in with.
-    pub name: String,
-    /// The revision of the account's data, which each update brings to the next.
-    pub revision: i64,
-    /// Its role, which says the chat commands it may use.
-    pub role: PlayerRole,
+struct_codec! {
+    /// A client's player.
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    pub struct Player {
+        /// Its account's id, its `databaseID`.
+        pub id: AccountId,
+        /// Its account's name, which it logs in with.
+        pub name: String,
+        /// The revision of the account's data, which each update brings to the next.
+        pub revision: i64,
+        /// Its role, which says the chat commands it may use.
+        pub role: PlayerRole,
+    }
 }
 
 impl Player {
