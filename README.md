@@ -68,7 +68,7 @@ own resources at startup.
 - `app login` and `app base`: a proof of concept server
   - Accounts with a password, created at a name's first login (`--database`)
   - The client's settings, kept with the account from any computer
-  - Hangar with configurable vehicles (`--give-vehicle`)
+  - A garage for each account, starting with money to buy the tech tree's vehicles
   - Battles against bots on a configurable map (`--map`)
 - `app login --real-login-app` and `app proxy`: a proxy of the real server, that
   forwards and decodes the traffic to/from the real login and base apps, for

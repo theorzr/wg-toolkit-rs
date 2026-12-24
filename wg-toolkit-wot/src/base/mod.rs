@@ -65,7 +65,7 @@ use wgtk::app::base;
 use wgtk::pxml;
 
 use crate::game::account_command::{
-    command_name, token_type, CMD_ADD_INT_USER_SETTINGS, CMD_DEL_INT_USER_SETTINGS, CMD_DEQUEUE_FROM_BATTLE_QUEUE,
+    command_name, token_type, CMD_ADD_INT_USER_SETTINGS, CMD_BUY_VEHICLE, CMD_DEL_INT_USER_SETTINGS, CMD_DEQUEUE_FROM_BATTLE_QUEUE,
     CMD_ENQUEUE_IN_BATTLE_QUEUE, CMD_EQUIP, CMD_LOG_CLIENT_XMPP_EVENTS, CMD_SELL_MULTIPLE_ITEMS,
     CMD_PRB_ASSIGN, CMD_PRB_CH_ARENA, CMD_PRB_CH_ARENAVOIP, CMD_PRB_CH_COMMENT, CMD_PRB_CH_ROUND, CMD_PRB_JOIN, CMD_PRB_KICK,
     CMD_PRB_LEAVE, CMD_PRB_NOT_READY, CMD_PRB_OPEN, CMD_PRB_READY, CMD_PRB_SWAP_TEAM, CMD_PRB_TEAM_NOT_READY, CMD_PRB_TEAM_READY,
@@ -100,12 +100,13 @@ use training::{Training, TrainingCall, TrainingRequests};
 use handover::BattleFighter;
 use courier::AccountCourier;
 use map::{MapId, MapModes, MapRegistry};
-use garage::account::{self, Garage};
+use garage::account;
 use ballistics::gun::Gun;
 use debug::DebugChannels;
 use global::GlobalName;
-use garage::shop::Shop;
+use garage::shop::{Shop, VehiclePurchase};
 
+pub use garage::account::{DeliveredVehicle, Garage, GarageVehicle, Money};
 pub use garage::setting::{ClientSettingChanges, ClientSettings};
 pub use garage::role::PlayerRole;
 pub use handover::ClientHandover;
@@ -289,8 +290,6 @@ pub struct BaseServer {
     fs: ResFilesystem,
     /// The shop, what the clients may buy and its prices, the same for every player.
     shop: Shop,
-    /// Every player's garage, until accounts are stored.
-    garage: Garage,
     /// What writes what its players change in the database.
     database_writer: DatabaseWriter,
     /// The maps battles are on, a random battle's drawn among those played in random
@@ -305,6 +304,8 @@ pub struct BaseServer {
     players: HashMap<ClientKey, Player>,
     /// Each logged in client's settings.
     settings: HashMap<ClientKey, ClientSettings>,
+    /// Each logged in client's garage.
+    garages: HashMap<ClientKey, Garage>,
     /// Each client's account, outside of battles.
     accounts: HashMap<ClientKey, EntityKey<schema::Account>>,
     /// What the players not on their account yet are told once there, by account id: why
@@ -403,6 +404,8 @@ struct LoginClient {
     player: Player,
     /// Its settings.
     settings: ClientSettings,
+    /// Its garage.
+    garage: Garage,
     /// The globals it is in, as the base app placing it knew them.
     globals_joined: Vec<GlobalName>,
     /// The battle it fights here, if placed for one.
@@ -496,10 +499,6 @@ impl BaseServer {
             .map_err(|e| format!("Failed to open resource filesystem: {e}"))?;
         let maps = MapRegistry::load(&fs, &args.map)?;
 
-        let vehicles = args.give_vehicle.iter()
-            .map(|vehicle| load_vehicle(&fs, vehicle))
-            .collect::<CliResult<Vec<_>>>()?;
-
         let random_queue_options = RandomQueueOptions {
             wait: Duration::from_secs(args.random_queue_wait),
             min_players: args.random_queue_min_players as usize,
@@ -535,13 +534,6 @@ impl BaseServer {
             "Set up the battles",
         );
         
-        let garage = Garage::new(&fs, &vehicles)
-            .map_err(|e| format!("Failed to create the account: {e}"))?;
-
-        for vehicle in &vehicles {
-            info!(descr = ?vehicle.descr, ammo = ?vehicle.default_ammo(), magazine = ?vehicle.magazine_def, vision = ?vehicle.vision_def, "Gave the account a vehicle: {}", vehicle.name);
-        }
-
         let required_version = required_version(&fs)
             .map_err(|e| format!("Failed to read the required client version: {e}"))?;
 
@@ -569,13 +561,13 @@ impl BaseServer {
             required_version,
             fs,
             shop,
-            garage,
             database_writer,
             maps,
             login_clients: HashMap::new(),
             next_forget: Instant::now(),
             players: HashMap::new(),
             settings: HashMap::new(),
+            garages: HashMap::new(),
             accounts: HashMap::new(),
             notices: HashMap::new(),
             globals_joined: HashMap::new(),
@@ -1267,8 +1259,8 @@ impl BaseServer {
     }
 
     /// The client as the hub is asked to place it, logging in with its session
-    /// key, handed over with its player, its settings, its globals, and the battle it
-    /// fights if any, see [`ClientHandover`].
+    /// key, handed over with its player, its settings, its garage, its globals, and the
+    /// battle it fights if any, see [`ClientHandover`].
     fn client_host(&self, client: ClientKey, fighter: Option<BattleFighter>) -> Option<ClientState> {
 
         let session_key = self.app.session_key(client)?;
@@ -1279,6 +1271,7 @@ impl BaseServer {
         let handover = ClientHandover::new(
             player.clone(),
             self.settings.get(&client).cloned().unwrap_or_default(),
+            self.garages.get(&client)?.clone(),
             globals_joined,
             fighter,
             self.notices.get(&player.id).cloned(),
@@ -1372,6 +1365,7 @@ impl BaseServer {
             self.notices.insert(login_client.player.id, notice);
         }
         self.settings.insert(client, login_client.settings);
+        self.garages.insert(client, login_client.garage);
         self.players.insert(client, login_client.player);
         Some(client)
 
@@ -1381,7 +1375,7 @@ impl BaseServer {
     /// see [`Self::accept_login`]: it gets its avatar once it enables its entities.
     fn accept_fighter(&mut self, addr: SocketAddr, login_client: LoginClient, fighter: BattleFighter) {
 
-        let loadout = match self.vehicle_loadout(fighter.vehicle_id()) {
+        let loadout = match self.vehicle_loadout(&login_client.garage, fighter.vehicle_id()) {
             Ok(loadout) => loadout,
             Err(e) => {
                 warn!(%addr, vehicle_id = fighter.vehicle_id(), "Failed to read the vehicle: {e}");
@@ -1523,6 +1517,7 @@ impl BaseServer {
         }
 
         self.settings.remove(&client);
+        self.garages.remove(&client);
         self.accounts.remove(&client);
         self.quit_battle(client);
         self.battle_clients.remove(&client);
@@ -1638,7 +1633,8 @@ impl BaseServer {
                     self.app.entity(account)?.onCmdResponseExt(request_id, RES_SUCCESS, String::new(), Pickle(ext))?;
                 } else {
                     let settings = self.settings.get(&client).cloned().unwrap_or_default();
-                    let data = account::compress(&self.garage.data(current, &settings))?;
+                    let garage = self.garage(client)?;
+                    let data = account::compress(&garage.data(current, &settings, &self.shop))?;
                     self.stream(client, account, request_id, &data)?;
                 }
                 
@@ -1661,6 +1657,10 @@ impl BaseServer {
                 self.change_settings(client, changes)?;
                 self.update(client, account, [("intUserSettings", diff)])?;
                 self.app.entity(account)?.onCmdResponse(request_id, RES_SUCCESS, String::new())?;
+            }
+            schema::AccountBase::DoCmdIntArr { request_id, cmd: CMD_BUY_VEHICLE, args } => {
+                let command = AccountCommand { request_id, code: CMD_BUY_VEHICLE };
+                self.buy_vehicle(client, account, command, &args)?;
             }
             schema::AccountBase::DoCmdInt3 { cmd: CMD_REQ_QUEUE_INFO, arg0: queue_type, .. }
                 if queue_type == i64::from(RANDOM_QUEUE_TYPE) =>
@@ -1743,7 +1743,7 @@ impl BaseServer {
             // refused if it has none of that id, the observer's included: the client
             // then shows its error, and turns its spectator switch back off.
             schema::AccountBase::DoCmdInt3 { request_id, cmd: CMD_PRB_READY, arg0: vehicle_id, .. } => {
-                let vehicle_descr = self.garage.vehicle(vehicle_id).map(|vehicle| vehicle.descr.encode());
+                let vehicle_descr = self.garage(client)?.vehicle(vehicle_id).map(|vehicle| vehicle.descr.encode());
                 if let Some(vehicle_descr) = vehicle_descr {
                     let command = PrebattleCommand::Ready { vehicle_id, vehicle_descr };
                     self.prebattle_command(client, account, request_id, command)?;
@@ -1848,6 +1848,79 @@ impl BaseServer {
         self.app.entity(account)?.update(Pickle(pickle_dict(diff.into_iter().chain(revs))))
     }
 
+    /// The garage of the client.
+    fn garage(&self, client: ClientKey) -> io::Result<&Garage> {
+        self.garages.get(&client).ok_or_else(|| invalid_data("Reading the garage of no player"))
+    }
+
+    /// The client buys a vehicle, see [`VehiclePurchase::from_args`], kept in the database.
+    /// Its crew, fully trained, and its shells always come with it, though it only pays for
+    /// those it asked: it can't get them on their own yet.
+    fn buy_vehicle(&mut self, client: ClientKey, account: EntityKey<schema::Account>, command: AccountCommand, args: &[i32]) -> io::Result<()> {
+
+        let purchase = VehiclePurchase::from_args(args)
+            .ok_or_else(|| invalid_data("Buying no vehicle"))?;
+
+        let account_id = self.players.get(&client)
+            .ok_or_else(|| invalid_data("Buying a vehicle for no player"))?
+            .id;
+        if let Some(refusal) = self.purchase_refusal(client, &purchase)? {
+            info!(%client, vehicle = purchase.vehicle_descr.to_int(), "Refused to sell a vehicle: {refusal}");
+            return self.refuse_command(account, command, refusal);
+        }
+
+        let vehicle_def = VehicleDef::load_by_id(&self.fs, purchase.vehicle_descr.nation, purchase.vehicle_descr.id)?;
+        let price = self.shop.vehicle_price(&purchase, &vehicle_def)
+            .ok_or_else(|| invalid_data("this vehicle has no price in credits or gold"))?;
+
+        let garage = self.garages.get_mut(&client)
+            .ok_or_else(|| invalid_data("Buying a vehicle for no garage"))?;
+        if !garage.money.covers(price) {
+            info!(%client, ?price, "Refused to sell a vehicle: not enough money, {}", vehicle_def.name);
+            return self.refuse_command(account, command, "You don't have enough money for this vehicle");
+        }
+
+        let delivered = DeliveredVehicle::new(&self.fs, &vehicle_def, garage.next_tankman_id())?;
+        let vehicle_id = garage.buy(delivered.clone(), price);
+        let diff = garage.bought_value(vehicle_id);
+
+        self.database_writer.buy_vehicle(account_id, vehicle_id, delivered, price);
+        info!(%client, account_id, vehicle_id, ?price, "Sold a vehicle: {}", vehicle_def.name);
+
+        self.update(client, account, diff)?;
+        if command.request_id != REQUEST_ID_NO_RESPONSE {
+            self.app.entity(account)?.onCmdResponse(command.request_id, RES_SUCCESS, String::new())?;
+        }
+
+        Ok(())
+
+    }
+
+    /// Why the client can't buy this vehicle, its price aside, if it can't.
+    fn purchase_refusal(&self, client: ClientKey, purchase: &VehiclePurchase) -> io::Result<Option<&'static str>> {
+
+        // Handed over already, its garage there wouldn't have the vehicle.
+        let leaving = self.link.is_placing(|pending| {
+            matches!(pending, PendingPlacement::Client(leaving) if *leaving == client)
+        });
+
+        let garage = self.garage(client)?;
+        Ok(if leaving {
+            Some("Your battle is starting")
+        } else if purchase.rented {
+            Some("Vehicles can't be rented on this server")
+        } else if self.shop.vehicle_class(purchase.vehicle_descr).is_none() {
+            Some("This vehicle isn't sold")
+        } else if garage.has_vehicle(purchase.vehicle_descr) {
+            Some("You already have this vehicle")
+        } else if garage.is_full() {
+            Some("Your garage is full")
+        } else {
+            None
+        })
+
+    }
+
     /// Make these changes to the client's settings, kept in the database. The client isn't
     /// told.
     fn change_settings(&mut self, client: ClientKey, changes: ClientSettingChanges) -> io::Result<()> {
@@ -1936,7 +2009,11 @@ impl BaseServer {
         let account_id = self.players.get(&client)
             .ok_or_else(|| invalid_data("Enqueuing no player"))?
             .id;
-        let Some(vehicle_class) = self.garage.vehicle(vehicle_id).map(|vehicle| vehicle.class) else {
+        let vehicle_class = self.garage(client)?
+            .vehicle(vehicle_id)
+            .and_then(|vehicle| self.shop.vehicle_class(vehicle.descr.int_descr()));
+
+        let Some(vehicle_class) = vehicle_class else {
             info!(%client, vehicle_id, "Refused to enqueue a client: no such vehicle");
             let failure = QueueJoinFailure::QueueFailure as u8;
             return self.app.entity(account)?.onEnqueueFailure(RANDOM_QUEUE_TYPE, failure, "No such vehicle".to_string());
@@ -2340,8 +2417,8 @@ impl BaseServer {
 
     /// The configuration of the vehicle of the given inventory id: its descriptor, crew
     /// and setups from the account, the rest from the game's definitions.
-    fn vehicle_loadout(&self, vehicle_id: i64) -> io::Result<VehicleLoadout> {
-        let vehicle = self.garage.vehicle(vehicle_id).ok_or_else(|| invalid_data("no such vehicle"))?;
+    fn vehicle_loadout(&self, garage: &Garage, vehicle_id: i64) -> io::Result<VehicleLoadout> {
+        let vehicle = garage.vehicle(vehicle_id).ok_or_else(|| invalid_data("no such vehicle"))?;
         let def = VehicleDef::load_by_id(&self.fs, vehicle.descr.nation, vehicle.descr.type_id)?;
         info!(vehicle_id, "Read the battle vehicle: {}, {} health", def.name, def.max_health);
         let ammo = def.default_ammo().into_iter().map(|(cd, count)| (cd.to_int(), count)).collect();
@@ -2349,7 +2426,7 @@ impl BaseServer {
             descr: vehicle.descr.encode(),
             class: def.class,
             max_health: def.max_health,
-            crew: vehicle.crew_descrs.iter().map(TankmanDescr::encode).collect(),
+            crew: garage.crew_descrs(vehicle).map(TankmanDescr::encode).collect(),
             setups: vehicle.setups(),
             setup_indexes: wgtk::pickle!({}),
             mobility_def: def.mobility_def,
@@ -3077,13 +3154,6 @@ pub struct VehicleLoadout {
     target_designator_def: Option<TargetDesignatorDef>,
 }
 
-/// Load the vehicle named so on the command line, `<nation>:<name>`.
-fn load_vehicle(fs: &ResFilesystem, vehicle: &str) -> CliResult<VehicleDef> {
-    let (nation, name) = vehicle.split_once(':')
-        .ok_or_else(|| format!("Expected <nation>:<name>, got {vehicle}"))?;
-    VehicleDef::load(fs, nation, name).map_err(|e| format!("Failed to load vehicle {vehicle}: {e}"))
-}
-
 /// The client version the server requires, which the client checks against the
 /// default of the same property in its own `AccountVersion.def`, so it is the game's.
 fn required_version(fs: &ResFilesystem) -> io::Result<String> {
@@ -3127,6 +3197,7 @@ fn login_client(client: &ClientState) -> Option<LoginClient> {
         blowfish_key,
         player: handover.player().clone(),
         settings: handover.settings().clone(),
+        garage: handover.garage().clone(),
         globals_joined: handover.globals_joined().to_vec(),
         fighter: handover.fighter(),
         notice: handover.notice().map(str::to_string),

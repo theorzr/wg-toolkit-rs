@@ -9,6 +9,8 @@
 
 use std::fmt;
 
+use serde::{Deserialize, Serialize};
+
 
 /// An item's type, numbered as the clients know it, its index in `ITEM_TYPE_NAMES`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -72,7 +74,8 @@ impl ItemType {
 }
 
 /// An item's integer compact descriptor: its type, nation and id within both.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "i64", into = "i64")]
 pub struct IntCompactDescr {
     /// Its type.
     pub item_type: ItemType,
@@ -107,6 +110,22 @@ impl IntCompactDescr {
         (i64::from(self.id) << 8) + (i64::from(self.nation) << 4) + self.item_type as i64
     }
 
+}
+
+impl TryFrom<i64> for IntCompactDescr {
+
+    type Error = DescrError;
+
+    fn try_from(cd: i64) -> Result<Self, DescrError> {
+        Self::from_int(cd).ok_or(DescrError("unknown item type"))
+    }
+
+}
+
+impl From<IntCompactDescr> for i64 {
+    fn from(descr: IntCompactDescr) -> Self {
+        descr.to_int()
+    }
 }
 
 /// A malformed compact descriptor.
@@ -164,7 +183,8 @@ const VEHICLE_EXTENDED_TYPE_ID: u8 = 2;
 /// The number of turrets is a property of the vehicle type, which the descriptor
 /// doesn't carry; every vehicle of the current game has one (turretless ones included),
 /// so one is assumed.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "Vec<u8>", into = "Vec<u8>")]
 pub struct VehicleDescr {
     pub nation: u8,
     pub type_id: u16,
@@ -187,6 +207,22 @@ pub struct VehicleDescr {
 
 /// The optional device slots a vehicle descriptor's flags have room for.
 const MAX_OPTIONAL_DEVICES_SLOTS: usize = 4;
+
+impl TryFrom<Vec<u8>> for VehicleDescr {
+
+    type Error = DescrError;
+
+    fn try_from(cd: Vec<u8>) -> Result<Self, DescrError> {
+        Self::decode(&cd)
+    }
+
+}
+
+impl From<VehicleDescr> for Vec<u8> {
+    fn from(descr: VehicleDescr) -> Self {
+        descr.encode()
+    }
+}
 
 impl VehicleDescr {
 
@@ -315,7 +351,8 @@ pub mod tankman_flag {
 
 /// A tankman's compact descriptor (`TankmanDescr.makeCompactDescr`). Skills and roles
 /// are indices into `SKILL_NAMES` (`common/items/tankmen.py`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "Vec<u8>", into = "Vec<u8>")]
 pub struct TankmanDescr {
     pub nation: u8,
     /// The flags bytes, see [`tankman_flag`]; the extended vehicle type id, free skills
@@ -336,6 +373,22 @@ pub struct TankmanDescr {
     pub free_xp: u32,
     /// The tankman's dossier, its own compact format.
     pub dossier: Vec<u8>,
+}
+
+impl TryFrom<Vec<u8>> for TankmanDescr {
+
+    type Error = DescrError;
+
+    fn try_from(cd: Vec<u8>) -> Result<Self, DescrError> {
+        Self::decode(&cd)
+    }
+
+}
+
+impl From<TankmanDescr> for Vec<u8> {
+    fn from(descr: TankmanDescr) -> Self {
+        descr.encode()
+    }
 }
 
 impl TankmanDescr {

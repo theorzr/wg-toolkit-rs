@@ -1,12 +1,12 @@
 //! The server's database, an SQLite file that the apps of a cluster share, all on one
-//! computer: the players' accounts and settings. All of its SQL is here.
+//! computer: the players' accounts, settings and garages. All of its SQL is here.
 //!
 //! The login app reads all of a player's as it logs in, and hands it over with its client.
 //! Base apps only write what changes, see [`DatabaseWriter`].
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 use std::error::Error;
 use std::path::Path;
@@ -14,11 +14,12 @@ use std::io;
 
 use rusqlite::{params, Connection, OptionalExtension, Row, TransactionBehavior};
 use crossbeam_channel::{Receiver, Sender};
-use rusqlite::types::Type;
+use rusqlite::types::{FromSql, Type};
 use clap::ValueEnum;
 use tracing::warn;
 
-use crate::base::{ClientSettingChanges, ClientSettings, PlayerRole};
+use crate::base::{ClientSettingChanges, ClientSettings, DeliveredVehicle, Garage, GarageVehicle, Money, PlayerRole};
+use crate::game::item_descr::DescrError;
 
 
 /// What makes the tables, a section for each version from 1: a file runs those after its own
@@ -71,6 +72,17 @@ enum DatabaseWrite {
         account_id: u64,
         /// The changes.
         changes: ClientSettingChanges,
+    },
+    /// A player bought a vehicle.
+    BoughtVehicle {
+        /// The player's account id.
+        account_id: u64,
+        /// The vehicle's inventory id.
+        vehicle_id: i64,
+        /// The vehicle, with its shells, and its crew.
+        delivered: DeliveredVehicle,
+        /// What it cost.
+        price: Money,
     },
 }
 
@@ -180,6 +192,110 @@ impl Database {
 
     }
 
+    /// The garage of this account.
+    pub fn garage(&self, account_id: u64) -> rusqlite::Result<Garage> {
+
+        let connection = self.connection();
+        let account_id = account_id as i64;
+
+        let money = connection
+            .prepare_cached("SELECT credits, gold FROM accounts WHERE id = ?1")?
+            .query_row([account_id], |row| Ok(Money { credits: row.get(0)?, gold: row.get(1)? }))?;
+
+        let mut vehicles = connection
+            .prepare_cached("SELECT id, descr, crew_places FROM vehicles WHERE account_id = ?1")?
+            .query_map([account_id], |row| {
+                let vehicle = GarageVehicle {
+                    descr: Self::descr::<Vec<u8>, _>(row, 1)?,
+                    crew: vec![None; row.get(2)?],
+                    shells: Vec::new(),
+                };
+                Ok((row.get(0)?, vehicle))
+            })?
+            .collect::<rusqlite::Result<BTreeMap<i64, _>>>()?;
+
+        let mut depot_shells = HashMap::new();
+        let mut shells = connection
+            .prepare_cached("SELECT descr, count, vehicle_id FROM shells WHERE account_id = ?1 ORDER BY vehicle_id, place")?;
+        let mut rows = shells.query([account_id])?;
+        while let Some(row) = rows.next()? {
+            let shell_descr = Self::descr::<i64, _>(row, 0)?;
+            let count = row.get(1)?;
+            if let Some(vehicle_id) = row.get::<_, Option<i64>>(2)? {
+                if let Some(vehicle) = vehicles.get_mut(&vehicle_id) {
+                    vehicle.shells.push((shell_descr, count));
+                }
+            } else {
+                depot_shells.insert(shell_descr, count);
+            }
+        }
+
+        let mut tankmen = BTreeMap::new();
+        let mut all_tankmen = connection
+            .prepare_cached("SELECT id, descr, vehicle_id, place FROM tankmen WHERE account_id = ?1")?;
+        let mut rows = all_tankmen.query([account_id])?;
+        while let Some(row) = rows.next()? {
+            let tankman_id = row.get::<_, i64>(0)?;
+            tankmen.insert(tankman_id, Self::descr::<Vec<u8>, _>(row, 1)?);
+            if let Some(vehicle) = row.get::<_, Option<i64>>(2)?.and_then(|id| vehicles.get_mut(&id)) {
+                if let Some(place) = vehicle.crew.get_mut(row.get::<_, usize>(3)?) {
+                    *place = Some(tankman_id);
+                }
+            }
+        }
+
+        Ok(Garage {
+            money,
+            vehicles,
+            tankmen,
+            depot_shells,
+        })
+
+    }
+
+    /// The compact descriptor in this column of a row, stored as a `T`.
+    fn descr<T: FromSql, D: TryFrom<T, Error = DescrError>>(row: &Row<'_>, column: usize) -> rusqlite::Result<D> {
+        D::try_from(row.get(column)?)
+            .map_err(|e| rusqlite::Error::FromSqlConversionFailure(column, Type::Blob, e.into()))
+    }
+
+    /// Add a vehicle this account bought to its garage, with its crew and its shells, and
+    /// take its price from its money: all or none.
+    pub fn buy_vehicle(&self, account_id: u64, vehicle_id: i64, delivered: &DeliveredVehicle, price: Money) -> rusqlite::Result<()> {
+
+        let vehicle = &delivered.vehicle;
+        let account_id = account_id as i64;
+        let mut connection = self.connection();
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        transaction.execute(
+            "UPDATE accounts SET credits = credits - ?2, gold = gold - ?3 WHERE id = ?1",
+            params![account_id, price.credits, price.gold],
+        )?;
+        transaction.execute(
+            "INSERT INTO vehicles (account_id, id, descr, crew_places) VALUES (?1, ?2, ?3, ?4)",
+            params![account_id, vehicle_id, vehicle.descr.encode(), vehicle.crew.len() as i64],
+        )?;
+
+        for (place, (shell_descr, count)) in vehicle.shells.iter().enumerate() {
+            transaction.execute(
+                "INSERT INTO shells (account_id, descr, count, vehicle_id, place) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![account_id, shell_descr.to_int(), count, vehicle_id, place as i64],
+            )?;
+        }
+
+        for (tankman_id, descr) in &delivered.tankmen {
+            let place = vehicle.crew.iter().position(|&id| id == Some(*tankman_id));
+            transaction.execute(
+                "INSERT INTO tankmen (account_id, id, descr, vehicle_id, place) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![account_id, tankman_id, descr.encode(), place.map(|_| vehicle_id), place.map(|place| place as i64)],
+            )?;
+        }
+
+        transaction.commit()
+
+    }
+
 }
 
 impl DatabaseWriter {
@@ -205,16 +321,36 @@ impl DatabaseWriter {
                         warn!(account_id, "Failed to save a player's settings: {e}");
                     }
                 }
+                DatabaseWrite::BoughtVehicle { account_id, vehicle_id, delivered, price } => {
+                    if let Err(e) = database.buy_vehicle(account_id, vehicle_id, &delivered, price) {
+                        warn!(account_id, vehicle_id, "Failed to save a vehicle bought: {e}");
+                    }
+                }
             }
         }
     }
 
     /// Have these changes made to the settings of the client of this account.
     pub fn change_settings(&self, account_id: u64, changes: ClientSettingChanges) {
-        let write = DatabaseWrite::Settings { account_id, changes };
+        self.write(DatabaseWrite::Settings { account_id, changes });
+    }
+
+    /// Have this vehicle added to the garage of this account, which bought it at this price,
+    /// see [`Database::buy_vehicle`].
+    pub fn buy_vehicle(&self, account_id: u64, vehicle_id: i64, delivered: DeliveredVehicle, price: Money) {
+        self.write(DatabaseWrite::BoughtVehicle {
+            account_id,
+            vehicle_id,
+            delivered,
+            price,
+        });
+    }
+
+    /// Hand something to write to the thread.
+    fn write(&self, write: DatabaseWrite) {
         let sent = self.writes.as_ref().is_some_and(|writes| writes.send(write).is_ok());
         if !sent {
-            warn!(account_id, "Failed to save a player's settings: the thread writing them stopped");
+            warn!("Failed to write in the database: the thread writing in it stopped");
         }
     }
 
@@ -295,6 +431,54 @@ mod tests {
         assert_eq!(database.settings(1).unwrap(), ClientSettings::new(BTreeMap::from([(2, i32::MIN)])));
         assert_eq!(database.settings(2).unwrap(), ClientSettings::default());
         assert!(database.change_settings(3, &added).is_err());
+
+    }
+
+    /// A vehicle bought is read back whole, its price taken from the money, and one the money
+    /// doesn't cover isn't added.
+    #[test]
+    fn bought_vehicle() {
+
+        let database = Database::open(Path::new(":memory:")).unwrap();
+        database.create_account("Theo", "hash").unwrap();
+        let mut garage = database.garage(1).unwrap();
+        assert_eq!(garage, Garage { money: garage.money, ..Garage::default() });
+
+        let price = Money { credits: 6_100_000, gold: 200 };
+        let first = DeliveredVehicle::sample(1);
+        database.buy_vehicle(1, garage.buy(first.clone(), price), &first, price).unwrap();
+        let second = DeliveredVehicle::sample(garage.next_tankman_id());
+        database.buy_vehicle(1, garage.buy(second.clone(), Money::default()), &second, Money::default()).unwrap();
+        assert_eq!(database.garage(1).unwrap(), garage);
+
+        let too_much = Money { credits: 0, gold: garage.money.gold + 1 };
+        let third = DeliveredVehicle::sample(100);
+        assert!(database.buy_vehicle(1, 3, &third, too_much).is_err());
+        assert_eq!(database.garage(1).unwrap(), garage);
+
+    }
+
+    /// A tankman in the barracks and shells in the depot are read back, in no vehicle.
+    #[test]
+    fn barracks_and_depot() {
+
+        let database = Database::open(Path::new(":memory:")).unwrap();
+        database.create_account("Theo", "hash").unwrap();
+        let mut garage = database.garage(1).unwrap();
+        let delivered = DeliveredVehicle::sample(1);
+        let vehicle_id = garage.buy(delivered.clone(), Money::default());
+        database.buy_vehicle(1, vehicle_id, &delivered, Money::default()).unwrap();
+
+        let shell_descr = delivered.vehicle.shells[0].0;
+        database.connection().execute_batch(&format!(
+            "UPDATE tankmen SET vehicle_id = NULL, place = NULL WHERE id = 1;
+            INSERT INTO shells (account_id, descr, count) VALUES (1, {}, 30);",
+            shell_descr.to_int(),
+        )).unwrap();
+
+        garage.vehicles.get_mut(&vehicle_id).unwrap().crew[0] = None;
+        garage.depot_shells.insert(shell_descr, 30);
+        assert_eq!(database.garage(1).unwrap(), garage);
 
     }
 

@@ -1,13 +1,14 @@
 //! What a base app hands over of a client it places on another, or on itself, as the
-//! app state of its `ClientState`, see [`ClientHandover`]: its player, its settings, the
-//! globals it is in, and the battle it goes to fight, if any. The login app hands over a client logging in
-//! the same way, only its player and its settings.
+//! app state of its `ClientState`, see [`ClientHandover`]: its player, its settings, its
+//! garage, the globals it is in, and the battle it goes to fight, if any. The login app hands over a client logging in
+//! the same way, only its player, its settings and its garage.
 
 use std::io;
 
 use serde::{Deserialize, Serialize};
 
 use super::garage::setting::ClientSettings;
+use super::garage::account::Garage;
 use super::garage::player::Player;
 use super::global::GlobalName;
 use super::invalid_data;
@@ -20,6 +21,8 @@ pub struct ClientHandover {
     player: Player,
     /// Its settings.
     settings: ClientSettings,
+    /// Its garage.
+    garage: Garage,
     /// The globals it is in, as its base app knew them.
     globals_joined: Vec<GlobalName>,
     /// The battle it fights, none for one going to its account.
@@ -39,11 +42,12 @@ pub struct BattleFighter {
 
 impl ClientHandover {
 
-    /// A client of this player, with these settings, in these globals, fighting this battle if any, told this
+    /// A client of this player, with these settings and this garage, in these globals, fighting this battle if any, told this
     /// notice if any once on its account.
     pub fn new(
         player: Player,
         settings: ClientSettings,
+        garage: Garage,
         globals_joined: Vec<GlobalName>,
         fighter: Option<BattleFighter>,
         notice: Option<String>,
@@ -51,15 +55,16 @@ impl ClientHandover {
         Self {
             player,
             settings,
+            garage,
             globals_joined,
             fighter,
             notice,
         }
     }
 
-    /// A client of this player, with these settings, just logged in.
-    pub fn logged_in(player: Player, settings: ClientSettings) -> Self {
-        Self::new(player, settings, Vec::new(), None, None)
+    /// A client of this player, with these settings and this garage, just logged in.
+    pub fn logged_in(player: Player, settings: ClientSettings, garage: Garage) -> Self {
+        Self::new(player, settings, garage, Vec::new(), None, None)
     }
 
     /// Read a hand-over from the app state of a `ClientState`.
@@ -80,6 +85,11 @@ impl ClientHandover {
     /// Its settings.
     pub fn settings(&self) -> &ClientSettings {
         &self.settings
+    }
+
+    /// Its garage.
+    pub fn garage(&self) -> &Garage {
+        &self.garage
     }
 
     /// The globals it is in.
@@ -124,6 +134,7 @@ mod tests {
 
     use std::collections::BTreeMap;
 
+    use crate::base::garage::account::{DeliveredVehicle, Money};
     use crate::base::garage::role::PlayerRole;
 
     use super::*;
@@ -132,9 +143,15 @@ mod tests {
     #[test]
     fn handovers_round_trip() {
 
+        let mut garage = Garage::default();
+        let delivered = DeliveredVehicle::sample(4);
+        garage.depot_shells.insert(delivered.vehicle.shells[0].0, 30);
+        garage.buy(delivered, Money::default());
+
         let handover = ClientHandover::new(
             Player::new(7, "Player", PlayerRole::Dev),
             ClientSettings::new(BTreeMap::from([(59, -7)])),
+            garage,
             vec![GlobalName::Battle(3)],
             Some(BattleFighter::new(3, 12)),
             Some("Back".to_string()),
@@ -144,6 +161,7 @@ mod tests {
         assert_eq!(read.player().id, 7);
         assert_eq!(read.player().role, PlayerRole::Dev);
         assert_eq!(read.settings(), handover.settings());
+        assert_eq!(read.garage(), handover.garage());
         assert_eq!(read.globals_joined(), [GlobalName::Battle(3)]);
         assert_eq!(read.fighter().map(|fighter| fighter.vehicle_id()), Some(12));
         assert_eq!(read.notice(), Some("Back"));

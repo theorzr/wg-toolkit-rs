@@ -14,7 +14,7 @@ use argon2::Argon2;
 
 use wgtk::app::login::element::LoginError;
 
-use crate::base::ClientSettings;
+use crate::base::{ClientSettings, Garage};
 use crate::database::{Account, Database};
 use crate::CliResult;
 
@@ -57,8 +57,8 @@ pub struct CheckedLogin {
     pub addr: SocketAddr,
     /// The key its channel is encrypted with.
     pub blowfish_key: Vec<u8>,
-    /// Its account and its client's settings, or why its login is refused.
-    pub account: Result<(Account, ClientSettings), LoginError>,
+    /// Its account, its client's settings and its garage, or why its login is refused.
+    pub account: Result<(Account, ClientSettings, Garage), LoginError>,
 }
 
 /// The accounts, checked by the thread.
@@ -126,13 +126,14 @@ impl Accounts {
         }
     }
 
-    /// The account this name and password log into, see [`Self::check`], and its client's
-    /// settings.
-    fn log_in(&self, name: &str, password: &str) -> rusqlite::Result<Result<(Account, ClientSettings), LoginError>> {
+    /// The account this name and password log into, see [`Self::check`], its client's
+    /// settings and its garage.
+    fn log_in(&self, name: &str, password: &str) -> rusqlite::Result<Result<(Account, ClientSettings, Garage), LoginError>> {
         match self.check(name, password)? {
             Ok(account) => {
                 let settings = self.database.settings(account.id)?;
-                Ok(Ok((account, settings)))
+                let garage = self.database.garage(account.id)?;
+                Ok(Ok((account, settings, garage)))
             }
             Err(e) => Ok(Err(e)),
         }

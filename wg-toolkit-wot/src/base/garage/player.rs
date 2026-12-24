@@ -1,5 +1,5 @@
-//! The players, as the login app read their accounts from the database. They all have the
-//! same garage, see `Garage`.
+//! The players, as the login app read their accounts from the database. Each has its
+//! own garage, see `Garage`.
 
 use serde::{Deserialize, Serialize};
 

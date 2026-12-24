@@ -394,11 +394,6 @@ pub struct CaptureArgs {
 
 #[derive(Debug, Args)]
 pub struct BaseArgs {
-    /// Give the account this vehicle, as `<nation>:<name>`
-    /// (`uk:GB98_T95_FV4201_Chieftain`, names as in the game's
-    /// `scripts/item_defs/vehicles/<nation>/list.xml`). Can be repeated.
-    #[arg(long)]
-    pub give_vehicle: Vec<String>,
     /// A map random battles are on, by its name in the game's
     /// `scripts/arena_defs/_list_.xml`. Can be repeated: each battle is on one of them,
     /// drawn at random. By default, every map with standard battles but the game's event

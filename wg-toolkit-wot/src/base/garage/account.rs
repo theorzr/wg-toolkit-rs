@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
 
 use flate2::write::ZlibEncoder;
+use serde::{Deserialize, Serialize};
 use flate2::Compression;
 use bitflags::bitflags;
 
@@ -21,18 +22,48 @@ use wgtk::pickle::{self, Value};
 use wgtk::pxml::Element;
 
 use crate::game::item_descr::{IntCompactDescr, ItemType, TankmanDescr, VehicleDescr};
-use crate::game::item_def::{self, VehicleClass, VehicleDef, NATIONS};
+use crate::game::item_def::{self, VehicleDef, NATIONS};
 
 use super::setting::ClientSettings;
+use super::shop::Shop;
 
 
-/// The money of every account, until accounts are stored.
-const CREDITS: i64 = 100_000_000;
-const GOLD: i64 = 1_000_000;
+/// The free experience of every account. Our choice.
 const FREE_XP: i64 = 1_000_000;
-/// The garage slots and barracks berths of every account, plenty.
+/// How many vehicles every account may have. Our choice, plenty.
 const SLOTS: i64 = 100;
+/// The barracks berths of every account. Our choice, plenty.
 const BERTHS: i64 = 100;
+/// The tables of the vehicles' state, by inventory id.
+const VEHICLE_TABLES: [&str; 12] = [
+    "compDescr",
+    "crew",
+    "lastCrew",
+    "shells",
+    "shellsLayout",
+    "eqs",
+    "eqsLayout",
+    "devicesLayout",
+    "boosters",
+    "boostersLayout",
+    "settings",
+    "extraSettings",
+];
+/// The tables of the vehicles the client reads too, which have no entry when empty.
+const EMPTY_VEHICLE_TABLES: [&str; 8] = [
+    "customRoleSlots",
+    "customizationExpiryTime",
+    "enhancements",
+    "igrCustomizationLayout",
+    "layoutIndexes",
+    "postProgression",
+    "rent",
+    "repair",
+];
+/// The table of the tankmen's compact descriptors, by inventory id.
+const TANKMAN_DESCR_TABLE: &str = "compDescr";
+/// The table of the tankmen's vehicle, by inventory id, those in the barracks not in it.
+const TANKMAN_VEHICLE_TABLE: &str = "vehicle";
 /// `VEHICLE_SETTINGS_FLAG`: auto repair, auto load, auto equip.
 const VEHICLE_SETTINGS: i64 = 14;
 /// The rights of every account.
@@ -50,78 +81,117 @@ bitflags! {
 
 }
 
-/// A player's account, standing in for its stored one.
-#[derive(Debug, Clone)]
+/// A player's garage, kept in the database.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Garage {
-    /// Its vehicles, whose inventory ids are their indices from 1.
-    pub vehicles: Vec<GarageVehicle>,
+    /// Its money.
+    pub money: Money,
+    /// Its vehicles, by inventory id, from 1.
+    pub vehicles: BTreeMap<i64, GarageVehicle>,
+    /// Its tankmen, by inventory id, from 1: those in no vehicle's crew are in the barracks.
+    pub tankmen: BTreeMap<i64, TankmanDescr>,
+    /// Its shells in the depot, how many of each: the others are held by its vehicles.
+    pub depot_shells: HashMap<IntCompactDescr, u32>,
 }
 
-/// A vehicle of the account, as bought: the default modules and ammunition, no
-/// equipment, and a new crew trained for it (full role experience, no skills).
-#[derive(Debug, Clone)]
+/// An amount of the game's money, a price or what an account has.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Money {
+    /// Credits.
+    pub credits: i64,
+    /// Gold.
+    pub gold: i64,
+}
+
+/// A vehicle of the account, no equipment on it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GarageVehicle {
     /// Its descriptor: nation, type and modules.
     pub descr: VehicleDescr,
-    /// Its class, as its definition's tags give it.
-    pub class: VehicleClass,
-    /// Its crew, in crew order, whose inventory ids follow those of the crews of the
-    /// vehicles before.
-    pub crew_descrs: Vec<TankmanDescr>,
-    /// Its shells, by integer descriptor, and how many of each.
+    /// The inventory id of the tankman in each place of its crew, none in an empty one.
+    pub crew: Vec<Option<i64>>,
+    /// The shells in it, by integer descriptor, and how many of each.
     pub shells: Vec<(IntCompactDescr, u32)>,
+}
+
+/// A vehicle just bought, with the tankmen of its crew.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeliveredVehicle {
+    /// The vehicle.
+    pub vehicle: GarageVehicle,
+    /// Its new crew, by inventory id.
+    pub tankmen: BTreeMap<i64, TankmanDescr>,
 }
 
 impl Garage {
 
-    /// An account with the given vehicles.
-    pub fn new(fs: &ResFilesystem, vehicle_defs: &[VehicleDef]) -> io::Result<Self> {
-        let mut passports = HashMap::new();
-        let mut vehicles = Vec::new();
-        for def in vehicle_defs {
-            let nation = def.descr.nation;
-            if !passports.contains_key(&nation) {
-                passports.insert(nation, Passports::load(fs, nation)?);
-            }
-            let passports = &passports[&nation];
-            let crew_descrs = def.crew_roles.iter().enumerate().map(|(i, &role)| TankmanDescr {
-                nation,
-                flags: vec![0],
-                vehicle_type_id: def.descr.type_id,
-                role,
-                skills_efficiency_xp: 100_000,
-                skills: Vec::new(),
-                last_skill_level: 0,
-                free_skills: 0,
-                bonus_skills: Vec::new(),
-                first_name_id: passports.first_names[i % passports.first_names.len()],
-                last_name_id: passports.last_names[i % passports.last_names.len()],
-                icon_id: passports.icons[i % passports.icons.len()],
-                free_xp: 0,
-                dossier: Vec::new(),
-            }).collect();
-            vehicles.push(GarageVehicle {
-                descr: def.descr.clone(),
-                class: def.class,
-                crew_descrs,
-                shells: def.default_ammo(),
-            });
-        }
-        Ok(Self { vehicles })
-    }
-
     /// A vehicle, by inventory id.
     pub fn vehicle(&self, vehicle_id: i64) -> Option<&GarageVehicle> {
-        self.vehicles.get(usize::try_from(vehicle_id).ok()?.checked_sub(1)?)
+        self.vehicles.get(&vehicle_id)
+    }
+
+    /// Whether it has a vehicle of this type.
+    pub fn has_vehicle(&self, vehicle_descr: IntCompactDescr) -> bool {
+        self.vehicles.values().any(|vehicle| vehicle.descr.int_descr() == vehicle_descr)
+    }
+
+    /// Whether it has no room for another vehicle.
+    pub fn is_full(&self) -> bool {
+        self.vehicles.len() as i64 >= SLOTS
+    }
+
+    /// The inventory id its next tankman gets, those after it following.
+    pub fn next_tankman_id(&self) -> i64 {
+        self.tankmen.last_key_value().map_or(0, |(&id, _)| id) + 1
+    }
+
+    /// The descriptors of the tankmen in a vehicle's crew, in crew order.
+    pub fn crew_descrs(&self, vehicle: &GarageVehicle) -> impl Iterator<Item = &TankmanDescr> {
+        vehicle.crew.iter()
+            .flatten()
+            .filter_map(|tankman_id| self.tankmen.get(tankman_id))
+    }
+
+    /// Add this vehicle and its crew, bought at this price, which it has the money for. Its
+    /// inventory id.
+    pub fn buy(&mut self, delivered: DeliveredVehicle, price: Money) -> i64 {
+        let vehicle_id = self.vehicles.last_key_value().map_or(0, |(&id, _)| id) + 1;
+        self.money = self.money.minus(price);
+        self.vehicles.insert(vehicle_id, delivered.vehicle);
+        self.tankmen.extend(delivered.tankmen);
+        vehicle_id
+    }
+
+    /// The sections of the account's data a vehicle just bought changes: the inventory, the
+    /// money and the research, its modules coming with it.
+    pub fn bought_value(&self, vehicle_id: i64) -> [(&'static str, Value); 2] {
+
+        let bought = self.vehicles.get_key_value(&vehicle_id);
+        let unlocks = bought.iter()
+            .flat_map(|(_, vehicle)| vehicle.descr.module_int_descrs())
+            .map(|cd| Value::from(cd.to_int()));
+        let crew = bought.iter()
+            .flat_map(|(_, vehicle)| vehicle.crew.iter().flatten())
+            .filter_map(|tankman_id| self.tankmen.get_key_value(tankman_id));
+
+        [
+            ("inventory", Value::Dict(Self::tables_inventory(bought, crew))),
+            ("stats", wgtk::pickle!({
+                "credits": (self.money.credits),
+                "gold": (self.money.gold),
+                "unlocks": (Value::Set(unlocks.collect())),
+            })),
+        ]
+
     }
 
     /// The data of a full sync, bringing the client to the given revision, with its
-    /// settings.
-    pub fn data(&self, revision: i64, settings: &ClientSettings) -> Value {
+    /// settings, every vehicle of this shop researched.
+    pub fn data(&self, revision: i64, settings: &ClientSettings, shop: &Shop) -> Value {
         wgtk::pickle!({
             "rev": revision,
             "inventory": (self.inventory()),
-            "stats": (self.stats()),
+            "stats": (self.stats(shop)),
             "account": {"attrs": (ACCOUNT_ATTRS.bits())},
             "potapovQuests": (potapov_quests()),
             "cache": (cache()),
@@ -129,54 +199,20 @@ impl Garage {
         })
     }
 
-    /// The items the account has, by item type: the vehicles' tables of their state by
-    /// inventory id, the tankmen's likewise, the crew skins' tables, and the other
-    /// items' counts by integer descriptor, of which there are none.
+    /// The items the account has, by item type: the vehicles' and the tankmen's tables, see
+    /// [`Self::tables_inventory`], the crew skins' tables, and the other items in the depot,
+    /// how many of each by integer descriptor: only shells for now.
     fn inventory(&self) -> Value {
 
-        let mut vehicles = BTreeMap::<&str, BTreeMap<Value, Value>>::new();
-        let mut tankmen = BTreeMap::<&str, BTreeMap<Value, Value>>::new();
-        // The client reads these tables of every vehicle, which have no entry when empty.
-        for table in ["customRoleSlots", "customizationExpiryTime", "enhancements", "igrCustomizationLayout",
-            "layoutIndexes", "postProgression", "rent", "repair"] {
-            vehicles.insert(table, BTreeMap::new());
-        }
-
-        for (id, crew, vehicle) in self.vehicles() {
-            let shells = vehicle.shells_value();
-            let layout_key = wgtk::pickle!(((vehicle.descr.turret_int_descr().to_int()), (vehicle.descr.gun_int_descr().to_int())));
-            let crew_ids = Value::List(crew.iter().copied().map(Value::from).collect());
-            for (table, value) in [
-                ("compDescr", Value::Bytes(vehicle.descr.encode())),
-                ("crew", crew_ids.clone()),
-                ("lastCrew", crew_ids),
-                ("shells", shells.clone()),
-                ("shellsLayout", Value::Dict(BTreeMap::from([(layout_key, Value::List(vec![shells]))]))),
-                ("eqs", wgtk::pickle!([])),
-                ("eqsLayout", empty_layout()),
-                ("devicesLayout", empty_layout()),
-                ("boosters", wgtk::pickle!([])),
-                ("boostersLayout", empty_layout()),
-                ("settings", Value::from(VEHICLE_SETTINGS)),
-                ("extraSettings", Value::from(0)),
-            ] {
-                vehicles.entry(table).or_default().insert(Value::from(id), value);
-            }
-            for (&tankman_id, tankman) in crew.iter().zip(&vehicle.crew_descrs) {
-                tankmen.entry("compDescr").or_default().insert(Value::from(tankman_id), Value::Bytes(tankman.encode()));
-                tankmen.entry("vehicle").or_default().insert(Value::from(tankman_id), Value::from(id));
-            }
-        }
-
-        let mut inventory = BTreeMap::from([
-            (Value::from(ItemType::Vehicle as i64), tables_value(vehicles)),
-            (Value::from(ItemType::Tankman as i64), tables_value(tankmen)),
+        let mut inventory = Self::tables_inventory(&self.vehicles, &self.tankmen);
+        inventory.extend([
             // `SkinInvData`: the skins by id, and those worn by tankman, which the
             // client reads without a default.
             (Value::from(ItemType::CrewSkin as i64), wgtk::pickle!({1: {}, 2: {}})),
             (Value::from("enhancements"), wgtk::pickle!({})),
             (Value::from("telecomOrders"), wgtk::pickle!({})),
         ]);
+
         let item_types = [
             ItemType::Chassis,
             ItemType::Turret,
@@ -184,40 +220,73 @@ impl Garage {
             ItemType::Engine,
             ItemType::FuelTank,
             ItemType::Radio,
-            ItemType::Tankman,
             ItemType::OptionalDevice,
-            ItemType::Shell,
             ItemType::Equipment,
             ItemType::Customization,
-            ItemType::CrewSkin,
             ItemType::CrewBook,
         ];
         for item_type in item_types {
-            inventory.entry(Value::from(item_type as i64)).or_insert_with(|| wgtk::pickle!({}));
+            inventory.insert(Value::from(item_type as i64), wgtk::pickle!({}));
         }
+
+        let shell_counts = self.depot_shells.iter()
+            .map(|(descr, &count)| (Value::from(descr.to_int()), Value::from(count)))
+            .collect();
+        inventory.insert(Value::from(ItemType::Shell as i64), Value::Dict(shell_counts));
+
         Value::Dict(inventory)
 
     }
 
-    /// Each vehicle with its inventory id and its crew's.
-    fn vehicles(&self) -> impl Iterator<Item = (i64, Vec<i64>, &GarageVehicle)> {
-        let mut next_tankman_id = 1;
-        self.vehicles.iter().zip(1..).map(move |(vehicle, id)| {
-            let crew = (next_tankman_id..).take(vehicle.crew_descrs.len()).collect();
-            next_tankman_id += vehicle.crew_descrs.len() as i64;
-            (id, crew, vehicle)
-        })
+    /// The inventory of these vehicles and tankmen, by inventory id: the tables of their state
+    /// by inventory id, under their item type. A tankman of none of these vehicles is in the
+    /// barracks.
+    fn tables_inventory<'a>(
+        vehicles: impl IntoIterator<Item = (&'a i64, &'a GarageVehicle)>,
+        tankmen: impl IntoIterator<Item = (&'a i64, &'a TankmanDescr)>,
+    ) -> BTreeMap<Value, Value> {
+
+        let mut vehicle_tables = VEHICLE_TABLES.into_iter()
+            .chain(EMPTY_VEHICLE_TABLES)
+            .map(|table| (table, BTreeMap::new()))
+            .collect::<BTreeMap<_, BTreeMap<Value, Value>>>();
+        let mut tankman_tables = [TANKMAN_DESCR_TABLE, TANKMAN_VEHICLE_TABLE].into_iter()
+            .map(|table| (table, BTreeMap::new()))
+            .collect::<BTreeMap<_, BTreeMap<Value, Value>>>();
+
+        for (&id, vehicle) in vehicles {
+
+            for (table, value) in VEHICLE_TABLES.into_iter().zip(vehicle.table_values()) {
+                vehicle_tables.entry(table).or_default().insert(Value::from(id), value);
+            }
+
+            for &tankman_id in vehicle.crew.iter().flatten() {
+                tankman_tables.entry(TANKMAN_VEHICLE_TABLE).or_default().insert(Value::from(tankman_id), Value::from(id));
+            }
+
+        }
+
+        for (&id, descr) in tankmen {
+            tankman_tables.entry(TANKMAN_DESCR_TABLE).or_default().insert(Value::from(id), Value::Bytes(descr.encode()));
+        }
+
+        BTreeMap::from([
+            (Value::from(ItemType::Vehicle as i64), tables_value(vehicle_tables)),
+            (Value::from(ItemType::Tankman as i64), tables_value(tankman_tables)),
+        ])
+
     }
 
-    /// The account's money, its research (the vehicles and their modules) and its
-    /// limits, a new account's.
-    fn stats(&self) -> Value {
-        let unlocks = self.vehicles.iter()
-            .flat_map(|vehicle| [vehicle.descr.int_descr()].into_iter().chain(vehicle.descr.module_int_descrs()))
+    /// The account's money, its research (every vehicle of this shop, and the modules of
+    /// its own) and its limits, a new account's.
+    fn stats(&self, shop: &Shop) -> Value {
+        let unlocks = self.vehicles.values()
+            .flat_map(|vehicle| vehicle.descr.module_int_descrs())
+            .chain(shop.vehicle_descrs())
             .map(|cd| Value::from(cd.to_int()));
         wgtk::pickle!({
-            "credits": CREDITS,
-            "gold": GOLD,
+            "credits": (self.money.credits),
+            "gold": (self.money.gold),
             "crystal": 0,
             "freeXP": FREE_XP,
             "equipCoin": 0,
@@ -264,7 +333,143 @@ impl Garage {
 
 }
 
+impl Money {
+
+    /// Both amounts together.
+    pub fn plus(self, other: Self) -> Self {
+        Self { credits: self.credits + other.credits, gold: self.gold + other.gold }
+    }
+
+    /// What is left of it once this is spent.
+    pub fn minus(self, other: Self) -> Self {
+        Self { credits: self.credits - other.credits, gold: self.gold - other.gold }
+    }
+
+    /// This many times the amount.
+    pub fn times(self, count: i64) -> Self {
+        Self { credits: self.credits * count, gold: self.gold * count }
+    }
+
+    /// Whether it pays this price.
+    pub fn covers(self, price: Self) -> bool {
+        self.credits >= price.credits && self.gold >= price.gold
+    }
+
+}
+
+impl DeliveredVehicle {
+
+    /// A new vehicle of this definition: its default modules and shells, and a new crew
+    /// trained for it, with full role experience and no skill, whose inventory ids are from
+    /// this one.
+    pub fn new(fs: &ResFilesystem, vehicle_def: &VehicleDef, first_tankman_id: i64) -> io::Result<Self> {
+
+        let nation = vehicle_def.descr.nation;
+        let passports = Passports::load(fs, nation)?;
+
+        let tankmen = vehicle_def.crew_roles.iter()
+            .enumerate()
+            .map(|(i, &role)| (first_tankman_id + i as i64, TankmanDescr {
+                nation,
+                flags: vec![0],
+                vehicle_type_id: vehicle_def.descr.type_id,
+                role,
+                skills_efficiency_xp: 100_000,
+                skills: Vec::new(),
+                last_skill_level: 0,
+                free_skills: 0,
+                bonus_skills: Vec::new(),
+                first_name_id: passports.first_names[i % passports.first_names.len()],
+                last_name_id: passports.last_names[i % passports.last_names.len()],
+                icon_id: passports.icons[i % passports.icons.len()],
+                free_xp: 0,
+                dossier: Vec::new(),
+            }))
+            .collect::<BTreeMap<_, _>>();
+
+        let vehicle = GarageVehicle {
+            descr: vehicle_def.descr.clone(),
+            crew: tankmen.keys().copied().map(Some).collect(),
+            shells: vehicle_def.default_ammo(),
+        };
+
+        Ok(Self { vehicle, tankmen })
+
+    }
+
+    /// A vehicle to test with: a T110E4 with two tankmen, whose ids are from this one.
+    #[cfg(test)]
+    pub fn sample(first_tankman_id: i64) -> Self {
+
+        let descr = VehicleDescr {
+            nation: 2,
+            type_id: 51,
+            chassis: 1,
+            engine: 2,
+            fuel_tank: 3,
+            radio: 4,
+            turret: 5,
+            gun: 6,
+            optional_devices: Vec::new(),
+            extra_flags: 0,
+            extra: Vec::new(),
+        };
+
+        let tankmen = (first_tankman_id..first_tankman_id + 2)
+            .map(|id| (id, TankmanDescr {
+                nation: 2,
+                flags: vec![0],
+                vehicle_type_id: 51,
+                role: 1,
+                skills_efficiency_xp: 100_000,
+                skills: Vec::new(),
+                last_skill_level: 0,
+                free_skills: 0,
+                bonus_skills: Vec::new(),
+                first_name_id: id as u16,
+                last_name_id: 7,
+                icon_id: 8,
+                free_xp: 0,
+                dossier: Vec::new(),
+            }))
+            .collect::<BTreeMap<_, _>>();
+
+        let shells = [(9, 20), (1, 5)].into_iter()
+            .map(|(id, count)| (IntCompactDescr { item_type: ItemType::Shell, nation: 2, id }, count))
+            .collect();
+
+        let crew = tankmen.keys().copied().map(Some).collect();
+        Self { vehicle: GarageVehicle { descr, crew, shells }, tankmen }
+
+    }
+
+}
+
 impl GarageVehicle {
+
+    /// Its value in each of the [`VEHICLE_TABLES`].
+    fn table_values(&self) -> [Value; 12] {
+
+        let shells = self.shells_value();
+        let layout_key = wgtk::pickle!(((self.descr.turret_int_descr().to_int()), (self.descr.gun_int_descr().to_int())));
+        let crew_ids = Value::List(self.crew.iter().map(|id| id.map_or(Value::None, Value::from)).collect());
+
+        [
+            Value::Bytes(self.descr.encode()),
+            crew_ids.clone(),
+            crew_ids,
+            shells.clone(),
+            Value::Dict(BTreeMap::from([(layout_key, Value::List(vec![shells]))])),
+            wgtk::pickle!([]),
+            empty_layout(),
+            empty_layout(),
+            wgtk::pickle!([]),
+            empty_layout(),
+            Value::from(VEHICLE_SETTINGS),
+            Value::from(0),
+        ]
+
+    }
 
     /// The vehicle's setups, as the battle gives them to its vehicle: its loadouts of
     /// shells, equipment, optional devices and boosters, only of shells for now.
@@ -403,4 +608,57 @@ pub fn resource_description(data: &[u8]) -> Vec<u8> {
     let crc32 = crc32fast::hash(data) as i32;
     let description = Value::Tuple(vec![Value::I64(data.len() as i64), Value::I64(crc32.into())]);
     pickle::to_bytes(&description)
+}
+
+
+#[cfg(test)]
+mod tests {
+
+    use super::*;
+
+    /// Vehicles bought get the next inventory ids, and their price is taken.
+    #[test]
+    fn bought_vehicles() {
+
+        let money = Money { credits: 100, gold: 10 };
+        let mut garage = Garage { money, ..Garage::default() };
+        assert!(!garage.money.covers(Money { credits: 0, gold: 11 }));
+        assert_eq!(garage.next_tankman_id(), 1);
+
+        let delivered = DeliveredVehicle::sample(1);
+        assert_eq!(garage.buy(delivered.clone(), Money { credits: 40, gold: 10 }), 1);
+        assert_eq!(garage.next_tankman_id(), 3);
+        assert_eq!(garage.buy(DeliveredVehicle::sample(3), Money::default()), 2);
+
+        assert_eq!(garage.money, Money { credits: 60, gold: 0 });
+        assert_eq!(garage.vehicle(1), Some(&delivered.vehicle));
+        assert!(garage.has_vehicle(delivered.vehicle.descr.int_descr()));
+
+    }
+
+    /// Tankmen out of any crew are in the barracks, an empty place has none, and shells in
+    /// no vehicle are in the depot.
+    #[test]
+    fn barracks_and_depot() {
+
+        let mut garage = Garage::default();
+        let vehicle_id = garage.buy(DeliveredVehicle::sample(1), Money::default());
+        let vehicle = garage.vehicles.get_mut(&vehicle_id).unwrap();
+        let shell_descr = vehicle.shells[0].0;
+        vehicle.crew[0] = None;
+        garage.depot_shells.insert(shell_descr, 30);
+        assert_eq!(garage.crew_descrs(garage.vehicle(vehicle_id).unwrap()).count(), 1);
+
+        let Value::Dict(inventory) = garage.inventory() else { panic!("not a dict") };
+        assert_eq!(
+            inventory[&Value::from(ItemType::Shell as i64)],
+            Value::Dict(BTreeMap::from([(Value::from(shell_descr.to_int()), Value::from(30))])),
+        );
+
+        let Value::Dict(tankmen) = &inventory[&Value::from(ItemType::Tankman as i64)] else { panic!("not a dict") };
+        let vehicles = &tankmen[&Value::from(TANKMAN_VEHICLE_TABLE)];
+        assert_eq!(vehicles, &Value::Dict(BTreeMap::from([(Value::from(2), Value::from(vehicle_id))])));
+
+    }
+
 }

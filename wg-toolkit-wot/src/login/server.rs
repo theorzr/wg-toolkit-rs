@@ -189,7 +189,7 @@ impl LoginThread {
     fn account_checked(&mut self, checked: CheckedLogin) {
 
         self.checking.remove(&checked.addr);
-        let (account, settings) = match checked.account {
+        let (account, settings, garage) = match checked.account {
             Ok(logged_in) => logged_in,
             Err(e) => {
                 self.app.answer_login_error(checked.addr, e, String::new());
@@ -210,7 +210,7 @@ impl LoginThread {
             account_id: account.id,
             name: account.name,
             real_base_app: None,
-            app_state: ClientHandover::logged_in(player, settings).to_bytes(),
+            app_state: ClientHandover::logged_in(player, settings, garage).to_bytes(),
         };
 
         info!(addr = %client.addr, name = %client.name, account_id = client.account_id, "Accepted a login, handing the client to a base app");

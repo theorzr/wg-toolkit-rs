@@ -3,28 +3,82 @@
 //! persistent cache, and read through `Shop.py` and the GUI's `ShopRequester`.
 //!
 //! The constants are the EU server's, the items' prices those of the game's definitions.
+//! Every vehicle but those reserved to the game is sold, its hidden ones included.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::io;
+
+use bitflags::bitflags;
 
 use wgtk::pickle::{Global, Value};
 
-use crate::game::item_price::ItemPrices;
-use crate::game::item_def::NATIONS;
+use crate::game::item_def::{VehicleClass, VehicleDef, NATIONS};
+use crate::game::item_descr::{IntCompactDescr, ItemType};
+use crate::game::item_price::{ItemPrices, Price};
 
-use super::account;
+use super::account::{self, Money};
 
 
-/// The shop, as streamed.
+/// What each member of a new crew costs by its training, `tankmanCost`: 50 %, 75 % or 100 %.
+const TANKMAN_COSTS: [Money; 3] = [
+    Money { credits: 0, gold: 0 },
+    Money { credits: 20_000, gold: 0 },
+    Money { credits: 0, gold: 200 },
+];
+/// The `rentPeriod` of a vehicle bought for good.
+const NOT_RENTED: i32 = -1;
+
+bitflags! {
+
+    /// What comes with a vehicle bought, as the client's `BUY_VEHICLE_FLAG`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct BuyVehicleFlags: i32 {
+        /// Its crew.
+        const CREW = 1;
+        /// Its shells.
+        const SHELLS = 16;
+    }
+
+}
+
+
+/// The shop.
 #[derive(Debug)]
 pub struct Shop {
+    /// Its data, as streamed.
     pub data: Vec<u8>,
+    /// Every item's price.
+    prices: HashMap<IntCompactDescr, Price>,
+    /// The vehicles it sells, and their class.
+    vehicles: HashMap<IntCompactDescr, VehicleClass>,
+}
+
+/// A vehicle a client buys, as it asks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VehiclePurchase {
+    /// Which one.
+    pub vehicle_descr: IntCompactDescr,
+    /// Whether it is only rented.
+    pub rented: bool,
+    /// Whether its shells are paid with it.
+    shells: bool,
+    /// What each member of its crew costs, if paid with it.
+    tankman_cost: Option<Money>,
 }
 
 impl Shop {
 
+    /// The shop of these prices.
     pub fn new(prices: &ItemPrices) -> io::Result<Self> {
-        Ok(Self { data: account::compress(&shop(prices))? })
+        let vehicles = prices.vehicles.iter()
+            .filter(|vehicle| !vehicle.reserved)
+            .map(|vehicle| (vehicle.descr, vehicle.class))
+            .collect::<HashMap<_, _>>();
+        Ok(Self {
+            data: account::compress(&shop(prices, &vehicles))?,
+            prices: prices.prices.iter().copied().collect(),
+            vehicles,
+        })
     }
 
     /// If the client's cached shop, given by the `(len, crc32)` of its data, is this one.
@@ -32,15 +86,89 @@ impl Shop {
         len == self.data.len() as i64 && crc32 == i64::from(crc32fast::hash(&self.data) as i32)
     }
 
+    /// The vehicles it sells.
+    pub fn vehicle_descrs(&self) -> impl Iterator<Item = IntCompactDescr> + '_ {
+        self.vehicles.keys().copied()
+    }
+
+    /// The class of this vehicle, if it sells it.
+    pub fn vehicle_class(&self, vehicle_descr: IntCompactDescr) -> Option<VehicleClass> {
+        self.vehicles.get(&vehicle_descr).copied()
+    }
+
+    /// What this purchase of the vehicle of this definition costs, as the client's
+    /// `getSumPrice` counts it, none if it isn't all sold for credits or gold.
+    pub fn vehicle_price(&self, purchase: &VehiclePurchase, vehicle_def: &VehicleDef) -> Option<Money> {
+
+        let mut total = self.item_price(purchase.vehicle_descr)?;
+        if let Some(tankman_cost) = purchase.tankman_cost {
+            total = total.plus(tankman_cost.times(vehicle_def.crew_roles.len() as i64));
+        }
+
+        if purchase.shells {
+            for (shell_descr, count) in vehicle_def.default_ammo() {
+                total = total.plus(self.item_price(shell_descr)?.times(count.into()));
+            }
+        }
+
+        Some(total)
+
+    }
+
+    /// The price of an item, if in credits or gold.
+    fn item_price(&self, descr: IntCompactDescr) -> Option<Money> {
+        let price = self.prices.get(&descr)?;
+        match price.currency {
+            "credits" => Some(Money { credits: price.amount, gold: 0 }),
+            "gold" => Some(Money { credits: 0, gold: price.amount }),
+            _ => None,
+        }
+    }
+
 }
 
-fn shop(prices: &ItemPrices) -> Value {
+impl VehiclePurchase {
+
+    /// Read the arguments of `CMD_BUY_VEHICLE`, none if invalid: `[shop's revision, vehicle,
+    /// flags, crew's training, rent period, consumables count, consumable...]`. No
+    /// consumable comes with it.
+    pub fn from_args(args: &[i32]) -> Option<Self> {
+
+        let &[_, vehicle, flags, training, rent_period, ..] = args else { return None };
+        let vehicle_descr = IntCompactDescr::from_int(vehicle.into())
+            .filter(|descr| descr.item_type == ItemType::Vehicle)?;
+
+        let flags = BuyVehicleFlags::from_bits_truncate(flags);
+        let tankman_cost =
+            if flags.contains(BuyVehicleFlags::CREW) {
+                Some(*TANKMAN_COSTS.get(usize::try_from(training).ok()?)?)
+            } else {
+                None
+            };
+
+        Some(Self {
+            vehicle_descr,
+            rented: rent_period != NOT_RENTED,
+            shells: flags.contains(BuyVehicleFlags::SHELLS),
+            tankman_cost,
+        })
+
+    }
+
+}
+
+/// The shop's data, selling these vehicles.
+fn shop(prices: &ItemPrices, vehicles: &HashMap<IntCompactDescr, VehicleClass>) -> Value {
 
     let item_prices = Value::Dict(prices.prices.iter()
         .map(|(cd, price)| (Value::from(cd.to_int()), Value::dict([(price.currency, Value::from(price.amount))])))
         .collect());
     let item_prices = Value::object(Global::new("items", "ItemsPrices"), Value::dict([("_itemsPriceInfo", item_prices)]));
-    let not_in_shop = Value::Set(prices.not_in_shop_descrs.iter().map(|cd| Value::from(cd.to_int())).collect());
+    let not_in_shop = Value::Set(prices.not_in_shop_descrs.iter()
+        .filter(|cd| !vehicles.contains_key(cd))
+        .map(|cd| Value::from(cd.to_int()))
+        .collect());
+
 
     wgtk::pickle!({
         "rev": 1,
@@ -118,9 +246,9 @@ fn shop(prices: &ItemPrices) -> Value {
             )},
         },
         "tankmanCost": (
-            {"baseRoleLoss": 0.2, "classChangeRoleLoss": 0.2, "credits": 0, "gold": 0, "isPremium": false, "roleLevel": 50},
-            {"baseRoleLoss": 0.1, "classChangeRoleLoss": 0.1, "credits": 20000, "gold": 0, "isPremium": false, "roleLevel": 75},
-            {"baseRoleLoss": 0.0, "classChangeRoleLoss": 0.0, "credits": 0, "gold": 200, "isPremium": true, "roleLevel": 100},
+            {"baseRoleLoss": 0.2, "classChangeRoleLoss": 0.2, "credits": (TANKMAN_COSTS[0].credits), "gold": (TANKMAN_COSTS[0].gold), "isPremium": false, "roleLevel": 50},
+            {"baseRoleLoss": 0.1, "classChangeRoleLoss": 0.1, "credits": (TANKMAN_COSTS[1].credits), "gold": (TANKMAN_COSTS[1].gold), "isPremium": false, "roleLevel": 75},
+            {"baseRoleLoss": 0.0, "classChangeRoleLoss": 0.0, "credits": (TANKMAN_COSTS[2].credits), "gold": (TANKMAN_COSTS[2].gold), "isPremium": true, "roleLevel": 100},
         ),
         "winXPFactorMode": 0,
     })
@@ -135,4 +263,35 @@ fn empty_set() -> Value {
 /// A list of this value for each nation.
 fn per_nation(value: Value) -> Value {
     Value::List(vec![value; NATIONS.len()])
+}
+
+
+#[cfg(test)]
+mod tests {
+
+    use super::*;
+
+    /// A purchase is read from its command, one of no vehicle or of an unknown training
+    /// refused.
+    #[test]
+    fn read_purchase() {
+
+        let vehicle_descr = IntCompactDescr { item_type: ItemType::Vehicle, nation: 5, id: 24 };
+        let vehicle = vehicle_descr.to_int() as i32;
+        assert_eq!(VehiclePurchase::from_args(&[1, vehicle, 17, 1, -1, 0]), Some(VehiclePurchase {
+            vehicle_descr,
+            rented: false,
+            shells: true,
+            tankman_cost: Some(TANKMAN_COSTS[1]),
+        }));
+
+        let bare = VehiclePurchase::from_args(&[1, vehicle, 0, -1, 7, 0]).unwrap();
+        assert!(bare.rented && !bare.shells && bare.tankman_cost.is_none());
+
+        assert_eq!(VehiclePurchase::from_args(&[1, vehicle, 1, 3, -1, 0]), None);
+        assert_eq!(VehiclePurchase::from_args(&[1, vehicle + 1, 0, -1, -1, 0]), None);
+        assert_eq!(VehiclePurchase::from_args(&[1, vehicle]), None);
+
+    }
+
 }

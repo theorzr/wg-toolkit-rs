@@ -13,7 +13,7 @@ use wgtk::res::fs::ResFilesystem;
 use wgtk::pxml::{self, Element};
 
 use super::item_descr::{IntCompactDescr, ItemType};
-use super::item_def::{self, NATIONS};
+use super::item_def::{self, VehicleClass, NATIONS};
 
 
 /// The currencies a price can be in other than credits, as `_xml.readPrice` reads them.
@@ -41,11 +41,25 @@ pub struct Price {
     pub amount: i64,
 }
 
+/// A vehicle of its nation's list.
+#[derive(Debug, Clone)]
+pub struct ListedVehicle {
+    /// Which one.
+    pub descr: IntCompactDescr,
+    /// Its class.
+    pub class: VehicleClass,
+    /// Whether it is only for the game's own use, an event's or a test's say: tagged
+    /// `secret` or `private`.
+    pub reserved: bool,
+}
+
 /// The prices of every item, and the items not in the shop.
 #[derive(Debug, Default)]
 pub struct ItemPrices {
     pub prices: Vec<(IntCompactDescr, Price)>,
     pub not_in_shop_descrs: Vec<IntCompactDescr>,
+    /// Every vehicle.
+    pub vehicles: Vec<ListedVehicle>,
 }
 
 impl ItemPrices {
@@ -80,11 +94,20 @@ impl ItemPrices {
             for (name, vehicle) in elements(Some(&list)) {
                 let id = vehicle.get_child_integer("id")
                     .ok_or_else(|| item_def::invalid(format!("no id for vehicle {name} in {nation_name}")))?;
-                prices.add(IntCompactDescr {
+                let descr = IntCompactDescr {
                     item_type: ItemType::Vehicle,
                     nation,
                     id: id as u16,
-                }, vehicle);
+                };
+                prices.add(descr, vehicle);
+                let tags = vehicle.get_child_string("tags").unwrap_or_default();
+                if let Some(class) = tags.split_whitespace().next().and_then(VehicleClass::from_tag) {
+                    prices.vehicles.push(ListedVehicle {
+                        descr,
+                        class,
+                        reserved: tags.split_whitespace().any(|tag| tag == "secret" || tag == "private"),
+                    });
+                }
                 let vehicle = item_def::read_xml(fs, &format!("{dir}/{name}.xml"))?;
                 for &(section, kind, item_type) in MODULES {
                     for (module_name, def) in local(vehicle.get_child_element(section)) {
