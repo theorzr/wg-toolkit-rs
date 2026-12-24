@@ -7,17 +7,19 @@ pub mod capture;
 use std::collections::{HashMap, VecDeque};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::io::{self, BufReader, BufWriter};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use std::num::NonZero;
 use std::sync::Arc;
 use std::fs::File;
 
 use tracing::{error, trace, trace_span, warn};
+use mio::{Interest, Registry, Token};
+use mio::event::Source;
 use blowfish::Blowfish;
 
 use crate::net::socket::{PacketSocket, decrypt_packet, encrypt_packet};
 use crate::net::proto::{Channel, ChannelIndex, Protocol};
-use crate::util::thread::{ThreadPoll, ThreadWorker};
+use crate::util::mio::DeferredRegistration;
 use crate::net::packet::Packet;
 use crate::net::bundle::Bundle;
 
@@ -26,10 +28,6 @@ use capture::{CaptureReader, CaptureWriter};
 
 /// The unspecified address used to let the socket allocate its own address.
 pub(super) const UNSPECIFIED_ADDR: SocketAddr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0));
-
-/// The receive timeout on socket, used to ensure that we check that the thread can 
-/// continue running.
-pub(super) const RECV_TIMEOUT: Duration = Duration::from_secs(5);
 
 
 /// The generic proxy application.
@@ -49,7 +47,7 @@ pub struct App {
     /// Where every received packet is recorded, if enabled.
     capture: Option<CaptureWriter<BufWriter<File>>>,
     /// Where the packets come from.
-    source: Source,
+    source: PacketSource,
     /// Events waiting to be polled.
     events: VecDeque<Event>,
     /// The packet whose events are being polled.
@@ -58,6 +56,8 @@ pub struct App {
     unknown: Option<(Packet, SocketAddr)>,
     /// When the packet last read from a replayed capture was recorded.
     replay_time: Option<Duration>,
+    /// How it is registered to be woken, if it is, for its peers' sockets to be too.
+    registration: Option<DeferredRegistration>,
 }
 
 /// Inner application structure to split from peer.
@@ -73,9 +73,9 @@ struct AppInner {
 
 /// Where the packets of the app come from.
 #[derive(Debug)]
-enum Source {
+enum PacketSource {
     /// The sockets, of the app and of each peer.
-    Live(ThreadPoll<SocketPollRet>),
+    Live,
     /// A capture being replayed.
     Capture(CaptureReader<BufReader<File>>),
     /// A capture replayed to its end.
@@ -85,8 +85,6 @@ enum Source {
 /// A registered peer that can forward and receive packets from the real application.
 #[derive(Debug)]
 struct PeerInner {
-    /// Handle for drop-destruction of the poll thread worker, only used for drop.
-    _socket_worker: Option<ThreadWorker>,
     /// The socket represent this peer for the real application, none when replaying.
     socket: Option<PacketSocket>,
     /// The address to send packets to the peer when receiving from real application.
@@ -97,12 +95,12 @@ struct PeerInner {
     blowfish: Option<Arc<Blowfish>>,
 }
 
-/// Type of return value for our socket poll. 
+/// What one of the app's sockets received.
 #[derive(Debug)]
-struct SocketPollRet {
-    /// The raw I/O result containing the packet if successful.
+struct Received {
+    /// The packet and where it is from, or why receiving it failed.
     res: io::Result<(Packet, SocketAddr)>,
-    /// The peer address if this is the result of a peer socket.
+    /// The peer whose socket it is, none for the main one.
     peer: Option<SocketAddr>,
 }
 
@@ -125,20 +123,8 @@ struct Held {
 impl App {
 
     /// Create a new proxy application on this bound socket, where its clients reach it.
-    pub fn new(socket: PacketSocket) -> io::Result<Self> {
-        
-        let socket_poll = ThreadPoll::new();
-
-        socket.set_recv_timeout(Some(RECV_TIMEOUT))?;
-
-        let thread_socket = socket.clone();
-        socket_poll.spawn(move || Some(SocketPollRet {
-            res: thread_socket.recv_without_encryption(),
-            peer: None,
-        }));
-
-        Ok(Self::with_source(Some(socket), Source::Live(socket_poll)))
-
+    pub fn new(socket: PacketSocket) -> Self {
+        Self::with_source(Some(socket), PacketSource::Live)
     }
 
     /// Replay a capture recorded by [`Self::set_capture`], offline, giving the same
@@ -148,10 +134,10 @@ impl App {
     /// [`Peer::send_bundle`] sends nothing; and packets are already decrypted, so peers
     /// have no blowfish key unless one is set. [`Event::CaptureEnd`] comes last.
     pub fn replay(capture: CaptureReader<BufReader<File>>) -> Self {
-        Self::with_source(None, Source::Capture(capture))
+        Self::with_source(None, PacketSource::Capture(capture))
     }
 
-    fn with_source(socket: Option<PacketSocket>, source: Source) -> Self {
+    fn with_source(socket: Option<PacketSocket>, source: PacketSource) -> Self {
         Self {
             inner: AppInner {
                 socket,
@@ -165,6 +151,7 @@ impl App {
             held: None,
             unknown: None,
             replay_time: None,
+            registration: None,
         }
     }
 
@@ -189,21 +176,16 @@ impl App {
     /// Accept the unknown peer of an [`Event::UnknownPeer`], before the next poll.
     pub fn accept_peer(&mut self, addr: SocketAddr, config: PeerConfig) -> io::Result<()> {
 
-        let Source::Live(socket_poll) = &self.source else {
+        if !matches!(self.source, PacketSource::Live) {
             return Ok(());
-        };
+        }
 
-        let socket = PacketSocket::bind(UNSPECIFIED_ADDR)?;
-        socket.set_recv_timeout(Some(RECV_TIMEOUT))?;
-
-        let thread_socket = socket.clone();
-        let socket_worker = socket_poll.spawn_with_handle(move || Some(SocketPollRet {
-            res: thread_socket.recv_without_encryption(),
-            peer: Some(addr),
-        }));
+        let mut socket = PacketSocket::bind(UNSPECIFIED_ADDR)?;
+        if let Some(registration) = &self.registration {
+            registration.register(&mut socket)?;
+        }
 
         self.peers.insert(addr, PeerInner {
-            _socket_worker: Some(socket_worker),
             socket: Some(socket),
             addr,
             real_addr: config.real_addr,
@@ -225,22 +207,17 @@ impl App {
         })
     }
 
-    /// Poll for the next event of this app, blocking until one comes.
-    pub fn poll(&mut self) -> Event {
-        self.poll_inner(None)
-    }
-
-    /// Same as [`Self::poll`], but returns [`Event::Timeout`] once the deadline passes
-    /// with no event, so the caller gets a chance to handle its other events.
-    pub fn poll_until(&mut self, deadline: Instant) -> Event {
-        self.poll_inner(Some(deadline))
-    }
-
-    fn poll_inner(&mut self, deadline: Option<Instant>) -> Event {
+    /// The next event of this app, none once every packet received is read. To be called now and then anyway,
+    /// for the capture to be flushed. Replaying a capture, it always gives one.
+    ///
+    /// It reads and sends on the app's sockets without ever blocking. It must be called until it
+    /// gives none before waiting on the [`mio::Poll`] the app is registered with, which only
+    /// tells of packets coming, not of those left unread.
+    pub fn next_event(&mut self) -> Option<Event> {
         loop {
 
             if let Some(event) = self.events.pop_front() {
-                return event;
+                return Some(event);
             }
 
             // Every event of the held packet polled.
@@ -258,29 +235,19 @@ impl App {
             }
 
             match &mut self.source {
-                Source::Live(socket_poll) => {
+                PacketSource::Live => {
 
-                    let socket_poll_ret = match deadline {
-                        Some(deadline) => match socket_poll.poll_until(deadline) {
-                            Some(ret) => ret,
-                            None => {
-                                self.flush_capture();
-                                return Event::Timeout;
-                            }
-                        },
-                        None => socket_poll.poll(),
+                    let Some(received) = self.receive_packet() else {
+                        self.flush_capture();
+                        return None;
                     };
 
-                    let (cipher_packet, addr) = match socket_poll_ret.res {
+                    let (cipher_packet, addr) = match received.res {
                         Ok(ret) => ret,
-                        Err(e) if matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => {
-                            self.flush_capture();
-                            continue;
-                        }
-                        Err(error) => return Event::IoError(IoErrorEvent { error, addr: socket_poll_ret.peer }),
+                        Err(error) => return Some(Event::IoError(IoErrorEvent { error, addr: received.peer })),
                     };
 
-                    match socket_poll_ret.peer {
+                    match received.peer {
                         // The packet has been received from the real application and
                         // should be forwarded to the peer, if still existing.
                         Some(peer_addr) => {
@@ -295,26 +262,25 @@ impl App {
                                 self.receive(cipher_packet, addr, PacketDirection::Out);
                             } else {
                                 self.unknown = Some((cipher_packet, addr));
-                                return Event::UnknownPeer(UnknownPeerEvent { addr });
+                                return Some(Event::UnknownPeer(UnknownPeerEvent { addr }));
                             }
                         }
                     }
 
                 }
-                Source::Capture(capture) => {
+                PacketSource::Capture(capture) => {
 
                     let record = match capture.next() {
                         Some(Ok(record)) => record,
-                        Some(Err(error)) => return Event::IoError(IoErrorEvent { error, addr: None }),
+                        Some(Err(error)) => return Some(Event::IoError(IoErrorEvent { error, addr: None })),
                         None => {
                             let truncated = capture.truncated();
-                            self.source = Source::Ended;
-                            return Event::CaptureEnd(CaptureEndEvent { truncated });
+                            self.source = PacketSource::Ended;
+                            return Some(Event::CaptureEnd(CaptureEndEvent { truncated }));
                         }
                     };
 
                     let peer = self.peers.entry(record.peer_addr).or_insert_with(|| PeerInner {
-                        _socket_worker: None,
                         socket: None,
                         addr: record.peer_addr,
                         real_addr: record.real_addr,
@@ -329,12 +295,28 @@ impl App {
                     self.handle(record.peer_addr, packet.clone().unwrap_or_else(|p| p), packet, record.direction);
 
                 }
-                Source::Ended => {
-                    return Event::CaptureEnd(CaptureEndEvent { truncated: false });
+                PacketSource::Ended => {
+                    return Some(Event::CaptureEnd(CaptureEndEvent { truncated: false }));
                 }
             }
 
         }
+    }
+
+    /// Receive a packet from any of the app's sockets, none once they have none left.
+    fn receive_packet(&self) -> Option<Received> {
+
+        let main = self.inner.socket.iter()
+            .map(|socket| (None, socket));
+        let peers = self.peers.iter()
+            .filter_map(|(&addr, peer)| Some((Some(addr), peer.socket.as_ref()?)));
+
+        main.chain(peers)
+            .find_map(|(peer, socket)| match socket.recv_without_encryption() {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => None,
+                res => Some(Received { res, peer }),
+            })
+
     }
 
     /// A packet received live from or to this peer.
@@ -505,10 +487,16 @@ impl App {
 
     }
 
+    /// Its sockets, its peers' included, none when replaying.
+    fn sockets_mut(&mut self) -> impl Iterator<Item = &mut PacketSocket> {
+        self.inner.socket.iter_mut()
+            .chain(self.peers.values_mut().filter_map(|peer| peer.socket.as_mut()))
+    }
+
     /// Make the capture's tail readable, since it is otherwise only flushed as packets
-    /// arrive: done when nothing is received for a while.
+    /// arrive: done once they are all read, if due.
     fn flush_capture(&mut self) {
-        if let Some(Err(e)) = self.capture.as_mut().map(CaptureWriter::flush) {
+        if let Some(Err(e)) = self.capture.as_mut().map(CaptureWriter::flush_due) {
             error!("Packet capture stopped, failed to write it: {e}");
             self.capture = None;
         }
@@ -516,11 +504,37 @@ impl App {
 
 }
 
+impl Source for App {
+
+    fn register(&mut self, registry: &Registry, token: Token, interests: Interest) -> io::Result<()> {
+        for socket in self.sockets_mut() {
+            socket.register(registry, token, interests)?;
+        }
+        self.registration = Some(DeferredRegistration::new(registry, token, interests)?);
+        Ok(())
+    }
+
+    fn reregister(&mut self, registry: &Registry, token: Token, interests: Interest) -> io::Result<()> {
+        for socket in self.sockets_mut() {
+            socket.reregister(registry, token, interests)?;
+        }
+        self.registration = Some(DeferredRegistration::new(registry, token, interests)?);
+        Ok(())
+    }
+
+    fn deregister(&mut self, registry: &Registry) -> io::Result<()> {
+        self.registration = None;
+        for socket in self.sockets_mut() {
+            socket.deregister(registry)?;
+        }
+        Ok(())
+    }
+
+}
+
 /// An event of the proxy app.
 #[derive(Debug)]
 pub enum Event {
-    /// The deadline given to [`App::poll_until`] passed with no event.
-    Timeout,
     IoError(IoErrorEvent),
     UnknownPeer(UnknownPeerEvent),
     InvalidPacketEncryption(InvalidPacketEncryptionEvent),
@@ -692,7 +706,8 @@ impl<'a> Peer<'a> {
         }
     }
 
-    /// Immediately send a bundle to the given direction.
+    /// Immediately send a bundle to the given direction, without ever blocking, see
+    /// [`PacketSocket::send_without_encryption`].
     ///
     /// Nothing is sent when replaying a capture, and this returns 0.
     pub fn send_bundle(&self, direction: PacketDirection, bundle: &Bundle) -> io::Result<usize> {
@@ -730,4 +745,77 @@ pub enum PacketDirection {
 pub struct PacketChannel {
     /// If the channel is indexed, this represent the index and the version of it.
     pub index: Option<ChannelIndex>,
+}
+
+
+#[cfg(test)]
+mod tests {
+
+    use std::time::Instant;
+
+    use mio::{Events, Poll};
+
+    use super::*;
+
+    /// How long a test waits for a packet, on the loopback.
+    const SETTLE: Duration = Duration::from_secs(5);
+
+    /// The next event of the app but the bundles forwarded, waited for no longer than
+    /// [`SETTLE`], unless this socket receives a packet before, from there.
+    fn settle(poll: &mut Poll, app: &mut App, socket: &PacketSocket) -> Result<Event, SocketAddr> {
+
+        let deadline = Instant::now() + SETTLE;
+        while Instant::now() < deadline {
+            match app.next_event() {
+                Some(Event::Bundle(_)) => continue,
+                Some(event) => return Ok(event),
+                None => {}
+            }
+            if let Ok((_, addr)) = socket.recv() {
+                return Err(addr);
+            }
+            poll.poll(&mut Events::with_capacity(8), Some(Duration::from_millis(10))).unwrap();
+        }
+
+        panic!("nothing received")
+
+    }
+
+    /// Packets are forwarded both ways, the socket of a peer accepted once the app is
+    /// registered waking its loop too.
+    #[test]
+    fn forward() {
+
+        let localhost = "127.0.0.1:0";
+        let client = PacketSocket::bind(localhost).unwrap();
+        let real = PacketSocket::bind(localhost).unwrap();
+        let client_addr = client.addr().unwrap();
+
+        let mut poll = Poll::new().unwrap();
+        let mut app = App::new(PacketSocket::bind(localhost).unwrap());
+        poll.registry().register(&mut app, Token(0), Interest::READABLE).unwrap();
+
+        let mut packet = Packet::new();
+        packet.grow(16).fill(1);
+        client.send(&packet, app.addr().unwrap()).unwrap();
+
+        match settle(&mut poll, &mut app, &real) {
+            Ok(Event::UnknownPeer(unknown)) => assert_eq!(unknown.addr, client_addr),
+            other => panic!("not an unknown peer: {other:?}"),
+        }
+        app.accept_peer(client_addr, PeerConfig { real_addr: real.addr().unwrap(), blowfish: None }).unwrap();
+        let peer_addr = settle(&mut poll, &mut app, &real).unwrap_err();
+
+        // Nothing is left but the real app's answer, which ends the wait.
+        assert!(app.next_event().is_none());
+        poll.poll(&mut Events::with_capacity(8), Some(Duration::ZERO)).unwrap();
+        let peer_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, peer_addr.port()));
+        real.send(&packet, peer_addr).unwrap();
+        let start = Instant::now();
+        poll.poll(&mut Events::with_capacity(8), Some(SETTLE)).unwrap();
+        assert!(start.elapsed() < SETTLE / 2);
+        assert_eq!(settle(&mut poll, &mut app, &client).unwrap_err(), app.addr().unwrap());
+
+    }
+
 }

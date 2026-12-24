@@ -9,7 +9,9 @@ use std::net::{SocketAddrV4, ToSocketAddrs};
 use std::time::{Duration, Instant};
 use std::io;
 
+use mio::{Interest, Registry, Token};
 use tracing::{debug, warn};
+use mio::event::Source;
 
 use super::{HostedId, HostedState, HubStream, HubStreamEvent, Message, Role};
 
@@ -43,7 +45,7 @@ pub struct HubLink<P> {
     /// replaced by another of the same account, or switched to where it already is, never
     /// more than once for a global.
     hosted: HashMap<HostedId, u32>,
-    /// What happened, for the app to be told, see [`Self::poll`].
+    /// What happened, for the app to be told, see [`Self::next_event`].
     events: VecDeque<HubLinkEvent<P>>,
 }
 
@@ -65,7 +67,7 @@ struct ToldStatus {
     told_at: Instant,
 }
 
-/// What the hub asks or answers a base app, see [`HubLink::poll`].
+/// What the hub asks or answers a base app, see [`HubLink::next_event`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum HubLinkEvent<P> {
     /// The hub asks it to host a client or a global, never while it drains: it answers with
@@ -107,8 +109,8 @@ pub enum HubLinkEvent<P> {
 
 impl<P> HubLink<P> {
 
-    /// Link an app of this role, bound there, with the hub listening at this address, in the
-    /// background, see [`HubStream::connect`].
+    /// Link an app of this role, bound there, with the hub listening at this address, as
+    /// its events are asked for, see [`HubStream::connect`].
     pub fn connect(hub: impl ToSocketAddrs, role: Role, bind: SocketAddrV4) -> io::Result<Self> {
         Ok(Self::new(HubStream::connect(hub, role, Some(bind))?))
     }
@@ -133,9 +135,13 @@ impl<P> HubLink<P> {
 
     /// The next event, if any, those of the link itself handled meanwhile: the calls for a
     /// global moving are sent back to the hub, which makes them where it then is.
-    pub fn poll(&mut self) -> Option<HubLinkEvent<P>> {
+    ///
+    /// It never blocks, and must be called until it gives none before waiting on the
+    /// [`mio::Poll`] the link is registered with, see [`HubStream::next_event`]. The other
+    /// methods send without ever blocking either, see [`HubStream::send`].
+    pub fn next_event(&mut self) -> Option<HubLinkEvent<P>> {
 
-        while let Some(event) = self.hub_stream.try_event() {
+        while let Some(event) = self.hub_stream.next_event() {
             self.handle(event);
         }
 
@@ -208,8 +214,9 @@ impl<P> HubLink<P> {
         let hosted = self.hosted.keys()
             .map(|id| Message::Here { id: id.clone() });
         let drain = self.draining.then_some(Message::Drain);
+        let messages = hosted.chain(drain).collect::<Vec<_>>();
 
-        for message in hosted.chain(drain) {
+        for message in messages {
             self.tell(&message);
         }
 
@@ -228,7 +235,7 @@ impl<P> HubLink<P> {
     }
 
     /// Tell the hub this, if linked: otherwise, it is told what is here once linked again.
-    fn tell(&self, message: &Message) {
+    fn tell(&mut self, message: &Message) {
         if self.linked {
             if let Err(e) = self.hub_stream.send(message) {
                 debug!("Failed to tell the hub: {e}");
@@ -288,6 +295,20 @@ impl<P> HubLink<P> {
             self.tell(&Message::Status { players, load });
             self.told_status = Some(ToldStatus { players, told_at: Instant::now() });
         }
+
+    }
+
+    /// When it next has something to do without anything coming, telling its status or
+    /// linking again: the app waits no longer.
+    pub fn next_deadline(&self) -> Instant {
+
+        let next_status = self.told_status.as_ref()
+            .filter(|_| self.linked)
+            .map(|told| told.told_at + STATUS_PERIOD);
+
+        self.hub_stream.next_try()
+            .or(next_status)
+            .unwrap_or_else(|| Instant::now() + STATUS_PERIOD)
 
     }
 
@@ -353,7 +374,7 @@ impl<P> HubLink<P> {
     }
 
     /// Send a call for the client or the global of this id, wherever it is.
-    pub fn call(&self, id: HostedId, data: Vec<u8>) -> io::Result<()> {
+    pub fn call(&mut self, id: HostedId, data: Vec<u8>) -> io::Result<()> {
         self.hub_stream.send(&Message::Call { id, data })
     }
 
@@ -382,6 +403,22 @@ impl<P> Placement<P> {
 
 }
 
+impl<P> Source for HubLink<P> {
+
+    fn register(&mut self, registry: &Registry, token: Token, interests: Interest) -> io::Result<()> {
+        self.hub_stream.register(registry, token, interests)
+    }
+
+    fn reregister(&mut self, registry: &Registry, token: Token, interests: Interest) -> io::Result<()> {
+        self.hub_stream.reregister(registry, token, interests)
+    }
+
+    fn deregister(&mut self, registry: &Registry) -> io::Result<()> {
+        self.hub_stream.deregister(registry)
+    }
+
+}
+
 
 #[cfg(test)]
 mod tests {
@@ -390,8 +427,12 @@ mod tests {
     use std::time::{Duration, Instant};
     use std::net::TcpListener;
 
+    use mio::{Events, Poll};
+
     use crate::hub::{ClientState, GlobalState, HubAppId, HubListener};
     use crate::hub::stream::RELINK_DELAY;
+
+    use crate::hub::tests::link;
 
     use super::*;
 
@@ -434,11 +475,12 @@ mod tests {
     /// A hub listener on the loopback, and a base app linked with it.
     fn linked() -> TestLink {
 
-        let listener = HubListener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
-        let stream = HubStream::connect(listener.addr(), Role::Base, Some(bind())).unwrap();
+        let mut listener = HubListener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let mut stream = HubStream::connect(listener.addr(), Role::Base, Some(bind())).unwrap();
+        link(&mut listener, &mut stream);
         assert_eq!(stream.event_timeout(SETTLE * 10), Some(HubStreamEvent::Linked(())));
 
-        let link = accept(&listener);
+        let link = accept(&mut listener);
 
         let mut base = HubLink::new(stream);
         base.linked();
@@ -447,8 +489,32 @@ mod tests {
 
     }
 
+    /// The link wakes the loop waiting for its events, long before its deadline.
+    #[test]
+    fn wakes() {
+
+        let mut listener = HubListener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let mut poll = Poll::new().unwrap();
+        let mut base = HubLink::<u8>::connect(listener.addr(), Role::Base, bind()).unwrap();
+        poll.registry().register(&mut base, Token(0), Interest::READABLE).unwrap();
+        poll.registry().register(&mut listener, Token(1), Interest::READABLE).unwrap();
+
+        let start = Instant::now();
+        while !base.linked && start.elapsed() < SETTLE {
+            while listener.next_event().is_some() {}
+            assert_eq!(base.next_event(), None);
+            if !base.linked {
+                poll.poll(&mut Events::with_capacity(8), Some(SETTLE)).unwrap();
+            }
+        }
+
+        assert!(base.linked);
+        assert!(start.elapsed() < SETTLE / 2);
+
+    }
+
     /// The link this listener gets, of a base app introducing itself.
-    fn accept(listener: &HubListener) -> HubAppId {
+    fn accept(listener: &mut HubListener) -> HubAppId {
 
         let Some(HubStreamEvent::Linked(link)) = listener.event_timeout(SETTLE) else { panic!("not linked") };
         let hello = Message::Hello {
@@ -463,7 +529,7 @@ mod tests {
     }
 
     /// The next message the listener receives, waited for no longer than [`SETTLE`].
-    fn next_message(listener: &HubListener) -> Option<Message> {
+    fn next_message(listener: &mut HubListener) -> Option<Message> {
         match listener.event_timeout(SETTLE)? {
             HubStreamEvent::Message(_, message) => Some(message),
             _ => None,
@@ -475,7 +541,7 @@ mod tests {
 
         let deadline = Instant::now() + SETTLE;
         while Instant::now() < deadline {
-            if let Some(event) = base.poll() {
+            if let Some(event) = base.next_event() {
                 return Some(event);
             }
             std::thread::sleep(Duration::from_millis(5));
@@ -492,7 +558,7 @@ mod tests {
         let mut linked = linked();
         linked.base.place(client(), Some("battle:3".to_string()), 7);
 
-        let request_id = match next_message(&linked.listener) {
+        let request_id = match next_message(&mut linked.listener) {
             Some(Message::Place { request_id, beside, .. }) => {
                 assert_eq!(beside.as_deref(), Some("battle:3"));
                 request_id
@@ -511,27 +577,29 @@ mod tests {
     #[test]
     fn linked_again() {
 
-        let listener = HubListener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let mut listener = HubListener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
         let mut base = HubLink::<u8>::connect(listener.addr(), Role::Base, bind()).unwrap();
-        let link = accept(&listener);
+        self::link(&mut listener, &mut base.hub_stream);
+        let link = accept(&mut listener);
         assert_eq!(settle(&mut base), None);
 
         listener.send(link, &Message::Host { request_id: 4, state: client() }).unwrap();
         assert_eq!(settle(&mut base), Some(HubLinkEvent::Host { request_id: 4, state: client() }));
         base.hosted(4, client().id(), Some(bind())).unwrap();
-        assert_eq!(next_message(&listener), Some(Message::Hosted { request_id: 4, base_app: Some(bind()) }));
+        assert_eq!(next_message(&mut listener), Some(Message::Hosted { request_id: 4, base_app: Some(bind()) }));
 
         base.place(client(), None, 7);
-        assert!(matches!(next_message(&listener), Some(Message::Place { .. })));
+        assert!(matches!(next_message(&mut listener), Some(Message::Place { .. })));
         listener.unlink(link);
         assert_eq!(settle(&mut base), Some(HubLinkEvent::Placed { id: client().id(), pending: 7, base_app: None }));
         assert_eq!(listener.event_timeout(SETTLE), Some(HubStreamEvent::Unlinked(link)));
 
         std::thread::sleep(RELINK_DELAY);
-        accept(&listener);
+        self::link(&mut listener, &mut base.hub_stream);
+        accept(&mut listener);
         assert_eq!(settle(&mut base), Some(HubLinkEvent::GivenUp));
         assert_eq!(settle(&mut base), None);
-        assert_eq!(next_message(&listener), Some(Message::Here { id: client().id() }));
+        assert_eq!(next_message(&mut listener), Some(Message::Here { id: client().id() }));
 
     }
 
@@ -543,18 +611,18 @@ mod tests {
         let mut linked = linked();
         let call = Message::Call { id: global().id(), data: vec![1] };
         linked.base.hosted(0, global().id(), Some(bind())).unwrap();
-        assert!(matches!(next_message(&linked.listener), Some(Message::Hosted { .. })));
+        assert!(matches!(next_message(&mut linked.listener), Some(Message::Hosted { .. })));
 
         for base_app in [None, Some("127.0.0.1:20020".parse().unwrap())] {
 
             linked.base.place(global(), None, 3);
             assert!(linked.base.is_moving("training"));
-            let Some(Message::Place { request_id, .. }) = next_message(&linked.listener) else { panic!("not placed") };
+            let Some(Message::Place { request_id, .. }) = next_message(&mut linked.listener) else { panic!("not placed") };
 
             linked.listener.send(linked.link, &call).unwrap();
             linked.listener.send(linked.link, &Message::Placed { request_id, base_app }).unwrap();
             assert_eq!(settle(&mut linked.base), Some(HubLinkEvent::Placed { id: global().id(), pending: 3, base_app }));
-            assert_eq!(next_message(&linked.listener), Some(call.clone()));
+            assert_eq!(next_message(&mut linked.listener), Some(call.clone()));
             assert!(!linked.base.is_moving("training"));
 
             if base_app.is_none() {
@@ -564,7 +632,7 @@ mod tests {
 
         }
 
-        assert_eq!(next_message(&linked.listener), Some(Message::Gone { id: global().id() }));
+        assert_eq!(next_message(&mut linked.listener), Some(Message::Gone { id: global().id() }));
 
     }
 
@@ -576,13 +644,13 @@ mod tests {
         let base_app = Some("127.0.0.1:20017".parse().unwrap());
         for id in 0..2 {
             linked.base.hosted(id, HostedId::Client(1), base_app).unwrap();
-            assert_eq!(next_message(&linked.listener), Some(Message::Hosted { request_id: id, base_app }));
+            assert_eq!(next_message(&mut linked.listener), Some(Message::Hosted { request_id: id, base_app }));
         }
 
         linked.base.gone(HostedId::Client(1));
-        assert_eq!(next_message(&linked.listener), None);
+        assert_eq!(next_message(&mut linked.listener), None);
         linked.base.gone(HostedId::Client(1));
-        assert_eq!(next_message(&linked.listener), Some(Message::Gone { id: HostedId::Client(1) }));
+        assert_eq!(next_message(&mut linked.listener), Some(Message::Gone { id: HostedId::Client(1) }));
 
     }
 
@@ -594,7 +662,7 @@ mod tests {
         let mut base = HubLink::<u8>::connect(nobody, Role::Base, bind()).unwrap();
 
         base.place(global(), None, 4);
-        assert_eq!(base.poll(), Some(HubLinkEvent::Placed { id: global().id(), pending: 4, base_app: None }));
+        assert_eq!(base.next_event(), Some(HubLinkEvent::Placed { id: global().id(), pending: 4, base_app: None }));
 
     }
 
@@ -608,15 +676,15 @@ mod tests {
         linked.base.tell_status(1, 0.5);
         linked.base.tell_status(1, 0.6);
         linked.base.tell_status(2, 0.7);
-        assert_eq!(next_message(&linked.listener), status(1, 0.5));
-        assert_eq!(next_message(&linked.listener), status(2, 0.7));
-        assert_eq!(next_message(&linked.listener), None);
+        assert_eq!(next_message(&mut linked.listener), status(1, 0.5));
+        assert_eq!(next_message(&mut linked.listener), status(2, 0.7));
+        assert_eq!(next_message(&mut linked.listener), None);
 
         linked.base.drain();
         linked.base.told_status.as_mut().unwrap().told_at -= STATUS_PERIOD;
         linked.base.tell_status(2, 0.8);
-        assert_eq!(next_message(&linked.listener), Some(Message::Drain));
-        assert_eq!(next_message(&linked.listener), status(2, 0.8));
+        assert_eq!(next_message(&mut linked.listener), Some(Message::Drain));
+        assert_eq!(next_message(&mut linked.listener), status(2, 0.8));
 
     }
 
@@ -633,8 +701,8 @@ mod tests {
 
         linked.base.drain();
         linked.base.tell_status(1, 0.5);
-        assert_eq!(next_message(&linked.listener), Some(Message::Drain));
-        assert_eq!(next_message(&linked.listener), status(1, 0.5));
+        assert_eq!(next_message(&mut linked.listener), Some(Message::Drain));
+        assert_eq!(next_message(&mut linked.listener), status(1, 0.5));
 
         let host_client = Message::Host { request_id: 2, state: client() };
         let host_global = Message::Host { request_id: 3, state: global() };
@@ -642,8 +710,8 @@ mod tests {
         linked.listener.send(linked.link, &host_global).unwrap();
 
         assert_eq!(settle(&mut linked.base), None);
-        assert_eq!(next_message(&linked.listener), Some(Message::Hosted { request_id: 2, base_app: None }));
-        assert_eq!(next_message(&linked.listener), Some(Message::Hosted { request_id: 3, base_app: None }));
+        assert_eq!(next_message(&mut linked.listener), Some(Message::Hosted { request_id: 2, base_app: None }));
+        assert_eq!(next_message(&mut linked.listener), Some(Message::Hosted { request_id: 3, base_app: None }));
 
     }
 

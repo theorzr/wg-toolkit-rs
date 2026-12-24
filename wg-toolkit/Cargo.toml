@@ -25,7 +25,7 @@ serde_json.workspace = true
 bitflags.workspace = true
 paste.workspace = true
 
-crossbeam-channel.workspace = true
+mio.workspace = true
 
 crypto-common.workspace = true
 blowfish.workspace = true

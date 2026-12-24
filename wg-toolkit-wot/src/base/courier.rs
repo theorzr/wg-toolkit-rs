@@ -53,7 +53,7 @@ pub struct AccountCourier<'a> {
     /// This base app, hosting the accounts here.
     app: &'a mut base::App,
     /// Its link with the hub, which routes the calls to the other base apps.
-    link: &'a HubLink<PendingPlacement>,
+    link: &'a mut HubLink<PendingPlacement>,
 }
 
 /// What reaches an account of the cluster, as the data of a `Call`: its kind in
@@ -90,7 +90,7 @@ pub enum AccountMail {
 impl<'a> AccountCourier<'a> {
 
     /// The courier of this base app, linked with the hub by this link.
-    pub fn new(app: &'a mut base::App, link: &'a HubLink<PendingPlacement>) -> Self {
+    pub fn new(app: &'a mut base::App, link: &'a mut HubLink<PendingPlacement>) -> Self {
         Self { app, link }
     }
 
@@ -128,7 +128,7 @@ impl<'a> AccountCourier<'a> {
     }
 
     /// Send this mail's bytes to the account of this account id, through the hub.
-    fn send(&self, account_id: u64, data: Vec<u8>) {
+    fn send(&mut self, account_id: u64, data: Vec<u8>) {
         if let Err(e) = self.link.call(HostedId::Client(account_id), data) {
             warn!(account_id, "Failed to send a mail to an account: {e}");
         }
@@ -137,7 +137,7 @@ impl<'a> AccountCourier<'a> {
     /// Send a mail to the account of this account id through the hub, even if
     /// the account is here: the base app hosting it handles it, see the module's
     /// documentation.
-    pub fn mail(&self, account_id: u64, mail: &AccountMail) {
+    pub fn mail(&mut self, account_id: u64, mail: &AccountMail) {
         self.send(account_id, mail.to_bytes());
     }
 

@@ -1,14 +1,16 @@
 //! Providing an bundle-oriented socket, backed by an UDP socket.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
+use std::net::{self, SocketAddr, ToSocketAddrs};
 use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
 use std::io::{self, Cursor};
-use std::time::Duration;
+use std::sync::Arc;
+use std::cell::Cell;
 
+use mio::{Interest, Registry, Token};
+use tracing::{debug, trace};
+use mio::net::UdpSocket;
+use mio::event::Source;
 use blowfish::Blowfish;
-use tracing::trace;
 
 use super::filter::{BlowfishReader, BlowfishWriter, blowfish::BLOCK_SIZE};
 use super::packet::{self, Packet};
@@ -26,34 +28,30 @@ const _: () = assert!(ENCRYPTION_FOOTER_LEN + BLOCK_SIZE - 1 <= packet::PACKET_E
 
 /// A tiny wrapper around UDP socket that allows sending and receiving raw packets, with
 /// support for encryption of specific socket addresses.
-/// 
-/// This can be used as a MIO source to know when to receive and send packets, because
-/// it is non-blocking by default and it cannot be changed.
-#[derive(Debug, Clone)]
-pub struct PacketSocket {
-    /// Internal sharable state.
-    inner: Arc<Inner>,
-}
-
+///
+/// It never blocks: receiving fails with [`io::ErrorKind::WouldBlock`] when no packet is
+/// there, a [`mio::Poll`] it is registered with telling when one comes.
 #[derive(Debug)]
-struct Inner {
+pub struct PacketSocket {
     /// The inner socket.
     socket: UdpSocket,
-    /// Possible symmetric encryption on given socket addresses. Behind a shared 
-    /// read/write lock because most of the time we don't modify it.
-    encryption: RwLock<HashMap<SocketAddr, Arc<Blowfish>>>,
-    /// The stat is behind a read/write lock because most of the time the values are
-    /// updated atomically using a (shared) read lock, but an (exclusive) write lock
-    /// is acquired when reading coherent stat is required.
-    stat: RwLock<Stat>,
+    /// Possible symmetric encryption on given socket addresses.
+    encryption: HashMap<SocketAddr, Arc<Blowfish>>,
+    /// What it sent and received.
+    stat: Stat,
 }
 
+/// What a socket sent and received, counted as it does.
 #[derive(Debug, Default)]
 struct Stat {
-    total_send_size: AtomicUsize,
-    total_send_count: AtomicUsize,
-    total_recv_size: AtomicUsize,
-    total_recv_count: AtomicUsize,
+    /// How many bytes it sent.
+    total_send_size: Cell<usize>,
+    /// How many packets it sent.
+    total_send_count: Cell<usize>,
+    /// How many bytes it received.
+    total_recv_size: Cell<usize>,
+    /// How many packets it received.
+    total_recv_count: Cell<usize>,
 }
 
 impl PacketSocket {
@@ -61,54 +59,50 @@ impl PacketSocket {
     /// Create a packet socket by creating an underlying UDP socket bound to the given
     /// address, the first that can be if there are several.
     pub fn bind(addr: impl ToSocketAddrs) -> io::Result<Self> {
+        let socket = net::UdpSocket::bind(addr)?;
+        socket.set_nonblocking(true)?;
         Ok(Self {
-            inner: Arc::new(Inner {
-                socket: UdpSocket::bind(addr)?,
-                encryption: RwLock::new(HashMap::new()),
-                stat: RwLock::new(Stat::default()),
-            }),
+            socket: UdpSocket::from_std(socket),
+            encryption: HashMap::new(),
+            stat: Stat::default(),
         })
     }
-    
+
     pub fn addr(&self) -> io::Result<SocketAddr> {
-        self.inner.socket.local_addr()
-    }
-
-    pub fn set_recv_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
-        self.inner.socket.set_read_timeout(dur)
-    }
-
-    pub fn set_send_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
-        self.inner.socket.set_write_timeout(dur)
+        self.socket.local_addr()
     }
 
     #[inline]
     pub fn set_encryption(&mut self, addr: SocketAddr, blowfish: Arc<Blowfish>) {
-        self.inner.encryption.write().unwrap().insert(addr, blowfish);
+        self.encryption.insert(addr, blowfish);
     }
 
     #[inline]
     pub fn remove_encryption(&mut self, addr: SocketAddr) {
-        self.inner.encryption.write().unwrap().remove(&addr);
+        self.encryption.remove(&addr);
     }
 
     /// Get a snapshot of this socket's statistics.
     pub fn stat(&self) -> PacketSocketStat {
-        // Write lock because we want to ensure that all stats are coherent.
-        let stat = self.inner.stat.write().unwrap();
         PacketSocketStat {
-            total_send_size: stat.total_send_size.load(Ordering::Relaxed),
-            total_send_count: stat.total_send_count.load(Ordering::Relaxed),
-            total_recv_size: stat.total_recv_size.load(Ordering::Relaxed),
-            total_recv_count: stat.total_recv_count.load(Ordering::Relaxed),
+            total_send_size: self.stat.total_send_size.get(),
+            total_send_count: self.stat.total_send_count.get(),
+            total_recv_size: self.stat.total_recv_size.get(),
+            total_recv_count: self.stat.total_recv_count.get(),
         }
     }
 
-    /// Receive a packet from some peer, without encryption if set for the address.
+    /// Receive a packet from some peer, without encryption if set for the address. It never
+    /// blocks, see [`Self::recv`].
     pub fn recv_without_encryption(&self) -> io::Result<(Packet, SocketAddr)> {
         
         let mut packet = Packet::new();
-        let (len, addr) = self.inner.socket.recv_from(packet.buf_mut())?;
+        let (len, addr) = loop {
+            match self.socket.recv_from(packet.buf_mut()) {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                res => break res?,
+            }
+        };
 
         if len < packet::PACKET_HEADER_LEN {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "received packet is too small"));
@@ -117,21 +111,23 @@ impl PacketSocket {
         // Adjust the data length depending on what have been received.
         packet.set_len(len);
 
-        // Here we use the release ordering on count to ensure that any 
-        let stat = self.inner.stat.read().unwrap();
-        stat.total_recv_size.fetch_add(len, Ordering::Relaxed);
-        stat.total_recv_count.fetch_add(1, Ordering::Relaxed);
+        self.stat.total_recv_size.update(|total| total + len);
+        self.stat.total_recv_count.update(|total| total + 1);
 
         Ok((packet, addr))
 
     }
 
     /// Receive a packet from some peer.
+    ///
+    /// It never blocks: it fails with [`io::ErrorKind::WouldBlock`] when no packet is there.
+    /// It must be called until it does before waiting on the [`mio::Poll`] the socket is
+    /// registered with, which only tells of packets coming, not of those left unread.
     pub fn recv(&self) -> io::Result<(Packet, SocketAddr)> {
         
         let (mut packet, addr) = self.recv_without_encryption()?;
 
-        if let Some(blowfish) = self.inner.encryption.read().unwrap().get(&addr) {
+        if let Some(blowfish) = self.encryption.get(&addr) {
             packet = decrypt_packet(packet, &blowfish)
                 .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid encryption"))?;
         }
@@ -141,14 +137,24 @@ impl PacketSocket {
     }
 
     /// Send a packet to the given peer, without encryption if set for the address.
+    ///
+    /// It never blocks: with no room left in the system's buffer, the packet is lost as it
+    /// could be on its way, and is sent again later if reliable. So nothing has to be waited
+    /// for with the [`mio::Poll`].
     pub fn send_without_encryption(&self, packet: &Packet, addr: SocketAddr) -> io::Result<usize> {
-        let stat = self.inner.stat.read().unwrap();
-        stat.total_send_size.fetch_add(packet.len(), Ordering::Relaxed);
-        stat.total_send_count.fetch_add(1, Ordering::Relaxed);
-        self.inner.socket.send_to(packet.slice(), addr)
+        self.stat.total_send_size.update(|total| total + packet.len());
+        self.stat.total_send_count.update(|total| total + 1);
+        match self.socket.send_to(packet.slice(), addr) {
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                debug!(%addr, "Lost a packet to send: the socket's buffer is full");
+                Ok(packet.len())
+            }
+            res => res,
+        }
     }
 
     /// Send a packet to the given peer, with the given blowfish encryption.
+    /// It never blocks, see [`Self::send_without_encryption`].
     pub fn send_with_encryption(&self, packet: &Packet, addr: SocketAddr, blowfish: &Blowfish) -> io::Result<usize> {
         let mut dst_packet = encryption_packet::take();
         encrypt_packet_raw(packet, blowfish, &mut dst_packet);
@@ -158,8 +164,9 @@ impl PacketSocket {
     }
 
     /// Send a packet to the given peer.
+    /// It never blocks, see [`Self::send_without_encryption`].
     pub fn send(&self, packet: &Packet, addr: SocketAddr) -> io::Result<usize> {
-        if let Some(blowfish) = self.inner.encryption.read().unwrap().get(&addr) {
+        if let Some(blowfish) = self.encryption.get(&addr) {
             self.send_with_encryption(packet, addr, &blowfish)
         } else {
             self.send_without_encryption(packet, addr)
@@ -167,6 +174,7 @@ impl PacketSocket {
     }
 
     /// Send all packets in a bundle to the given peer, without encryption if set for the address.
+    /// It never blocks, see [`Self::send_without_encryption`].
     pub fn send_bundle_without_encryption(&self, bundle: &Bundle, addr: SocketAddr) -> io::Result<usize> {
         let mut size = 0;
         for packet in bundle.iter() {
@@ -176,6 +184,7 @@ impl PacketSocket {
     }
 
     /// Send all packets in a bundle to the given peer, with the given blowfish encryption.
+    /// It never blocks, see [`Self::send_without_encryption`].
     pub fn send_bundle_with_encryption(&self, bundle: &Bundle, addr: SocketAddr, blowfish: &Blowfish) -> io::Result<usize> {
 
         let mut dst_packet = encryption_packet::take();
@@ -194,12 +203,29 @@ impl PacketSocket {
     }
 
     /// Send all packets in a bundle to the given peer.
+    /// It never blocks, see [`Self::send_without_encryption`].
     pub fn send_bundle(&self, bundle: &Bundle, addr: SocketAddr) -> io::Result<usize> {
-        if let Some(blowfish) = self.inner.encryption.read().unwrap().get(&addr) {
+        if let Some(blowfish) = self.encryption.get(&addr) {
             self.send_bundle_with_encryption(bundle, addr, &blowfish)
         } else {
             self.send_bundle_without_encryption(bundle, addr)
         }
+    }
+
+}
+
+impl Source for PacketSocket {
+
+    fn register(&mut self, registry: &Registry, token: Token, interests: Interest) -> io::Result<()> {
+        self.socket.register(registry, token, interests)
+    }
+
+    fn reregister(&mut self, registry: &Registry, token: Token, interests: Interest) -> io::Result<()> {
+        self.socket.reregister(registry, token, interests)
+    }
+
+    fn deregister(&mut self, registry: &Registry) -> io::Result<()> {
+        self.socket.deregister(registry)
     }
 
 }

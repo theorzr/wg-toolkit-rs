@@ -3,7 +3,7 @@
 pub mod io;
 pub mod fnv;
 pub mod cuckoo;
-pub mod thread;
+pub mod mio;
 pub mod socket;
 pub mod load;
 

@@ -31,7 +31,7 @@
 //! its link closes, a base app is gone with all it hosts, killed or not.
 
 use std::net::{SocketAddr, SocketAddrV4};
-use std::io::{self, Read};
+use std::io;
 use std::fmt;
 
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -250,14 +250,6 @@ pub enum Message {
         /// What it knows.
         snapshot: HubSnapshot,
     },
-}
-
-/// Read a frame's body, after its length.
-pub fn read_frame(stream: &mut impl Read) -> io::Result<Vec<u8>> {
-    let len = stream.read_u32()?;
-    let mut frame = vec![0; len as usize];
-    stream.read_exact(&mut frame)?;
-    Ok(frame)
 }
 
 impl Message {

@@ -3,6 +3,7 @@
 //! new name creates its account, with the password it gives.
 
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::thread;
 use std::io;
 
@@ -11,6 +12,7 @@ use crossbeam_channel::{Receiver, Sender};
 use rsa::rand_core::OsRng;
 use tracing::{info, warn};
 use argon2::Argon2;
+use mio::Waker;
 
 use wgtk::app::login::element::LoginError;
 
@@ -70,15 +72,15 @@ struct Accounts {
 
 impl AccountChecker {
 
-    /// Start the thread, on this database.
-    pub fn start(database: Database) -> CliResult<Self> {
+    /// Start the thread, on this database, waking the login app after each login checked.
+    pub fn start(database: Database, waker: Arc<Waker>) -> CliResult<Self> {
 
         let accounts = Accounts { database };
         let (logins, logins_receiver) = crossbeam_channel::unbounded::<AccountLogin>();
         let (checked_sender, checked) = crossbeam_channel::unbounded();
         thread::Builder::new()
             .name("account-checker".to_string())
-            .spawn(move || accounts.run(logins_receiver, checked_sender))
+            .spawn(move || accounts.run(logins_receiver, checked_sender, waker))
             .map_err(|e: io::Error| format!("Failed to start the thread checking the accounts: {e}"))?;
 
         Ok(Self { logins, checked })
@@ -100,8 +102,8 @@ impl AccountChecker {
 
 impl Accounts {
 
-    /// Check the logins until the login app stops.
-    fn run(self, logins: Receiver<AccountLogin>, checked: Sender<CheckedLogin>) {
+    /// Check the logins until the login app stops, waking it after each.
+    fn run(self, logins: Receiver<AccountLogin>, checked: Sender<CheckedLogin>, waker: Arc<Waker>) {
         for login in logins {
 
             let account = self.log_in(&login.name, &login.password)
@@ -121,6 +123,10 @@ impl Accounts {
             });
             if sent.is_err() {
                 return;
+            }
+
+            if let Err(e) = waker.wake() {
+                warn!("Failed to wake the login app for an account checked: {e}");
             }
 
         }

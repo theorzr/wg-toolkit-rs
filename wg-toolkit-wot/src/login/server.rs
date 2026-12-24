@@ -4,19 +4,22 @@ use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::time::Instant;
 use std::sync::Arc;
+use std::io;
 
-use tracing::{debug, info, instrument, warn};
+use tracing::{debug, error, info, instrument, warn};
+use mio::{Events, Interest, Poll, Token, Waker};
 use serde_json::{json, Value as JsonValue};
 use rsa::rand_core::{OsRng, RngCore};
 use rsa::RsaPrivateKey;
 
-use wgtk::hub::{ClientState, HostedId, HostedState, HubLinkEvent, HUB_POLL};
+use wgtk::hub::{ClientState, HostedId, HostedState, HubLinkEvent};
 use wgtk::app::login::element::LoginError;
 use wgtk::net::socket::PacketSocket;
 use wgtk::util::load::LoadMeter;
 use wgtk::app::login;
 
 use crate::base::{AccountMail, ClientHandover, Player};
+use crate::database::Database;
 use crate::CliResult;
 
 use super::account::{AccountChecker, AccountLogin, CheckedLogin};
@@ -27,10 +30,26 @@ use super::LoginLink;
 /// as `<name>@wgtk.test`.
 const NAME_LOGIN_SUFFIX: &str = "@wgtk.test";
 
+/// The token of its app's sockets on its poll. All it waits on is looked at each time it
+/// wakes, whichever woke it.
+const APP_TOKEN: Token = Token(0);
+/// The token of its link with the hub on its poll.
+const HUB_TOKEN: Token = Token(1);
+/// The token of the waker of its poll, for the thread checking the accounts.
+const WAKER_TOKEN: Token = Token(2);
+/// How many events its poll gives at most each time, the others left for the next. Our
+/// choice.
+const POLL_EVENTS: usize = 64;
+
 
 /// The server's login app, see the module's documentation.
 #[derive(Debug)]
 pub struct LoginThread {
+    /// What its loop waits on.
+    poll: Poll,
+    /// What woke it last, which it doesn't look at.
+    poll_events: Events,
+    /// The app talking with the clients.
     app: login::App,
     /// Its link with the hub, which places its clients.
     link: LoginLink,
@@ -45,23 +64,37 @@ pub struct LoginThread {
 
 impl LoginThread {
 
-    /// The login app, on this socket, its clients placed through this link once their
-    /// accounts are checked.
+    /// The login app, on this socket, its clients placed through this link
+    /// once their accounts are checked.
     pub fn new(
         socket: PacketSocket,
         encryption_key: Option<Arc<RsaPrivateKey>>,
-        link: LoginLink,
-        account_checker: AccountChecker,
+        mut link: LoginLink,
+        database: Database,
     ) -> CliResult<Self> {
 
         let mut app = login::App::new(socket)
             .map_err(|e| format!("Failed to create the login app: {e}"))?;
+
+        let poll = Poll::new()
+            .and_then(|poll| {
+                poll.registry().register(&mut app, APP_TOKEN, Interest::READABLE)?;
+                poll.registry().register(&mut link, HUB_TOKEN, Interest::READABLE)?;
+                Ok(poll)
+            })
+            .map_err(|e| format!("Failed to wait on the login app and its link: {e}"))?;
+
+        let waker = Waker::new(poll.registry(), WAKER_TOKEN)
+            .map_err(|e| format!("Failed to create the waker of the login app: {e}"))?;
+        let account_checker = AccountChecker::start(database, Arc::new(waker))?;
 
         if let Some(encryption_key) = encryption_key {
             app.set_encryption(encryption_key);
         }
 
         Ok(Self {
+            poll,
+            poll_events: Events::with_capacity(POLL_EVENTS),
             app,
             link,
             load_meter: LoadMeter::new(),
@@ -87,7 +120,7 @@ impl LoginThread {
 
         loop {
 
-            while let Some(event) = self.link.poll() {
+            while let Some(event) = self.link.next_event() {
 
                 let HubLinkEvent::Placed { pending: client, base_app, .. } = event else { continue };
 
@@ -112,16 +145,27 @@ impl LoginThread {
             let logging_in = self.checking.len() + self.link.placing_count();
             self.link.tell_status(logging_in as u32, self.load_meter.load());
 
-            let wait_start = Instant::now();
-            let event = self.app.poll_until(wait_start + HUB_POLL);
-            // The time it has to work ends when it should next look at its links.
-            let wait_end = Instant::now();
-            let available = (wait_end - work_start).min(HUB_POLL);
-            self.load_meter.update(wait_start - work_start, available);
-            work_start = wait_end;
+            let Some(event) = self.app.next_event() else {
+
+                // The time it has is all of it: its load is how much of it it works.
+                let wait_start = Instant::now();
+                let timeout = self.link.next_deadline().saturating_duration_since(Instant::now());
+                match self.poll.poll(&mut self.poll_events, Some(timeout)) {
+                    Err(e) if e.kind() != io::ErrorKind::Interrupted => {
+                        error!("Stopped: failed to wait for packets: {e}");
+                        return;
+                    }
+                    _ => {}
+                }
+
+                let wait_end = Instant::now();
+                self.load_meter.update(wait_start - work_start, wait_end - work_start);
+                work_start = wait_end;
+                continue;
+
+            };
 
             match event {
-                Event::Timeout => {}
                 Event::IoError(error) => {
                     if let Some(addr) = error.addr {
                         warn!(%addr, "Failed to talk with a client: {}", error.error);

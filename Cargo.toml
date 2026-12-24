@@ -32,6 +32,7 @@ glam = "0.29"
 
 # Threading:
 crossbeam-channel = "0.5"
+mio = { version = "1", features = ["os-poll", "net"] }
 
 # Crypto:
 crypto-common = "0.1"

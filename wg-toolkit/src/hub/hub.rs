@@ -6,10 +6,12 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 use std::net::SocketAddrV4;
-use std::mem;
+use std::{io, mem};
 
+use mio::{Events, Interest, Poll, Registry, Token};
 use tracing::{debug, info, warn};
 use rand::seq::SliceRandom;
+use mio::event::Source;
 
 use super::{
     GlobalState, HostedId, HostedState, HubAppId, HubAppSnapshot, HubAppState, HubGlobalSnapshot,
@@ -32,7 +34,8 @@ const SETTLE_WAIT: Duration = Duration::from_secs(3);
 const SILENCE_WAIT: Duration = Duration::from_secs(10);
 
 /// The hub of a cluster, see the module's documentation. An app of its own runs it with
-/// [`Self::run`]; one doing more besides, starting base apps say, calls [`Self::poll`].
+/// [`Self::run`]; one doing more besides, starting base apps say, registers it with its own
+/// [`Poll`] and calls [`Self::next_event`].
 #[derive(Debug)]
 pub struct Hub {
     /// The links with the apps.
@@ -141,7 +144,7 @@ struct SettlingCall {
 }
 
 /// What happened to a client the hub placed, for the app running it, see
-/// [`Hub::poll`].
+/// [`Hub::next_event`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HubEvent {
     /// A client was placed on a base app, or on none, the app placing it told so.
@@ -170,22 +173,26 @@ impl Hub {
         }
     }
 
-    /// Run the hub alone, forever.
-    pub fn run(mut self) {
+    /// Run the hub alone, until it fails to wait on its links.
+    pub fn run(mut self) -> io::Result<()> {
+
+        let mut poll = Poll::new()?;
+        let mut poll_events = Events::with_capacity(64);
+        poll.registry().register(&mut self, Token(0), Interest::READABLE)?;
+
         loop {
-            self.wait(HUB_POLL);
-            while let Some(event) = self.poll() {
+
+            while let Some(event) = self.next_event() {
                 debug!("Placed a client: {event:?}");
             }
-        }
-    }
 
-    /// Wait for something to come on its links, no longer than this, for [`Self::poll`]
-    /// to be called then.
-    pub fn wait(&mut self, timeout: Duration) {
-        if let Some(event) = self.hub_listener.event_timeout(timeout) {
-            self.handle(event);
+            match poll.poll(&mut poll_events, Some(HUB_POLL)) {
+                Err(e) if e.kind() != io::ErrorKind::Interrupted => return Err(e),
+                _ => {}
+            }
+
         }
+
     }
 
     // -- Base apps --
@@ -198,9 +205,13 @@ impl Hub {
     }
 
     /// The next event, if any.
-    pub fn poll(&mut self) -> Option<HubEvent> {
+    ///
+    /// It never blocks, and must be called until it gives none before waiting on the
+    /// [`Poll`] the hub is registered with, see [`HubListener::next_event`], and again every
+    /// [`HUB_POLL`], for what it waits for no longer.
+    pub fn next_event(&mut self) -> Option<HubEvent> {
 
-        while let Some(event) = self.hub_listener.try_event() {
+        while let Some(event) = self.hub_listener.next_event() {
             self.handle(event);
         }
 
@@ -359,7 +370,7 @@ impl Hub {
 
     /// This is gone with this base app, unlinked: every other one is told, draining ones
     /// too.
-    fn lost(&self, app_id: HubAppId, id: HostedId) {
+    fn lost(&mut self, app_id: HubAppId, id: HostedId) {
 
         if let HostedId::Global(name) = &id {
             warn!(?app_id, name, "Lost a global: its base app unlinked");
@@ -591,7 +602,7 @@ impl Hub {
 
     /// Answer the app that placed something, if one did: hosted by the base app at this
     /// address, or by none.
-    fn answer_placement(&self, origin: HostingOrigin, base_app: Option<SocketAddrV4>) {
+    fn answer_placement(&mut self, origin: HostingOrigin, base_app: Option<SocketAddrV4>) {
         if let HostingOrigin::Placement { app_id, request_id } = origin {
             if let Err(e) = self.hub_listener.send(app_id, &Message::Placed { request_id, base_app }) {
                 debug!(?app_id, "Failed to answer an app placing something: {e}");
@@ -635,7 +646,7 @@ impl Hub {
     }
 
     /// Send a call to this base app, hosting what it is for.
-    fn send_call(&self, app_id: HubAppId, id: HostedId, data: Vec<u8>) {
+    fn send_call(&mut self, app_id: HubAppId, id: HostedId, data: Vec<u8>) {
         if let Err(e) = self.hub_listener.send(app_id, &Message::Call { id, data }) {
             debug!(?app_id, "Failed to send a call to a base app: {e}");
         }
@@ -681,7 +692,7 @@ impl Hub {
     // -- Observing --
 
     /// Answer this observer with what it knows.
-    fn answer_observer(&self, app_id: HubAppId) {
+    fn answer_observer(&mut self, app_id: HubAppId) {
         if let Err(e) = self.hub_listener.send(app_id, &Message::Snapshoted { snapshot: self.snapshot() }) {
             debug!(?app_id, "Failed to answer an observer: {e}");
         }
@@ -766,11 +777,28 @@ impl Hub {
 
 }
 
+impl Source for Hub {
+
+    fn register(&mut self, registry: &Registry, token: Token, interests: Interest) -> io::Result<()> {
+        self.hub_listener.register(registry, token, interests)
+    }
+
+    fn reregister(&mut self, registry: &Registry, token: Token, interests: Interest) -> io::Result<()> {
+        self.hub_listener.reregister(registry, token, interests)
+    }
+
+    fn deregister(&mut self, registry: &Registry) -> io::Result<()> {
+        self.hub_listener.deregister(registry)
+    }
+
+}
+
 
 #[cfg(test)]
 mod tests {
 
     use crate::hub::{ClientState, HubStream};
+    use crate::hub::tests::link;
 
     use super::*;
 
@@ -807,9 +835,9 @@ mod tests {
     #[test]
     fn moving_client() {
 
-        let listener = listener();
-        let from = base_app(&listener);
-        let to = base_app(&listener);
+        let mut listener = listener();
+        let mut from = base_app(&mut listener);
+        let mut to = base_app(&mut listener);
         let mut hub = settled_hub(listener);
 
         from.send(&Message::Here { id: HostedId::Client(1) }).unwrap();
@@ -823,7 +851,7 @@ mod tests {
         assert_eq!((moving(&hub, 0), moving(&hub, 1)), ((1, 0, 1), (0, 1, 0)));
 
         let base_app = Some(bind());
-        answer(&to, base_app);
+        answer(&mut to, base_app);
         assert_eq!(settle(&mut hub), Some(HubEvent::ClientPlaced { base_app }));
         assert_eq!((moving(&hub, 0), moving(&hub, 1)), ((1, 0, 1), (0, 1, 0)));
 
@@ -851,7 +879,7 @@ mod tests {
     }
 
     /// A base app linked with this hub listener.
-    fn base_app(listener: &HubListener) -> HubStream {
+    fn base_app(listener: &mut HubListener) -> HubStream {
         app(listener, Role::Base)
     }
 
@@ -861,10 +889,11 @@ mod tests {
     }
 
     /// An app of this role linked with this hub listener.
-    fn app(listener: &HubListener, role: Role) -> HubStream {
-        let stream = HubStream::connect(listener.addr(), role, Some(bind())).unwrap();
+    fn app(listener: &mut HubListener, role: Role) -> HubStream {
+        let mut stream = HubStream::connect(listener.addr(), role, Some(bind())).unwrap();
+        link(listener, &mut stream);
         assert_eq!(stream.event_timeout(SETTLE * 10), Some(HubStreamEvent::Linked(())));
-        assert!(matches!(next_message(&stream), Some(Message::Hello { .. })));
+        assert!(matches!(next_message(&mut stream), Some(Message::Hello { .. })));
         stream
     }
 
@@ -873,7 +902,7 @@ mod tests {
 
         let deadline = Instant::now() + SETTLE;
         while Instant::now() < deadline {
-            if let Some(event) = hub.poll() {
+            if let Some(event) = hub.next_event() {
                 return Some(event);
             }
             std::thread::sleep(Duration::from_millis(5));
@@ -884,7 +913,7 @@ mod tests {
     }
 
     /// The next message this base app receives, waited for no longer than [`SETTLE`].
-    fn next_message(stream: &HubStream) -> Option<Message> {
+    fn next_message(stream: &mut HubStream) -> Option<Message> {
         match stream.event_timeout(SETTLE)? {
             HubStreamEvent::Message((), message) => Some(message),
             _ => None,
@@ -893,7 +922,7 @@ mod tests {
 
     /// Answer every `Host` of this base app, hosting the client if it's the given
     /// answer.
-    fn answer(stream: &HubStream, base_app: Option<SocketAddrV4>) {
+    fn answer(stream: &mut HubStream, base_app: Option<SocketAddrV4>) {
         while let Some(message) = next_message(stream) {
             if let Message::Host { request_id, .. } = message {
                 stream.send(&Message::Hosted { request_id, base_app }).unwrap();
@@ -902,7 +931,7 @@ mod tests {
     }
 
     /// The reply this base app gets to its `Place`.
-    fn placed(stream: &HubStream) -> Option<Message> {
+    fn placed(stream: &mut HubStream) -> Option<Message> {
         std::iter::from_fn(|| next_message(stream))
             .find(|message| matches!(message, Message::Placed { .. }))
     }
@@ -912,9 +941,9 @@ mod tests {
     #[test]
     fn silent_apps() {
 
-        let listener = listener();
-        let base = base_app(&listener);
-        let starting = base_app(&listener);
+        let mut listener = listener();
+        let mut base = base_app(&mut listener);
+        let mut starting = base_app(&mut listener);
         let mut hub = settled_hub(listener);
 
         base.send(&status(1, 0.5)).unwrap();
@@ -940,9 +969,9 @@ mod tests {
     #[test]
     fn lost_with_base_app() {
 
-        let listener = listener();
-        let lost = base_app(&listener);
-        let other = base_app(&listener);
+        let mut listener = listener();
+        let mut lost = base_app(&mut listener);
+        let mut other = base_app(&mut listener);
         let mut hub = settled_hub(listener);
 
         other.send(&status(0, 0.0)).unwrap();
@@ -959,9 +988,9 @@ mod tests {
 
         drop(lost);
         assert_eq!(settle(&mut hub), None);
-        assert_eq!(next_message(&other), Some(Message::Lost { id: HostedId::Client(1) }));
-        assert_eq!(next_message(&other), Some(Message::Lost { id: training() }));
-        assert_eq!(next_message(&other), None);
+        assert_eq!(next_message(&mut other), Some(Message::Lost { id: HostedId::Client(1) }));
+        assert_eq!(next_message(&mut other), Some(Message::Lost { id: training() }));
+        assert_eq!(next_message(&mut other), None);
 
     }
 
@@ -970,15 +999,15 @@ mod tests {
     #[test]
     fn login_client() {
 
-        let listener = listener();
-        let login = base_app(&listener);
-        let full = base_app(&listener);
-        let free = base_app(&listener);
+        let mut listener = listener();
+        let mut login = base_app(&mut listener);
+        let mut full = base_app(&mut listener);
+        let mut free = base_app(&mut listener);
         let mut hub = settled_hub(listener);
 
         login.send(&place(1, client(1))).unwrap();
         assert_eq!(settle(&mut hub), Some(HubEvent::ClientPlaced { base_app: None }));
-        assert_eq!(placed(&login), Some(Message::Placed { request_id: 1, base_app: None }));
+        assert_eq!(placed(&mut login), Some(Message::Placed { request_id: 1, base_app: None }));
 
         full.send(&status(0, 0.0)).unwrap();
         free.send(&status(0, 0.0)).unwrap();
@@ -989,13 +1018,13 @@ mod tests {
         let mut event = settle(&mut hub);
         for _ in 0..2 {
             if event.is_none() {
-                answer(&full, None);
-                answer(&free, base_app);
+                answer(&mut full, None);
+                answer(&mut free, base_app);
                 event = settle(&mut hub);
             }
         }
         assert_eq!(event, Some(HubEvent::ClientPlaced { base_app }));
-        assert_eq!(placed(&login), Some(Message::Placed { request_id: 2, base_app }));
+        assert_eq!(placed(&mut login), Some(Message::Placed { request_id: 2, base_app }));
 
     }
 
@@ -1013,9 +1042,9 @@ mod tests {
     #[test]
     fn routed_call() {
 
-        let listener = listener();
-        let caller = base_app(&listener);
-        let host = base_app(&listener);
+        let mut listener = listener();
+        let mut caller = base_app(&mut listener);
+        let mut host = base_app(&mut listener);
         let mut hub = settled_hub(listener);
 
         host.send(&status(0, 0.0)).unwrap();
@@ -1024,20 +1053,20 @@ mod tests {
         let base_app = Some("127.0.0.1:20018".parse().unwrap());
         caller.send(&place(1, client(5))).unwrap();
         assert_eq!(settle(&mut hub), None);
-        answer(&host, base_app);
+        answer(&mut host, base_app);
         assert_eq!(settle(&mut hub), Some(HubEvent::ClientPlaced { base_app }));
 
         let call = Message::Call { id: HostedId::Client(1), data: vec![7, 8] };
         caller.send(&Message::Gone { id: HostedId::Client(1) }).unwrap();
         caller.send(&call).unwrap();
         assert_eq!(settle(&mut hub), None);
-        assert_eq!(next_message(&host), Some(call.clone()));
+        assert_eq!(next_message(&mut host), Some(call.clone()));
 
         host.send(&Message::Gone { id: HostedId::Client(1) }).unwrap();
         assert_eq!(settle(&mut hub), None);
         caller.send(&call).unwrap();
         assert_eq!(settle(&mut hub), None);
-        assert_eq!(next_message(&host), None);
+        assert_eq!(next_message(&mut host), None);
 
     }
 
@@ -1046,10 +1075,10 @@ mod tests {
     #[test]
     fn observed() {
 
-        let listener = listener();
-        let login = app(&listener, Role::Login);
-        let draining = base_app(&listener);
-        let observer = app(&listener, Role::Observer);
+        let mut listener = listener();
+        let mut login = app(&mut listener, Role::Login);
+        let mut draining = base_app(&mut listener);
+        let mut observer = app(&mut listener, Role::Observer);
         let mut hub = settled_hub(listener);
         assert!(hub.snapshot().apps().iter().all(|app| app.load().is_none()));
 
@@ -1061,14 +1090,14 @@ mod tests {
         draining.send(&global_call(1)).unwrap();
         assert_eq!(settle(&mut hub), None);
 
-        let Some(Message::Host { request_id, .. }) = next_message(&draining) else { panic!("not asked") };
+        let Some(Message::Host { request_id, .. }) = next_message(&mut draining) else { panic!("not asked") };
         draining.send(&Message::Hosted { request_id, base_app: Some(bind()) }).unwrap();
         draining.send(&Message::Drain).unwrap();
         assert_eq!(settle(&mut hub), None);
 
         observer.send(&Message::Snapshot).unwrap();
         assert_eq!(settle(&mut hub), None);
-        let Some(Message::Snapshoted { snapshot }) = next_message(&observer) else { panic!("not answered") };
+        let Some(Message::Snapshoted { snapshot }) = next_message(&mut observer) else { panic!("not answered") };
         assert_eq!(snapshot.listen(), hub.hub_listener.addr());
 
         let apps = snapshot.apps();
@@ -1095,8 +1124,8 @@ mod tests {
     #[test]
     fn unplaced_client() {
 
-        let listener = listener();
-        let draining = base_app(&listener);
+        let mut listener = listener();
+        let mut draining = base_app(&mut listener);
         let mut hub = settled_hub(listener);
 
         draining.send(&status(1, 0.0)).unwrap();
@@ -1106,7 +1135,7 @@ mod tests {
         // No other base app registered: told at once, the draining one too.
         assert_eq!(settle(&mut hub), Some(HubEvent::ClientPlaced { base_app: None }));
         let reply = Message::Placed { request_id: 7, base_app: None };
-        assert_eq!(placed(&draining), Some(reply));
+        assert_eq!(placed(&mut draining), Some(reply));
 
     }
 
@@ -1115,9 +1144,9 @@ mod tests {
     #[test]
     fn held_global_calls() {
 
-        let listener = listener();
-        let busy = base_app(&listener);
-        let idle = base_app(&listener);
+        let mut listener = listener();
+        let mut busy = base_app(&mut listener);
+        let mut idle = base_app(&mut listener);
         let mut hub = settled_hub(listener);
 
         busy.send(&status(5, 0.5)).unwrap();
@@ -1127,20 +1156,20 @@ mod tests {
         busy.send(&global_call(1)).unwrap();
         busy.send(&global_call(2)).unwrap();
         assert_eq!(settle(&mut hub), None);
-        assert_eq!(next_message(&busy), None);
+        assert_eq!(next_message(&mut busy), None);
 
-        let Some(Message::Host { request_id, state: HostedState::Global(global) }) = next_message(&idle) else {
+        let Some(Message::Host { request_id, state: HostedState::Global(global) }) = next_message(&mut idle) else {
             panic!("not asked to host");
         };
         assert_eq!((global.name.as_str(), global.app_state.len()), ("training", 0));
         idle.send(&Message::Hosted { request_id, base_app: Some(bind()) }).unwrap();
         assert_eq!(settle(&mut hub), None);
-        assert_eq!(next_message(&idle), Some(global_call(1)));
-        assert_eq!(next_message(&idle), Some(global_call(2)));
+        assert_eq!(next_message(&mut idle), Some(global_call(1)));
+        assert_eq!(next_message(&mut idle), Some(global_call(2)));
 
         busy.send(&global_call(3)).unwrap();
         assert_eq!(settle(&mut hub), None);
-        assert_eq!(next_message(&idle), Some(global_call(3)));
+        assert_eq!(next_message(&mut idle), Some(global_call(3)));
 
     }
 
@@ -1149,27 +1178,27 @@ mod tests {
     #[test]
     fn started_again() {
 
-        let listener = listener();
-        let caller = base_app(&listener);
-        let host = base_app(&listener);
+        let mut listener = listener();
+        let mut caller = base_app(&mut listener);
+        let mut host = base_app(&mut listener);
         let mut hub = Hub::new(listener);
 
         caller.send(&status(0, 0.0)).unwrap();
         caller.send(&global_call(1)).unwrap();
         assert_eq!(settle(&mut hub), None);
-        assert_eq!(next_message(&caller), None);
+        assert_eq!(next_message(&mut caller), None);
 
         host.send(&Message::Here { id: training() }).unwrap();
         host.send(&Message::Here { id: HostedId::Client(1) }).unwrap();
         assert_eq!(settle(&mut hub), None);
         hub.settling_until = Instant::now();
         assert_eq!(settle(&mut hub), None);
-        assert_eq!(next_message(&host), Some(global_call(1)));
+        assert_eq!(next_message(&mut host), Some(global_call(1)));
 
         let call = Message::Call { id: HostedId::Client(1), data: vec![7] };
         caller.send(&call).unwrap();
         assert_eq!(settle(&mut hub), None);
-        assert_eq!(next_message(&host), Some(call));
+        assert_eq!(next_message(&mut host), Some(call));
 
     }
 
@@ -1178,29 +1207,29 @@ mod tests {
     #[test]
     fn dropped_global() {
 
-        let listener = listener();
-        let base = base_app(&listener);
+        let mut listener = listener();
+        let mut base = base_app(&mut listener);
         let mut hub = settled_hub(listener);
 
         base.send(&status(0, 0.0)).unwrap();
         base.send(&global_call(1)).unwrap();
         assert_eq!(settle(&mut hub), None);
-        let Some(Message::Host { request_id, .. }) = next_message(&base) else { panic!("not asked") };
+        let Some(Message::Host { request_id, .. }) = next_message(&mut base) else { panic!("not asked") };
         base.send(&Message::Hosted { request_id, base_app: None }).unwrap();
         assert_eq!(settle(&mut hub), None);
-        assert_eq!(next_message(&base), None);
+        assert_eq!(next_message(&mut base), None);
 
         base.send(&global_call(2)).unwrap();
         assert_eq!(settle(&mut hub), None);
-        let Some(Message::Host { request_id, .. }) = next_message(&base) else { panic!("not asked") };
+        let Some(Message::Host { request_id, .. }) = next_message(&mut base) else { panic!("not asked") };
         base.send(&Message::Hosted { request_id, base_app: Some(bind()) }).unwrap();
         assert_eq!(settle(&mut hub), None);
-        assert_eq!(next_message(&base), Some(global_call(2)));
+        assert_eq!(next_message(&mut base), Some(global_call(2)));
 
         base.send(&Message::Gone { id: training() }).unwrap();
         base.send(&global_call(3)).unwrap();
         assert_eq!(settle(&mut hub), None);
-        assert!(matches!(next_message(&base), Some(Message::Host { .. })));
+        assert!(matches!(next_message(&mut base), Some(Message::Host { .. })));
 
     }
 
@@ -1209,8 +1238,8 @@ mod tests {
     #[test]
     fn placed_global() {
 
-        let listener = listener();
-        let base = base_app(&listener);
+        let mut listener = listener();
+        let mut base = base_app(&mut listener);
         let mut hub = settled_hub(listener);
 
         base.send(&status(0, 0.0)).unwrap();
@@ -1222,17 +1251,17 @@ mod tests {
         base.send(&place).unwrap();
         assert_eq!(settle(&mut hub), None);
 
-        let Some(Message::Host { request_id, state: HostedState::Global(global) }) = next_message(&base) else {
+        let Some(Message::Host { request_id, state: HostedState::Global(global) }) = next_message(&mut base) else {
             panic!("not asked");
         };
         assert_eq!(global.app_state, [9]);
         base.send(&Message::Hosted { request_id, base_app: Some(bind()) }).unwrap();
         assert_eq!(settle(&mut hub), None);
-        assert_eq!(next_message(&base), Some(Message::Placed { request_id: 4, base_app: Some(bind()) }));
+        assert_eq!(next_message(&mut base), Some(Message::Placed { request_id: 4, base_app: Some(bind()) }));
 
         base.send(&place).unwrap();
         assert_eq!(settle(&mut hub), None);
-        assert_eq!(next_message(&base), Some(Message::Placed { request_id: 4, base_app: None }));
+        assert_eq!(next_message(&mut base), Some(Message::Placed { request_id: 4, base_app: None }));
 
     }
 
@@ -1242,9 +1271,9 @@ mod tests {
     #[test]
     fn moved_global() {
 
-        let listener = listener();
-        let from = base_app(&listener);
-        let to = base_app(&listener);
+        let mut listener = listener();
+        let mut from = base_app(&mut listener);
+        let mut to = base_app(&mut listener);
         let mut hub = settled_hub(listener);
 
         from.send(&Message::Here { id: training() }).unwrap();
@@ -1257,39 +1286,41 @@ mod tests {
         from.send(&move_training(1)).unwrap();
         from.send(&global_call(1)).unwrap();
         assert_eq!(settle(&mut hub), None);
-        to.send(&Message::Hosted { request_id: asked_to_move(&to), base_app: None }).unwrap();
+        let request_id = asked_to_move(&mut to);
+        to.send(&Message::Hosted { request_id, base_app: None }).unwrap();
         assert_eq!(settle(&mut hub), None);
-        assert_eq!(next_message(&from), Some(Message::Placed { request_id: 1, base_app: None }));
-        assert_eq!(next_message(&from), Some(global_call(1)));
+        assert_eq!(next_message(&mut from), Some(Message::Placed { request_id: 1, base_app: None }));
+        assert_eq!(next_message(&mut from), Some(global_call(1)));
 
         // Taken, its former base app no longer hosting it changing nothing.
         from.send(&move_training(2)).unwrap();
         from.send(&global_call(2)).unwrap();
         assert_eq!(settle(&mut hub), None);
-        to.send(&Message::Hosted { request_id: asked_to_move(&to), base_app: Some(bind()) }).unwrap();
+        let request_id = asked_to_move(&mut to);
+        to.send(&Message::Hosted { request_id, base_app: Some(bind()) }).unwrap();
         assert_eq!(settle(&mut hub), None);
-        assert_eq!(next_message(&from), Some(Message::Placed { request_id: 2, base_app: Some(bind()) }));
-        assert_eq!(next_message(&to), Some(global_call(2)));
+        assert_eq!(next_message(&mut from), Some(Message::Placed { request_id: 2, base_app: Some(bind()) }));
+        assert_eq!(next_message(&mut to), Some(global_call(2)));
         from.send(&Message::Gone { id: training() }).unwrap();
         from.send(&global_call(3)).unwrap();
         assert_eq!(settle(&mut hub), None);
-        assert_eq!(next_message(&to), Some(global_call(3)));
+        assert_eq!(next_message(&mut to), Some(global_call(3)));
 
         // Not its own to move, then moved by one gone before the answer.
         from.send(&move_training(3)).unwrap();
         assert_eq!(settle(&mut hub), None);
-        assert_eq!(next_message(&from), Some(Message::Placed { request_id: 3, base_app: None }));
-        let last = base_app(&hub.hub_listener);
+        assert_eq!(next_message(&mut from), Some(Message::Placed { request_id: 3, base_app: None }));
+        let mut last = base_app(&mut hub.hub_listener);
         last.send(&status(0, 0.0)).unwrap();
         assert_eq!(settle(&mut hub), None);
         to.send(&move_training(4)).unwrap();
         assert_eq!(settle(&mut hub), None);
-        let request_id = asked_to_move(&last);
+        let request_id = asked_to_move(&mut last);
         drop(to);
         assert_eq!(settle(&mut hub), None);
         last.send(&Message::Hosted { request_id, base_app: None }).unwrap();
         assert_eq!(settle(&mut hub), None);
-        assert_eq!(next_message(&last), Some(Message::Lost { id: training() }));
+        assert_eq!(next_message(&mut last), Some(Message::Lost { id: training() }));
         assert!(hub.routes.is_empty());
 
     }
@@ -1304,7 +1335,7 @@ mod tests {
     }
 
     /// The id of the request this base app gets to host the global moved, with its state.
-    fn asked_to_move(stream: &HubStream) -> u32 {
+    fn asked_to_move(stream: &mut HubStream) -> u32 {
         let Some(Message::Host { request_id, state: HostedState::Global(global) }) = next_message(stream) else {
             panic!("not asked");
         };
@@ -1325,9 +1356,9 @@ mod tests {
     #[test]
     fn placed_client() {
 
-        let listener = listener();
-        let draining = base_app(&listener);
-        let free = base_app(&listener);
+        let mut listener = listener();
+        let mut draining = base_app(&mut listener);
+        let mut free = base_app(&mut listener);
         let mut hub = settled_hub(listener);
 
         // Both registered before one drains, their links being apart.
@@ -1341,10 +1372,10 @@ mod tests {
 
         // The other base app hosts it, the draining one gets the reply.
         let base_app = Some("127.0.0.1:20018".parse().unwrap());
-        answer(&free, base_app);
+        answer(&mut free, base_app);
         assert_eq!(settle(&mut hub), Some(HubEvent::ClientPlaced { base_app }));
         let reply = Message::Placed { request_id: 5, base_app };
-        assert_eq!(placed(&draining), Some(reply));
+        assert_eq!(placed(&mut draining), Some(reply));
 
     }
 
@@ -1354,9 +1385,9 @@ mod tests {
     #[test]
     fn client_placed_by_global() {
 
-        let listener = listener();
-        let placing = base_app(&listener);
-        let host = base_app(&listener);
+        let mut listener = listener();
+        let mut placing = base_app(&mut listener);
+        let mut host = base_app(&mut listener);
         let mut hub = settled_hub(listener);
 
         placing.send(&status(1, 0.5)).unwrap();
@@ -1370,10 +1401,10 @@ mod tests {
         };
         placing.send(&place).unwrap();
         assert_eq!(settle(&mut hub), None);
-        let Some(Message::Host { request_id, .. }) = next_message(&host) else { panic!("not asked") };
+        let Some(Message::Host { request_id, .. }) = next_message(&mut host) else { panic!("not asked") };
         host.send(&Message::Hosted { request_id, base_app: Some(bind()) }).unwrap();
         assert_eq!(settle(&mut hub), None);
-        assert_eq!(next_message(&placing), Some(Message::Placed { request_id: 1, base_app: Some(bind()) }));
+        assert_eq!(next_message(&mut placing), Some(Message::Placed { request_id: 1, base_app: Some(bind()) }));
 
         let mut fighter = client(5);
         fighter.app_state = vec![3];
@@ -1384,7 +1415,7 @@ mod tests {
         };
         placing.send(&place).unwrap();
         assert_eq!(settle(&mut hub), None);
-        let Some(Message::Host { request_id, state: HostedState::Client(hosted) }) = next_message(&host) else {
+        let Some(Message::Host { request_id, state: HostedState::Client(hosted) }) = next_message(&mut host) else {
             panic!("not asked");
         };
         assert_eq!(hosted.app_state, [3]);
@@ -1392,7 +1423,7 @@ mod tests {
         let base_app = Some("127.0.0.1:20018".parse().unwrap());
         host.send(&Message::Hosted { request_id, base_app }).unwrap();
         assert_eq!(settle(&mut hub), Some(HubEvent::ClientPlaced { base_app }));
-        assert_eq!(placed(&placing), Some(Message::Placed { request_id: 2, base_app }));
+        assert_eq!(placed(&mut placing), Some(Message::Placed { request_id: 2, base_app }));
 
         let place = Message::Place {
             request_id: 3,
@@ -1401,7 +1432,7 @@ mod tests {
         };
         placing.send(&place).unwrap();
         assert_eq!(settle(&mut hub), Some(HubEvent::ClientPlaced { base_app: None }));
-        assert_eq!(placed(&placing), Some(Message::Placed { request_id: 3, base_app: None }));
+        assert_eq!(placed(&mut placing), Some(Message::Placed { request_id: 3, base_app: None }));
 
     }
 

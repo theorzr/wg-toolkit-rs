@@ -21,9 +21,11 @@ use std::fmt;
 
 use blowfish::cipher::KeyInit;
 use tracing::{debug, warn};
+use mio::event::Source;
 use blowfish::Blowfish;
 use rand::rngs::OsRng;
 use rand::RngCore;
+use mio::Token;
 use glam::Vec3;
 
 use crate::net::bundle::{Bundle, NextElementReader, ElementReader};
@@ -50,7 +52,7 @@ use element::{LoginKey, SessionKey};
 
 
 /// How long a reliable packet waits for its acknowledgment before being sent again. A
-/// poll timeout (see [`App::poll_until`]) lets resends go out while no packet comes in.
+/// call of [`App::next_event`] now and then lets resends go out while no packet comes in.
 /// Our choice.
 const RESEND_TIMEOUT: Duration = Duration::from_millis(400);
 /// How long a reliable packet is sent again before its client is assumed gone. Our
@@ -201,24 +203,16 @@ impl App {
 
     }
 
-    /// Poll for the next event of this app, blocking until one comes.
+    /// The next event of this app, none once every packet received is read. To be called
+    /// now and then anyway, for what goes with time: the packets to send again, the clients
+    /// gone quiet.
     ///
-    /// What was written to clients since the last poll is sent first, one bundle per
-    /// client.
-    pub fn poll(&mut self) -> Event {
-        self.poll_inner(None)
-    }
-
-    /// Same as [`Self::poll`], but returns [`Event::Timeout`] once the deadline passes
-    /// with no event, so the caller gets a chance to send periodic messages (ticks) to
-    /// quiet clients. A deadline already passed still reads a packet waiting, if any.
-    pub fn poll_until(&mut self, deadline: Instant) -> Event {
-        self.poll_inner(Some(deadline))
-    }
-
-    /// Poll for the next event, blocking until the deadline if any, see [`Self::poll`]
-    /// and [`Self::poll_until`].
-    fn poll_inner(&mut self, deadline: Option<Instant>) -> Event {
+    /// What was written to clients since the last call is sent first, one bundle per client.
+    ///
+    /// It reads and sends on the app's socket without ever blocking. It must be called until
+    /// it gives none before waiting on the [`mio::Poll`] the app is registered with, which
+    /// only tells of packets coming, not of those left unread.
+    pub fn next_event(&mut self) -> Option<Event> {
 
         for (addr, error) in self.outbox.flush_all(&mut self.protocol, &self.socket) {
             self.events.push_back(Event::IoError(IoErrorEvent { error, addr: Some(addr) }));
@@ -229,7 +223,7 @@ impl App {
             // Empty the events before, those of clients gone quiet among them.
             self.time_out_clients();
             if let Some(event) = self.events.pop_front() {
-                return event;
+                return Some(event);
             }
 
             // Reliable packets the clients haven't acknowledged yet, likely lost.
@@ -239,24 +233,15 @@ impl App {
             }
             for (addr, packet) in resends {
                 if let Err(error) = self.socket.send(&packet, addr) {
-                    return Event::IoError(IoErrorEvent { error, addr: Some(addr) });
+                    return Some(Event::IoError(IoErrorEvent { error, addr: Some(addr) }));
                 }
             }
             self.switched_clients.retain(|addr| self.protocol.awaits_acknowledgment(*addr));
 
-            let timeout = deadline.map(|deadline| deadline
-                .saturating_duration_since(Instant::now())
-                .max(Duration::from_millis(1)));
-            if let Err(error) = self.socket.set_recv_timeout(timeout) {
-                return Event::IoError(IoErrorEvent { error, addr: None });
-            }
-
             let (packet, addr) = match self.socket.recv() {
                 Ok(ret) => ret,
-                Err(error) if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted) => {
-                    return Event::Timeout;
-                }
-                Err(error) => return Event::IoError(IoErrorEvent { error, addr: None }),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return None,
+                Err(error) => return Some(Event::IoError(IoErrorEvent { error, addr: None })),
             };
 
             if let Some(state) = self.client_keys.get(&addr).and_then(|key| self.clients.get_mut(key.slot)) {
@@ -277,14 +262,14 @@ impl App {
                 match reader {
                     NextElementReader::Element(elt) => {
                         if let Err(error) = self.handle_element(addr, elt) {
-                            return Event::IoError(IoErrorEvent { error, addr: Some(addr) });
+                            return Some(Event::IoError(IoErrorEvent { error, addr: Some(addr) }));
                         }
                     }
                     NextElementReader::Reply(reply) => {
-                        return Event::IoError(IoErrorEvent {
+                        return Some(Event::IoError(IoErrorEvent {
                             error: io_invalid_data(format_args!("unexpected reply #{}", reply.request_id())),
                             addr: Some(addr),
-                        });
+                        }));
                     }
                 }
             }
@@ -527,6 +512,22 @@ impl App {
     fn skip<T: Element<()>>(&mut self, reader: ElementReader<'_, '_>) -> io::Result<()> {
         reader.read_simple::<T>()?;
         Ok(())
+    }
+
+}
+
+impl Source for App {
+
+    fn register(&mut self, registry: &mio::Registry, token: Token, interests: mio::Interest) -> io::Result<()> {
+        self.socket.register(registry, token, interests)
+    }
+
+    fn reregister(&mut self, registry: &mio::Registry, token: Token, interests: mio::Interest) -> io::Result<()> {
+        self.socket.reregister(registry, token, interests)
+    }
+
+    fn deregister(&mut self, registry: &mio::Registry) -> io::Result<()> {
+        self.socket.deregister(registry)
     }
 
 }
@@ -2357,9 +2358,6 @@ pub enum Event {
     Login(LoginEvent),
     /// A logged in client is ready for entities.
     EnableEntities(EnableEntitiesEvent),
-    /// No event came before the deadline, or a signal interrupted the wait, see
-    /// [`App::poll_until`].
-    Timeout,
     /// A client called a method of its base player entity.
     BaseMethod(BaseMethodEvent),
     /// A client called a cell method.

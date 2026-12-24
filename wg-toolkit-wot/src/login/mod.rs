@@ -11,8 +11,6 @@ use wgtk::hub::{ClientState, HubLink, Role};
 use crate::{app_addr, bind_app, init_tracing, AppLoginArgs, CliResult};
 use crate::database::Database;
 
-use account::AccountChecker;
-
 pub use server::LoginThread;
 pub use proxy::LoginProxy;
 
@@ -39,8 +37,7 @@ pub fn run(args: AppLoginArgs) -> CliResult<()> {
         let database = Database::open(&args.database)
             .map_err(|e| format!("Failed to open the database {}: {e}", args.database.display()))?;
 
-        let account_checker = AccountChecker::start(database)?;
-        LoginThread::new(socket, encryption_key, link, account_checker)?.run();
+        LoginThread::new(socket, encryption_key, link, database)?.run();
     }
 
     Ok(())

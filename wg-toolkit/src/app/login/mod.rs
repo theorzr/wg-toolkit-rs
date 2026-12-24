@@ -9,7 +9,9 @@ use std::time::{Duration, Instant};
 use std::sync::Arc;
 use std::io;
 
+use mio::{Interest, Registry, Token};
 use crypto_common::KeyInit;
+use mio::event::Source;
 use rsa::RsaPrivateKey;
 use blowfish::Blowfish;
 use rand::rngs::OsRng;
@@ -93,48 +95,33 @@ impl App {
         self.encryption_key.is_some()
     }
 
-    /// Poll for the next event of this login app, blocking until one comes.
+    /// The next event of this login app, none once every packet received is read.
     ///
-    /// The answers given since the last poll are sent first.
-    pub fn poll(&mut self) -> Event {
-        self.poll_inner(None)
-    }
-
-    /// Same as [`Self::poll`], but returns [`Event::Timeout`] once the deadline passes
-    /// with no event, so the caller gets a chance to handle its other events.
-    pub fn poll_until(&mut self, deadline: Instant) -> Event {
-        self.poll_inner(Some(deadline))
-    }
-
-    fn poll_inner(&mut self, deadline: Option<Instant>) -> Event {
+    /// The answers given since the last call are sent first.
+    ///
+    /// It reads and sends on the app's socket without ever blocking. It must be called until it
+    /// gives none before waiting on the [`mio::Poll`] the app is registered with, which only
+    /// tells of packets coming, not of those left unread.
+    pub fn next_event(&mut self) -> Option<Event> {
         loop {
 
             // Empty the events before.
             while let Some(event) = self.events.pop_front() {
-                return event;
+                return Some(event);
             }
 
             // Then send pending login responses.
             while let Some(res) = self.pending_responses.pop_front() {
                 let addr = res.addr;
                 if let Err(error) = self.send_response(res) {
-                    return Event::IoError(IoErrorEvent { error, addr: Some(addr) });
+                    return Some(Event::IoError(IoErrorEvent { error, addr: Some(addr) }));
                 }
-            }
-
-            let timeout = deadline.map(|deadline| deadline
-                .saturating_duration_since(Instant::now())
-                .max(Duration::from_millis(1)));
-            if let Err(error) = self.socket.set_recv_timeout(timeout) {
-                return Event::IoError(IoErrorEvent { error, addr: None });
             }
 
             let (packet, addr) = match self.socket.recv() {
                 Ok(ret) => ret,
-                Err(error) if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted) => {
-                    return Event::Timeout;
-                }
-                Err(error) => return Event::IoError(IoErrorEvent { error, addr: None }),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return None,
+                Err(error) => return Some(Event::IoError(IoErrorEvent { error, addr: None })),
             };
             
             let Ok(mut channel) = self.protocol.accept(packet, addr) else {
@@ -153,14 +140,14 @@ impl App {
                 match reader {
                     NextElementReader::Element(elt) => {
                         if let Err(error) = self.handle_element(elt, addr) {
-                            return Event::IoError(IoErrorEvent { error, addr: Some(addr) });
+                            return Some(Event::IoError(IoErrorEvent { error, addr: Some(addr) }));
                         }
                     }
                     NextElementReader::Reply(reply) => {
-                        return Event::IoError(IoErrorEvent {
+                        return Some(Event::IoError(IoErrorEvent {
                             error: io_invalid_data(format_args!("unexpected reply #{}", reply.request_id())),
                             addr: Some(addr),
-                        });
+                        }));
                     }
                 }
             }
@@ -364,6 +351,22 @@ impl App {
 
 }
 
+impl Source for App {
+
+    fn register(&mut self, registry: &Registry, token: Token, interests: Interest) -> io::Result<()> {
+        self.socket.register(registry, token, interests)
+    }
+
+    fn reregister(&mut self, registry: &Registry, token: Token, interests: Interest) -> io::Result<()> {
+        self.socket.reregister(registry, token, interests)
+    }
+
+    fn deregister(&mut self, registry: &Registry) -> io::Result<()> {
+        self.socket.deregister(registry)
+    }
+
+}
+
 /// Describe a client trying to log into the server.
 #[derive(Debug)]
 struct PendingRequest {
@@ -400,9 +403,6 @@ struct PendingChallenge {
 /// An event that happened in the login app regarding the login process.
 #[derive(Debug)]
 pub enum Event {
-    /// The deadline given to [`App::poll_until`] passed with no event, or a signal
-    /// interrupted the wait.
-    Timeout,
     IoError(IoErrorEvent),
     Ping(PingEvent),
     Login(LoginEvent),
@@ -446,4 +446,44 @@ pub struct LoginEvent {
 pub struct ChallengeEvent {
     /// The address of the client that request a login.
     pub addr: SocketAddr,
+}
+
+
+#[cfg(test)]
+mod tests {
+
+    use mio::{Events, Poll};
+
+    use super::*;
+
+    /// A client's ping wakes the app, which answers it, then has no event left.
+    #[test]
+    fn ping() {
+
+        let mut poll = Poll::new().unwrap();
+        let mut poll_events = Events::with_capacity(8);
+        let mut app = App::new(PacketSocket::bind("127.0.0.1:0").unwrap()).unwrap();
+        poll.registry().register(&mut app, Token(0), Interest::READABLE).unwrap();
+        assert!(app.next_event().is_none());
+
+        let mut client = PacketSocket::bind("127.0.0.1:0").unwrap();
+        poll.registry().register(&mut client, Token(1), Interest::READABLE).unwrap();
+        let mut bundle = Bundle::new();
+        bundle.element_writer().write_simple_request(Ping { num: 3 }, 1).unwrap();
+        Protocol::new().off_channel(client.addr().unwrap()).prepare(&mut bundle, false);
+        client.send_bundle(&bundle, app.addr().unwrap()).unwrap();
+
+        poll.poll(&mut poll_events, Some(Duration::from_secs(5))).unwrap();
+        assert!(poll_events.iter().any(|event| event.token() == Token(0)));
+
+        assert!(matches!(app.next_event(), Some(Event::Ping(ping)) if ping.addr == client.addr().unwrap()));
+        assert!(app.next_event().is_none());
+        while !poll_events.iter().any(|event| event.token() == Token(1)) {
+            poll.poll(&mut poll_events, Some(Duration::from_secs(5))).unwrap();
+            assert!(!poll_events.is_empty(), "no answer");
+        }
+        assert_eq!(client.recv().unwrap().1, app.addr().unwrap());
+
+    }
+
 }

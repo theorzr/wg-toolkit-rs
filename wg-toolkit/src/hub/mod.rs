@@ -226,6 +226,7 @@
 
 mod protocol;
 
+mod framed;
 mod stream;
 mod listener;
 
@@ -239,3 +240,39 @@ pub use stream::{HubStream, HubStreamEvent, HUB_POLL};
 pub use listener::{HubAppId, HubListener};
 pub use app::{HubLink, HubLinkEvent};
 pub use hub::{Hub, HubEvent};
+
+
+#[cfg(test)]
+mod tests {
+
+    use std::time::{Duration, Instant};
+    use std::thread;
+
+    use super::*;
+
+    /// What this gives once it gives something, asked again and again no longer than this.
+    pub fn wait_some<T>(timeout: Duration, mut next: impl FnMut() -> Option<T>) -> Option<T> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(value) = next() {
+                return Some(value);
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Link this app with this hub listener, each kept from telling its events.
+    pub fn link(listener: &mut HubListener, stream: &mut HubStream) {
+        let linked = wait_some(Duration::from_secs(5), || {
+            stream.look();
+            listener.look();
+            stream.is_linked().then_some(())
+        });
+        assert!(linked.is_some(), "not linked");
+        listener.look();
+    }
+
+}

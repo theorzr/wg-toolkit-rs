@@ -45,7 +45,8 @@ use std::path::Path;
 use std::sync::Arc;
 use std::{io, mem};
 
-use tracing::{debug, info, instrument, warn};
+use tracing::{debug, error, info, instrument, warn};
+use mio::{Events, Interest, Poll, Token};
 use rsa::rand_core::{OsRng, RngCore};
 use signal_hook::consts::SIGTERM;
 use blowfish::cipher::KeyInit;
@@ -115,6 +116,15 @@ pub use advertise::AdvertiseRule;
 pub use garage::player::Player;
 pub use debug::DebugChannel;
 
+
+/// The token of its app's sockets on its poll. All it waits on is looked at each time it
+/// wakes, whichever woke it.
+const APP_TOKEN: Token = Token(0);
+/// The token of its link with the hub on its poll.
+const HUB_TOKEN: Token = Token(1);
+/// How many events its poll gives at most each time, the others left for the next. Our
+/// choice.
+const POLL_EVENTS: usize = 64;
 
 /// How often the clients that never logged in are looked for. Our choice.
 const FORGET_PERIOD: Duration = Duration::from_secs(1);
@@ -266,6 +276,10 @@ pub fn run(args: AppBaseArgs, game_dir: &Path) -> CliResult<()> {
 /// battles, and its link with the hub, see the module's documentation.
 #[derive(Debug)]
 pub struct BaseServer {
+    /// What its loop waits on.
+    poll: Poll,
+    /// What woke it last, which it doesn't look at.
+    poll_events: Events,
     /// The app talking with the clients, holding their entities.
     app: base::App,
     /// Where it is bound.
@@ -479,13 +493,21 @@ impl BaseServer {
         script: Script,
         game_dir: &Path,
         args: &BaseArgs,
-        link: HubLink<PendingPlacement>,
+        mut link: HubLink<PendingPlacement>,
         database_writer: DatabaseWriter,
     ) -> CliResult<Self> {
 
         let addr = app_addr(&socket)?;
         let mut app = base::App::new(socket, script)
             .map_err(|e| format!("Failed to create the base app: {e}"))?;
+
+        let poll = Poll::new()
+            .and_then(|poll| {
+                poll.registry().register(&mut app, APP_TOKEN, Interest::READABLE)?;
+                poll.registry().register(&mut link, HUB_TOKEN, Interest::READABLE)?;
+                Ok(poll)
+            })
+            .map_err(|e| format!("Failed to wait on the base app and its link: {e}"))?;
         schema::register(&mut app)
             .map_err(|e| format!("Failed to bind the entity schemas: {e}"))?;
         app.reserve_entity_ids(EntityId(FIRST_ACCOUNT_ENTITY_ID));
@@ -550,6 +572,8 @@ impl BaseServer {
         }
 
         Ok(Self {
+            poll,
+            poll_events: Events::with_capacity(POLL_EVENTS),
             app,
             addr,
             advertise: args.advertise.clone(),
@@ -635,12 +659,26 @@ impl BaseServer {
             }
 
             // The time it has to work is that of its ticks: the load tells if they are late.
-            let wait_start = Instant::now();
-            self.load_meter.update(wait_start - work_start, ticks_time);
+            let work_end = Instant::now();
+            self.load_meter.update(work_end - work_start, ticks_time);
+            work_start = work_end;
 
-            // Wait for packets until the next tick is due, no longer.
-            let event = self.app.poll_until(next_tick);
-            work_start = Instant::now();
+            // Wait for packets or for the hub until the next tick is due, no longer.
+            let Some(event) = self.app.next_event() else {
+
+                let timeout = next_tick.saturating_duration_since(Instant::now());
+                match self.poll.poll(&mut self.poll_events, Some(timeout)) {
+                    Err(e) if e.kind() != io::ErrorKind::Interrupted => {
+                        error!("Stopped: failed to wait for packets: {e}");
+                        return;
+                    }
+                    _ => {}
+                }
+
+                work_start = Instant::now();
+                continue;
+
+            };
 
             match event {
                 base::Event::IoError(error) => {
@@ -745,8 +783,6 @@ impl BaseServer {
                     info!(client = %event.client, reason = ?event.reason, ?name, "Disconnected a client");
                     self.forget(event.client);
                 }
-                base::Event::Timeout => {}
-
             }
 
         }
@@ -758,7 +794,7 @@ impl BaseServer {
     /// Handle the events of the link with the hub.
     fn hub_events(&mut self) {
 
-        while let Some(event) = self.link.poll() {
+        while let Some(event) = self.link.next_event() {
             match event {
                 HubLinkEvent::Host { request_id, state } => {
                     self.host(request_id, state);
@@ -834,7 +870,7 @@ impl BaseServer {
 
         match mail {
             AccountMail::Call(call) => {
-                let mut courier = AccountCourier::new(&mut self.app, &self.link);
+                let mut courier = AccountCourier::new(&mut self.app, &mut self.link);
                 if let Err(e) = courier.deliver(account_id, &call) {
                     warn!(account_id, "Failed to make a call of another base app: {e}");
                 }
@@ -896,7 +932,7 @@ impl BaseServer {
 
     /// The client of the player of this account id is gone with its base app: it is taken
     /// out of the queue and of the prebattle it is in here, if any, no one else telling them.
-    fn client_lost(&self, account_id: u64) {
+    fn client_lost(&mut self, account_id: u64) {
 
         if self.random_queue.as_ref().is_some_and(|queue| queue.has_player(account_id)) {
             self.call_global(GlobalName::RandomQueue, RandomQueueCall::Gone { account_id }.to_bytes());
@@ -920,7 +956,8 @@ impl BaseServer {
                 self.random_queue_lost();
             }
             Some(GlobalName::Training) => {
-                for &id in self.prebattles.keys() {
+                let ids = self.prebattles.keys().copied().collect::<Vec<_>>();
+                for id in ids {
                     self.list_prebattle(id);
                 }
             }
@@ -1033,7 +1070,7 @@ impl BaseServer {
         let Some(client) = self.account_client(account_id) else { return Ok(()) };
         let Some(&account) = self.accounts.get(&client) else { return Ok(()) };
 
-        let mut courier = AccountCourier::new(&mut self.app, &self.link);
+        let mut courier = AccountCourier::new(&mut self.app, &mut self.link);
         Prebattle::kick_from_lost(&mut courier, account_id)?;
 
         let notification = popup_notification("Training room lost", PREBATTLE_LOST_TEXT);
@@ -2041,7 +2078,7 @@ impl BaseServer {
             self.call_global(GlobalName::RandomQueue, RandomQueueCall::Gone { account_id }.to_bytes());
 
             let failure = QueueJoinFailure::QueueFailure as u8;
-            let mut courier = AccountCourier::new(&mut self.app, &self.link);
+            let mut courier = AccountCourier::new(&mut self.app, &mut self.link);
             if let Err(e) = courier.call([account_id], |account| account.onEnqueueFailure(RANDOM_QUEUE_TYPE, failure, String::new())) {
                 warn!(account_id, "Failed to refuse to enqueue a player: {e}");
             }
@@ -2060,7 +2097,7 @@ impl BaseServer {
             return;
         };
 
-        let mut courier = AccountCourier::new(&mut self.app, &self.link);
+        let mut courier = AccountCourier::new(&mut self.app, &mut self.link);
         let answered = match call {
             RandomQueueCall::Enqueue { account_id, vehicle_id, vehicle_class } => {
                 queue.enqueue(account_id, vehicle_id, vehicle_class);
@@ -2370,7 +2407,7 @@ impl BaseServer {
                 }
 
                 let Some(prebattle) = self.prebattles.get_mut(&id) else { return };
-                let mut courier = AccountCourier::new(&mut self.app, &self.link);
+                let mut courier = AccountCourier::new(&mut self.app, &mut self.link);
                 let told =
                     if placed {
                         prebattle.battle_started(&mut courier, |account_id| fighters.contains_key(&account_id))
@@ -2392,7 +2429,7 @@ impl BaseServer {
     /// each given as its account id and the inventory id of its vehicle.
     fn send_fighters(&mut self, battle: u32, fighters: impl IntoIterator<Item = (u64, i64)>) {
 
-        let courier = AccountCourier::new(&mut self.app, &self.link);
+        let mut courier = AccountCourier::new(&mut self.app, &mut self.link);
         let mut sent = 0;
         for (account_id, vehicle_id) in fighters {
             courier.mail(account_id, &AccountMail::Fight { battle, vehicle_id });
@@ -2517,14 +2554,14 @@ impl BaseServer {
     /// Ask the training global the list of the prebattles for the client, see
     /// [`Training::list`], which comes back as a stream for its account, see
     /// [`Self::receive_mail`].
-    fn ask_prebattle_list(&self, client: ClientKey, request_id: i16, args: Vec<i32>) {
+    fn ask_prebattle_list(&mut self, client: ClientKey, request_id: i16, args: Vec<i32>) {
         let Some(player) = self.players.get(&client) else { return };
         let call = TrainingCall::List { account_id: player.id, request_id, args };
         self.call_global(GlobalName::Training, call.to_bytes());
     }
 
     /// Send a call to the global of this name, wherever it is.
-    fn call_global(&self, name: GlobalName, data: Vec<u8>) {
+    fn call_global(&mut self, name: GlobalName, data: Vec<u8>) {
         if let Err(e) = self.link.call(HostedId::Global(name.hub_name()), data) {
             warn!(?name, "Failed to call a global: {e}");
         }
@@ -2656,15 +2693,16 @@ impl BaseServer {
 
     /// The player of this account id came back from a battle, on its account: the
     /// globals it is in are told, see [`Self::global_back`].
-    fn back_to_globals(&self, account_id: u64) {
-        for name in self.globals_joined.get(&account_id).into_iter().flatten() {
-            self.global_back(*name, account_id);
+    fn back_to_globals(&mut self, account_id: u64) {
+        let joined = self.globals_joined.get(&account_id).cloned().unwrap_or_default();
+        for name in joined {
+            self.global_back(name, account_id);
         }
     }
 
     /// Tell the global of this name that the player of this account id came back from
     /// a battle, on its account, for the kinds that care.
-    fn global_back(&self, name: GlobalName, account_id: u64) {
+    fn global_back(&mut self, name: GlobalName, account_id: u64) {
         match name {
             GlobalName::RandomQueue |
             GlobalName::Training |
@@ -2677,7 +2715,7 @@ impl BaseServer {
 
     /// Tell the global of this name that the client of the player of this account id is
     /// gone, for the kinds that care.
-    fn global_gone(&self, name: GlobalName, account_id: u64) {
+    fn global_gone(&mut self, name: GlobalName, account_id: u64) {
         match name {
             GlobalName::Training |
             GlobalName::Battle(_) => {}
@@ -2788,7 +2826,7 @@ impl BaseServer {
             }
         };
 
-        let mut courier = AccountCourier::new(&mut self.app, &self.link);
+        let mut courier = AccountCourier::new(&mut self.app, &mut self.link);
         match Prebattle::create(&mut courier, &setup) {
             Ok(prebattle) => {
                 self.prebattles.insert(id, prebattle);
@@ -2850,7 +2888,7 @@ impl BaseServer {
 
     /// Tell the training global what its list shows of the prebattle of this id, see
     /// [`Prebattle::listing`].
-    fn list_prebattle(&self, id: EntityId) {
+    fn list_prebattle(&mut self, id: EntityId) {
         let Some(prebattle) = self.prebattles.get(&id) else { return };
         self.call_global(GlobalName::Training, TrainingCall::Listed(prebattle.listing()).to_bytes());
     }
@@ -2911,7 +2949,7 @@ impl BaseServer {
                 } else {
                     info!(account_id = player.id, %prebattle, "Refused a prebattle join: not listed");
                     let failure = PrebattleJoinFailure::NotFound as u8;
-                    let mut courier = AccountCourier::new(&mut self.app, &self.link);
+                    let mut courier = AccountCourier::new(&mut self.app, &mut self.link);
                     if let Err(e) = courier.call([player.id], |account| account.onPrebattleJoinFailure(failure)) {
                         warn!(account_id = player.id, "Failed to refuse a prebattle join: {e}");
                     }
@@ -2920,7 +2958,7 @@ impl BaseServer {
             TrainingCall::List { account_id, request_id, args } => {
                 match training.list(&args) {
                     Ok(data) => {
-                        let courier = AccountCourier::new(&mut self.app, &self.link);
+                        let mut courier = AccountCourier::new(&mut self.app, &mut self.link);
                         courier.mail(account_id, &AccountMail::Stream { request_id, data });
                     }
                     Err(e) => {
@@ -2956,7 +2994,7 @@ impl BaseServer {
 
         info!(creator_id, "Refused a prebattle creation: no base app hosts it");
         let failure = PrebattleJoinFailure::CannotCreate as u8;
-        let mut courier = AccountCourier::new(&mut self.app, &self.link);
+        let mut courier = AccountCourier::new(&mut self.app, &mut self.link);
         if let Err(e) = courier.call([creator_id], |account| account.onPrebattleJoinFailure(failure)) {
             warn!(creator_id, "Failed to refuse a prebattle creation: {e}");
         }
@@ -2974,7 +3012,7 @@ impl BaseServer {
             return;
         };
 
-        let mut courier = AccountCourier::new(&mut self.app, &self.link);
+        let mut courier = AccountCourier::new(&mut self.app, &mut self.link);
         match prebattle.call(&mut courier, &self.fs, call) {
             Ok(PrebattleCallOutcome::Done) => {
                 self.list_prebattle(id);
@@ -3008,7 +3046,7 @@ impl BaseServer {
         if players.is_empty() {
             info!(prebattle = %id, "Refused a prebattle's battle: no player ready");
             if let Some(prebattle) = self.prebattles.get_mut(&id) {
-                let mut courier = AccountCourier::new(&mut self.app, &self.link);
+                let mut courier = AccountCourier::new(&mut self.app, &mut self.link);
                 if let Err(e) = prebattle.battle_refused(&mut courier) {
                     warn!(prebattle = %id, "Failed to tell a prebattle its battle was refused: {e}");
                 }
@@ -3020,7 +3058,7 @@ impl BaseServer {
         let map = played.unwrap_or_else(|| self.maps.draw(MapModes::TRAINING));
         if played.is_none() {
             let text = format!("The room's map or gameplay isn't played in training rooms here: the battle is on {}", self.maps.def(map).name);
-            let mut courier = AccountCourier::new(&mut self.app, &self.link);
+            let mut courier = AccountCourier::new(&mut self.app, &mut self.link);
             if let Some(prebattle) = self.prebattles.get(&id) {
                 if let Err(e) = prebattle.tell_server_message(&mut courier, &text, true) {
                     warn!(prebattle = %id, "Failed to tell a prebattle its map: {e}");
@@ -3057,7 +3095,7 @@ impl BaseServer {
 
         let Some(prebattle) = self.prebattles.remove(&id) else { return };
 
-        let mut courier = AccountCourier::new(&mut self.app, &self.link);
+        let mut courier = AccountCourier::new(&mut self.app, &mut self.link);
         if let Err(e) = prebattle.close(&mut courier) {
             warn!(prebattle = %id, "Failed to close a prebattle: {e}");
         }

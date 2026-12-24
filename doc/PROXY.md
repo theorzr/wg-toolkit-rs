@@ -9,7 +9,7 @@ both trace back to the same category of mistake.
 
 ## Forwarding is unconditional; decoding is not
 
-`App::poll()` (`app/proxy/mod.rs`) always forwards the raw bytes it received
+`App::next_event()` (`app/proxy/mod.rs`) always forwards the raw bytes it received
 (`forward_raw` defaults `true`, and no handler in this proxy ever calls
 `suppress_forward()`), regardless of whether *our own* bundle/element decoding
 succeeds. This is deliberate and important: a client and a real server only ever see

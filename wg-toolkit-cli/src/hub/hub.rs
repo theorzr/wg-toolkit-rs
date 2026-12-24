@@ -6,6 +6,7 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::io;
 
+use mio::{Events, Interest, Poll, Token};
 use tracing::info;
 
 use wgtk::hub::{Hub, HubListener, HUB_POLL};
@@ -33,8 +34,8 @@ pub fn cmd_hub_run(args: HubRunArgs) -> CliResult<()> {
 
     // Without commands, SIGTERM stops it at once.
     if commands.is_empty() {
-        Hub::new(hub_listener).run();
-        return Ok(());
+        return Hub::new(hub_listener).run()
+            .map_err(|e| format!("Failed to run the hub: {e}"));
     }
 
     let stop_requested = Arc::new(AtomicBool::new(false));
@@ -46,9 +47,7 @@ pub fn cmd_hub_run(args: HubRunArgs) -> CliResult<()> {
         hub_bind: local_addr(hub_listener.addr()),
         hub: Hub::new(hub_listener),
         commands,
-    }.run(&stop_requested);
-
-    Ok(())
+    }.run(&stop_requested).map_err(|e| format!("Failed to run the hub: {e}"))
 
 }
 
@@ -77,7 +76,11 @@ impl CommandHub {
 
     /// Run the hub and its commands until told to stop, then until they all exited: it
     /// still serves those taking their time, a base app draining say.
-    fn run(mut self, stop_requested: &AtomicBool) {
+    fn run(mut self, stop_requested: &AtomicBool) -> io::Result<()> {
+
+        let mut poll = Poll::new()?;
+        let mut poll_events = Events::with_capacity(64);
+        poll.registry().register(&mut self.hub, Token(0), Interest::READABLE)?;
 
         let mut stopping = false;
         loop {
@@ -94,11 +97,15 @@ impl CommandHub {
 
             if stopping && self.commands.iter().all(StartedCommand::is_stopped) {
                 info!("Stopped with every command");
-                return;
+                return Ok(());
             }
 
-            self.hub.wait(HUB_POLL);
-            while self.hub.poll().is_some() {}
+            while self.hub.next_event().is_some() {}
+
+            match poll.poll(&mut poll_events, Some(HUB_POLL)) {
+                Err(e) if e.kind() != io::ErrorKind::Interrupted => return Err(e),
+                _ => {}
+            }
 
         }
 

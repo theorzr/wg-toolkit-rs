@@ -127,7 +127,7 @@ impl ClusterWindow {
     /// Handle what came on its link, and ask it what it knows once due.
     fn poll(&mut self) {
 
-        while let Some(event) = self.link.try_event() {
+        while let Some(event) = self.link.next_event() {
             match event {
                 HubStreamEvent::Linked(()) => {
                     self.linked = true;

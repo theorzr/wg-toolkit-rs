@@ -10,13 +10,14 @@ use std::sync::Arc;
 use std::io;
 
 use tracing::{debug, error, info, warn, info_span, trace, trace_span};
+use mio::{Events, Interest, Poll, Token};
 use flate2::read::ZlibDecoder;
 use blowfish::cipher::KeyInit;
 use blowfish::Blowfish;
 use glam::Vec3;
 
 use wgtk::net::element::{DebugElementUndefined, DebugElementVariable16, DebugElementVariable32, SimpleElement, REPLY_ID};
-use wgtk::hub::{ClientState, HostedState, HubLink, HubLinkEvent, Role, HUB_POLL};
+use wgtk::hub::{ClientState, HostedState, HubLink, HubLinkEvent, Role};
 use wgtk::app::dispatch::{ScriptDispatch, MethodCall, MethodDef, PropertyDef};
 use wgtk::app::math::{PackedXyz, PackedXz, calculate_reference_position};
 use wgtk::app::base::element::{CellMethodTables, BaseAppLoginReply};
@@ -36,6 +37,15 @@ use crate::{app_addr, bind_app, init_tracing, load_script, AppProxyArgs, CliResu
 /// Tracing target for the Python-level descriptions (see [`python`]), so they can be
 /// filtered on their own: `RUST_LOG=wot::python=info`.
 const PYTHON_TARGET: &str = "wot::python";
+
+/// The token of its app's sockets on its poll. All it waits on is looked at each time it
+/// wakes, whichever woke it.
+const APP_TOKEN: Token = Token(0);
+/// The token of its link with the hub on its poll.
+const HUB_TOKEN: Token = Token(1);
+/// How many events its poll gives at most each time, the others left for the next. Our
+/// choice.
+const POLL_EVENTS: usize = 64;
 
 
 pub fn run(args: AppProxyArgs, game_dir: &Path) -> CliResult<()> {
@@ -225,6 +235,10 @@ macro_rules! trace_dbg_alias {
 /// base app.
 #[derive(Debug)]
 pub struct BaseProxy {
+    /// What its loop waits on.
+    poll: Poll,
+    /// What woke it last, which it doesn't look at.
+    poll_events: Events,
     app: proxy::App,
     handler: BaseHandler,
     addr: SocketAddrV4,
@@ -236,19 +250,26 @@ pub struct BaseProxy {
 
 impl BaseProxy {
 
-    /// The base proxy on this socket, taking the clients the hub it is linked
-    /// with hands over. The real login app only serves to check `SwitchBaseApp` addresses.
+    /// The base proxy, on this socket, taking the clients the hub it is
+    /// linked with hands over. The real login app only serves to check `SwitchBaseApp` addresses.
     pub fn new(
         socket: PacketSocket,
         real_login_app: SocketAddrV4,
         script: Script,
         capture_path: Option<&Path>,
-        link: HubLink<()>,
+        mut link: HubLink<()>,
     ) -> CliResult<Self> {
 
         let addr = app_addr(&socket)?;
-        let mut app = proxy::App::new(socket)
-            .map_err(|e| format!("Failed to create the base proxy: {e}"))?;
+        let mut app = proxy::App::new(socket);
+
+        let poll = Poll::new()
+            .and_then(|poll| {
+                poll.registry().register(&mut app, APP_TOKEN, Interest::READABLE)?;
+                poll.registry().register(&mut link, HUB_TOKEN, Interest::READABLE)?;
+                Ok(poll)
+            })
+            .map_err(|e| format!("Failed to wait on the base proxy and its link: {e}"))?;
 
         if let Some(capture_path) = capture_path {
             let capture = CaptureWriter::create(capture_path)
@@ -264,6 +285,8 @@ impl BaseProxy {
         });
 
         Ok(Self {
+            poll,
+            poll_events: Events::with_capacity(POLL_EVENTS),
             app,
             handler,
             addr,
@@ -285,13 +308,25 @@ impl BaseProxy {
             self.hub_events();
             self.link.tell_status(0, self.load_meter.load());
 
-            let wait_start = Instant::now();
-            let event = self.app.poll_until(wait_start + HUB_POLL);
-            // The time it has to work ends when it should next look at its links.
-            let wait_end = Instant::now();
-            let available = (wait_end - work_start).min(HUB_POLL);
-            self.load_meter.update(wait_start - work_start, available);
-            work_start = wait_end;
+            let Some(event) = self.app.next_event() else {
+
+                // The time it has is all of it: its load is how much of it it works.
+                let wait_start = Instant::now();
+                let timeout = self.link.next_deadline().saturating_duration_since(Instant::now());
+                match self.poll.poll(&mut self.poll_events, Some(timeout)) {
+                    Err(e) if e.kind() != io::ErrorKind::Interrupted => {
+                        error!("Stopped: failed to wait for packets: {e}");
+                        return;
+                    }
+                    _ => {}
+                }
+
+                let wait_end = Instant::now();
+                self.load_meter.update(wait_start - work_start, wait_end - work_start);
+                work_start = wait_end;
+                continue;
+
+            };
 
             self.handler.handle_event(&mut self.app, event);
 
@@ -303,7 +338,7 @@ impl BaseProxy {
     /// until they connect.
     fn hub_events(&mut self) {
 
-        while let Some(event) = self.link.poll() {
+        while let Some(event) = self.link.next_event() {
             match event {
                 HubLinkEvent::Host { request_id, state } => {
 
@@ -678,7 +713,6 @@ impl BaseHandler {
     /// Handle an event of the proxy app, live or replayed.
     pub fn handle_event(&mut self, app: &mut proxy::App, event: proxy::Event) {
         match event {
-            proxy::Event::Timeout | 
             proxy::Event::CaptureEnd(_) => {}
             proxy::Event::IoError(error) => {
                 if let Some(addr) = error.addr {
@@ -1301,8 +1335,7 @@ impl BaseHandler {
                 // `SelectAliasedEntity`), and whatever it named is gone now that
                 // `entities` was cleared. Keeping it would leave the `ENTITY_METHOD`/
                 // `ENTITY_PROPERTY` arms holding a dangling id into `entities`. A panic
-                // there would kill this connection's poll worker thread with nothing to
-                // report it, since no `JoinHandle::join()` surfaces it (see `ThreadPoll`).
+                // there would stop the proxy, for every client.
                 self.selected_entity_id = self.select_player_entity_id();
 
             }

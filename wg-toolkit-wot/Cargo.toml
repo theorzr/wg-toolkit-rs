@@ -17,6 +17,7 @@ bitflags = { workspace = true, features = ["serde"] }
 rand.workspace = true
 smallvec.workspace = true
 tracing.workspace = true
+mio.workspace = true
 crossbeam-channel.workspace = true
 
 blowfish.workspace = true

@@ -68,9 +68,14 @@ pub struct CaptureRecord {
 /// Writes a capture, see the [module documentation](self).
 #[derive(Debug)]
 pub struct CaptureWriter<W: Write> {
+    /// Where the records are compressed to.
     inner: GzEncoder<W>,
+    /// When the capture started.
     start: Instant,
+    /// When it was last flushed.
     last_flush: Instant,
+    /// Whether records were written since.
+    unflushed: bool,
 }
 
 impl CaptureWriter<BufWriter<File>> {
@@ -95,7 +100,12 @@ impl<W: Write> CaptureWriter<W> {
         inner.write_u64::<LE>(start_unix.as_micros() as u64)?;
 
         let now = Instant::now();
-        Ok(Self { inner, start: now, last_flush: now })
+        Ok(Self {
+            inner,
+            start: now,
+            last_flush: now,
+            unflushed: true,
+        })
 
     }
 
@@ -120,18 +130,25 @@ impl<W: Write> CaptureWriter<W> {
         w.write_u16::<LE>(packet.len() as u16)?;
         w.write_all(packet.slice())?;
 
-        if self.last_flush.elapsed() >= FLUSH_INTERVAL {
+        self.unflushed = true;
+        self.flush_due()
+
+    }
+
+    /// Flush what was written, if anything was since the last flush, once it is
+    /// [`FLUSH_INTERVAL`] old.
+    pub fn flush_due(&mut self) -> io::Result<()> {
+        if self.unflushed && self.last_flush.elapsed() >= FLUSH_INTERVAL {
             self.flush()?;
         }
-
         Ok(())
-
     }
 
     /// Flush everything written so far to the underlying writer, so it can be read back
     /// even if the capture is never finished.
     pub fn flush(&mut self) -> io::Result<()> {
         self.last_flush = Instant::now();
+        self.unflushed = false;
         self.inner.flush()
     }
 

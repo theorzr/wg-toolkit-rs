@@ -4,21 +4,23 @@ use std::collections::{hash_map, HashMap, VecDeque};
 use std::net::{SocketAddr, SocketAddrV4};
 use std::time::{Duration, Instant};
 use std::sync::Arc;
-use std::io;
+use std::{io, iter};
 
 use rsa::{RsaPrivateKey, RsaPublicKey};
+use mio::{Interest, Registry, Token};
 use tracing::{trace, trace_span};
 use crypto_common::KeyInit;
+use mio::event::Source;
 use blowfish::Blowfish;
 
 use crate::net::bundle::{Bundle, NextElementReader, ReplyReader, ElementReader};
-use crate::util::thread::{ThreadPoll, ThreadWorker};
+use crate::util::mio::DeferredRegistration;
 use crate::net::socket::PacketSocket;
 use crate::net::proto::Protocol;
 use crate::net::packet::Packet;
 
 use super::login::element::{LoginError, LoginRequest, LoginResponse, LoginSuccess, Ping, ChallengeResponse, CuckooCycleResponse};
-use super::proxy::{UNSPECIFIED_ADDR, RECV_TIMEOUT};
+use super::proxy::UNSPECIFIED_ADDR;
 use super::io_invalid_data;
 
 pub use super::login::element;  // Re-export the login elements.
@@ -40,8 +42,6 @@ pub struct App {
 
 #[derive(Debug)]
 struct Inner {
-    /// Thread poll for socket result.
-    socket_poll: ThreadPoll<SocketPollRet>,
     /// Internal socket for this application.
     socket: PacketSocket,
     /// Optional private key to set if encryption is enabled on the login app. This 
@@ -62,6 +62,8 @@ struct Inner {
     events: VecDeque<Event>,
     /// The successful logins waiting to be answered, by the peer's address.
     pending_successes: HashMap<SocketAddr, PendingSuccess>,
+    /// How the app is registered to be woken, if it is, for its peers' sockets to be too.
+    registration: Option<DeferredRegistration>,
 }
 
 /// A successful login of the real login app, waiting to be forwarded with the base app
@@ -77,8 +79,6 @@ struct PendingSuccess {
 
 #[derive(Debug)]
 struct Peer {
-    /// Handle for drop-destruction of the poll thread worker, only used for drop.
-    _socket_worker: ThreadWorker,
     /// The socket represent this peer for the real application.
     socket: PacketSocket,
     /// The address to send packets to the peer when receiving from real application.
@@ -102,32 +102,22 @@ enum PeerLastRequestKind {
     Login { blowfish: Arc<Blowfish>, blowfish_key: Vec<u8> },
 }
 
-/// Type of return value for our socket poll. 
+/// What one of the app's sockets received.
 #[derive(Debug)]
-struct SocketPollRet {
-    /// The raw I/O result containing the packet if successful.
+struct Received {
+    /// The packet and where it is from, or why receiving it failed.
     res: io::Result<(Packet, SocketAddr)>,
-    /// The peer address if this is the result of a peer socket.
+    /// The peer whose socket it is, none for the main one.
     peer: Option<SocketAddr>,
 }
 
 impl App {
 
-    pub fn new(socket: PacketSocket, real_addr: SocketAddr, real_encryption_key: Option<Arc<RsaPublicKey>>) -> io::Result<Self> {
-        
-        let socket_poll = ThreadPoll::new();
-
-        socket.set_recv_timeout(Some(RECV_TIMEOUT))?;
-
-        let thread_socket = socket.clone();
-        socket_poll.spawn(move || Some(SocketPollRet {
-            res: thread_socket.recv_without_encryption(),
-            peer: None,
-        }));
-
-        Ok(Self {
+    /// A login proxy on this bound socket, where its clients reach it, forwarding to the
+    /// real login app there, with its public key if it has one.
+    pub fn new(socket: PacketSocket, real_addr: SocketAddr, real_encryption_key: Option<Arc<RsaPublicKey>>) -> Self {
+        Self {
             inner: Inner {
-                socket_poll,
                 socket,
                 encryption_key: None,
                 real_addr,
@@ -137,10 +127,10 @@ impl App {
                 bundle: Bundle::new(),
                 events: VecDeque::new(),
                 pending_successes: HashMap::new(),
+                registration: None,
             },
             peers: HashMap::new(),
-        })
-
+        }
     }
 
     /// Get the address this app is bound to.
@@ -164,43 +154,31 @@ impl App {
         self.inner.encryption_key.is_some()
     }
 
-    /// Poll for the next event of this login app, blocking until one comes.
-    pub fn poll(&mut self) -> Event {
-        self.poll_inner(None)
-    }
-
-    /// Same as [`Self::poll`], but returns [`Event::Timeout`] once the deadline passes
-    /// with no event, so the caller gets a chance to handle its other events.
-    pub fn poll_until(&mut self, deadline: Instant) -> Event {
-        self.poll_inner(Some(deadline))
-    }
-
-    fn poll_inner(&mut self, deadline: Option<Instant>) -> Event {
+    /// The next event of this login app, none once every packet received is read. To be called now and then
+    /// anyway, for the peers gone quiet to be dropped.
+    ///
+    /// It reads and sends on the app's sockets without ever blocking. It must be called until it
+    /// gives none before waiting on the [`mio::Poll`] the app is registered with, which only
+    /// tells of packets coming, not of those left unread.
+    pub fn next_event(&mut self) -> Option<Event> {
         loop {
 
             if let Some(event) = self.inner.events.pop_front() {
-                return event;
+                return Some(event);
             }
 
             self.drop_dead_peers();
 
-            let socket_poll_ret = match deadline {
-                Some(deadline) => match self.inner.socket_poll.poll_until(deadline) {
-                    Some(ret) => ret,
-                    None => return Event::Timeout,
-                },
-                None => self.inner.socket_poll.poll(),
-            };
-
-            let peer = socket_poll_ret.peer;
-            if let Err(error) = self.handle(socket_poll_ret) {
-                return Event::IoError(IoErrorEvent { error, addr: peer });
+            let received = self.receive_packet()?;
+            let peer = received.peer;
+            if let Err(error) = self.handle(received) {
+                return Some(Event::IoError(IoErrorEvent { error, addr: peer }));
             }
 
         }
     }
 
-    /// Drop the peers inactive for too long, which also terminates their poll threads.
+    /// Drop the peers inactive for too long, with their sockets.
     fn drop_dead_peers(&mut self) {
         if !self.peers.is_empty() {
             let now = Instant::now();
@@ -217,12 +195,26 @@ impl App {
         }
     }
 
-    /// Handle a packet received, or the error receiving it.
-    fn handle(&mut self, socket_poll_ret: SocketPollRet) -> io::Result<()> {
+    /// Receive a packet from any of the app's sockets, none once they have none left.
+    fn receive_packet(&self) -> Option<Received> {
 
-        let (packet, addr) = match socket_poll_ret.res {
+        let peers = self.peers.iter()
+            .map(|(&addr, peer)| (Some(addr), &peer.socket));
+
+        iter::once((None, &self.inner.socket))
+            .chain(peers)
+            .find_map(|(peer, socket)| match socket.recv_without_encryption() {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => None,
+                res => Some(Received { res, peer }),
+            })
+
+    }
+
+    /// Handle a packet received, or the error receiving it.
+    fn handle(&mut self, received: Received) -> io::Result<()> {
+
+        let (packet, addr) = match received.res {
             Ok(ret) => ret,
-            Err(e) if matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => return Ok(()),
             Err(e) => return Err(e),
         };
         
@@ -233,7 +225,7 @@ impl App {
         let protocol;
         let peer;
 
-        if let Some(peer_addr) = &socket_poll_ret.peer {
+        if let Some(peer_addr) = &received.peer {
 
             // The packet has been received from the real login application and should be
             // forwarded to the peer.
@@ -254,17 +246,12 @@ impl App {
                 hash_map::Entry::Occupied(o) => o.into_mut(),
                 hash_map::Entry::Vacant(v) => {
                     
-                    let socket = PacketSocket::bind(UNSPECIFIED_ADDR)?;
-                    socket.set_recv_timeout(Some(RECV_TIMEOUT))?;
-
-                    let thread_socket = socket.clone();
-                    let _socket_worker = self.inner.socket_poll.spawn_with_handle(move || Some(SocketPollRet {
-                        res: thread_socket.recv_without_encryption(),
-                        peer: Some(addr),
-                    }));
+                    let mut socket = PacketSocket::bind(UNSPECIFIED_ADDR)?;
+                    if let Some(registration) = &self.inner.registration {
+                        registration.register(&mut socket)?;
+                    }
 
                     v.insert(Peer {
-                        _socket_worker,
                         socket,
                         addr,
                         last_time: now,
@@ -284,7 +271,7 @@ impl App {
         };
 
         for bundle in channel.pop_bundles() {
-            if socket_poll_ret.peer.is_some() {
+            if received.peer.is_some() {
                 self.inner.handle_in(peer, bundle)?;
             } else {
                 self.inner.handle_out(peer, bundle)?;
@@ -310,6 +297,40 @@ impl App {
         if let Some(pending) = self.inner.pending_successes.remove(&addr) {
             self.inner.answer_login(addr, pending, |_| LoginResponse::Error(error, data), None);
         }
+    }
+
+    /// Its sockets, its peers' included.
+    fn sockets_mut(&mut self) -> impl Iterator<Item = &mut PacketSocket> {
+        iter::once(&mut self.inner.socket)
+            .chain(self.peers.values_mut().map(|peer| &mut peer.socket))
+    }
+
+}
+
+impl Source for App {
+
+    fn register(&mut self, registry: &Registry, token: Token, interests: Interest) -> io::Result<()> {
+        for socket in self.sockets_mut() {
+            socket.register(registry, token, interests)?;
+        }
+        self.inner.registration = Some(DeferredRegistration::new(registry, token, interests)?);
+        Ok(())
+    }
+
+    fn reregister(&mut self, registry: &Registry, token: Token, interests: Interest) -> io::Result<()> {
+        for socket in self.sockets_mut() {
+            socket.reregister(registry, token, interests)?;
+        }
+        self.inner.registration = Some(DeferredRegistration::new(registry, token, interests)?);
+        Ok(())
+    }
+
+    fn deregister(&mut self, registry: &Registry) -> io::Result<()> {
+        self.inner.registration = None;
+        for socket in self.sockets_mut() {
+            socket.deregister(registry)?;
+        }
+        Ok(())
     }
 
 }
@@ -540,8 +561,6 @@ impl Inner {
 /// An event of the login proxy.
 #[derive(Debug)]
 pub enum Event {
-    /// The deadline given to [`App::poll_until`] passed with no event.
-    Timeout,
     IoError(IoErrorEvent),
     Ping(PingEvent),
     LoginSuccess(LoginSuccessEvent),
