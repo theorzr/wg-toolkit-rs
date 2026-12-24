@@ -67,6 +67,7 @@ script model (entities, interfaces, aliases) is loaded dynamically from the game
 own resources at startup.
 - `app login` and `app base`: a proof of concept server
   - Accounts with a password, created at a name's first login (`--database`)
+  - The client's settings, kept with the account from any computer
   - Hangar with configurable vehicles (`--give-vehicle`)
   - Battles against bots on a configurable map (`--map`)
 - `app login --real-login-app` and `app proxy`: a proxy of the real server, that

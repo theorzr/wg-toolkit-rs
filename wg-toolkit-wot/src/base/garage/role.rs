@@ -1,7 +1,7 @@
 //! The roles of the players, which say the chat commands each may use, see
-//! [`PlayerRole`]: each account has its own.
+//! [`PlayerRole`]: each account has its own, in
+//! the database.
 
-use std::str::FromStr;
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
@@ -25,71 +25,4 @@ impl fmt::Display for PlayerRole {
             Self::Dev => "dev",
         })
     }
-}
-
-/// The role of one player, given as `<name>=<role>`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PlayerRoleRule {
-    /// The player's name.
-    name: String,
-    /// Its role.
-    role: PlayerRole,
-}
-
-impl PlayerRoleRule {
-
-    /// The player's name.
-    pub fn name(&self) -> &str {
-        &self.name
-    }
-
-    /// Its role.
-    pub fn role(&self) -> PlayerRole {
-        self.role
-    }
-
-}
-
-impl FromStr for PlayerRoleRule {
-
-    type Err = String;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-
-        let (name, role) = value.rsplit_once('=')
-            .ok_or_else(|| format!("Expected <name>=<role>, got {value}"))?;
-        if name.is_empty() {
-            return Err(format!("Expected a name before the role, got {value}"));
-        }
-
-        Ok(Self {
-            name: name.to_string(),
-            role: PlayerRole::from_str(role, true).map_err(|_| format!("Unknown role: {role}"))?,
-        })
-
-    }
-
-}
-
-
-#[cfg(test)]
-mod tests {
-
-    use super::*;
-
-    /// A rule gives its role to its name.
-    #[test]
-    fn rule() {
-        let rule = "Theo=dev".parse::<PlayerRoleRule>().unwrap();
-        assert_eq!((rule.name(), rule.role()), ("Theo", PlayerRole::Dev));
-    }
-
-    /// A rule needs a name and a role that exists.
-    #[test]
-    fn invalid_rules() {
-        assert!("Theo".parse::<PlayerRoleRule>().is_err());
-        assert!("=dev".parse::<PlayerRoleRule>().is_err());
-        assert!("Theo=king".parse::<PlayerRoleRule>().is_err());
-    }
-
 }

@@ -6,8 +6,8 @@
 //! give `prevRev` and `rev` in the `onCmdResponseExt` answer instead.
 //!
 //! Only the sections the client needs are given: the inventory, the stats with the
-//! money, the account's rights, the personal missions and the cache allowing to spend
-//! the money.
+//! money, the account's rights, the personal missions, the cache allowing to spend the
+//! money and the client's settings.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
@@ -22,6 +22,8 @@ use wgtk::pxml::Element;
 
 use crate::game::item_descr::{IntCompactDescr, ItemType, TankmanDescr, VehicleDescr};
 use crate::game::item_def::{self, VehicleClass, VehicleDef, NATIONS};
+
+use super::setting::ClientSettings;
 
 
 /// The money of every account, until accounts are stored.
@@ -113,8 +115,9 @@ impl Garage {
         self.vehicles.get(usize::try_from(vehicle_id).ok()?.checked_sub(1)?)
     }
 
-    /// The data of a full sync, bringing the client to the given revision.
-    pub fn data(&self, revision: i64) -> Value {
+    /// The data of a full sync, bringing the client to the given revision, with its
+    /// settings.
+    pub fn data(&self, revision: i64, settings: &ClientSettings) -> Value {
         wgtk::pickle!({
             "rev": revision,
             "inventory": (self.inventory()),
@@ -122,6 +125,7 @@ impl Garage {
             "account": {"attrs": (ACCOUNT_ATTRS.bits())},
             "potapovQuests": (potapov_quests()),
             "cache": (cache()),
+            "intUserSettings": (settings.to_value()),
         })
     }
 

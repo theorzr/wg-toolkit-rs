@@ -82,6 +82,7 @@ use crate::game::item_descr::{IntCompactDescr, TankmanDescr};
 use crate::game::collision::VehicleCollision;
 use crate::game::arena_def::ArenaGameplay;
 use crate::game::item_price::ItemPrices;
+use crate::database::{Database, DatabaseWriter};
 use crate::game::schema;
 
 use prebattle::{
@@ -105,7 +106,8 @@ use debug::DebugChannels;
 use global::GlobalName;
 use garage::shop::Shop;
 
-pub use garage::role::{PlayerRole, PlayerRoleRule};
+pub use garage::setting::{ClientSettingChanges, ClientSettings};
+pub use garage::role::PlayerRole;
 pub use handover::ClientHandover;
 pub use courier::AccountMail;
 pub use advertise::AdvertiseRule;
@@ -244,10 +246,15 @@ pub fn run(args: AppBaseArgs, game_dir: &Path) -> CliResult<()> {
     let port = app_addr(&socket)?.port().to_string();
     init_tracing(&format!("base-{port}-trace.jsonl"), Some(&port))?;
 
+    let database = Database::open(&args.database)
+        .map_err(|e| format!("Failed to open the database {}: {e}", args.database.display()))?;
+    let database_writer = DatabaseWriter::start(database)
+        .map_err(|e| format!("Failed to start the thread writing in the database: {e}"))?;
+
     let script = load_script(game_dir)?;
     let link = HubLink::connect(args.hub, Role::Base, app_addr(&socket)?)
         .map_err(|e| format!("Failed to link with the hub: {e}"))?;
-    BaseServer::new(socket, script, game_dir, &args.base, link)?.run();
+    BaseServer::new(socket, script, game_dir, &args.base, link, database_writer)?.run();
 
     Ok(())
 
@@ -284,6 +291,8 @@ pub struct BaseServer {
     shop: Shop,
     /// Every player's garage, until accounts are stored.
     garage: Garage,
+    /// What writes what its players change in the database.
+    database_writer: DatabaseWriter,
     /// The maps battles are on, a random battle's drawn among those played in random
     /// battles, see [`Self::tick_random_queue`].
     maps: MapRegistry,
@@ -294,6 +303,8 @@ pub struct BaseServer {
     next_forget: Instant,
     /// Each logged in client's player.
     players: HashMap<ClientKey, Player>,
+    /// Each logged in client's settings.
+    settings: HashMap<ClientKey, ClientSettings>,
     /// Each client's account, outside of battles.
     accounts: HashMap<ClientKey, EntityKey<schema::Account>>,
     /// What the players not on their account yet are told once there, by account id: why
@@ -390,6 +401,8 @@ struct LoginClient {
     blowfish_key: Arc<[u8]>,
     /// Its player.
     player: Player,
+    /// Its settings.
+    settings: ClientSettings,
     /// The globals it is in, as the base app placing it knew them.
     globals_joined: Vec<GlobalName>,
     /// The battle it fights here, if placed for one.
@@ -457,13 +470,14 @@ impl PendingBattle {
 impl BaseServer {
 
     /// The base app, on this socket, taking the clients of the hub it is
-    /// linked with.
+    /// linked with, what they change written by this writer.
     pub fn new(
         socket: PacketSocket,
         script: Script,
         game_dir: &Path,
         args: &BaseArgs,
         link: HubLink<PendingPlacement>,
+        database_writer: DatabaseWriter,
     ) -> CliResult<Self> {
 
         let addr = app_addr(&socket)?;
@@ -556,10 +570,12 @@ impl BaseServer {
             fs,
             shop,
             garage,
+            database_writer,
             maps,
             login_clients: HashMap::new(),
             next_forget: Instant::now(),
             players: HashMap::new(),
+            settings: HashMap::new(),
             accounts: HashMap::new(),
             notices: HashMap::new(),
             globals_joined: HashMap::new(),
@@ -698,6 +714,11 @@ impl BaseServer {
                         Some((_, schema::AvatarBase::MessengerOnActionByClientChat2 { action_id, request_id, args })) => {
                             if let Err(e) = self.battle_chat(event.client, action_id, request_id, args) {
                                 warn!(client = %event.client, action_id, "Failed to answer a chat action: {e}");
+                            }
+                        }
+                        Some((avatar, schema::AvatarBase::DoCmdIntArr { request_id, cmd, args })) => {
+                            if let Err(e) = self.avatar_command(event.client, avatar, request_id, cmd, &args) {
+                                warn!(client = %event.client, "Failed to answer a command from a battle: {e}");
                             }
                         }
                         None => {
@@ -1246,8 +1267,8 @@ impl BaseServer {
     }
 
     /// The client as the hub is asked to place it, logging in with its session
-    /// key, handed over with its player, its globals, and the battle it fights if any,
-    /// see [`ClientHandover`].
+    /// key, handed over with its player, its settings, its globals, and the battle it
+    /// fights if any, see [`ClientHandover`].
     fn client_host(&self, client: ClientKey, fighter: Option<BattleFighter>) -> Option<ClientState> {
 
         let session_key = self.app.session_key(client)?;
@@ -1255,7 +1276,13 @@ impl BaseServer {
         let player = self.players.get(&client)?;
 
         let globals_joined = self.globals_joined.get(&player.id).cloned().unwrap_or_default();
-        let handover = ClientHandover::new(player.clone(), globals_joined, fighter, self.notices.get(&player.id).cloned());
+        let handover = ClientHandover::new(
+            player.clone(),
+            self.settings.get(&client).cloned().unwrap_or_default(),
+            globals_joined,
+            fighter,
+            self.notices.get(&player.id).cloned(),
+        );
 
         Some(ClientState {
             login_key: session_key,
@@ -1344,6 +1371,7 @@ impl BaseServer {
         if let Some(notice) = login_client.notice {
             self.notices.insert(login_client.player.id, notice);
         }
+        self.settings.insert(client, login_client.settings);
         self.players.insert(client, login_client.player);
         Some(client)
 
@@ -1494,6 +1522,7 @@ impl BaseServer {
 
         }
 
+        self.settings.remove(&client);
         self.accounts.remove(&client);
         self.quit_battle(client);
         self.battle_clients.remove(&client);
@@ -1608,7 +1637,8 @@ impl BaseServer {
                     let ext = pickle_dict([("prevRev", PickleValue::from(revision)), ("rev", PickleValue::from(current))]);
                     self.app.entity(account)?.onCmdResponseExt(request_id, RES_SUCCESS, String::new(), Pickle(ext))?;
                 } else {
-                    let data = account::compress(&self.garage.data(current))?;
+                    let settings = self.settings.get(&client).cloned().unwrap_or_default();
+                    let data = account::compress(&self.garage.data(current, &settings))?;
                     self.stream(client, account, request_id, &data)?;
                 }
                 
@@ -1620,16 +1650,16 @@ impl BaseServer {
                 let data = account::compress(&wgtk::pickle!((DOSSIERS_VERSION, [])))?;
                 self.stream(client, account, request_id, &data)?;
             }
-            // `[key, value, ...]` of the settings to set, kept by the client only for now.
-            schema::AccountBase::DoCmdIntArr { request_id, cmd: CMD_ADD_INT_USER_SETTINGS, args: settings, .. } => {
-                let settings = settings.chunks_exact(2).map(|pair| (PickleValue::from(pair[0]), PickleValue::from(pair[1])));
-                self.update(client, account, [("intUserSettings", PickleValue::Dict(settings.collect()))])?;
-                self.app.entity(account)?.onCmdResponse(request_id, RES_SUCCESS, String::new())?;
-            }
-            // `[key, ...]` of the settings to delete.
-            schema::AccountBase::DoCmdIntArr { request_id, cmd: CMD_DEL_INT_USER_SETTINGS, args: keys, .. } => {
-                let deleted = keys.into_iter().map(|key| (PickleValue::from(key), PickleValue::None));
-                self.update(client, account, [("intUserSettings", PickleValue::Dict(deleted.collect()))])?;
+            schema::AccountBase::DoCmdIntArr {
+                request_id,
+                cmd: cmd @ (CMD_ADD_INT_USER_SETTINGS | CMD_DEL_INT_USER_SETTINGS),
+                args,
+            } => {
+                let changes = ClientSettingChanges::of_command(cmd, &args)
+                    .ok_or_else(|| invalid_data("Changing the settings with another command"))?;
+                let diff = changes.to_value();
+                self.change_settings(client, changes)?;
+                self.update(client, account, [("intUserSettings", diff)])?;
                 self.app.entity(account)?.onCmdResponse(request_id, RES_SUCCESS, String::new())?;
             }
             schema::AccountBase::DoCmdInt3 { cmd: CMD_REQ_QUEUE_INFO, arg0: queue_type, .. }
@@ -1816,6 +1846,51 @@ impl BaseServer {
         player.revision += 1;
         let revs = [("prevRev", PickleValue::from(prev_rev)), ("rev", PickleValue::from(player.revision))];
         self.app.entity(account)?.update(Pickle(pickle_dict(diff.into_iter().chain(revs))))
+    }
+
+    /// Make these changes to the client's settings, kept in the database. The client isn't
+    /// told.
+    fn change_settings(&mut self, client: ClientKey, changes: ClientSettingChanges) -> io::Result<()> {
+
+        let account_id = self.players.get(&client)
+            .ok_or_else(|| invalid_data("Changing the settings of no player"))?
+            .id;
+
+        self.settings.entry(client).or_default().change(&changes)?;
+        self.database_writer.change_settings(account_id, changes);
+        Ok(())
+
+    }
+
+    /// Answer a command the client gives from its battle: only the changes of its settings,
+    /// others are refused.
+    fn avatar_command(&mut self, client: ClientKey, avatar: EntityKey<schema::Avatar>, request_id: i16, code: i16, args: &[i32]) -> io::Result<()> {
+
+        let refusal = match ClientSettingChanges::of_command(code, args) {
+            Some(changes) => {
+                let diff = changes.to_value();
+                match self.change_settings(client, changes) {
+                    Ok(()) => {
+                        self.app.entity(avatar)?.update(Pickle(pickle_dict([("intUserSettings", diff)])))?;
+                        None
+                    }
+                    Err(e) => Some(format!("The server failed to do this: {e}")),
+                }
+            }
+            None => Some("This server can't do this yet from a battle".to_string()),
+        };
+
+        if let Some(refusal) = &refusal {
+            info!(%client, code, "Refused a command from a battle: {refusal}");
+        }
+
+        if request_id != REQUEST_ID_NO_RESPONSE {
+            let result = if refusal.is_none() { RES_SUCCESS } else { RES_FAILURE };
+            self.app.entity(avatar)?.onCmdResponse(request_id, result, refusal.unwrap_or_default())?;
+        }
+
+        Ok(())
+
     }
 
     // -- The random queue --
@@ -3051,6 +3126,7 @@ fn login_client(client: &ClientState) -> Option<LoginClient> {
         addr: client.addr,
         blowfish_key,
         player: handover.player().clone(),
+        settings: handover.settings().clone(),
         globals_joined: handover.globals_joined().to_vec(),
         fighter: handover.fighter(),
         notice: handover.notice().map(str::to_string),

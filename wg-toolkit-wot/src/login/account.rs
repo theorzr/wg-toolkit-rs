@@ -14,8 +14,8 @@ use argon2::Argon2;
 
 use wgtk::app::login::element::LoginError;
 
+use crate::base::ClientSettings;
 use crate::database::{Account, Database};
-use crate::base::{PlayerRole, PlayerRoleRule};
 use crate::CliResult;
 
 
@@ -57,8 +57,8 @@ pub struct CheckedLogin {
     pub addr: SocketAddr,
     /// The key its channel is encrypted with.
     pub blowfish_key: Vec<u8>,
-    /// Its account, or why its login is refused.
-    pub account: Result<Account, LoginError>,
+    /// Its account and its client's settings, or why its login is refused.
+    pub account: Result<(Account, ClientSettings), LoginError>,
 }
 
 /// The accounts, checked by the thread.
@@ -66,19 +66,14 @@ pub struct CheckedLogin {
 struct Accounts {
     /// The database they are in.
     database: Database,
-    /// The roles given to the accounts as they are created.
-    role_rules: Vec<PlayerRoleRule>,
 }
 
 impl AccountChecker {
 
-    /// Start the thread, on this database. The accounts these rules name have
-    /// their role from now on, those not created yet as they are.
-    pub fn start(database: Database, role_rules: Vec<PlayerRoleRule>) -> CliResult<Self> {
+    /// Start the thread, on this database.
+    pub fn start(database: Database) -> CliResult<Self> {
 
-        let accounts = Accounts::new(database, role_rules)
-            .map_err(|e| format!("Failed to give the accounts their roles: {e}"))?;
-
+        let accounts = Accounts { database };
         let (logins, logins_receiver) = crossbeam_channel::unbounded::<AccountLogin>();
         let (checked_sender, checked) = crossbeam_channel::unbounded();
         thread::Builder::new()
@@ -105,26 +100,11 @@ impl AccountChecker {
 
 impl Accounts {
 
-    /// The accounts of this database, those these rules name having their role.
-    fn new(database: Database, role_rules: Vec<PlayerRoleRule>) -> rusqlite::Result<Self> {
-
-        for rule in &role_rules {
-            if database.set_role(rule.name(), rule.role())? {
-                info!(name = rule.name(), "Gave an account its role: {}", rule.role());
-            } else {
-                warn!(name = rule.name(), role = %rule.role(), "Kept a role for an account not created yet");
-            }
-        }
-
-        Ok(Self { database, role_rules })
-
-    }
-
     /// Check the logins until the login app stops.
     fn run(self, logins: Receiver<AccountLogin>, checked: Sender<CheckedLogin>) {
         for login in logins {
 
-            let account = self.check(&login.name, &login.password)
+            let account = self.log_in(&login.name, &login.password)
                 .unwrap_or_else(|e| {
                     warn!(name = login.name, "Failed to read an account: {e}");
                     Err(LoginError::DatabaseGeneralFailure)
@@ -143,6 +123,18 @@ impl Accounts {
                 return;
             }
 
+        }
+    }
+
+    /// The account this name and password log into, see [`Self::check`], and its client's
+    /// settings.
+    fn log_in(&self, name: &str, password: &str) -> rusqlite::Result<Result<(Account, ClientSettings), LoginError>> {
+        match self.check(name, password)? {
+            Ok(account) => {
+                let settings = self.database.settings(account.id)?;
+                Ok(Ok((account, settings)))
+            }
+            Err(e) => Ok(Err(e)),
         }
     }
 
@@ -171,7 +163,7 @@ impl Accounts {
         };
 
         // Another login app may create it meanwhile, with another password.
-        let created = self.database.create_account(name, &password_hash, self.new_role(name))?;
+        let created = self.database.create_account(name, &password_hash)?;
         let Some(account) = self.database.account_of_name(name)? else {
             return Ok(Err(LoginError::DatabaseGeneralFailure));
         };
@@ -212,13 +204,6 @@ impl Accounts {
             && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"_-.".contains(&byte))
     }
 
-    /// The role of a new account of this name: the last rule's naming it, else a player's.
-    fn new_role(&self, name: &str) -> PlayerRole {
-        self.role_rules.iter()
-            .rfind(|rule| rule.name().eq_ignore_ascii_case(name))
-            .map_or(PlayerRole::Player, PlayerRoleRule::role)
-    }
-
 }
 
 
@@ -227,12 +212,13 @@ mod tests {
 
     use std::path::Path;
 
+    use crate::base::PlayerRole;
+
     use super::*;
 
-    /// The accounts of an empty database, with these roles.
-    fn accounts(role_rules: &[&str]) -> Accounts {
-        let role_rules = role_rules.iter().map(|rule| rule.parse().unwrap()).collect();
-        Accounts::new(Database::open(Path::new(":memory:")).unwrap(), role_rules).unwrap()
+    /// The accounts of an empty database.
+    fn accounts() -> Accounts {
+        Accounts { database: Database::open(Path::new(":memory:")).unwrap() }
     }
 
     /// The account this name and password log into.
@@ -244,7 +230,7 @@ mod tests {
     #[test]
     fn password_login() {
 
-        let accounts = accounts(&[]);
+        let accounts = accounts();
         assert_eq!(login(&accounts, "Theo", ""), Err(LoginError::InvalidPassword));
         assert_eq!(login(&accounts, "Theo", "******"), Err(LoginError::InvalidPassword));
         let created = login(&accounts, "Theo", "secret").unwrap();
@@ -254,13 +240,6 @@ mod tests {
         assert_eq!(login(&accounts, "theo", "secret"), Ok(created));
         assert_eq!(login(&accounts, "Theo", "other"), Err(LoginError::InvalidPassword));
 
-    }
-
-    /// A name given a role has it as its account is created.
-    #[test]
-    fn role_of_new_account() {
-        let accounts = accounts(&["Theo=dev"]);
-        assert_eq!(login(&accounts, "theo", "secret").unwrap().role, PlayerRole::Dev);
     }
 
     /// Names are as the game's.

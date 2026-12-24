@@ -32,7 +32,7 @@ use wgtk::net::socket::PacketSocket;
 use wgtk::res::fs::ResFilesystem;
 use wgtk::script::{self, Script};
 
-use crate::base::{AdvertiseRule, DebugChannel, PlayerRoleRule};
+use crate::base::{AdvertiseRule, DebugChannel};
 
 
 /// World of Tanks server tools.
@@ -102,16 +102,11 @@ pub struct AppLoginArgs {
     #[command(flatten)]
     pub real: RealLoginArgs,
     /// The file of the database the accounts are in, made if missing, the same for every
-    /// login app of the cluster. A player's first login creates its account, with the
-    /// password it gives. Not with `--real-login-app`.
+    /// login and base app of the cluster. A player's first login creates its account, with the
+    /// password it gives. Its role there, `player` until changed to `dev`, says the chat
+    /// commands it may use. Not with `--real-login-app`.
     #[arg(long, default_value = "wot.sqlite", env = "WGTK_DATABASE", conflicts_with = "real_login_app")]
     pub database: PathBuf,
-    /// Give the player of this name this role, `player` or `dev`, as `<name>=<role>`: devs
-    /// may use every chat command, `/help` listing each player's. Its account keeps it, once
-    /// created, even started again without this option. Can be repeated. Not with
-    /// `--real-login-app`.
-    #[arg(long, value_name = "NAME=ROLE", conflicts_with = "real_login_app")]
-    pub role: Vec<PlayerRoleRule>,
 }
 
 /// Run a base app.
@@ -127,6 +122,10 @@ pub struct AppBaseArgs {
     /// The hub to link with, `wgtk hub run`'s `--bind`.
     #[arg(long, default_value = "127.0.0.1:20019", env = "WGTK_HUB")]
     pub hub: SocketAddr,
+    /// The file of the database what the players change is kept in, the same as the login
+    /// apps' of the cluster.
+    #[arg(long, default_value = "wot.sqlite", env = "WGTK_DATABASE")]
+    pub database: PathBuf,
     #[command(flatten)]
     pub base: BaseArgs,
 }

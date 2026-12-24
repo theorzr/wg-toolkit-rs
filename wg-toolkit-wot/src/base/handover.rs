@@ -1,12 +1,13 @@
 //! What a base app hands over of a client it places on another, or on itself, as the
-//! app state of its `ClientState`, see [`ClientHandover`]: its player, the globals it is in,
-//! and the battle it goes to fight, if any. The login app hands over a client logging in
-//! the same way, only its player.
+//! app state of its `ClientState`, see [`ClientHandover`]: its player, its settings, the
+//! globals it is in, and the battle it goes to fight, if any. The login app hands over a client logging in
+//! the same way, only its player and its settings.
 
 use std::io;
 
 use serde::{Deserialize, Serialize};
 
+use super::garage::setting::ClientSettings;
 use super::garage::player::Player;
 use super::global::GlobalName;
 use super::invalid_data;
@@ -17,6 +18,8 @@ use super::invalid_data;
 pub struct ClientHandover {
     /// Its player.
     player: Player,
+    /// Its settings.
+    settings: ClientSettings,
     /// The globals it is in, as its base app knew them.
     globals_joined: Vec<GlobalName>,
     /// The battle it fights, none for one going to its account.
@@ -36,25 +39,27 @@ pub struct BattleFighter {
 
 impl ClientHandover {
 
-    /// A client of this player, in these globals, fighting this battle if any, told this
+    /// A client of this player, with these settings, in these globals, fighting this battle if any, told this
     /// notice if any once on its account.
     pub fn new(
         player: Player,
+        settings: ClientSettings,
         globals_joined: Vec<GlobalName>,
         fighter: Option<BattleFighter>,
         notice: Option<String>,
     ) -> Self {
         Self {
             player,
+            settings,
             globals_joined,
             fighter,
             notice,
         }
     }
 
-    /// A client of this player, just logged in.
-    pub fn logged_in(player: Player) -> Self {
-        Self::new(player, Vec::new(), None, None)
+    /// A client of this player, with these settings, just logged in.
+    pub fn logged_in(player: Player, settings: ClientSettings) -> Self {
+        Self::new(player, settings, Vec::new(), None, None)
     }
 
     /// Read a hand-over from the app state of a `ClientState`.
@@ -70,6 +75,11 @@ impl ClientHandover {
     /// Its player.
     pub fn player(&self) -> &Player {
         &self.player
+    }
+
+    /// Its settings.
+    pub fn settings(&self) -> &ClientSettings {
+        &self.settings
     }
 
     /// The globals it is in.
@@ -112,6 +122,8 @@ impl BattleFighter {
 #[cfg(test)]
 mod tests {
 
+    use std::collections::BTreeMap;
+
     use crate::base::garage::role::PlayerRole;
 
     use super::*;
@@ -122,6 +134,7 @@ mod tests {
 
         let handover = ClientHandover::new(
             Player::new(7, "Player", PlayerRole::Dev),
+            ClientSettings::new(BTreeMap::from([(59, -7)])),
             vec![GlobalName::Battle(3)],
             Some(BattleFighter::new(3, 12)),
             Some("Back".to_string()),
@@ -130,6 +143,7 @@ mod tests {
         let read = ClientHandover::from_bytes(&handover.to_bytes()).unwrap();
         assert_eq!(read.player().id, 7);
         assert_eq!(read.player().role, PlayerRole::Dev);
+        assert_eq!(read.settings(), handover.settings());
         assert_eq!(read.globals_joined(), [GlobalName::Battle(3)]);
         assert_eq!(read.fighter().map(|fighter| fighter.vehicle_id()), Some(12));
         assert_eq!(read.notice(), Some("Back"));

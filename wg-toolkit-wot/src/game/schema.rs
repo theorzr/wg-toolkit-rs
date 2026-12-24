@@ -161,6 +161,9 @@ script_dict! {
 entity_schema! {
     pub Avatar {
         client {
+            fn onCmdResponse(request_id: i16, result_id: i16, error: String);
+            /// What changed of its account's data, only its settings in a battle.
+            fn update(diff: Pickle);
             fn onKickedFromServer(reason: String, kick_reason_type: u8, expiry_time: u32);
             fn updateArena(update_type: u8, data: Bytes);
             fn showTracer(
@@ -211,6 +214,8 @@ entity_schema! {
         base {
             fn setClientReady();
             fn leaveArena();
+            /// A command of the account the client gives from its battle, as the account's.
+            fn doCmdIntArr(request_id: i16, cmd: i16, args: Vec<i32>);
             /// A chat action of the client, `MESSENGER_ACTION_IDS`, as its request of
             /// this id, see the battle's `chat` module.
             fn messenger_onActionByClient_chat2(action_id: i16, request_id: u16, args: ChatArgs);

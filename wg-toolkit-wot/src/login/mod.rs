@@ -39,7 +39,7 @@ pub fn run(args: AppLoginArgs) -> CliResult<()> {
         let database = Database::open(&args.database)
             .map_err(|e| format!("Failed to open the database {}: {e}", args.database.display()))?;
 
-        let account_checker = AccountChecker::start(database, args.role)?;
+        let account_checker = AccountChecker::start(database)?;
         LoginThread::new(socket, encryption_key, link, account_checker)?.run();
     }
 
