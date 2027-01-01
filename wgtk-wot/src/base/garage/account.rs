@@ -19,6 +19,7 @@ use flate2::Compression;
 use bitflags::bitflags;
 
 use wgtk::res::fs::ResFilesystem;
+use wgtk::app::entity::EntityRef;
 use wgtk::app::db::AccountId;
 use wgtk::pickle::{self, Value};
 use wgtk::pxml::Element;
@@ -27,6 +28,7 @@ use wgtk::struct_codec;
 use crate::res::item_descr::{IntCompactDescr, ItemType, TankmanDescr, VehicleDescr};
 use crate::res::item_def::{self, VehicleDef, NATIONS};
 use crate::res::consumable::ConsumableDef;
+use crate::base::battle::Battle;
 
 use super::setting::ClientSettings;
 use super::shop::Shop;
@@ -70,6 +72,8 @@ const TANKMAN_DESCR_TABLE: &str = "compDescr";
 const TANKMAN_VEHICLE_TABLE: &str = "vehicle";
 /// `VEHICLE_SETTINGS_FLAG`: auto repair, auto load, auto equip.
 const VEHICLE_SETTINGS: i64 = 14;
+/// `LOCK_REASON.ON_ARENA`: a vehicle that is in a battle.
+const LOCK_ON_ARENA: i64 = 1;
 /// `LOCK_REASON.BREAKER`: a vehicle that the server keeps out of its battles.
 const LOCK_BREAKER: i64 = 16;
 /// The rights of every account.
@@ -95,6 +99,9 @@ struct_codec! {
         pub money: Money,
         /// Its vehicles, by inventory id, from 1.
         pub vehicles: BTreeMap<i64, GarageVehicle>,
+        /// The battle that each of its vehicles in one is in, by inventory id, until it is over, even if the player left it: such
+        /// a vehicle can't be changed, nor fight another one.
+        pub battles: BTreeMap<i64, EntityRef<Battle>>,
         /// Its tankmen, by inventory id, from 1: those in no vehicle's crew are in the barracks.
         pub tankmen: BTreeMap<i64, TankmanDescr>,
         /// Its shells in the depot, how many of each: the others are held by its vehicles.
@@ -286,7 +293,7 @@ impl Garage {
             ("stats", Value::dict(self.money.stats_values().into_iter()
                 .chain([("unlocks", Value::Set(unlocks.collect()))]))),
             ("cache", wgtk::pickle!({
-                "vehsLock": (Self::vehicle_locks_value(bought, shop)),
+                "vehsLock": (self.vehicle_locks_value(bought, shop)),
             })),
         ]
 
@@ -390,22 +397,66 @@ impl Garage {
     /// The sections of the account's data that this refill, just done, changes: what the vehicle has, what is left in
     /// the depot, none being left of an item there removing it, and the money.
     pub fn refilled_value(&self, refill: &VehicleRefill) -> [(&'static str, Value); 2] {
+        self.changed_value(
+            refill.vehicle_id,
+            refill.shells.as_ref().map(|shells| &shells.depot_shells[..]),
+            refill.consumables.as_ref().map(|consumables| &consumables.depot_consumables[..]),
+        )
+    }
+
+    /// The inventory id of its vehicle in this battle, if any.
+    pub fn vehicle_in_battle(&self, battle: EntityRef<Battle>) -> Option<i64> {
+        self.battles.iter()
+            .find(|(_, vehicle_battle)| **vehicle_battle == battle)
+            .map(|(&vehicle_id, _)| vehicle_id)
+    }
+
+    /// The section of the account's data that the lock of this vehicle is in, as it gets one or loses it.
+    pub fn vehicle_lock_change(&self, vehicle_id: i64, shop: &Shop) -> (&'static str, Value) {
+        ("cache", wgtk::pickle!({
+            "vehsLock": { (vehicle_id): (self.vehicle_lock_value(vehicle_id, shop)) },
+        }))
+    }
+
+    /// It becomes this one, as it is in the database once the battle of this vehicle is over. The sections of the account's
+    /// data that it changes: the consumables that the vehicle has, those left in the depot, the money, and the lock.
+    pub fn settle(&mut self, settled: Self, vehicle_id: i64, shop: &Shop) -> [(&'static str, Value); 3] {
+
+        let depot_consumables = self.depot_consumables.keys()
+            .chain(settled.depot_consumables.keys())
+            .map(|descr| (*descr, settled.depot_consumables.get(descr).copied().unwrap_or(0)))
+            .collect::<Vec<_>>();
+
+        *self = settled;
+        let [inventory, stats] = self.changed_value(vehicle_id, None, Some(&depot_consumables));
+        [inventory, stats, self.vehicle_lock_change(vehicle_id, shop)]
+
+    }
+
+    /// The sections of the account's data about the shells of this vehicle and so many of them left in the depot, if given, its
+    /// consumables and so many of them, if given, and the money.
+    fn changed_value(
+        &self,
+        vehicle_id: i64,
+        depot_shells: Option<&[(IntCompactDescr, u32)]>,
+        depot_consumables: Option<&[(IntCompactDescr, u32)]>,
+    ) -> [(&'static str, Value); 2] {
 
         let mut vehicle_tables = BTreeMap::new();
         let mut inventory = BTreeMap::new();
-        if let Some(vehicle) = self.vehicle(refill.vehicle_id) {
+        if let Some(vehicle) = self.vehicle(vehicle_id) {
 
-            let vehicle_id = Value::from(refill.vehicle_id);
-            if let Some(shells) = &refill.shells {
+            let vehicle_id = Value::from(vehicle_id);
+            if let Some(depot_shells) = depot_shells {
                 vehicle_tables.insert("shells", BTreeMap::from([(vehicle_id.clone(), vehicle.shells_value())]));
                 vehicle_tables.insert("shellsLayout", BTreeMap::from([(vehicle_id.clone(), vehicle.shells_layout_value())]));
-                inventory.insert(Value::from(ItemType::Shell as i64), depot_change_value(&shells.depot_shells));
+                inventory.insert(Value::from(ItemType::Shell as i64), depot_change_value(depot_shells));
             }
 
-            if let Some(consumables) = &refill.consumables {
+            if let Some(depot_consumables) = depot_consumables {
                 vehicle_tables.insert("eqs", BTreeMap::from([(vehicle_id.clone(), vehicle.consumables_value())]));
                 vehicle_tables.insert("eqsLayout", BTreeMap::from([(vehicle_id, vehicle.consumables_layout_value())]));
-                inventory.insert(Value::from(ItemType::Equipment as i64), depot_change_value(&consumables.depot_consumables));
+                inventory.insert(Value::from(ItemType::Equipment as i64), depot_change_value(depot_consumables));
             }
 
         }
@@ -428,7 +479,7 @@ impl Garage {
             "stats": (self.stats(shop)),
             "account": {"attrs": (ACCOUNT_ATTRS.bits())},
             "potapovQuests": (potapov_quests()),
-            "cache": (cache(Self::vehicle_locks_value(&self.vehicles, shop))),
+            "cache": (cache(self.vehicle_locks_value(&self.vehicles, shop))),
             "intUserSettings": (settings.to_value()),
         })
     }
@@ -469,13 +520,29 @@ impl Garage {
 
     }
 
-    /// The locks of these vehicles, by inventory id: those that this shop has locked, each with its
-    /// reason and the id of what locks it, none here.
-    fn vehicle_locks_value<'a>(vehicles: impl IntoIterator<Item = (&'a i64, &'a GarageVehicle)>, shop: &Shop) -> Value {
+    /// The locks of these vehicles of it, by inventory id, those without one not in it.
+    fn vehicle_locks_value<'a>(&self, vehicles: impl IntoIterator<Item = (&'a i64, &'a GarageVehicle)>, shop: &Shop) -> Value {
         Value::Dict(vehicles.into_iter()
-            .filter(|(_, vehicle)| shop.is_vehicle_locked(vehicle.descr.int_descr()))
-            .map(|(&id, _)| (Value::from(id), Value::Tuple(vec![Value::from(LOCK_BREAKER), Value::from(0i64)])))
+            .map(|(&vehicle_id, _)| (Value::from(vehicle_id), self.vehicle_lock_value(vehicle_id, shop)))
+            .filter(|(_, lock)| *lock != Value::None)
             .collect())
+    }
+
+    /// The lock of a vehicle, in a battle or locked by this shop: its reason and the id of what locks it, never given. None if it
+    /// has no lock.
+    fn vehicle_lock_value(&self, vehicle_id: i64, shop: &Shop) -> Value {
+
+        let reason =
+            if self.battles.contains_key(&vehicle_id) {
+                LOCK_ON_ARENA
+            } else if self.vehicle(vehicle_id).is_some_and(|vehicle| shop.is_vehicle_locked(vehicle.descr.int_descr())) {
+                LOCK_BREAKER
+            } else {
+                return Value::None;
+            };
+
+        Value::Tuple(vec![Value::from(reason), Value::from(0i64)])
+
     }
 
     /// The inventory of these vehicles and tankmen, by inventory id: the tables of their state
@@ -1038,6 +1105,9 @@ pub fn resource_description(data: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
 
+    use wgtk::app::entity::EntityId;
+    use wgtk::app::db::BaseId;
+
     use crate::res::consumable::{ConsumableFilter, ConsumableKind};
     use crate::res::item_price::{ItemPrices, ListedVehicle};
     use crate::res::item_def::VehicleClass;
@@ -1086,8 +1156,8 @@ mod tests {
 
         let locks = wgtk::pickle!({ (vehicle_id): (Value::Tuple(vec![Value::from(16i64), Value::from(0i64)])) });
         assert_eq!(garage.bought_value(vehicle_id, &shop)[2].1, wgtk::pickle!({ "vehsLock": (locks.clone()) }));
-        assert_eq!(Garage::vehicle_locks_value(&garage.vehicles, &shop), locks);
-        assert_eq!(Garage::vehicle_locks_value(&garage.vehicles, &open_shop), wgtk::pickle!({}));
+        assert_eq!(garage.vehicle_locks_value(&garage.vehicles, &shop), locks);
+        assert_eq!(garage.vehicle_locks_value(&garage.vehicles, &open_shop), wgtk::pickle!({}));
 
     }
 
@@ -1155,6 +1225,8 @@ mod tests {
             cooldown: 60.0,
             repair_speed_factor: 1.15,
             stun_duration_factor: 1.0,
+            fire_chance_factor: 1.0,
+            automatic: false,
             engine_power_factor: 1.0,
             turret_speed_factor: 1.0,
             crew_level_increase: 0.0,
@@ -1187,6 +1259,44 @@ mod tests {
         let refill = garage.consumable_refill(vehicle_id, vec![None], &defs).unwrap();
         assert!(refill.consumables.is_empty() && refill.bought_descrs.is_empty());
         assert_eq!(refill.depot_consumables, [(second, 1)]);
+
+    }
+
+    /// A garage is told what a battle took from it once settled: the last spare of the depot gone, the money paid. Its vehicle,
+    /// locked until then, no longer is.
+    #[test]
+    fn settled_battle() {
+
+        let [first, second] = [5, 3].map(|id| IntCompactDescr { item_type: ItemType::Equipment, nation: 15, id });
+        let mut garage = Garage { money: Money::of_credits(100), ..Garage::default() };
+        let vehicle_id = garage.buy(DeliveredVehicle::sample(1), Money::default());
+        garage.vehicles.get_mut(&vehicle_id).unwrap().consumables = vec![Some(VehicleConsumable { descr: first, carried: true })];
+        garage.depot_consumables.extend([(first, 1), (second, 2)]);
+
+        let shop = Shop::new(&ItemPrices::default()).unwrap();
+        let battle = EntityRef::new(BaseId(1), EntityId(7));
+        let mut settled = garage.clone();
+        garage.battles.insert(vehicle_id, battle);
+        let lock = Value::Tuple(vec![Value::from(1i64), Value::from(0i64)]);
+        assert_eq!(garage.vehicle_in_battle(battle), Some(vehicle_id));
+        assert_eq!(garage.vehicle_locks_value(&garage.vehicles, &shop), wgtk::pickle!({ (vehicle_id): (lock) }));
+
+        settled.depot_consumables.remove(&first);
+        settled.money = Money::of_credits(40);
+        let expected = settled.clone();
+        let [(_, inventory), (_, stats), (_, cache)] = garage.settle(settled, vehicle_id, &shop);
+        assert_eq!(garage, expected);
+        assert_eq!(stats, Value::dict(Money::of_credits(40).stats_values()));
+        assert_eq!(cache, wgtk::pickle!({ "vehsLock": { (vehicle_id): (Value::None) } }));
+
+        let Value::Dict(inventory) = inventory else { panic!("not a dict") };
+        assert_eq!(
+            inventory[&Value::from(ItemType::Equipment as i64)],
+            Value::Dict(BTreeMap::from([
+                (Value::from(first.to_int()), Value::None),
+                (Value::from(second.to_int()), Value::from(2)),
+            ])),
+        );
 
     }
 

@@ -3,7 +3,7 @@
 //! ```text
 //!   starts     a shell damages its engine, by chance, or destroys its fuel tanks
 //!   burns      damaging it each [`TICK_INTERVAL`], ever less
-//!   ends       after [`TICKS`] of them, or once it is destroyed
+//!   ends       after [`TICKS`] of them, after the next one once an extinguisher is used, or once it is destroyed
 //! ```
 
 use wgtk::app::entity::{Audience, EntityId, EntityRef, Property};
@@ -46,6 +46,8 @@ pub struct VehicleFire {
     first_damage: f32,
     /// How many times it damaged its vehicle.
     ticks: u32,
+    /// How many times it does in all before it ends.
+    last_tick: u32,
 }
 
 impl Component<Vehicle> for VehicleFire {
@@ -99,6 +101,7 @@ impl VehicleFire {
             started: now,
             first_damage: max_health as f32 * FIRST_DAMAGE * spread,
             ticks: 0,
+            last_tick: TICKS,
         }
     }
 
@@ -120,9 +123,24 @@ impl VehicleFire {
 
     }
 
-    /// Whether it burnt out.
+    /// Whether it ended, burnt out or put out.
     pub fn is_over(&self) -> bool {
-        self.ticks >= TICKS
+        self.ticks >= self.last_tick
+    }
+
+    /// An extinguisher puts it out: it damages its vehicle once more, when due to, then ends, as in the game's replays.
+    /// Whether it ends sooner for it.
+    pub fn extinguish(&mut self) -> bool {
+        let sooner = !self.is_ending();
+        if sooner {
+            self.last_tick = self.ticks + 1;
+        }
+        sooner
+    }
+
+    /// Whether it ends the next time it damages its vehicle, an extinguisher being of no use.
+    pub fn is_ending(&self) -> bool {
+        self.ticks + 1 >= self.last_tick
     }
 
 }
@@ -169,6 +187,30 @@ mod tests {
             assert!((damage - replay_damage).abs() <= 1, "{damages:?}");
         }
         assert!((damages.iter().sum::<i64>() - 808).abs() < 10, "{damages:?}");
+
+    }
+
+    /// A fire put out as soon as it starts damages its vehicle once, 0.5 s later, as those of the automatic extinguishers in
+    /// the replays of the 2.4 game. Put out again, or on its last damage, it ends no sooner.
+    #[test]
+    fn extinguished() {
+
+        for ticks_before in [0, 3, TICKS - 1] {
+
+            let mut fire = VehicleFire::new(EntityId(1), 1900, 1.0, 100.0);
+            let mut now = 100.0;
+            for _ in 0..ticks_before {
+                now += TICK_INTERVAL;
+                assert!(fire.take_due_damage(now).is_some());
+            }
+
+            assert_eq!(fire.extinguish(), ticks_before != TICKS - 1);
+            assert!(!fire.extinguish() && fire.is_ending() && !fire.is_over());
+            assert_eq!(fire.take_due_damage(now + 0.4), None);
+            assert!(fire.take_due_damage(now + 0.5).is_some() && fire.is_over());
+            assert_eq!(fire.take_due_damage(now + 1.0), None);
+
+        }
 
     }
 

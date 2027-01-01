@@ -163,6 +163,12 @@ impl VehicleModules {
         self
     }
 
+    /// The engine catches fire this many times as often.
+    pub fn with_fire_chance(mut self, factor: f32) -> Self {
+        self.engine_fire_chance *= factor;
+        self
+    }
+
     /// The client driving their `vehicle` has it: it is told how they are at game time `now`.
     pub fn appear(&mut self, ctx: &mut Ctx<Battle>, vehicle: EntityRef<Vehicle>, now: f64) {
 

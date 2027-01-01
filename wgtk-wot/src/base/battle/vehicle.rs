@@ -46,7 +46,7 @@ use super::physics::{self, GunAim, Hull, VehicleId, World};
 use super::reload::stationary_reload::GunStationaryReload;
 use super::firing::heat::{GunHeat, OverheatGunComponent};
 use super::reload::auto_reload_surge::GunAutoReloadSurge;
-use super::efficiency::{AttackReason, DamageCause, VehicleEfficiency};
+use super::efficiency::{AttackReason, VehicleEfficiency};
 use super::firing::chargeable_burst::GunChargeableBurst;
 use super::ballistics::impact::{ModuleHit, ShellImpact};
 use super::accuracy::accuracy_stack::GunAccuracyStacks;
@@ -67,6 +67,7 @@ use super::reload::fury::BattleFury;
 use super::shell::NO_PREFAB_EFFECTS;
 use super::loadout::VehicleLoadout;
 use super::consumable::Consumables;
+use super::result::BattleResult;
 use super::{view_delay, Battle};
 use super::wheel::wheels_motion;
 use super::step::VehicleStep;
@@ -543,7 +544,10 @@ impl Vehicle {
             .with_quick_change_factor(QUICK_SHELL_CHANGER_FACTOR);
 
         let consumables = Consumables::new(loadout.consumable_defs.clone());
-        let modules = VehicleModules::new(&loadout.modules_def).with_repair_speed(consumables.repair_speed_factor());
+        let modules = VehicleModules::new(&loadout.modules_def)
+            .with_repair_speed(consumables.repair_speed_factor())
+            .with_fire_chance(consumables.fire_chance_factor());
+
         let garage_vehicle_id = GarageVehicleId { account_id: player.id, vehicle_id: loadout.vehicle_id };
         let siege = loadout.siege_def.clone().map(|siege_def| Siege::new(siege_def, loadout.shot_defs.clone()));
 
@@ -1139,6 +1143,8 @@ impl Vehicle {
             }
             vehicle.modules.step(ctx, step);
             vehicle.consumables.step(ctx, step, &vehicle.gun);
+            vehicle.use_automatic_extinguisher(ctx, step);
+            
             if let Some(mut boosters) = ctx.component::<RocketAccelerationController>(vehicle.entity) {
                 boosters.step(ctx, step);
             }
@@ -1322,10 +1328,10 @@ impl Vehicle {
         }
     }
 
-    /// Its client, if a client drives it, is shown what it did and took since last time,
+    /// Its client, if a client drives it, is shown at game time `now` what it did and took since last time,
     /// see [`VehicleEfficiency::show`].
-    pub fn show_efficiency(&mut self, ctx: &mut Ctx<Battle>) {
-        self.efficiency.show(ctx, self.entity);
+    pub fn show_efficiency(&mut self, ctx: &mut Ctx<Battle>, now: f64) {
+        self.efficiency.show(ctx, self.entity, now);
     }
 
     // -- Its gun --
@@ -1587,51 +1593,58 @@ impl Vehicle {
     // -- Its consumables --
 
     /// Its client uses the consumable of this id, its battle fighting: one that it carries, ready, and that has
-    /// something to do, else it is kept. What it takes from its garage, see [`Consumables::spent_descr`].
-    pub fn use_consumable(
-        &mut self,
-        ctx: &mut Ctx<Battle>,
-        step: &mut VehicleStep,
-        consumable_id: i32,
-    ) -> Option<IntCompactDescr> {
+    /// something to do, else it is kept. Its garage has it until the battle is over, see [`Self::battle_result`].
+    pub fn use_consumable(&mut self, ctx: &mut Ctx<Battle>, step: &mut VehicleStep, consumable_id: i32) {
 
         let entity_id = self.entity.entity_id();
         if !step.fights() {
             debug!(%entity_id, "Refused a consumable: destroyed, or the battle is not on");
-            return None;
+            return;
         }
 
         let ready = u16::try_from(consumable_id).ok()
             .and_then(|id| Some((id, self.consumables.ready_kind(id)?)));
         let Some((consumable_id, kind)) = ready else {
             debug!(%entity_id, "Refused a consumable: not carried, or not ready: {consumable_id}");
-            return None;
+            return;
         };
 
-        // No vehicle burns yet, and the passive ones aren't used by hand.
+        // The passive ones aren't used by hand.
         let useful = match kind {
-            ConsumableKind::RepairKit => self.modules.repair_all(ctx, step),
-            ConsumableKind::FirstAidKit => self.heal_crew(ctx, step),
-            ConsumableKind::Extinguisher |
+            ConsumableKind::RepairKit => {
+                self.modules.repair_all(ctx, step)
+            }
+            ConsumableKind::FirstAidKit => {
+                self.heal_crew(ctx, step)
+            }
+            ConsumableKind::Extinguisher => {
+                ctx.component::<VehicleFire>(self.entity).is_some_and(|mut fire| fire.extinguish())
+            }
             ConsumableKind::Fuel |
-            ConsumableKind::CrewBonus => false,
+            ConsumableKind::CrewBonus => {
+                false
+            }
         };
 
         if !useful {
             debug!(%entity_id, "Refused a consumable: nothing to do: {kind:?}");
-            return None;
+            return;
         }
 
-        let spent_descr = self.consumables.spent_descr(consumable_id);
         self.consumables.used(ctx, step, &self.gun, consumable_id);
         info!(%entity_id, "Used a consumable: {kind:?}");
-        spent_descr
 
     }
 
-    /// Which one it is of the garage of its player, none for a bot.
-    pub fn garage_vehicle_id(&self) -> Option<GarageVehicleId> {
-        self.garage_vehicle_id
+    /// Its automatic extinguisher puts out its fire, if it burns and carries one that is ready.
+    fn use_automatic_extinguisher(&mut self, ctx: &mut Ctx<Battle>, step: &mut VehicleStep) {
+
+        let Some(extinguisher_id) = self.consumables.ready_automatic_extinguisher_id() else { return };
+        let burns_on = ctx.component::<VehicleFire>(self.entity).is_some_and(|fire| !fire.is_ending());
+        if burns_on {
+            self.use_consumable(ctx, step, extinguisher_id.into());
+        }
+
     }
 
     /// Its crew is healed: no longer stunned. Whether it was.
@@ -1647,9 +1660,20 @@ impl Vehicle {
 
     }
 
-    /// Its fuel and its crew's bonus, used up by its battle as it starts, see [`Consumables::passive_descrs`].
-    pub fn passive_consumable_descrs(&self) -> impl Iterator<Item = IntCompactDescr> {
-        self.consumables.passive_descrs()
+    /// Its battle starts fighting: its fuel and its crew's bonus are used, see [`Consumables::use_passive`].
+    pub fn use_passive_consumables(&mut self) {
+        self.consumables.use_passive();
+    }
+
+    /// Which vehicle of which garage it is, none for a bot's.
+    pub fn garage_vehicle_id(&self) -> Option<GarageVehicleId> {
+        self.garage_vehicle_id
+    }
+
+    /// What its battle comes to for its player until now, none for a bot.
+    pub fn battle_result(&self) -> Option<BattleResult> {
+        let garage_vehicle_id = self.garage_vehicle_id?;
+        Some(BattleResult::new(garage_vehicle_id, self.consumables.used_descrs().collect()))
     }
 
     /// What the length of its crew's stuns is multiplied by, its consumables shortening them.
@@ -2021,7 +2045,7 @@ impl Vehicle {
             if ctx.is_component_shown::<OwnVehicle>(self.entity) {
                 ctx.set(self.entity, OwnVehicle::VEHICLE_HEALTH_INFO, VehicleHealthInfo::of(entity_id, new_health));
             }
-            self.efficiency.took(shooter_id, amount, DamageCause::Shell(&shot.def));
+            self.efficiency.took(shooter_id, amount, &shot.def);
         } else if alive && !impact.is_beside() && !impact.is_pierced() && !shot.ricocheted_off.contains(&entity_id) {
             // Its armour stopped the shell, all its damage, counted once: not again as it
             // ricochets off it into it.
@@ -2179,8 +2203,8 @@ impl Vehicle {
 
     /// It burns at game time `now`, if it is on fire: when due, its health drops, every client shown, an invincible
     /// vehicle losing what its hits deal it at most, and never its last health point, see [`Self::invincible`].
-    /// Destroyed by it, every client lists it so, on each of these. Burnt out, it is no longer on fire. What it took,
-    /// if it did.
+    /// Destroyed by it, every client lists it so, on each of these. Burnt or put out, it is no longer on fire. What it
+    /// took, if it did.
     pub fn burn(
         &mut self,
         ctx: &mut Ctx<Battle>,
@@ -2197,7 +2221,7 @@ impl Vehicle {
         let entity_id = self.entity.entity_id();
         if over {
             ctx.remove_component::<VehicleFire>(self.entity);
-            info!(battle = %ctx.me(), %entity_id, "Burnt out a vehicle's fire");
+            info!(battle = %ctx.me(), %entity_id, "Ended a vehicle's fire");
         }
 
         let old_health = self.health;
@@ -2235,7 +2259,7 @@ impl Vehicle {
             if killed { ", destroyed" } else { "" },
         );
 
-        self.efficiency.took(attacker_id, damage, DamageCause::Fire);
+        self.efficiency.took_from_fire(attacker_id, damage, now);
         if killed {
             self.mark_destroyed(ctx, arenas, attacker_id, AttackReason::Fire);
         }

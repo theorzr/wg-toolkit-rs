@@ -134,3 +134,20 @@ CREATE TABLE consumables (
 
 -- The depot counts each consumable once.
 CREATE UNIQUE INDEX depot_consumables ON consumables (account_id, descr) WHERE vehicle_id IS NULL;
+
+-- The vehicles in a battle, until it is over, even if their player left it: they can't be changed nor fight another one.
+CREATE TABLE battle_vehicles (
+    -- The account they are of.
+    account_id INTEGER NOT NULL REFERENCES accounts (id) ON DELETE CASCADE,
+    -- The vehicle's inventory id.
+    vehicle_id INTEGER NOT NULL,
+    -- The base hosting the battle. It may be dead, its battles being lost then.
+    base_id INTEGER NOT NULL REFERENCES bases (id) ON DELETE CASCADE,
+    -- The battle's entity there.
+    entity_id INTEGER NOT NULL,
+    PRIMARY KEY (account_id, vehicle_id),
+    FOREIGN KEY (account_id, vehicle_id) REFERENCES vehicles (account_id, id)
+) WITHOUT ROWID;
+
+-- A battle that is over looks for its vehicles, and deleting a base for those of its battles.
+CREATE INDEX battle_vehicles_battle ON battle_vehicles (base_id, entity_id);

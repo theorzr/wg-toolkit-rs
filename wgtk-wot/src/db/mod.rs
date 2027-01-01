@@ -23,12 +23,14 @@ use std::sync::Arc;
 use std::io;
 
 use wgtk::app::db::{AccountId, Database};
+use wgtk::app::entity::EntityRef;
 
 use crate::base::{
     ClientSettingChanges, ClientSettings, ConsumableSupply, Contact, ContactKind, ContactRefusal, DeliveredVehicle, Garage,
-    Money, VehicleRefill,
+    GarageVehicleId, Money, VehicleRefill,
 };
 use crate::res::item_descr::IntCompactDescr;
+use crate::base::battle::Battle;
 
 
 /// The database of a cluster of this server: a [`Database`] also keeping what the players have,
@@ -78,6 +80,12 @@ pub trait WotDatabase: Database {
         descr: IntCompactDescr,
         price: Money,
     ) -> io::Result<ConsumableSupply>;
+
+    /// These vehicles are in this battle until [`Self::garage_battle_over`], see [`Garage::battles`].
+    fn garage_battle_started(&self, battle: EntityRef<Battle>, vehicles: &[GarageVehicleId]) -> io::Result<()>;
+
+    /// This battle is over, or lost: no vehicle is in it anymore.
+    fn garage_battle_over(&self, battle: EntityRef<Battle>) -> io::Result<()>;
 
     /// The money of this account, a new one's if it has no garage yet.
     fn garage_money(&self, account_id: AccountId) -> io::Result<Money>;

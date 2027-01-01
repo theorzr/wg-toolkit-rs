@@ -62,6 +62,11 @@ pub struct ConsumableDef {
     /// What the length of the crew's stuns is multiplied by as long as it is carried, 1 for most: a large first
     /// aid kit's `stunResistanceDuration` less.
     pub stun_duration_factor: f32,
+    /// What the chance of the engine to catch fire is multiplied by as long as it is carried, 1 but for an automatic
+    /// extinguisher's `fireStartingChanceFactor`.
+    pub fire_chance_factor: f32,
+    /// Whether it is used on its own as soon as it has something to do, an extinguisher's `autoactivate`.
+    pub automatic: bool,
     /// What the engine's power is multiplied by as long as it is carried, 1 but for a fuel's `enginePowerFactor`.
     pub engine_power_factor: f32,
     /// What the turret's speed is multiplied by as long as it is carried, 1 but for a fuel's
@@ -172,6 +177,8 @@ impl ConsumableDef {
             cooldown,
             repair_speed_factor: 1.0 + repair_speed_bonus,
             stun_duration_factor: 1.0 - script.get_child_float("stunResistanceDuration").unwrap_or(0.0),
+            fire_chance_factor: script.get_child_float("fireStartingChanceFactor").unwrap_or(1.0),
+            automatic: script.get_child_boolean("autoactivate").unwrap_or(false),
             engine_power_factor: script.get_child_float("enginePowerFactor").unwrap_or(1.0),
             turret_speed_factor: script.get_child_float("turretRotationSpeedFactor").unwrap_or(1.0),
             crew_level_increase: script.get_child_float("crewLevelIncrease").unwrap_or(0.0),
@@ -209,6 +216,7 @@ mod tests {
         for (def, (id, kind, cooldown, repair_speed_factor, stun_duration_factor)) in defs.iter().zip(expected) {
             assert_eq!((def.compact_descr.id, def.kind, def.cooldown, def.builtin), (id, kind, cooldown, id == 180));
             assert_eq!((def.repair_speed_factor, def.stun_duration_factor), (repair_speed_factor, stun_duration_factor));
+            assert_eq!((def.automatic, def.fire_chance_factor), if id == 1 { (true, 0.9) } else { (false, 1.0) });
         }
 
         let builtin_user = ["builtinRepairkit_user".to_string()];

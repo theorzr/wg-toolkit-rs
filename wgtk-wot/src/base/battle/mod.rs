@@ -41,7 +41,8 @@
 //! and goes on while any player is in it, a vehicle whose client left standing where it stopped, until
 //! a team has no vehicle left alive or its time is up, or until all its players have been absent for
 //! [`DESERTED_WAIT`]. Over, it tells its clients who won, then is done
-//! with them a little later: they go back to their garage, see [`period`], logging in again to their
+//! with them a little later: what each player used is paid, whether it is still there or left before, see
+//! [`result`], and they go back to their garage, see [`period`], logging in again to their
 //! account, on the least loaded base app. The prebattle it comes from, if any, is then made again, see
 //! the `prebattle` module.
 //!
@@ -130,6 +131,7 @@ mod step;
 mod replication;
 pub mod team_info;
 mod efficiency;
+mod result;
 mod bot;
 mod shell;
 mod hit;
@@ -164,7 +166,6 @@ use own_vehicle::VehicleSettingCode;
 use spawn::{TeamSpawn, TeamStart};
 use participant::Participant;
 use bot::{BotAlly, BotRoute};
-use efficiency::DamageCause;
 use team_info::TeamInfos;
 use period::ArenaPeriod;
 use spotting::Spotting;
@@ -177,11 +178,10 @@ use arena::Arena;
 use crate::base::debug::{self, DebugChannel, DebugChannels, DebugFrame};
 use crate::base::messenger::{BattleChannel, ChatAction};
 use crate::base::prebattle::{Prebattle, PrebattleData};
-use crate::base::{invalid_data, BaseState, TICK};
 use crate::base::garage::account::GarageVehicleId;
+use crate::base::{invalid_data, BaseState, TICK};
 use crate::base::map::{Map, MapId, MapSpaceUse};
 use crate::res::arena_def::ArenaGameplay;
-use crate::res::item_descr::IntCompactDescr;
 use crate::res::collision::VehiclePart;
 use crate::res::item_def::ShellKind;
 use crate::base::account::Account;
@@ -299,6 +299,8 @@ pub struct Battle {
     history: ShotTargetHistory,
     /// Whether a client has its vehicle: its vehicles move from then on.
     running: bool,
+    /// Whether it is over, and only there until what it comes to is settled, see [`Self::end`].
+    ending: bool,
     /// Since when, in game time, all its players are absent, while they are, see [`DESERTED_WAIT`].
     deserted_since: Option<f64>,
 }
@@ -522,7 +524,9 @@ impl Battle {
         // Each player's arena info, its own only, created on its client right away as entities
         // without an alias are, with the vehicles, and its team's.
         let mut participants = Vec::with_capacity(players.len());
+        let mut garage_vehicle_ids = Vec::with_capacity(players.len());
         for (vehicle_index, (avatar, player)) in players.into_iter().enumerate() {
+            garage_vehicle_ids.push(GarageVehicleId { account_id: player.player.id, vehicle_id: player.loadout.vehicle_id });
             let infos = made.iter().map(|vehicle| vehicle.info.clone()).collect();
             let arena = Arena::create(ctx, space, avatar, infos);
             ctx.watch(player.account);
@@ -541,6 +545,16 @@ impl Battle {
         let areas = DestructibleAreas::new(ctx, space, &world.space().statics);
         let center = (map.def().bounds.0 + map.def().bounds.1) / 2.0;
         let debug = DebugFrame::new(ctx, space, Vec3::new(center.x, 0.0, center.y));
+
+        let battle = ctx.me();
+        ctx.run_apart(
+            move |state| state.database.garage_battle_started(battle, &garage_vehicle_ids),
+            |_, ctx, locked| {
+                if let Err(e) = locked {
+                    warn!(battle = %ctx.me(), "Failed to lock the vehicles of a battle: {e}");
+                }
+            },
+        );
 
         info!(
             battle = %ctx.me(),
@@ -569,6 +583,7 @@ impl Battle {
             debug: Some(debug),
             history: ShotTargetHistory::default(),
             running: false,
+            ending: false,
             deserted_since: None,
         })
 
@@ -702,19 +717,33 @@ impl Battle {
         }
     }
 
-    /// The client of this avatar leaves it for good, back to its garage.
+    /// The client of this avatar leaves it for good, back to its garage. The last one ends it, and goes back once what it used
+    /// is paid.
     fn avatar_leaves(&mut self, ctx: &mut Ctx<Self>, avatar: EntityRef<Avatar>) {
-        if let Some(participant_index) = self.participants.iter().position(|participant| participant.avatar == avatar) {
-            let notice = self.prebattle.as_ref().map(|_| PREBATTLE_BACK_TEXT.to_string());
-            self.send_participant_back(ctx, participant_index, notice);
-            self.end_if_no_participant_left(ctx);
+
+        let participant_index = self.participants.iter().position(|participant| participant.avatar == avatar);
+        let Some(participant_index) = participant_index else { return };
+
+        if self.participants.len() == 1 && self.prebattle.is_none() {
+            info!(battle = %ctx.me(), "Ended a battle: its last player leaves");
+            self.end(ctx);
+            return;
         }
+
+        let notice = self.prebattle.as_ref().map(|_| PREBATTLE_BACK_TEXT.to_string());
+        self.send_participant_back(ctx, participant_index, notice);
+        self.end_if_no_participant_left(ctx);
+
     }
 
-    /// An account refuses it, its client still in its garage: its player is out of it.
+    /// An account refuses it, its client still in its garage: its player is out of it, but its vehicle stays.
     fn leave(&mut self, ctx: &mut Ctx<Self>, account: EntityRef<Account>) {
         if let Some(participant_index) = self.participants.iter().position(|participant| participant.account == account) {
             ctx.unwatch(account);
+            let vehicle = self.vehicles[self.participants[participant_index].vehicle_index];
+            if let Some(garage_vehicle_id) = ctx.entity(vehicle).and_then(|vehicle| vehicle.garage_vehicle_id()) {
+                ctx.call(account, Account::VEHICLE_LEFT_IN_BATTLE, (ctx.me(), garage_vehicle_id.vehicle_id));
+            }
             self.remove_participant(ctx, participant_index);
             self.end_if_no_participant_left(ctx);
         }
@@ -793,6 +822,7 @@ impl Battle {
     }
 
     /// A player is no longer in it, nor its avatar: its vehicle stops, and stands there, nobody driving it.
+    /// What it used is only paid once the battle is over, see [`Self::end`].
     fn remove_participant(&mut self, ctx: &mut Ctx<Self>, participant_index: usize) {
 
         let participant = self.participants.remove(participant_index);
@@ -814,14 +844,50 @@ impl Battle {
         }
     }
 
-    /// It is over: its players left go back to their garage, the prebattle it comes from is made again, and
-    /// it is destroyed, with all it created.
+    /// It is over, and stops there: what it comes to is settled in the database for all those who fought it, those who left it
+    /// before too, see [`BattleResult`], and their vehicles are no longer in it. Then it is gone, see [`Self::settled`]. The
+    /// players of a prebattle use nothing up.
     fn end(&mut self, ctx: &mut Ctx<Self>) {
+
+        if self.ending {
+            return;
+        }
+
+        self.ending = true;
+        let pays = self.prebattle.is_none();
+        let results = self.vehicles.iter()
+            .filter(|_| pays)
+            .filter_map(|&vehicle| ctx.entity(vehicle)?.battle_result())
+            .collect::<Vec<_>>();
+
+        let battle = ctx.me();
+        ctx.run_apart(
+            move |state| {
+                for result in results {
+                    result.settle(state);
+                }
+                state.database.garage_battle_over(battle)
+            },
+            |battle, ctx, freed: io::Result<()>| {
+                if let Err(e) = freed {
+                    warn!(battle = %ctx.me(), "Failed to free the vehicles of a battle: {e}");
+                }
+                battle.settled(ctx);
+            },
+        );
+
+    }
+
+    /// What it comes to is settled: its players left go back to their garage, the prebattle it comes from is made again, and it
+    /// is destroyed, with all it created. The players who left before, watching it since, read their garage again.
+    fn settled(&mut self, ctx: &mut Ctx<Self>) {
+
         while !self.participants.is_empty() {
             self.send_participant_back(ctx, 0, None);
         }
         Self::make_prebattle_again(ctx, self.prebattle.take());
         ctx.destroy(ctx.me());
+
     }
 
     // -- What its clients ask --
@@ -1030,13 +1096,7 @@ impl Battle {
                 self.command_vehicle(ctx, &mut own_vehicle, |vehicle, ctx, step| vehicle.switch_siege(ctx, step, value != 0));
             }
             VehicleSettingCode::UseConsumable => {
-                let mut spent_descr = None;
-                self.command_vehicle(ctx, &mut own_vehicle, |vehicle, ctx, step| {
-                    spent_descr = vehicle.use_consumable(ctx, step, value);
-                });
-                if let (Some(descr), Some(garage_vehicle_id)) = (spent_descr, own_vehicle.garage_vehicle_id()) {
-                    self.spend_consumable(ctx, garage_vehicle_id, descr);
-                }
+                self.command_vehicle(ctx, &mut own_vehicle, |vehicle, ctx, step| vehicle.use_consumable(ctx, step, value));
             }
             VehicleSettingCode::Autorotation => {
                 self.world.vehicle_mut(own_vehicle.physics_id).turret.hull_auto_rotate = value != 0;
@@ -1049,32 +1109,6 @@ impl Battle {
                 own_vehicle.change_setting(ctx, avatar, now, setting, value);
             }
         }
-
-    }
-
-    /// A vehicle used up this consumable of its garage, which the database replaces, see
-    /// [`WotDatabase::garage_use_consumable`]. Those of a training room keep theirs.
-    ///
-    /// [`WotDatabase::garage_use_consumable`]: crate::db::WotDatabase::garage_use_consumable
-    fn spend_consumable(&self, ctx: &mut Ctx<Self>, garage_vehicle_id: GarageVehicleId, descr: IntCompactDescr) {
-
-        if self.prebattle.is_some() {
-            return;
-        }
-
-        let account_id = garage_vehicle_id.account_id;
-        let vehicle_id = garage_vehicle_id.vehicle_id;
-        ctx.run_apart(
-            move |state| {
-                let price = state.shop.item_price(descr)
-                    .ok_or_else(|| invalid_data("this consumable has no price in credits, gold or bonds"))?;
-                state.database.garage_use_consumable(account_id, vehicle_id, descr, price)
-            },
-            move |_, _, supply| match supply {
-                Ok(supply) => info!(%account_id, vehicle_id, "Took a used consumable from a garage, replaced by: {supply:?}"),
-                Err(e) => warn!(%account_id, vehicle_id, "Failed to take a used consumable from a garage: {e}"),
-            },
-        );
 
     }
 
@@ -1121,6 +1155,10 @@ impl Battle {
     /// what broke. All drawing to be debugged, see the `debug` module. It ends once it has been
     /// over for long enough, see [`ArenaPeriod::done`], or deserted, see [`Self::forget_absent`].
     fn tick(&mut self, ctx: &mut Ctx<Self>) {
+
+        if self.ending {
+            return;
+        }
 
         let battle = ctx.me();
         let Some(mut vehicles) = ctx.entities(&self.vehicles) else { return };
@@ -1174,7 +1212,7 @@ impl Battle {
         }
 
         for vehicle in &mut vehicles {
-            vehicle.show_efficiency(ctx);
+            vehicle.show_efficiency(ctx, now);
         }
 
         let breakages = self.world.take_breakages().collect::<Vec<_>>();
@@ -1218,22 +1256,15 @@ impl Battle {
 
     /// It starts fighting: its guns, empty until now, reload whole from now, or are
     /// loaded at once if its options start them loaded, see [`Vehicle::load_gun`]. Their fuels and
-    /// crew bonuses are used up, see [`Self::spend_consumable`].
+    /// crew bonuses are used from now on, see [`Vehicle::use_passive_consumables`].
     fn start_fighting(&self, ctx: &mut Ctx<Self>, vehicles: &mut [EntityGuard<Vehicle>]) {
 
         let now = ctx.game_time();
         let loaded = ctx.state().battle_options.start_loaded;
 
         for vehicle in vehicles {
-
             vehicle.load_gun(ctx, now, loaded);
-
-            if let Some(garage_vehicle_id) = vehicle.garage_vehicle_id() {
-                for descr in vehicle.passive_consumable_descrs() {
-                    self.spend_consumable(ctx, garage_vehicle_id, descr);
-                }
-            }
-
+            vehicle.use_passive_consumables();
         }
 
     }
@@ -1428,7 +1459,7 @@ impl Battle {
         if let Some(enemy_index) = enemy_index {
             let shown = self.sees_vehicle(enemy_index, vehicle_index);
             let enemy = &mut vehicles[enemy_index];
-            enemy.efficiency.dealt(burnt_id, burn.damage, DamageCause::Fire, shown);
+            enemy.efficiency.dealt_by_fire(burnt_id, burn.damage, shown, now);
             if killed {
                 let arenas = self.participants.iter().map(|participant| participant.arena);
                 enemy.count_kill(ctx, arenas, burnt_id);
@@ -1679,7 +1710,7 @@ impl Battle {
 
             let shown = self.sees_vehicle(enemy_index, vehicle_index);
             let enemy = &mut vehicles[enemy_index];
-            enemy.efficiency.dealt(entity_id, dealt, DamageCause::Shell(&shot.def), shown);
+            enemy.efficiency.dealt(entity_id, dealt, &shot.def, shown);
             if killed {
                 let arenas = self.participants.iter().map(|participant| participant.arena);
                 enemy.count_kill(ctx, arenas, entity_id);

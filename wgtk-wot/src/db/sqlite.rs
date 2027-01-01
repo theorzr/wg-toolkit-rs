@@ -8,13 +8,15 @@ use std::io;
 use rusqlite::{params, Connection, Row, Transaction};
 use rusqlite::types::{FromSql, Type};
 
-use wgtk::app::db::{sqlite_error, AccountId, SqliteDatabase, SqliteOpenError};
+use wgtk::app::db::{sqlite_error, AccountId, BaseId, SqliteDatabase, SqliteOpenError};
+use wgtk::app::entity::{EntityId, EntityRef};
 
 use crate::base::{
     ClientSettingChanges, ClientSettings, ConsumableSupply, Contact, ContactKind, ContactPresence, ContactRefusal,
-    DeliveredVehicle, Garage, GarageVehicle, Money, VehicleConsumable, VehicleRefill, CONTACTS_MAX,
+    DeliveredVehicle, Garage, GarageVehicle, GarageVehicleId, Money, VehicleConsumable, VehicleRefill, CONTACTS_MAX,
 };
 use crate::res::item_descr::{DescrError, IntCompactDescr};
+use crate::base::battle::Battle;
 
 use super::WotDatabase;
 
@@ -84,6 +86,14 @@ impl WotDatabase for SqliteDatabase {
         price: Money,
     ) -> io::Result<ConsumableSupply> {
         self.write(|transaction| use_consumable(transaction, account_id, vehicle_id, descr, price).map_err(sqlite_error))
+    }
+
+    fn garage_battle_started(&self, battle: EntityRef<Battle>, vehicles: &[GarageVehicleId]) -> io::Result<()> {
+        self.write(|transaction| start_battle(transaction, battle, vehicles).map_err(sqlite_error))
+    }
+
+    fn garage_battle_over(&self, battle: EntityRef<Battle>) -> io::Result<()> {
+        self.write(|transaction| end_battle(transaction, battle).map_err(sqlite_error))
     }
 
     fn garage_money(&self, account_id: AccountId) -> io::Result<Money> {
@@ -219,9 +229,17 @@ fn read_garage(transaction: &Transaction<'_>, account_id: AccountId) -> rusqlite
         }
     }
 
+    let battles = transaction
+        .prepare_cached("SELECT vehicle_id, base_id, entity_id FROM battle_vehicles WHERE account_id = ?1")?
+        .query_map([account_id], |row| {
+            Ok((row.get(0)?, EntityRef::new(BaseId(row.get(1)?), EntityId(row.get(2)?))))
+        })?
+        .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
+
     Ok(Garage {
         money,
         vehicles,
+        battles,
         tankmen,
         depot_shells,
         depot_consumables,
@@ -449,6 +467,29 @@ fn use_consumable(
     )?;
     Ok(supply)
 
+}
+
+/// See [`WotDatabase::garage_battle_started`].
+fn start_battle(transaction: &Transaction<'_>, battle: EntityRef<Battle>, vehicles: &[GarageVehicleId]) -> rusqlite::Result<()> {
+
+    for vehicle in vehicles {
+        transaction.execute(
+            "INSERT OR REPLACE INTO battle_vehicles (account_id, vehicle_id, base_id, entity_id) VALUES (?1, ?2, ?3, ?4)",
+            params![vehicle.account_id.0 as i64, vehicle.vehicle_id, battle.base().0, battle.entity_id().0],
+        )?;
+    }
+
+    Ok(())
+
+}
+
+/// See [`WotDatabase::garage_battle_over`].
+fn end_battle(transaction: &Transaction<'_>, battle: EntityRef<Battle>) -> rusqlite::Result<()> {
+    transaction.execute(
+        "DELETE FROM battle_vehicles WHERE base_id = ?1 AND entity_id = ?2",
+        params![battle.base().0, battle.entity_id().0],
+    )?;
+    Ok(())
 }
 
 /// See [`WotDatabase::contacts`].
@@ -729,6 +770,38 @@ mod tests {
         assert_eq!(database.garage_use_consumable(AccountId(1), vehicle_id, first, price).unwrap(), ConsumableSupply::Missing);
         garage.vehicles.get_mut(&vehicle_id).unwrap().consumables[0].as_mut().unwrap().carried = false;
         assert_eq!(database.garage(AccountId(1)).unwrap(), garage);
+
+    }
+
+    /// A vehicle is in its battle until that one is over, not another, or until its base is gone.
+    #[test]
+    fn vehicles_in_battle() {
+
+        let database = open(Path::new(":memory:")).unwrap();
+        database.account_create("Theo", "hash", None).unwrap().unwrap();
+        database.garage(AccountId(1)).unwrap();
+        for vehicle_id in [1, 2] {
+            let delivered = DeliveredVehicle::sample(vehicle_id * 10);
+            database.garage_buy_vehicle(AccountId(1), vehicle_id, &delivered, Money::default()).unwrap();
+        }
+
+        let publication = BasePublication {
+            publish_addrs: Box::new([]),
+            peer_addr: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 1),
+            version: 1,
+        };
+        let base = database.base_join(&publication).unwrap().id;
+        let [first, second] = [7, 8].map(|id| EntityRef::<Battle>::new(base, EntityId(id)));
+        let vehicle = |vehicle_id| GarageVehicleId { account_id: AccountId(1), vehicle_id };
+        let battles = || database.garage(AccountId(1)).unwrap().battles;
+
+        database.garage_battle_started(first, &[vehicle(1)]).unwrap();
+        database.garage_battle_started(second, &[vehicle(2)]).unwrap();
+        assert_eq!(battles(), BTreeMap::from([(1, first), (2, second)]));
+        database.garage_battle_over(first).unwrap();
+        assert_eq!(battles(), BTreeMap::from([(2, second)]));
+        database.base_leave(base).unwrap();
+        assert_eq!(battles(), BTreeMap::new());
 
     }
 

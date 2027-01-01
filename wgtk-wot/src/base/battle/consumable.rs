@@ -47,8 +47,8 @@ pub enum ConsumableStage {
 /// ```
 ///
 /// What using one does is its vehicle's, see [`Vehicle::use_consumable`]. The passive ones, its fuel and its crew's bonus,
-/// stay ready: they change their vehicle for the whole battle, see [`Self::modify`], which uses them up as it starts, see
-/// [`Self::passive_descrs`].
+/// stay ready: they change their vehicle for the whole battle, see [`Self::modify`], which uses them as it starts, see
+/// [`Self::use_passive`]. Those used are only taken from its garage once the battle is over, see [`Self::used_descrs`].
 #[derive(Debug, Default)]
 pub struct Consumables {
     /// Each of them, in the order of its slots.
@@ -62,6 +62,8 @@ pub struct Consumable {
     def: ConsumableDef,
     /// How many uses of it are left.
     uses_left: u16,
+    /// Whether it was used in this battle, once or more.
+    used: bool,
     /// The game time its cooldown ends at, if it was used.
     cooldown_end: Option<f64>,
 }
@@ -72,7 +74,7 @@ impl Consumables {
     pub fn new(defs: Vec<ConsumableDef>) -> Self {
         Self {
             consumables: defs.into_iter()
-                .map(|def| Consumable { def, uses_left: UNLIMITED_USES, cooldown_end: None })
+                .map(Consumable::new)
                 .collect(),
         }
     }
@@ -90,6 +92,11 @@ impl Consumables {
     /// What the length of the crew's stuns is multiplied by, its vehicle carrying them.
     pub fn stun_duration_factor(&self) -> f32 {
         self.iter().map(|consumable| consumable.def.stun_duration_factor).product()
+    }
+
+    /// What the chance of the engine to catch fire is multiplied by, its vehicle carrying them.
+    pub fn fire_chance_factor(&self) -> f32 {
+        self.iter().map(|consumable| consumable.def.fire_chance_factor).product()
     }
 
     /// What the view range is multiplied by, the commander seeing farther with a crew bonus.
@@ -133,10 +140,18 @@ impl Consumables {
         self.iter().map(|consumable| consumable.def.crew_level_increase).sum()
     }
 
-    /// The passive ones, each used up by a battle that starts.
-    pub fn passive_descrs(&self) -> impl Iterator<Item = IntCompactDescr> {
+    /// Their battle starts fighting: the passive ones are used.
+    pub fn use_passive(&mut self) {
+        for consumable in &mut self.consumables {
+            consumable.used |= consumable.def.kind.is_passive();
+        }
+    }
+
+    /// Those that their battle used up, to be taken from the garage of their vehicle: each once however many times it was
+    /// used, and never those built in it.
+    pub fn used_descrs(&self) -> impl Iterator<Item = IntCompactDescr> {
         self.iter()
-            .filter(|consumable| consumable.def.kind.is_passive())
+            .filter(|consumable| consumable.used && !consumable.def.builtin)
             .map(|consumable| consumable.def.compact_descr)
     }
 
@@ -148,13 +163,14 @@ impl Consumables {
             .map(|consumable| consumable.def.kind)
     }
 
-    /// What using the one with this id up takes from the garage of its vehicle, if it does: only its first use of the battle
-    /// does, and never that of one built in its vehicle.
-    pub fn spent_descr(&self, consumable_id: u16) -> Option<IntCompactDescr> {
+    /// The id of the extinguisher that puts out a fire on its own, if its vehicle carries one and it is ready.
+    pub fn ready_automatic_extinguisher_id(&self) -> Option<u16> {
         self.iter()
-            .find(|consumable| consumable.def.compact_descr.id == consumable_id)
-            .filter(|consumable| consumable.uses_left == UNLIMITED_USES && !consumable.def.builtin)
-            .map(|consumable| consumable.def.compact_descr)
+            .find(|consumable| {
+                let def = &consumable.def;
+                def.kind == ConsumableKind::Extinguisher && def.automatic && consumable.stage() == ConsumableStage::Ready
+            })
+            .map(|consumable| consumable.def.compact_descr.id)
     }
 
     /// The one with this id was used: its cooldown starts, as the client of its vehicle, with this `gun`, is told.
@@ -182,6 +198,16 @@ impl Consumables {
 
 impl Consumable {
 
+    /// One of this definition, ready.
+    fn new(def: ConsumableDef) -> Self {
+        Self {
+            def,
+            uses_left: UNLIMITED_USES,
+            used: false,
+            cooldown_end: None,
+        }
+    }
+
     /// Which one it is, and what it does.
     pub fn def(&self) -> &ConsumableDef {
         &self.def
@@ -205,6 +231,7 @@ impl Consumable {
     /// It is used at game time `now`.
     fn start_cooldown(&mut self, now: f64) {
         self.uses_left = self.uses_left.saturating_sub(1);
+        self.used = true;
         self.cooldown_end = Some(now + f64::from(self.def.cooldown));
     }
 
@@ -256,6 +283,8 @@ mod tests {
             cooldown: 0.0,
             repair_speed_factor: 1.0,
             stun_duration_factor: 1.0,
+            fire_chance_factor: 1.0,
+            automatic: false,
             engine_power_factor: 1.0,
             turret_speed_factor: 1.0,
             crew_level_increase: 0.0,
@@ -274,7 +303,7 @@ mod tests {
 
         assert_eq!(consumables.ready_kind(5), Some(ConsumableKind::RepairKit));
         assert_eq!(consumables.ready_kind(3), None);
-        assert_eq!(consumables.spent_descr(5), IntCompactDescr::from_int(1531));
+        assert_eq!(consumables.used_descrs().count(), 0);
         assert_eq!((consumables.repair_speed_factor(), consumables.stun_duration_factor()), (1.1, 1.0));
 
         let consumable = &mut consumables.consumables[0];
@@ -283,7 +312,7 @@ mod tests {
         let ammo = VehicleAmmo::of_consumable(consumable, ConsumableStage::Ready);
         assert_eq!((ammo.compactDescr, ammo.quantity, ammo.quantityInClip, ammo.previousStage), (1531, 65534, 6, 3));
         assert_eq!((ammo.endTime, ammo.totalTime), (160.0, 60));
-        assert_eq!((consumables.ready_kind(5), consumables.spent_descr(5)), (None, None));
+        assert_eq!(consumables.ready_kind(5), None);
 
         let consumable = &mut consumables.consumables[0];
         assert!(consumable.end_cooldown(160.0) && !consumable.end_cooldown(160.1));
@@ -291,6 +320,35 @@ mod tests {
         assert_eq!((ammo.quantity, ammo.quantityInClip, ammo.previousStage), (65534, 3, 6));
         assert_eq!((ammo.endTime, ammo.totalTime), (0.0, 60));
         assert_eq!(consumables.ready_kind(5), Some(ConsumableKind::RepairKit));
+
+        // Used again, it is still taken once from the garage, but one built in its vehicle never is.
+        consumables.consumables[0].start_cooldown(170.0);
+        assert_eq!(consumables.used_descrs().collect::<Vec<_>>(), [IntCompactDescr::from_int(1531).unwrap()]);
+        consumables.consumables[0].def.builtin = true;
+        assert_eq!(consumables.used_descrs().count(), 0);
+
+    }
+
+    /// An automatic extinguisher is the one used on its own, while it is ready, a manual one never, and the engine catches
+    /// fire less often with it.
+    #[test]
+    fn automatic_extinguisher() {
+
+        let manual_def = plain_def(251, ConsumableKind::Extinguisher);
+        let automatic_def = ConsumableDef {
+            cooldown: 60.0,
+            fire_chance_factor: 0.9,
+            automatic: true,
+            ..plain_def(507, ConsumableKind::Extinguisher)
+        };
+
+        let manual = Consumables::new(vec![manual_def.clone()]);
+        assert_eq!((manual.ready_automatic_extinguisher_id(), manual.fire_chance_factor()), (None, 1.0));
+
+        let mut both = Consumables::new(vec![manual_def, automatic_def]);
+        assert_eq!((both.ready_automatic_extinguisher_id(), both.fire_chance_factor()), (Some(1), 0.9));
+        both.consumables[1].start_cooldown(100.0);
+        assert_eq!((both.ready_automatic_extinguisher_id(), both.fire_chance_factor()), (None, 0.9));
 
     }
 
@@ -312,10 +370,10 @@ mod tests {
         let kits = Consumables::new(vec![kit_def.clone()]);
         kits.modify(&mut unchanged);
         assert_eq!((unchanged.reload_factor, unchanged.client_dispersion_factor), (1.0, 1.0));
-        assert_eq!((kits.view_range_factor(), kits.passive_descrs().count()), (1.0, 0));
+        assert_eq!(kits.view_range_factor(), 1.0);
 
         let mut modified = own.clone();
-        let consumables = Consumables::new(vec![fuel_def, kit_def, bonus_def]);
+        let mut consumables = Consumables::new(vec![fuel_def, kit_def, bonus_def]);
         consumables.modify(&mut modified);
 
         let crew_factor = 1.0903 / 1.043;
@@ -334,8 +392,10 @@ mod tests {
             assert!((factor - expected).abs() < 1e-4, "{factor} instead of {expected}");
         }
 
-        let passive_descrs = consumables.passive_descrs().map(|descr| descr.to_int()).collect::<Vec<_>>();
-        assert_eq!(passive_descrs, [17147, 2555]);
+        assert_eq!(consumables.used_descrs().count(), 0);
+        consumables.use_passive();
+        let used_descrs = consumables.used_descrs().map(|descr| descr.to_int()).collect::<Vec<_>>();
+        assert_eq!(used_descrs, [17147, 2555]);
 
     }
 

@@ -97,6 +97,8 @@ const UNPLAYED_MAP_TEXT: &str = "This map or this game mode isn't played in trai
 /// What a player is told, in a notification in its garage, when the battle it was to join is lost, or
 /// was hosted by no server. Our choice.
 const UNPLACED_BATTLE_TEXT: &str = "No server could host your battle: try again in a moment.";
+/// Why a vehicle can neither be changed nor fight, in a battle that its player left. Our choice.
+const VEHICLE_IN_BATTLE_REFUSAL: &str = "This vehicle is still in battle";
 /// The commands changing a player's garage, from `CMD_EQUIP` to `CMD_SELL_MULTIPLE_ITEMS`:
 /// its vehicles, its crews, what it buys and sells. Those refused are told in its
 /// notification center too, see [`Account::refuse_command`].
@@ -323,6 +325,7 @@ impl Entity for Account {
             .on(Self::BATTLE_CREATED, Self::battle_created)
             .on(Self::AVATAR_READY, Self::avatar_ready)
             .on(Self::BATTLE_OVER, Self::battle_over)
+            .on(Self::VEHICLE_LEFT_IN_BATTLE, Self::vehicle_left_in_battle)
             .on(Self::MONEY_GIVEN, Self::money_given);
 
     }
@@ -523,6 +526,8 @@ impl Account {
     /// Its battle is over for it, which its player is told, with this if anything: called as the account is
     /// made again for a client back from its battle, or if that client never left its garage.
     pub const BATTLE_OVER: ClusterMethod<Self, (Option<String>,)> = Method::cluster("battle_over");
+    /// It is out of this battle, which it never got to, but its vehicle of this inventory id stays there until its end.
+    pub const VEHICLE_LEFT_IN_BATTLE: ClusterMethod<Self, (EntityRef<Battle>, i64)> = Method::cluster("vehicle_left_in_battle");
     /// Another player gave it money, or took some, in the database: it reads it again there.
     pub const MONEY_GIVEN: ClusterMethod<Self, ()> = Method::cluster("money_given");
 
@@ -535,6 +540,11 @@ impl Account {
         self.entered_garage = true;
         info!(account_id = %self.player.id, "Brought a client to its garage");
         ctx.call(ctx.me(), Self::SHOW_GUI, (show_gui_ctx(self.player.id),));
+
+        // Told at once of those over since its garage was read.
+        for &battle in self.garage.battles.values() {
+            ctx.watch(battle);
+        }
 
         if let Some(notice) = self.notice.take() {
             self.notify(ctx, "Back in your garage", &notice);
@@ -1031,8 +1041,9 @@ impl Account {
     ) -> io::Result<()> {
 
         let vehicle_id = request.vehicle_id;
-        let refusal = request.shells.as_ref()
-            .and_then(|shells| vehicle_def.ammo_refusal(shells))
+        let refusal = self.garage.battles.contains_key(&vehicle_id)
+            .then_some(VEHICLE_IN_BATTLE_REFUSAL)
+            .or_else(|| vehicle_def.ammo_refusal(request.shells.as_ref()?))
             .or_else(|| vehicle_def.consumables_refusal(request.consumables.as_ref()?, consumable_defs));
         if let Some(refusal) = refusal {
             self.refuse_refill(ctx, request_id, vehicle_id, refusal);
@@ -1168,6 +1179,8 @@ impl Account {
 
         if state.shop.is_vehicle_locked(vehicle_descr) {
             Err("This vehicle can't be played on this server yet")
+        } else if self.garage.battles.contains_key(&vehicle_id) {
+            Err(VEHICLE_IN_BATTLE_REFUSAL)
         } else {
             Ok((crewed, vehicle_class))
         }
@@ -2130,17 +2143,62 @@ impl Account {
         }
     }
 
-    /// Its battle is gone without telling it, lost with its base app, or never made, or its client left it since,
-    /// logging in again. It is gone too, unless its client is still in its garage.
+    fn vehicle_left_in_battle(&mut self, ctx: &mut Ctx<Self>, battle: EntityRef<Battle>, vehicle_id: i64) {
+        self.garage.battles.insert(vehicle_id, battle);
+        ctx.watch(battle);
+        let diff = self.garage.vehicle_lock_change(vehicle_id, &ctx.state().shop);
+        self.update_client(ctx, [diff]);
+    }
+
+    /// A battle is gone. That of a vehicle that its player left there is over, or lost with its base app, see
+    /// [`Self::end_vehicle_battle`]. Its own is lost, or was never made, or its client left it since, logging in again: it is
+    /// gone too, unless its client is still in its garage.
     fn battle_gone(&mut self, ctx: &mut Ctx<Self>, battle: EntityRef<Battle>) {
+
+        if let Some(vehicle_id) = self.garage.vehicle_in_battle(battle) {
+            self.end_vehicle_battle(ctx, battle, vehicle_id);
+        }
+
         if self.battle != Some(battle) {
             return;
         }
+
         if ctx.has_client(ctx.me()) {
             self.refuse_battle(ctx, UNPLACED_BATTLE_TEXT);
         } else {
             self.client_lost(ctx);
         }
+
+    }
+
+    /// Read its garage again from the database, this battle of this vehicle being over and settled there, or lost, and show it
+    /// to its client. What it changed before is saved by then, as the jobs of an account are done in order: if it changed
+    /// something else meanwhile, it is read once more.
+    fn end_vehicle_battle(&mut self, ctx: &mut Ctx<Self>, battle: EntityRef<Battle>, vehicle_id: i64) {
+
+        let account_id = self.player.id;
+        let garage_before = self.garage.clone();
+
+        ctx.run_apart(
+            move |state| {
+                // Only a battle that was lost didn't do it.
+                state.database.garage_battle_over(battle)?;
+                state.database.garage(account_id)
+            },
+            move |account, ctx, garage: io::Result<_>| match garage {
+                Ok(_) if account.garage != garage_before => {
+                    account.end_vehicle_battle(ctx, battle, vehicle_id);
+                }
+                Ok(garage) => {
+                    let diff = account.garage.settle(garage, vehicle_id, &ctx.state().shop);
+                    account.update_client(ctx, diff);
+                }
+                Err(e) => {
+                    warn!(%account_id, "Failed to read a player's garage after a battle: {e}");
+                }
+            },
+        );
+
     }
 
 }
