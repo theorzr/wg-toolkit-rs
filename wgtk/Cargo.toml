@@ -1,0 +1,46 @@
+[package]
+name = "wgtk"
+description = "Toolkit for the file formats, network protocol and apps of the Core (BigWorld) engine, unofficial"
+categories = ["games", "parsing", "data-structures"]
+edition.workspace = true
+version.workspace = true
+authors.workspace = true
+repository.workspace = true
+license.workspace = true
+readme = "README.md"
+
+[dependencies]
+thiserror.workspace = true
+byteorder.workspace = true
+smallvec.workspace = true
+base64.workspace = true
+glam.workspace = true
+indexmap.workspace = true
+tracing.workspace = true
+flate2.workspace = true
+png.workspace = true
+serde_json.workspace = true
+
+bitflags.workspace = true
+
+mio.workspace = true
+
+crypto-common.workspace = true
+blowfish.workspace = true
+sha2.workspace = true
+sha1.workspace = true
+argon2.workspace = true
+zeroize.workspace = true
+rand.workspace = true
+rsa.workspace = true
+
+rusqlite = { workspace = true, optional = true }
+tracing-subscriber = { workspace = true, optional = true }
+
+[features]
+default = []
+# The database of a cluster in an SQLite file, `SqliteDatabase`.
+sqlite = ["dep:rusqlite"]
+# Internal to the other crates of the workspace, not to be used elsewhere as it may change at any time: what their
+# programs share, `wgtk::program`.
+__program = ["dep:tracing-subscriber"]

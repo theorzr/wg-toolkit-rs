@@ -1,0 +1,30 @@
+[package]
+name = "wgtk-wot"
+description = "World of Tanks server emulator built on wgtk, unofficial"
+categories = ["games", "command-line-utilities"]
+edition.workspace = true
+version.workspace = true
+authors.workspace = true
+repository.workspace = true
+license.workspace = true
+readme = "README.md"
+
+[dependencies]
+wgtk = { workspace = true, features = ["__program", "sqlite"] }
+
+glam.workspace = true
+bitflags.workspace = true
+rand.workspace = true
+smallvec.workspace = true
+tracing.workspace = true
+
+rsa.workspace = true
+crc32fast.workspace = true
+
+rusqlite.workspace = true
+
+flate2.workspace = true
+serde_json.workspace = true
+
+clap.workspace = true
+signal-hook.workspace = true

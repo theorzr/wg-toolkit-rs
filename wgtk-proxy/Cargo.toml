@@ -1,0 +1,23 @@
+[package]
+name = "wgtk-proxy"
+description = "Proxy decoding and logging what a game client and its server exchange, unofficial"
+categories = ["games", "command-line-utilities"]
+edition.workspace = true
+version.workspace = true
+authors.workspace = true
+repository.workspace = true
+license.workspace = true
+readme = "README.md"
+
+[dependencies]
+wgtk = { workspace = true, features = ["__program"] }
+
+clap.workspace = true
+tracing.workspace = true
+mio.workspace = true
+glam.workspace = true
+
+blowfish.workspace = true
+crc32fast.workspace = true
+
+flate2.workspace = true

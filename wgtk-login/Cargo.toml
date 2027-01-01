@@ -1,0 +1,16 @@
+[package]
+name = "wgtk-login"
+description = "Login app of a wgtk cluster, whatever the game its base apps run, unofficial"
+categories = ["games", "command-line-utilities"]
+edition.workspace = true
+version.workspace = true
+authors.workspace = true
+repository.workspace = true
+license.workspace = true
+readme = "README.md"
+
+[dependencies]
+wgtk = { workspace = true, features = ["__program", "sqlite"] }
+
+clap.workspace = true
+tracing.workspace = true

@@ -1,58 +1,52 @@
 # WG Toolkit
-Toolkit crate providing various implementations for codecs distributed by [Wargaming.net](https://wargaming.net/). 
-These codecs are part of the Core engine *(previously known as BigWorld)* notably used by 
-World of Tanks. This crate also provides an implementation of the network protocol.
 
-## Library
-- [Crate page](https://crates.io/crates/wg-toolkit)
-- [Crate documentation](https://docs.rs/wg-toolkit)
-- Packed XML codec
-  - Deserialization
-  - Serialization
-- Tank model codec
-  - Deserialization of visual tree
-  - Deserialization of vertices/indices
-- Compiled space codec *(WIP)*
-  - Deserialization of some sections
-    - BWTB (header table)
-    - BWST (string table)
-    - BWT2 (terrain2)
-    - BWSG (static geometry)
-    - BWCS (compiled space settings)
-    - BWAL (asset list)
-- Resource virtual filesystem (read-only)
-  - Package indexing
-  - Reading file either from native filesystem or packages
-  - Reading directory entries from native filesystem and packages
-- Network protocol *(WIP)*
-  - Packets encoding and decoding *(partial flags support)*
-  - Appending elements to bundles
-  - Assemble received packet in bundles
-  - Iterate elements in a bundle
+> **This is an unofficial project.** It is neither made, endorsed nor supported by Wargaming.net. World of Tanks,
+> Wargaming.net and BigWorld are trademarks of their respective owners. No file of the game is distributed with it: you
+> need your own copy of the game to use it.
 
-## CLI
-- [Crate page](https://crates.io/crates/wg-toolkit-cli)
-- Packed XML
-  - Deserialization and display
-  - Value editing (string, integer, boolean, float)
-- Resource virtual filesystem
-  - Read file content and copy it to stdout
-  - Read directory content with possible configured recursion
+Libraries and programs to read the files of World of Tanks, and to speak its network protocol. The game runs on the Core
+engine, previously known as BigWorld.
 
-## WoT CLI
-Not yet published, not yet working, but present in the code base, might be integrated to
-CLI at some point.
+## Crates
 
-## Contributing guidelines
-When contributing to the code base, some rules should be followed:
-1. Each major feature should have its own directory module;
-2. Each side-feature, used internally by core features should be located under `util` module in its own file module.
-3. When working on a custom reader and/or writer, but only implement one of the two, please anticipate how your module would be built with both implemented;
-4. Catch all errors and forward them toward the public interface;
-5. Custom error types should all be defined using `thiserror::Error` derivation;
-6. When working on a custom reader and/or writer that doesn't provide lazy read/write operations, please make simple public functions that directly output, like `from_reader(reader: impl Read)` or `to_writer(writer: impl Write)`.
+Each has its own README, listing its features.
+
+| Crate | What it is |
+|---|---|
+| [`wgtk`](wgtk/README.md) | The library: file formats, network protocol, and the apps of a server |
+| [`wgtk-cli`](wgtk-cli/README.md) | Small command line tools reading the game's files |
+| [`wgtk-login`](wgtk-login/README.md) | The login app of a server, whatever its game |
+| [`wgtk-wot`](wgtk-wot/README.md) | The base app of a World of Tanks server, and the client mod that goes with it |
+| [`wgtk-db`](wgtk-db/README.md) | A window to look at a server's database and manage its accounts |
+| [`wgtk-proxy`](wgtk-proxy/README.md) | A proxy showing what a client and its server exchange |
+
+To run a server, start with [`wgtk-wot`](wgtk-wot/README.md).
+
+## Environment variables
+
+They save giving the same options to each program. An option given on the command line comes first.
+
+| Variable | Option | What it is | Read by |
+|---|---|---|---|
+| `WGTK_DB` | `--db`, the file of `wgtk-db sqlite` | The database that the apps of a server share | `wgtk-login`, `wgtk-wot base`, `wgtk-db` |
+| `WGTK_GAME_DIR` | `--game-dir` | The game's directory | `wgtk-wot`, `wgtk-proxy` |
+| `WGTK_PROXY_NAMES` | `--names` | The file of the names that a game gives its requests | `wgtk-proxy` |
+| `WGTK_LOG` | | What is logged to the console, `debug` or `info,wgtk::net=trace` say, `info` by default | `wgtk-login`, `wgtk-wot base`, `wgtk-proxy`, `wgtk-run` |
+
+## Personal data
+
+Whoever runs a server for others keeps personal data of its players, and in the European Union the GDPR applies to them.
+The README of [`wgtk-wot`](wgtk-wot/README.md#personal-data) tells what is kept, and what we recommend. The project itself
+collects nothing: no program here sends anything to us.
 
 ## Credits
-Thanks to SkepticalFox for [wot-space.bin-utils](https://bitbucket.org/SkepticalFox/wot-space.bin-utils/src/master/) python library, which directly inspired this crate.
 
-Thanks to SkaceKamen for [wot-model-converter](https://github.com/SkaceKamen/wot-model-converter) python library, for its open-source work on processed model file format.
+Thanks to SkepticalFox for [wot-space.bin-utils](https://bitbucket.org/SkepticalFox/wot-space.bin-utils/src/master/)
+python library, which directly inspired this project.
+
+Thanks to SkaceKamen for [wot-model-converter](https://github.com/SkaceKamen/wot-model-converter) python library, for its
+open-source work on processed model file format.
+
+## License
+
+[MIT](LICENSE)

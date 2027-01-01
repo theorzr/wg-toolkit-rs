@@ -1,7 +1,54 @@
 [workspace]
+members = ["wgtk", "wgtk-cli", "wgtk-db", "wgtk-login", "wgtk-proxy", "wgtk-wot"]
 resolver = "2"
-members = [
-    "wg-toolkit",
-    "wg-toolkit-cli",
-    "wot-cli",
-]
+
+[workspace.package]
+edition = "2024"
+version = "0.5.0"
+authors = ["Théo Rozier <contact@theorozier.fr>"]
+repository = "https://github.com/theorzr/wg-toolkit-rs"
+license = "MIT"
+
+[workspace.dependencies]
+
+# Special local dependencies...
+wgtk = { path = "wgtk", version = "=0.5.0" }
+
+# Common crates mandatory for almost everything:
+thiserror = "1.0"
+byteorder = "1.5"
+tracing = "0.1"
+bitflags = "2.6"
+
+# Programs:
+clap = { version = "4.5", features = ["derive", "wrap_help", "env"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+signal-hook = "0.3"
+
+# Data structures and math:
+smallvec = "1.13"
+indexmap = "2.6"
+base64 = "0.22.1"
+glam = "0.29"
+
+# Threading:
+mio = { version = "1", features = ["os-poll", "net"] }
+
+# Crypto:
+crypto-common = "0.1"
+blowfish = "0.9"
+sha2 = "0.10"
+sha1 = "0.10"
+rand = "0.8"
+rsa = "0.8"
+crc32fast = "1.4.1"
+argon2 = "0.5"
+zeroize = "1.8"
+
+# Compression:
+flate2 = "1.0.34"
+png = "0.17"
+
+# Formats:
+serde_json = "1.0"
+rusqlite = { version = "0.37", features = ["bundled"] }
