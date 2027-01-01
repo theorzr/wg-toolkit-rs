@@ -8,6 +8,8 @@ use std::collections::HashMap;
 use std::io::{self, Write};
 use std::fs;
 
+#[cfg(target_os = "linux")]
+use winit::{event_loop::EventLoopBuilder, platform::x11::EventLoopBuilderExtX11};
 use eframe::egui::epaint::{PathShape, PathStroke};
 use eframe::egui::{self, Color32, RichText};
 
@@ -19,6 +21,9 @@ use wgtk::program::ProgramResult;
 use wgtk::app::login::Password;
 
 
+/// A directory that only exists under WSLg, which displays the windows of a Linux running in Windows.
+#[cfg(target_os = "linux")]
+const WSLG_DIR: &str = "/mnt/wslg";
 /// How often the database is read. Our choice.
 const READ_PERIOD: Duration = Duration::from_secs(1);
 /// How long the graphs of the loads go back. Our choice.
@@ -63,12 +68,23 @@ pub fn show(file: &Path, database: Box<dyn Database>) -> ProgramResult<()> {
     let window = DatabaseWindow::new(file, database);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_inner_size([1100.0, 720.0]),
+        #[cfg(target_os = "linux")]
+        event_loop_builder: Some(Box::new(choose_display)),
         ..Default::default()
     };
 
     eframe::run_native("wgtk database", options, Box::new(|_| Ok(Box::new(window))))
         .map_err(|e| format!("Failed to open the window: {e}"))
 
+}
+
+/// Have the window displayed through X11 under WSLg, whose Wayland compositor crashes as a window is resized, closing them
+/// all. Elsewhere, it is as the desktop has it.
+#[cfg(target_os = "linux")]
+fn choose_display(event_loop: &mut EventLoopBuilder<eframe::UserEvent>) {
+    if Path::new(WSLG_DIR).exists() {
+        event_loop.with_x11();
+    }
 }
 
 

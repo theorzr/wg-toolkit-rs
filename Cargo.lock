@@ -3497,6 +3497,7 @@ dependencies = [
  "clap",
  "eframe",
  "wgtk",
+ "winit",
 ]
 
 [[package]]

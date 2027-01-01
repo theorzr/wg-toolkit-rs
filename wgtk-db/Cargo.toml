@@ -14,3 +14,7 @@ wgtk = { workspace = true, features = ["__program", "sqlite"] }
 
 clap.workspace = true
 eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# The one of eframe, to choose how its window is displayed.
+winit = { version = "0.30", default-features = false, features = ["x11"] }
