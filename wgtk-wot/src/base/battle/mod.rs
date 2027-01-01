@@ -88,6 +88,7 @@
 //!   mobility     siege modes, rocket boosters, liquid fuel boosters
 //!   detection    infrared scanners, laser target designators
 //!   module       a vehicle's modules that shells damage, its tracks, and its crew repairing them
+//!   fire         a vehicle burning, its engine or its fuel tanks hit
 //!   modifier     how a vehicle moves, aims and reloads, as all these change it
 //!   step         a vehicle as they are stepped, or asked something by its client
 //!   efficiency   what a vehicle did and took, as its client's counters show it
@@ -122,6 +123,7 @@ mod damage;
 mod mobility;
 mod detection;
 mod module;
+mod fire;
 mod consumable;
 mod modifier;
 mod step;
@@ -162,6 +164,7 @@ use own_vehicle::VehicleSettingCode;
 use spawn::{TeamSpawn, TeamStart};
 use participant::Participant;
 use bot::{BotAlly, BotRoute};
+use efficiency::DamageCause;
 use team_info::TeamInfos;
 use period::ArenaPeriod;
 use spotting::Spotting;
@@ -1246,7 +1249,8 @@ impl Battle {
     /// its team spots, and the infrared scanners' sectors and what they revealed, and
     /// each vehicle fires the rest of its burst, a bot as it is
     /// ordered too, while the battle fights, see [`Bot::fires`](bot::Bot::fires), and the rest of its
-    /// secondary gun's, see [`Vehicle::fire_secondary_due`]. Its gun's mechanics step
+    /// secondary gun's, see [`Vehicle::fire_secondary_due`]. Those on fire burn before they fire, see
+    /// [`Self::burn_vehicle`]. Its gun's mechanics step
     /// then, see [`Vehicle::step_gun`], and the clients see each where it is, see
     /// [`Vehicle::show`].
     fn step(&mut self, ctx: &mut Ctx<Self>, vehicles: &mut [EntityGuard<Vehicle>]) {
@@ -1357,6 +1361,12 @@ impl Battle {
                 vehicle.drown(ctx, arenas, now);
                 continue;
             }
+            
+            if fighting && self.burn_vehicle(ctx, vehicles, vehicle_index, now) {
+                continue;
+            }
+
+            let vehicle = &mut *vehicles[vehicle_index];
             vehicle.show_gun_lock(ctx, driven);
 
             vehicle.show_gun_loaded(ctx, now);
@@ -1392,6 +1402,40 @@ impl Battle {
             vehicle.show_to_own_client(ctx, driven, driven.turret.gun_aim(&driven.hull));
 
         }
+
+    }
+
+    /// The `vehicle_index`th vehicle burns at game time `now`, if it is on fire, see [`Vehicle::burn`]: an enemy that
+    /// started it counts its damage, and the kill if it destroys it. Whether it does.
+    fn burn_vehicle(
+        &self,
+        ctx: &mut Ctx<Self>,
+        vehicles: &mut [EntityGuard<Vehicle>],
+        vehicle_index: usize,
+        now: f64,
+    ) -> bool {
+
+        let vehicle = &mut vehicles[vehicle_index];
+        let arenas = self.participants.iter().map(|participant| participant.arena);
+        let Some(burn) = vehicle.burn(ctx, arenas, now) else { return false };
+
+        let team = vehicle.team;
+        let killed = !vehicle.alive();
+        let burnt_id = vehicle.entity.entity_id();
+        let enemy_index = vehicles.iter()
+            .position(|vehicle| vehicle.entity.entity_id() == burn.attacker_id && vehicle.team != team);
+
+        if let Some(enemy_index) = enemy_index {
+            let shown = self.sees_vehicle(enemy_index, vehicle_index);
+            let enemy = &mut vehicles[enemy_index];
+            enemy.efficiency.dealt(burnt_id, burn.damage, DamageCause::Fire, shown);
+            if killed {
+                let arenas = self.participants.iter().map(|participant| participant.arena);
+                enemy.count_kill(ctx, arenas, burnt_id);
+            }
+        }
+
+        killed
 
     }
 
@@ -1618,6 +1662,11 @@ impl Battle {
             flags |= VehicleHitFlags::VEHICLE_KILLED;
         } else if let Some(module_damage) = module_damage {
             flags |= module_damage.flags;
+            let burns = module_damage.burning_module
+                .is_some_and(|module_kind| vehicle.catch_fire(ctx, shooter_id, module_kind, now));
+            if burns {
+                flags |= VehicleHitFlags::FIRE_STARTED;
+            }
         }
 
         // An enemy shooter counts what it dealt and destroyed, its client shown the
@@ -1630,7 +1679,7 @@ impl Battle {
 
             let shown = self.sees_vehicle(enemy_index, vehicle_index);
             let enemy = &mut vehicles[enemy_index];
-            enemy.efficiency.dealt(entity_id, dealt, &shot.def, shown);
+            enemy.efficiency.dealt(entity_id, dealt, DamageCause::Shell(&shot.def), shown);
             if killed {
                 let arenas = self.participants.iter().map(|participant| participant.arena);
                 enemy.count_kill(ctx, arenas, entity_id);

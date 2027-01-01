@@ -46,7 +46,7 @@ use super::physics::{self, GunAim, Hull, VehicleId, World};
 use super::reload::stationary_reload::GunStationaryReload;
 use super::firing::heat::{GunHeat, OverheatGunComponent};
 use super::reload::auto_reload_surge::GunAutoReloadSurge;
-use super::efficiency::{AttackReason, VehicleEfficiency};
+use super::efficiency::{AttackReason, DamageCause, VehicleEfficiency};
 use super::firing::chargeable_burst::GunChargeableBurst;
 use super::ballistics::impact::{ModuleHit, ShellImpact};
 use super::accuracy::accuracy_stack::GunAccuracyStacks;
@@ -70,6 +70,7 @@ use super::consumable::Consumables;
 use super::{view_delay, Battle};
 use super::wheel::wheels_motion;
 use super::step::VehicleStep;
+use super::fire::VehicleFire;
 use super::spawn::TeamStart;
 use super::avatar::Avatar;
 use super::team::Team;
@@ -371,6 +372,7 @@ impl Entity for Vehicle {
             .component::<TargetDesignator>()
             .component::<DesignatedTarget>()
             .component::<BattleFury>()
+            .component::<VehicleFire>()
             .component::<NetworkReplicationPointComponent>()
             .component::<NetworkVehicleHierarchy>();
 
@@ -2019,7 +2021,7 @@ impl Vehicle {
             if ctx.is_component_shown::<OwnVehicle>(self.entity) {
                 ctx.set(self.entity, OwnVehicle::VEHICLE_HEALTH_INFO, VehicleHealthInfo::of(entity_id, new_health));
             }
-            self.efficiency.took(shooter_id, amount, &shot.def);
+            self.efficiency.took(shooter_id, amount, DamageCause::Shell(&shot.def));
         } else if alive && !impact.is_beside() && !impact.is_pierced() && !shot.ricocheted_off.contains(&entity_id) {
             // Its armour stopped the shell, all its damage, counted once: not again as it
             // ricochets off it into it.
@@ -2099,7 +2101,12 @@ impl Vehicle {
             }
         }
 
-        let mut module_damage = ModuleDamage { flags: VehicleHitFlags::empty(), ammo_bay_exploded: false, trace };
+        let mut module_damage = ModuleDamage {
+            flags: VehicleHitFlags::empty(),
+            ammo_bay_exploded: false,
+            burning_module: None,
+            trace,
+        };
         for (module_hit, damage) in damages {
 
             let kind = module_hit.kind;
@@ -2114,6 +2121,14 @@ impl Vehicle {
                 explodes,
                 now,
             );
+
+            let fire_roll = rand::thread_rng().gen_range(0.0..1.0);
+            if self.modules.catches_fire(kind, damage, changed, fire_roll) {
+                module_damage.burning_module = Some(kind);
+                if debugging {
+                    module_damage.trace.push(format!("Set the {} on fire", kind.name()));
+                }
+            }
 
             self.modifiers_due |= changed.is_some();
             if changed != Some(ModuleState::Destroyed) {
@@ -2132,6 +2147,98 @@ impl Vehicle {
         }
 
         module_damage
+
+    }
+
+    /// This module of it, which a shell of `shooter_id` hit at game time `now`, sets it on fire, unless it burns already,
+    /// see [`VehicleFire`]. Whether it does.
+    pub fn catch_fire(
+        &mut self,
+        ctx: &mut Ctx<Battle>,
+        shooter_id: EntityId,
+        module_kind: VehicleModuleKind,
+        now: f64,
+    ) -> bool {
+
+        let spread = rand::thread_rng().gen_range(1.0 - DAMAGE_SPREAD..=1.0 + DAMAGE_SPREAD);
+        let started = VehicleFire::start(ctx, self.entity, shooter_id, module_kind, self.max_health, spread, now);
+        if started {
+            info!(
+                battle = %ctx.me(),
+                entity_id = %self.entity.entity_id(),
+                shooter = %shooter_id,
+                module = module_kind.name(),
+                "Set a vehicle on fire",
+            );
+        }
+        started
+
+    }
+
+    /// It burns at game time `now`, if it is on fire: when due, its health drops, every client shown, an invincible
+    /// vehicle losing what its hits deal it at most, and never its last health point, see [`Self::invincible`].
+    /// Destroyed by it, every client lists it so, on each of these. Burnt out, it is no longer on fire. What it took,
+    /// if it did.
+    pub fn burn(
+        &mut self,
+        ctx: &mut Ctx<Battle>,
+        arenas: impl Iterator<Item = EntityRef<Arena>>,
+        now: f64,
+    ) -> Option<Burn> {
+
+        let mut fire = ctx.component::<VehicleFire>(self.entity)?;
+        let due_damage = fire.take_due_damage(now)?;
+        let attacker_id = fire.attacker_id();
+        let over = fire.is_over();
+        drop(fire);
+
+        let entity_id = self.entity.entity_id();
+        if over {
+            ctx.remove_component::<VehicleFire>(self.entity);
+            info!(battle = %ctx.me(), %entity_id, "Burnt out a vehicle's fire");
+        }
+
+        let old_health = self.health;
+        let damage = match self.invincible {
+            Some(most) => due_damage.min(most).min(old_health - 1).max(0),
+            None => due_damage.min(old_health),
+        };
+
+        if damage == 0 {
+            return None;
+        }
+
+        self.health = old_health - damage;
+        
+        let new_health = self.health;
+        if ctx.is_component_shown::<OwnVehicle>(self.entity) {
+            ctx.set(self.entity, OwnVehicle::VEHICLE_HEALTH_INFO, VehicleHealthInfo::of(entity_id, new_health));
+        }
+
+        ctx.set(self.entity, Self::HEALTH, new_health as i16);
+        ctx.call(self.entity, Self::ON_HEALTH_CHANGED, (
+            new_health as i16,
+            old_health as i16,
+            attacker_id,
+            AttackReason::Fire as u8,
+            -1,
+        ));
+
+        let killed = new_health == 0;
+        info!(
+            battle = %ctx.me(),
+            %entity_id,
+            attacker = %attacker_id,
+            "Burnt a vehicle: {damage}, {old_health} -> {new_health}{}",
+            if killed { ", destroyed" } else { "" },
+        );
+
+        self.efficiency.took(attacker_id, damage, DamageCause::Fire);
+        if killed {
+            self.mark_destroyed(ctx, arenas, attacker_id, AttackReason::Fire);
+        }
+
+        Some(Burn { attacker_id, damage })
 
     }
 
@@ -2247,10 +2354,15 @@ impl Vehicle {
             ctx.set(arena, entry.field(VehicleInfo::GENERATION), info.__generation);
         }
 
-        // A wreck's crew is no longer stunned, nor does its gun shoot on.
+        // A wreck's crew is no longer stunned, nor does it burn, nor its gun shoot on.
         if self.stun.take().is_some() {
             ctx.set(self.entity, Self::STUN_INFO, 0.0);
         }
+        
+        if ctx.is_component_shown::<VehicleFire>(self.entity) {
+            ctx.remove_component::<VehicleFire>(self.entity);
+        }
+
         if let Some(mut auto_shoot) = ctx.component::<AutoShootGun>(self.entity) {
             auto_shoot.destroyed(ctx, self.entity);
         }
@@ -2366,12 +2478,22 @@ struct Damage {
     ammo_bay_exploded: bool,
 }
 
+/// What a vehicle on fire took of it, see [`Vehicle::burn`].
+pub struct Burn {
+    /// The vehicle whose shell started the fire.
+    pub attacker_id: EntityId,
+    /// The damage it took.
+    pub damage: i64,
+}
+
 /// What a shell did to a vehicle's modules, see [`Vehicle::damage_modules`].
 pub struct ModuleDamage {
     /// What its shooter learns of it.
     pub flags: VehicleHitFlags,
     /// Whether it had its ammo bay explode, which destroys it.
     pub ammo_bay_exploded: bool,
+    /// The module that it set on fire, if it did, its vehicle then burning if it survives.
+    pub burning_module: Option<VehicleModuleKind>,
     /// What it did to each that it met, one line each, to be debugged: none unless the shells are drawn.
     pub trace: Vec<String>,
 }

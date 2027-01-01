@@ -1,5 +1,5 @@
-//! A vehicle's modules that shells damage, see [`VehicleModules`]: its tracks, its gun, its optics, its engine and its
-//! ammunition racks.
+//! A vehicle's modules that shells damage, see [`VehicleModules`]: its tracks, its gun, its optics, its engine, its
+//! ammunition racks and its fuel tanks.
 //!
 //! ```text
 //!   state      its health                      then
@@ -15,7 +15,10 @@
 //!   optics          as whole               sees less far, see [`DESTROYED_OPTICS_VIEW_RANGE`]
 //!   engine          less powerful          doesn't move
 //!   ammo rack       reloads slower         explodes, destroying it, or reloads slower if it has no shell left
+//!   fuel tanks      as whole               burns, see the `fire` module
 //! ```
+//!
+//! An engine may have its vehicle burn each time a shell damages it.
 //!
 //! Some have a repaired health that is their whole one: the crew makes them whole again. Hit again while it is
 //! destroyed, a module loses what the crew repaired of it.
@@ -103,6 +106,10 @@ pub enum ModuleHitDraw {
 pub struct VehicleModules {
     /// What its gun's dispersion is multiplied by while it is damaged.
     damaged_gun_dispersion_factor: f32,
+    /// The chance that its engine catches fire each time a shell damages it enough.
+    engine_fire_chance: f32,
+    /// The least damage of a shell that may have its engine catch fire.
+    engine_fire_damage: f32,
     /// Its modules.
     modules: Vec<VehicleModule>,
     /// Its tracks that every client is shown destroyed, as its `publicStateModifiers`.
@@ -136,6 +143,8 @@ impl VehicleModules {
     pub fn new(def: &VehicleModulesDef) -> Self {
         Self {
             damaged_gun_dispersion_factor: def.damaged_gun_dispersion_factor,
+            engine_fire_chance: def.engine_fire_chance,
+            engine_fire_damage: def.engine_fire_damage,
             modules: def.health_defs.iter()
                 .map(|(kind, health_def)| VehicleModule::new(*kind, health_def.clone()))
                 .collect(),
@@ -346,6 +355,16 @@ impl VehicleModules {
 
     }
 
+    /// Whether this one, which took this damage of a shell, `changed` by it or not, catches fire: fuel tanks as they are
+    /// destroyed, an engine by what was drawn for it, `roll`, from 0 to 1, under its chance to.
+    pub fn catches_fire(&self, kind: VehicleModuleKind, damage: f32, changed: Option<ModuleState>, roll: f32) -> bool {
+        match kind {
+            VehicleModuleKind::FuelTank => changed == Some(ModuleState::Destroyed),
+            VehicleModuleKind::Engine => damage >= self.engine_fire_damage && roll < self.engine_fire_chance,
+            _ => false,
+        }
+    }
+
     /// Tell every client of their `vehicle` that this one is repaired, and its own client how it is then.
     fn show_repaired(
         &mut self,
@@ -535,7 +554,7 @@ impl VehicleModule {
 /// The index of a module or a crew member among the `extras` of the game's common `vehicle.xml`, `leftTrack0Health` say,
 /// which every vehicle's start with: its place there, from 1. The outer tracks are those of the vehicles that have
 /// some, added after the common ones.
-fn extra_index(kind: VehicleModuleKind) -> u8 {
+pub fn extra_index(kind: VehicleModuleKind) -> u8 {
     match kind {
         VehicleModuleKind::Engine |
         VehicleModuleKind::Transmission => 62,
@@ -648,7 +667,12 @@ mod tests {
             health_defs.push((VehicleModuleKind::OuterRightTrack, outer_track_def));
         }
 
-        VehicleModules::new(&VehicleModulesDef { health_defs, damaged_gun_dispersion_factor: 2.0 })
+        VehicleModules::new(&VehicleModulesDef {
+            health_defs,
+            damaged_gun_dispersion_factor: 2.0,
+            engine_fire_chance: 0.2,
+            engine_fire_damage: 21.0,
+        })
 
     }
 
@@ -798,6 +822,25 @@ mod tests {
         for (by_explosion, draw) in [(false, ModuleHitDraw::Stops), (true, ModuleHitDraw::Misses)] {
             let module_hit = ModuleHit { kind: VehicleModuleKind::Engine, damage: 1.0, point: Vec3::ZERO, by_explosion };
             assert_eq!(modules.draw_hit(&module_hit, 0.5), draw);
+        }
+
+    }
+
+    /// Fuel tanks burn as they are destroyed only, an engine one time out of five, if damaged enough.
+    #[test]
+    fn fires() {
+
+        let modules = modules(track().def, None);
+        for (kind, damage, changed, roll, burns) in [
+            (VehicleModuleKind::FuelTank, 150.0, Some(ModuleState::Damaged), 0.0, false),
+            (VehicleModuleKind::FuelTank, 150.0, Some(ModuleState::Destroyed), 0.9, true),
+            (VehicleModuleKind::FuelTank, 150.0, None, 0.0, false),
+            (VehicleModuleKind::Engine, 150.0, None, 0.19, true),
+            (VehicleModuleKind::Engine, 150.0, Some(ModuleState::Destroyed), 0.2, false),
+            (VehicleModuleKind::Engine, 20.0, Some(ModuleState::Damaged), 0.0, false),
+            (VehicleModuleKind::AmmoBay, 150.0, Some(ModuleState::Destroyed), 0.0, false),
+        ] {
+            assert_eq!(modules.catches_fire(kind, damage, changed, roll), burns, "{kind:?}, {damage}, {changed:?}, {roll}");
         }
 
     }

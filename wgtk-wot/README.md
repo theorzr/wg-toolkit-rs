@@ -20,7 +20,7 @@ the vehicles are read from your copy of the game at startup.
     - Random battles between players, on maps drawn at random or chosen (`--map`)
     - Training rooms, with bots
     - Physics of the vehicles, tracked or wheeled
-    - Ballistics, armour, ricochets, and damage to the modules *(WIP)*
+    - Ballistics, armour, ricochets, damage to the modules *(WIP)*, and fires
     - Consumables: repair kits, first aid kits, fuels and crew bonuses, replaced in the garage once used *(WIP)*
     - Spotting, through foliage too
     - Mechanics of their own that some vehicles have, autoloaders, dual guns or siege modes say *(WIP)*

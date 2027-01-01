@@ -27,6 +27,8 @@ bitflags! {
     pub struct VehicleHitFlags: u32 {
         /// The vehicle was killed.
         const VEHICLE_KILLED = 0x1;
+        /// It started a fire.
+        const FIRE_STARTED = 0x4;
         /// It ricocheted.
         const RICOCHET = 0x8;
         /// It pierced the vehicle's own armour,

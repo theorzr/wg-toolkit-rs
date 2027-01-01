@@ -13,17 +13,31 @@ use super::vehicle::Vehicle;
 use super::Battle;
 
 
+/// `NONE_SHELL_TYPE`: the kind of shell, in the damage log, of a damage that isn't a shell's.
+const NO_SHELL_KIND: u8 = 127;
+
 /// Why a vehicle was damaged or destroyed, numbered as the clients know it, its
 /// `ATTACK_REASON`'s index in `ATTACK_REASONS`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AttackReason {
     /// A shell.
     Shot = 0,
+    /// A fire that a shell started.
+    Fire = 1,
     /// Drowning, under water too long.
     Drowning = 5,
     /// No reason: why a vehicle not destroyed was, and a damage's secondary reason,
     /// which shells don't have.
     None = 16,
+}
+
+/// What dealt a damage, as its client's damage log tells it.
+#[derive(Debug, Clone, Copy)]
+pub enum DamageCause<'a> {
+    /// A shell, of this definition.
+    Shell(&'a ShotDef),
+    /// A fire that a shell started.
+    Fire,
 }
 
 /// What a vehicle did or took, of a `BATTLE_EVENT`, numbered as the clients know it,
@@ -32,11 +46,11 @@ pub enum AttackReason {
 enum BattleEventKind {
     /// A shell its armour blocked, `TANKING`.
     Blocked = 5,
-    /// Its shell's damage to an enemy.
+    /// Its shell's damage to an enemy, or that of a fire it started.
     Damage = 7,
     /// An enemy it destroyed.
     Kill = 8,
-    /// A shell's damage it took.
+    /// A shell's or a fire's damage it took.
     ReceivedDamage = 10,
 }
 
@@ -60,16 +74,16 @@ pub struct VehicleEfficiency {
 
 impl VehicleEfficiency {
 
-    /// It dealt a shell's damage, `amount` after its spread, to an enemy, `target_id`: its
-    /// client learns of the hit if `shown`, the damage counting all the same.
-    pub fn dealt(&mut self, target_id: EntityId, amount: i64, def: &ShotDef, shown: bool) {
+    /// It dealt this damage, `amount` after its spread, to an enemy, `target_id`: its
+    /// client learns of it if `shown`, the damage counting all the same.
+    pub fn dealt(&mut self, target_id: EntityId, amount: i64, cause: DamageCause, shown: bool) {
         if amount <= 0 {
             return;
         }
         self.damage += amount as u32;
         self.changed = true;
         if shown {
-            self.events.push(battle_event(BattleEventKind::Damage, target_id, pack_damage(amount, def)));
+            self.events.push(battle_event(BattleEventKind::Damage, target_id, pack_damage(amount, cause)));
         }
     }
 
@@ -78,9 +92,9 @@ impl VehicleEfficiency {
         self.events.push(battle_event(BattleEventKind::Kill, target_id, 0));
     }
 
-    /// It took a shell's damage, `amount` after its spread, from `attacker`.
-    pub fn took(&mut self, attacker_id: EntityId, amount: i64, def: &ShotDef) {
-        self.events.push(battle_event(BattleEventKind::ReceivedDamage, attacker_id, pack_damage(amount, def)));
+    /// It took this damage, `amount` after its spread, from `attacker_id`.
+    pub fn took(&mut self, attacker_id: EntityId, amount: i64, cause: DamageCause) {
+        self.events.push(battle_event(BattleEventKind::ReceivedDamage, attacker_id, pack_damage(amount, cause)));
     }
 
     /// Its armour blocked a shell of `attacker`, of this damage.
@@ -90,7 +104,7 @@ impl VehicleEfficiency {
         }
         self.blocked += amount as u32;
         self.changed = true;
-        self.events.push(battle_event(BattleEventKind::Blocked, attacker_id, pack_damage(amount, def)));
+        self.events.push(battle_event(BattleEventKind::Blocked, attacker_id, pack_damage(amount, DamageCause::Shell(def))));
     }
 
     /// It was destroyed by `killer_id`, for a `reason`.
@@ -145,17 +159,23 @@ fn battle_event(kind: BattleEventKind, target_id: EntityId, details: u64) -> Bat
     BattleEvent { eventType: kind as u8, targetID: target_id, details, count: 1 }
 }
 
-/// A shell's damage, `amount`, as `BATTLE_EVENT_TYPE.packDamage` packs it: by a shot,
-/// its shell of its kind in the damage log, no secondary reason, no extended one.
-fn pack_damage(amount: i64, def: &ShotDef) -> u64 {
+/// A damage, `amount`, as `BATTLE_EVENT_TYPE.packDamage` packs it: by a shot, its shell of
+/// its kind in the damage log, or by a fire, of none, no secondary reason, no extended one.
+fn pack_damage(amount: i64, cause: DamageCause) -> u64 {
+
     let amount = amount.clamp(0, 0xFFFF) as u64;
-    let reason = AttackReason::Shot as u64;
     let extended = -1i8 as u8 as u64;
+    let (reason, shell_kind) = match cause {
+        DamageCause::Shell(def) => (AttackReason::Shot, def.log_kind()),
+        DamageCause::Fire => (AttackReason::Fire, NO_SHELL_KIND),
+    };
+
     amount << 25 |
-        reason << 17 |
-        u64::from(def.log_kind() & 0x7F) << 9 |
+        (reason as u64) << 17 |
+        u64::from(shell_kind & 0x7F) << 9 |
         AttackReason::None as u64 |
         extended << 43
+
 }
 
 script_dict! {
@@ -214,11 +234,12 @@ mod tests {
     use crate::base::battle::ballistics::fixture::shot;
     use crate::res::item_def::ShellKind;
 
-    /// Packs as the client's `BATTLE_EVENT_TYPE.packDamage(350, 0, shellTypeID=1)`.
+    /// Packs as the client's `BATTLE_EVENT_TYPE.packDamage(350, 0, shellTypeID=1)`, and `packDamage(77, 1)` for a fire.
     #[test]
     fn packs_damage_as_the_client() {
         let def = shot(ShellKind::ArmorPiercing, 100.0, 200.0);
-        assert_eq!(pack_damage(350, &def), (350 << 25) | (1 << 9) | 16 | (255 << 43));
+        assert_eq!(pack_damage(350, DamageCause::Shell(&def)), (350 << 25) | (1 << 9) | 16 | (255 << 43));
+        assert_eq!(pack_damage(77, DamageCause::Fire), (77 << 25) | (1 << 17) | (127 << 9) | 16 | (255 << 43));
     }
 
 }

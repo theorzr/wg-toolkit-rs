@@ -566,12 +566,17 @@ pub struct VehicleModulesDef {
     pub health_defs: Vec<(VehicleModuleKind, ModuleHealthDef)>,
     /// What its gun's dispersion is multiplied by while it is damaged, `whileGunDamaged`.
     pub damaged_gun_dispersion_factor: f32,
+    /// The chance that its engine catches fire each time a shell damages it enough, up to 1, `fireStartingChance`.
+    pub engine_fire_chance: f32,
+    /// The least damage of a shell that may have its engine catch fire, `minFireStartingDamage`.
+    pub engine_fire_damage: f32,
 }
 
 impl VehicleModulesDef {
 
-    /// Read that of a vehicle's default chassis, turret, gun and engine, with the common `materials`. The engine is by
-    /// its sections, the vehicle's own first, then the one its nation's vehicles share.
+    /// Read that of a vehicle's default chassis, turret, gun, engine and fuel tank, with the common `materials`, its
+    /// engine catching fire from a damage of `engine_fire_damage` on. The engine and the fuel tank are each by its
+    /// sections, the vehicle's own first, then the one its nation's vehicles share.
     fn read(
         materials: &Element,
         vehicle: &Element,
@@ -579,6 +584,8 @@ impl VehicleModulesDef {
         turret: &Element,
         gun: &GunSections,
         engine: [Option<&Element>; 2],
+        fuel_tank: [Option<&Element>; 2],
+        engine_fire_damage: f32,
     ) -> Self {
 
         let hull = vehicle.get_child_element("hull");
@@ -597,6 +604,9 @@ impl VehicleModulesDef {
         let engine_def = ModuleHealthDef::read_device(materials, "engine", hull_armor, |key| {
             engine.into_iter().flatten().find_map(|engine| engine.get_child_float(key))
         });
+        let fuel_tank_def = ModuleHealthDef::read_device(materials, "fuelTank", hull_armor, |key| {
+            fuel_tank.into_iter().flatten().find_map(|fuel_tank| fuel_tank.get_child_float(key))
+        });
         let ammo_bay_def = ModuleHealthDef::read_device(materials, "ammoBay", hull_armor, |key| {
             ammo_bay?.get_child_float(key)
         });
@@ -610,6 +620,7 @@ impl VehicleModulesDef {
             (VehicleModuleKind::Optics, optics_def),
             (VehicleModuleKind::Engine, engine_def),
             (VehicleModuleKind::AmmoBay, ammo_bay_def),
+            (VehicleModuleKind::FuelTank, fuel_tank_def),
         ];
 
         Self {
@@ -619,6 +630,11 @@ impl VehicleModulesDef {
             damaged_gun_dispersion_factor: gun.value(&["shotDispersionFactors", "whileGunDamaged"])
                 .and_then(pxml::Value::as_float)
                 .unwrap_or(1.0),
+            engine_fire_chance: engine.into_iter()
+                .flatten()
+                .find_map(|engine| engine.get_child_float("fireStartingChance"))
+                .unwrap_or(0.0),
+            engine_fire_damage,
         }
 
     }
@@ -2693,7 +2709,28 @@ impl VehicleDef {
         let shared_engine = engines.get_child_element("shared")
             .and_then(|shared| shared.get_child_element(engine_name));
         let engine = [own_engine.as_element(), shared_engine];
-        let modules_def = VehicleModulesDef::read(materials, &vehicle, chassis, turret, &gun, engine);
+
+        let (fuel_tank_name, own_fuel_tank) = named_default_module(name, &vehicle, "fuelTanks")?;
+        let fuel_tanks = read_components(fs, &dir, "fuelTanks")?;
+        let shared_fuel_tank = fuel_tanks.get_child_element("shared")
+            .and_then(|shared| shared.get_child_element(fuel_tank_name));
+        let fuel_tank = [own_fuel_tank.as_element(), shared_fuel_tank];
+
+        let engine_fire_damage = common
+            .get_child_value_at(&["miscParams", "minFireStartingDamage"])
+            .and_then(pxml::Value::as_float)
+            .ok_or_else(|| invalid("no least damage to start a fire".to_string()))?;
+
+        let modules_def = VehicleModulesDef::read(
+            materials,
+            &vehicle,
+            chassis,
+            turret,
+            &gun,
+            engine,
+            fuel_tank,
+            engine_fire_damage,
+        );
 
         // Its siege mode's definition differs in how it moves and aims, its modules the
         // same. As `_readSiegeModeParams` reads it, and `Avatar.updateSiegeStateStatus`
@@ -4326,6 +4363,12 @@ mod tests {
         assert_eq!((ammo_bay_def.hit_chance, ammo_bay_def.stops_shell, optics_def.stops_shell), (0.27, true, false));
         assert_eq!(health_def(&chieftain, VehicleModuleKind::Engine).unwrap().hit_chance, 0.45);
         assert_eq!(chieftain.modules_def.damaged_gun_dispersion_factor, 2.0);
+
+        // Its fuel tank in its nation's too, and how its engine catches fire.
+        let fuel_tank_def = health_def(&chieftain, VehicleModuleKind::FuelTank).unwrap();
+        assert_eq!((fuel_tank_def.max_health, fuel_tank_def.repaired_health), (200.0, 70.0));
+        assert_eq!((fuel_tank_def.hit_chance, fuel_tank_def.stops_shell), (0.45, true));
+        assert_eq!((chieftain.modules_def.engine_fire_chance, chieftain.modules_def.engine_fire_damage), (0.1, 21.0));
 
         // The ends of its tracks, 7.2 m long, around its wheels of 0.32 m and 0.34 m, and those of the Projet Louis,
         // its wheels' radii in their geometry.
