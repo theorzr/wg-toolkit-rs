@@ -27,7 +27,8 @@ pub struct ExternalModule {
 }
 
 /// Where a shell damages the tracks of a chassis most: in full at their ends, around their driving wheels, and
-/// less in between, on their bulk.
+/// less in between, on their bulk. They are as long as all their pieces together: a vehicle whose suspension tilts its
+/// hull has its road wheels in its chassis' model, and its driving wheels in its hull's.
 ///
 /// ```text
 ///   seen from its side, front to the right:
@@ -40,9 +41,9 @@ pub struct ExternalModule {
 /// ```
 #[derive(Debug, Clone, PartialEq)]
 pub struct TrackZones {
-    /// Where their rear end stops, along the chassis, in metres.
+    /// Where their rear end stops, along the vehicle, in its frame, in metres.
     pub rear_end: f32,
-    /// Where their front end starts, along the chassis, in metres.
+    /// Where their front end starts, along the vehicle, in its frame, in metres.
     pub front_start: f32,
     /// How many times less damage they take in between, the chassis' `bulkHealthFactor`.
     pub bulk_health_factor: f32,
@@ -75,13 +76,25 @@ impl ExternalModule {
 
 impl TrackZones {
 
-    /// Those of the tracks of this part among these modules, with driving wheels of these radii, front then rear, in metres. None
-    /// if there are no tracks.
-    pub fn new(modules: &[ExternalModule], part: VehiclePart, wheel_radii: [f32; 2], bulk_health_factor: f32) -> Option<Self> {
+    /// Those of the tracks among these modules, its outer ones or the others, of a vehicle with its hull there, with
+    /// driving wheels of these radii, front then rear, in metres. None if there are no such tracks.
+    pub fn new(
+        modules: &[ExternalModule],
+        outer: bool,
+        hull_position: Vec3,
+        wheel_radii: [f32; 2],
+        bulk_health_factor: f32,
+    ) -> Option<Self> {
 
         let [min, max] = modules.iter()
-            .filter(|module| module.part == part && module.kind.is_track())
-            .map(|module| module.bounds)
+            .filter(|module| module.kind.is_track() && module.kind.is_outer_track() == outer)
+            .filter_map(|module| match module.part {
+                VehiclePart::Chassis |
+                VehiclePart::OuterTracks => Some(module.bounds),
+                VehiclePart::Hull => Some(module.bounds.map(|corner| corner + hull_position)),
+                VehiclePart::Turret |
+                VehiclePart::Gun => None,
+            })
             .reduce(|[min, max], [other_min, other_max]| [min.min(other_min), max.max(other_max)])?;
 
         let [front_radius, rear_radius] = wheel_radii;
@@ -93,7 +106,7 @@ impl TrackZones {
 
     }
 
-    /// The share of its damage that a track takes from a shell meeting it at `point`, in the chassis' frame.
+    /// The share of its damage that a track takes from a shell meeting it at `point`, in the vehicle's frame.
     pub fn damage_factor(&self, point: Vec3) -> f32 {
         if point.z <= self.rear_end || point.z >= self.front_start { 1.0 } else { 1.0 / self.bulk_health_factor }
     }
@@ -145,13 +158,23 @@ mod tests {
             part: VehiclePart::Chassis,
             bounds: [Vec3::new(-2.0, 0.0, -3.0), Vec3::new(-1.0, 1.0, 3.0)],
         };
-        let zones = TrackZones::new(&[track], VehiclePart::Chassis, [0.5, 0.25], 3.0).unwrap();
+        let zones = TrackZones::new(&[track.clone()], false, Vec3::ZERO, [0.5, 0.25], 3.0).unwrap();
 
         for (z, factor) in [(-2.9, 1.0), (-2.5, 1.0), (-2.4, 1.0 / 3.0), (0.0, 1.0 / 3.0), (1.8, 1.0 / 3.0), (2.0, 1.0)] {
             assert_eq!(zones.damage_factor(Vec3::new(-2.0, 0.5, z)), factor, "{z}");
         }
 
-        assert_eq!(TrackZones::new(&[], VehiclePart::Chassis, [0.5, 0.25], 3.0), None);
+        assert_eq!(TrackZones::new(&[], false, Vec3::ZERO, [0.5, 0.25], 3.0), None);
+        assert_eq!(TrackZones::new(&[track.clone()], true, Vec3::ZERO, [0.5, 0.25], 3.0), None);
+
+        // Its driving wheels in its hull's model, a metre in front of the chassis' origin.
+        let hull_track = ExternalModule {
+            kind: VehicleModuleKind::LeftTrack,
+            part: VehiclePart::Hull,
+            bounds: [Vec3::new(-2.0, 0.0, -5.0), Vec3::new(-1.0, 1.0, 3.0)],
+        };
+        let zones = TrackZones::new(&[track, hull_track], false, Vec3::new(0.0, 1.0, 1.0), [0.5, 0.25], 3.0).unwrap();
+        assert!((zones.rear_end + 3.45).abs() < 1e-5 && (zones.front_start - 2.9).abs() < 1e-5, "{zones:?}");
 
     }
 

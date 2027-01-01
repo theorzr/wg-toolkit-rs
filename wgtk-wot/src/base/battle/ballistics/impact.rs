@@ -91,7 +91,7 @@ pub struct ModuleHit {
     pub kind: VehicleModuleKind,
     /// The damage it takes, before its spread.
     pub damage: f32,
-    /// Where it is met, in its part's frame.
+    /// Where it is met: in its vehicle's frame for a track, whichever part has it, else in its part's.
     pub point: Vec3,
     /// Whether the shell's explosion reached it, the shell not meeting it itself.
     pub by_explosion: bool,
@@ -318,14 +318,15 @@ fn shell_module_hits(
             continue;
         }
 
+        let point = module_point(transforms, kind, hit);
         let damage =
             if kind.is_track() {
-                shot_def.damage_at(distance) * track_damage_factor(collision, hit)
+                shot_def.damage_at(distance) * track_damage_factor(collision, kind, point)
             } else {
                 module_damage
             };
 
-        met.push((hit.distance, ModuleHit { kind, damage, point: hit.local_point, by_explosion: false }));
+        met.push((hit.distance, ModuleHit { kind, damage, point, by_explosion: false }));
 
     }
 
@@ -434,9 +435,10 @@ fn explosion_module_hits(
         let Some((absorbed, reached)) = absorbed else { continue };
 
         let full_damage = if kind.is_track() { shot_def.damage_near } else { shot_def.module_damage_near };
-        let damage = (explosion_damage(shot_def, full_damage, distance) - absorbed) * track_damage_factor(collision, &reached);
+        let point = module_point(transforms, kind, &reached);
+        let damage = (explosion_damage(shot_def, full_damage, distance) - absorbed) * track_damage_factor(collision, kind, point);
         if damage > 0.0 {
-            module_hits.push(ModuleHit { kind, damage, point: reached.local_point, by_explosion: true });
+            module_hits.push(ModuleHit { kind, damage, point, by_explosion: true });
         }
 
     }
@@ -481,10 +483,21 @@ fn absorbed_damage(
 
 }
 
-/// The share of its damage that a track of a vehicle takes from a shell that this hit is of, see
-/// [`TrackZones`](crate::res::external::TrackZones).
-fn track_damage_factor(collision: &VehicleCollision, hit: &VehicleIntersection) -> f32 {
-    collision.track_zones(hit.part).map_or(1.0, |zones| zones.damage_factor(hit.local_point))
+/// Where this hit is on a module of this kind, see [`ModuleHit::point`], its vehicle placed in the world by
+/// `transforms`: its chassis is where the vehicle is.
+fn module_point(transforms: &[Affine3A; 4], kind: VehicleModuleKind, hit: &VehicleIntersection) -> Vec3 {
+    if kind.is_track() {
+        let point = transforms[hit.part.transform_index()].transform_point3(hit.local_point);
+        transforms[VehiclePart::Chassis as usize].inverse().transform_point3(point)
+    } else {
+        hit.local_point
+    }
+}
+
+/// The share of its damage that a module of a vehicle takes from a shell meeting it at `point`, in the vehicle's frame:
+/// less for a track off its ends, see [`TrackZones`](crate::res::external::TrackZones).
+fn track_damage_factor(collision: &VehicleCollision, kind: VehicleModuleKind, point: Vec3) -> f32 {
+    collision.track_zones(kind).map_or(1.0, |zones| zones.damage_factor(point))
 }
 
 /// The module of a vehicle that this hit is on, if one.
@@ -967,6 +980,43 @@ mod tests {
         let [module_hit] = tracks[..] else { panic!("{tracks:?}") };
         assert_eq!(module_hit.kind, VehicleModuleKind::RightTrack);
         assert!((1.0..he.damage_near / 2.0).contains(&module_hit.damage), "{module_hit:?}");
+
+    }
+
+    /// With the game's `res` directory in `WGT_RES_PATH`: a Chieftain's AP shell across the right track of a STK-2, whose
+    /// driving wheels are in its hull's model and its road wheels in its chassis', damages it in full on the former, by a
+    /// third on the first and last of the latter, and on the top of the track.
+    #[test]
+    fn real_split_track_hits() {
+
+        let Ok(res) = std::env::var("WGT_RES_PATH") else { return };
+        let fs = ResFilesystem::new(res).unwrap();
+        let chieftain = VehicleDef::load(&fs, "uk", "GB98_T95_FV4201_Chieftain").unwrap();
+        let stk_2 = VehicleDef::load(&fs, "japan", "J52_STK_2").unwrap();
+        let transforms = placed(&stk_2);
+        let ap = &chieftain.shot_defs[0];
+
+        for (y, z, factor) in [
+            (0.9, 3.93, 1.0),
+            (0.88, -3.47, 1.0),
+            (0.45, 2.73, 1.0 / 3.0),
+            (0.45, -2.73, 1.0 / 3.0),
+            (1.2, 0.0, 1.0 / 3.0),
+        ] {
+
+            let from = Vec3::new(50.0, y, z);
+            let to = Vec3::new(-50.0, y, z);
+            let first = stk_2.collision.first_hit(&transforms, from, to).unwrap();
+            let point = from.lerp(to, first.fraction);
+            let mut rng = StdRng::seed_from_u64(1);
+            let impact = ShellImpact::new(ap, 50.0, 1.0, point, to - from, &stk_2.collision, &transforms, &mut rng).unwrap();
+
+            let module_hit = impact.module_hits[0];
+            assert_eq!(module_hit.kind, VehicleModuleKind::RightTrack, "{y} {z}");
+            assert_eq!(module_hit.damage, ap.damage_at(50.0) * factor, "{y} {z}");
+            assert!((module_hit.point.y - y).abs() < 1e-3 && (module_hit.point.z - z).abs() < 1e-3, "{module_hit:?}");
+
+        }
 
     }
 

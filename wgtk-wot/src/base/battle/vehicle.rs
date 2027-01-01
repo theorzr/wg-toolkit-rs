@@ -1061,8 +1061,9 @@ impl Vehicle {
 
                 debug::cuboid(DebugChannel::Modules, transform, module.bounds, color);
                 debug::text(DebugChannel::Modules, transform.transform_point3((min + max) / 2.0), name, color);
-                if module.kind.is_track() && let Some(zones) = self.collision.track_zones(module.part) {
-                    for z in [zones.rear_end, zones.front_start] {
+                if let Some(zones) = self.collision.track_zones(module.kind) {
+                    let part_z = if module.part == VehiclePart::Hull { self.collision.hull_position.z } else { 0.0 };
+                    for z in [zones.rear_end - part_z, zones.front_start - part_z] {
                         if (min.z..max.z).contains(&z) {
                             debug::cross_section(DebugChannel::Modules, transform, module.bounds, z, color);
                         }

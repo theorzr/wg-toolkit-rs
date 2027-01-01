@@ -11,6 +11,7 @@ use wgtk::havok::collision::Collision;
 use wgtk::res::fs::ResFilesystem;
 
 use super::external::{ExternalModule, TrackZones};
+use super::module::VehicleModuleKind;
 use super::internal::InternalModule;
 
 
@@ -224,14 +225,14 @@ impl VehicleCollision {
         }
     }
 
-    /// Where the tracks of this part take the most damage, if it has some.
-    pub fn track_zones(&self, part: VehiclePart) -> Option<&TrackZones> {
-        match part {
-            VehiclePart::Chassis => self.track_zones.as_ref(),
-            VehiclePart::OuterTracks => self.outer_track_zones.as_ref(),
-            VehiclePart::Hull |
-            VehiclePart::Turret |
-            VehiclePart::Gun => None,
+    /// Where the tracks of this kind take the most damage, if it is a track that it has.
+    pub fn track_zones(&self, kind: VehicleModuleKind) -> Option<&TrackZones> {
+        if kind.is_outer_track() {
+            self.outer_track_zones.as_ref()
+        } else if kind.is_track() {
+            self.track_zones.as_ref()
+        } else {
+            None
         }
     }
 

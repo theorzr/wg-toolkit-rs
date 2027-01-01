@@ -1,7 +1,7 @@
 //! A player in a battle, see [`Avatar`].
 
 use rsa::rand_core::{OsRng, RngCore};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 use glam::Vec3;
 
 use wgtk::app::entity::{BaseMethod, CellMethod, ClientMethod, EntityId, EntityRef, Method, Property};
@@ -88,6 +88,8 @@ impl Entity for Avatar {
             .on(Self::BIND_TO_VEHICLE, Self::bind_to_vehicle)
             .on(Self::MOVE_TO, Self::move_free_camera)
             .on(Self::SET_DUAL_GUN_CHARGER, Self::charge_volley)
+            .on(Self::SWITCH_OBSERVER_FPV, Self::switch_observer_view)
+            .on(Self::SET_SEND_KILL_CAM_SIMULATION_DATA, Self::choose_kill_cam)
             .property(Self::OWN_VEHICLE_AUX_PHYSICS_DATA)
             .property(Self::OWN_VEHICLE_GEAR)
             .property(Self::OWN_VEHICLE_HULL_AIMING_PITCH_PACKED)
@@ -203,6 +205,11 @@ impl Avatar {
     /// Charge its vehicle's dual gun's volley, or stop charging it, as a
     /// `DUALGUN_CHARGER_ACTION_TYPE`: answered with `dualGunStatus`.
     pub const SET_DUAL_GUN_CHARGER: CellMethod<Self, (u8,)> = Method::cell("setDualGunCharger");
+    /// Observe through the eyes of the player of a vehicle, or stop doing so, as its client asks when it
+    /// enters its battle.
+    pub const SWITCH_OBSERVER_FPV: CellMethod<Self, (bool, EntityId)> = Method::cell("switchObserverFPV");
+    /// Whether its player's settings want the kill cam, for the server to send its data.
+    pub const SET_SEND_KILL_CAM_SIMULATION_DATA: CellMethod<Self, (bool,)> = Method::cell("setSendKillCamSimulationData");
     /// What the client aims from, so it must turn with the hull, and the engine's
     /// RPM.
     pub const OWN_VEHICLE_AUX_PHYSICS_DATA: Property<Self, u64> = Property::new("ownVehicleAuxPhysicsData");
@@ -501,6 +508,19 @@ impl Avatar {
     /// Its client charges its dual gun's volley, or stops charging it.
     fn charge_volley(&mut self, ctx: &mut Ctx<Self>, action: u8) {
         self.with_battle(ctx, |battle, ctx, avatar| battle.charge_volley(ctx, avatar, action));
+    }
+
+    /// Its client observes through the eyes of a player, which it is refused, or stops doing so, which
+    /// changes nothing.
+    fn switch_observer_view(&mut self, ctx: &mut Ctx<Self>, is_first_person: bool, vehicle_id: EntityId) {
+        if is_first_person {
+            info!(avatar = %ctx.me(), %vehicle_id, "Refused to observe through a player's eyes: no observers");
+        }
+    }
+
+    /// Its client wants the kill cam or not: there is none, whatever it wants.
+    fn choose_kill_cam(&mut self, ctx: &mut Ctx<Self>, is_wanted: bool) {
+        debug!(avatar = %ctx.me(), "Ignored the choice of the kill cam: {is_wanted}");
     }
 
     /// Have its battle do this for it.

@@ -3508,18 +3508,19 @@ fn read_collision(
         .chain(outer_tracks.as_ref().map(|model| (VehiclePart::OuterTracks, model)))
         .flat_map(|(part, model)| ExternalModule::of_model(part, model))
         .collect::<Vec<_>>();
+    let hull_position = chassis.and_then(|chassis| chassis.get_child_vec3("hullPosition"))
+        .ok_or_else(|| invalid(format!("{name} has no hull position")))?;
     let track_zones = chassis.and_then(|chassis| {
-        read_track_zones(chassis, VehiclePart::Chassis, &external_modules)
+        read_track_zones(chassis, false, hull_position, &external_modules)
     });
     let outer_track_zones = chassis.and_then(|chassis| {
-        read_track_zones(chassis, VehiclePart::OuterTracks, &external_modules)
+        read_track_zones(chassis, true, hull_position, &external_modules)
     });
 
     Ok(Arc::new(VehicleCollision {
         parts: models.try_into().unwrap(),
         outer_tracks,
-        hull_position: chassis.and_then(|chassis| chassis.get_child_vec3("hullPosition"))
-            .ok_or_else(|| invalid(format!("{name} has no hull position")))?,
+        hull_position,
         internal_modules: InternalModule::of_vehicle(nation, name, turret_name),
         external_modules,
         track_zones,
@@ -3580,16 +3581,21 @@ fn track_pair_section<'a>(chassis: &'a Element, name: &str, pair_index: i64) -> 
         .find(|section| section.get_child_integer("trackPairIdx") == Some(pair_index))
 }
 
-/// Where the tracks of a chassis that are of this part, among its vehicle's modules, take the most damage: around its
-/// `drivingWheels`, the names of the front one and of the rear one. None if it has none.
-fn read_track_zones(chassis: &Element, part: VehiclePart, external_modules: &[ExternalModule]) -> Option<TrackZones> {
+/// Where the tracks of a chassis, its outer ones or the others, take the most damage, among the modules of its vehicle
+/// with its hull there: around its `drivingWheels`, the names of the front one and of the rear one. None if it has none.
+fn read_track_zones(
+    chassis: &Element,
+    outer: bool,
+    hull_position: Vec3,
+    external_modules: &[ExternalModule],
+) -> Option<TrackZones> {
 
     let mut wheel_names = chassis.get_child_string("drivingWheels")?.split_whitespace();
     let front_radius = wheel_radius(chassis, wheel_names.next()?)?;
     let rear_radius = wheel_radius(chassis, wheel_names.next()?)?;
     let bulk_health_factor = floats(chassis.get_child("bulkHealthFactor")?)?.first().copied()?;
 
-    TrackZones::new(external_modules, part, [front_radius, rear_radius], bulk_health_factor)
+    TrackZones::new(external_modules, outer, hull_position, [front_radius, rear_radius], bulk_health_factor)
 
 }
 
