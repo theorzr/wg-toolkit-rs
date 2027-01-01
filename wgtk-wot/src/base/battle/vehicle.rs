@@ -2094,6 +2094,7 @@ impl Vehicle {
             point: impact.hit.local_point,
             by_explosion: false,
         };
+        
         if shot.decisive && impact.is_pierced() && (self.health as f32) < impact.damage {
             damages.push((&decisive_hit, decisive_hit.damage));
             if debugging {
@@ -2107,6 +2108,7 @@ impl Vehicle {
             burning_module: None,
             trace,
         };
+
         for (module_hit, damage) in damages {
 
             let kind = module_hit.kind;

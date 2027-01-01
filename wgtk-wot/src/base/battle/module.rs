@@ -1,5 +1,5 @@
 //! A vehicle's modules that shells damage, see [`VehicleModules`]: its tracks, its gun, its optics, its engine, its
-//! ammunition racks and its fuel tanks.
+//! ammunition racks, its fuel tanks and its radio.
 //!
 //! ```text
 //!   state      its health                      then
@@ -16,6 +16,7 @@
 //!   engine          less powerful          doesn't move
 //!   ammo rack       reloads slower         explodes, destroying it, or reloads slower if it has no shell left
 //!   fuel tanks      as whole               burns, see the `fire` module
+//!   radio           as whole               as whole, signals reaching any distance
 //! ```
 //!
 //! An engine may have its vehicle burn each time a shell damages it.

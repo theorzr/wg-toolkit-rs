@@ -574,17 +574,17 @@ pub struct VehicleModulesDef {
 
 impl VehicleModulesDef {
 
-    /// Read that of a vehicle's default chassis, turret, gun, engine and fuel tank, with the common `materials`, its
-    /// engine catching fire from a damage of `engine_fire_damage` on. The engine and the fuel tank are each by its
-    /// sections, the vehicle's own first, then the one its nation's vehicles share.
+    /// Read that of a vehicle's default chassis, turret, gun, engine, fuel tank and radio, with the common `materials`,
+    /// its engine catching fire from a damage of `engine_fire_damage` on.
     fn read(
         materials: &Element,
         vehicle: &Element,
         chassis: Option<&Element>,
         turret: &Element,
         gun: &GunSections,
-        engine: [Option<&Element>; 2],
-        fuel_tank: [Option<&Element>; 2],
+        engine: &DefaultModule,
+        fuel_tank: &DefaultModule,
+        radio: &DefaultModule,
         engine_fire_damage: f32,
     ) -> Self {
 
@@ -601,12 +601,9 @@ impl VehicleModulesDef {
         let optics_def = ModuleHealthDef::read_device(materials, "surveyingDevice", turret.get_child_element("armor"), |key| {
             optics?.get_child_float(key)
         });
-        let engine_def = ModuleHealthDef::read_device(materials, "engine", hull_armor, |key| {
-            engine.into_iter().flatten().find_map(|engine| engine.get_child_float(key))
-        });
-        let fuel_tank_def = ModuleHealthDef::read_device(materials, "fuelTank", hull_armor, |key| {
-            fuel_tank.into_iter().flatten().find_map(|fuel_tank| fuel_tank.get_child_float(key))
-        });
+        let engine_def = ModuleHealthDef::read_device(materials, "engine", hull_armor, |key| engine.float(key));
+        let fuel_tank_def = ModuleHealthDef::read_device(materials, "fuelTank", hull_armor, |key| fuel_tank.float(key));
+        let radio_def = ModuleHealthDef::read_device(materials, "radio", hull_armor, |key| radio.float(key));
         let ammo_bay_def = ModuleHealthDef::read_device(materials, "ammoBay", hull_armor, |key| {
             ammo_bay?.get_child_float(key)
         });
@@ -621,6 +618,7 @@ impl VehicleModulesDef {
             (VehicleModuleKind::Engine, engine_def),
             (VehicleModuleKind::AmmoBay, ammo_bay_def),
             (VehicleModuleKind::FuelTank, fuel_tank_def),
+            (VehicleModuleKind::Radio, radio_def),
         ];
 
         Self {
@@ -630,10 +628,7 @@ impl VehicleModulesDef {
             damaged_gun_dispersion_factor: gun.value(&["shotDispersionFactors", "whileGunDamaged"])
                 .and_then(pxml::Value::as_float)
                 .unwrap_or(1.0),
-            engine_fire_chance: engine.into_iter()
-                .flatten()
-                .find_map(|engine| engine.get_child_float("fireStartingChance"))
-                .unwrap_or(0.0),
+            engine_fire_chance: engine.float("fireStartingChance").unwrap_or(0.0),
             engine_fire_damage,
         }
 
@@ -2704,18 +2699,9 @@ impl VehicleDef {
             .and_then(|(_, chassis)| chassis.as_element());
         let materials = common.get_child_element("materials")
             .ok_or_else(|| invalid("no common materials".to_string()))?;
-        let (engine_name, own_engine) = named_default_module(name, &vehicle, "engines")?;
-        let engines = read_components(fs, &dir, "engines")?;
-        let shared_engine = engines.get_child_element("shared")
-            .and_then(|shared| shared.get_child_element(engine_name));
-        let engine = [own_engine.as_element(), shared_engine];
-
-        let (fuel_tank_name, own_fuel_tank) = named_default_module(name, &vehicle, "fuelTanks")?;
-        let fuel_tanks = read_components(fs, &dir, "fuelTanks")?;
-        let shared_fuel_tank = fuel_tanks.get_child_element("shared")
-            .and_then(|shared| shared.get_child_element(fuel_tank_name));
-        let fuel_tank = [own_fuel_tank.as_element(), shared_fuel_tank];
-
+        let engine = DefaultModule::read(fs, &dir, name, &vehicle, "engines")?;
+        let fuel_tank = DefaultModule::read(fs, &dir, name, &vehicle, "fuelTanks")?;
+        let radio = DefaultModule::read(fs, &dir, name, &vehicle, "radios")?;
         let engine_fire_damage = common
             .get_child_value_at(&["miscParams", "minFireStartingDamage"])
             .and_then(pxml::Value::as_float)
@@ -2727,8 +2713,9 @@ impl VehicleDef {
             chassis,
             turret,
             &gun,
-            engine,
-            fuel_tank,
+            &engine,
+            &fuel_tank,
+            &radio,
             engine_fire_damage,
         );
 
@@ -3439,6 +3426,37 @@ impl<'a> GunSections<'a> {
 
         Ok(Some((count, if count > 1 { 60.0 / rate } else { 0.0 })))
 
+    }
+
+}
+
+/// The default module of a vehicle of some kind, as its definitions give it: the vehicle's own section for it, which may
+/// set some of its values, over that of the module which its nation's vehicles share.
+struct DefaultModule<'a> {
+    /// Its name.
+    name: &'a str,
+    /// The vehicle's own section for it, if it has one.
+    own: Option<&'a Element>,
+    /// The nation's components of its kind, which the shared one is in.
+    components: Box<Element>,
+}
+
+impl<'a> DefaultModule<'a> {
+
+    /// Read that of the vehicle `vehicle_name`, of this kind, its section's name, its nation's definitions in `dir`.
+    fn read(fs: &ResFilesystem, dir: &str, vehicle_name: &str, vehicle: &'a Element, kind: &str) -> io::Result<Self> {
+        let (name, own) = named_default_module(vehicle_name, vehicle, kind)?;
+        Ok(Self {
+            name,
+            own: own.as_element(),
+            components: read_components(fs, dir, kind)?,
+        })
+    }
+
+    /// Its number of this name: the vehicle's own, else the shared one's.
+    fn float(&self, key: &str) -> Option<f32> {
+        self.own.and_then(|own| own.get_child_float(key))
+            .or_else(|| self.components.get_child_element("shared")?.get_child_element(self.name)?.get_child_float(key))
     }
 
 }
@@ -4364,10 +4382,12 @@ mod tests {
         assert_eq!(health_def(&chieftain, VehicleModuleKind::Engine).unwrap().hit_chance, 0.45);
         assert_eq!(chieftain.modules_def.damaged_gun_dispersion_factor, 2.0);
 
-        // Its fuel tank in its nation's too, and how its engine catches fire.
+        // Its fuel tank and its radio in its nation's too, and how its engine catches fire.
         let fuel_tank_def = health_def(&chieftain, VehicleModuleKind::FuelTank).unwrap();
         assert_eq!((fuel_tank_def.max_health, fuel_tank_def.repaired_health), (200.0, 70.0));
         assert_eq!((fuel_tank_def.hit_chance, fuel_tank_def.stops_shell), (0.45, true));
+        let radio_def = health_def(&chieftain, VehicleModuleKind::Radio).unwrap();
+        assert_eq!((radio_def.max_health, radio_def.repaired_health, radio_def.hit_chance), (180.0, 108.0, 0.45));
         assert_eq!((chieftain.modules_def.engine_fire_chance, chieftain.modules_def.engine_fire_damage), (0.1, 21.0));
 
         // The ends of its tracks, 7.2 m long, around its wheels of 0.32 m and 0.34 m, and those of the Projet Louis,
