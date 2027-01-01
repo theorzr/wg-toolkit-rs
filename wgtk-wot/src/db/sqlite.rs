@@ -11,8 +11,8 @@ use rusqlite::types::{FromSql, Type};
 use wgtk::app::db::{sqlite_error, AccountId, SqliteDatabase, SqliteOpenError};
 
 use crate::base::{
-    ClientSettingChanges, ClientSettings, Contact, ContactKind, ContactPresence, ContactRefusal, DeliveredVehicle, Garage,
-    GarageVehicle, Money, ShellRefill, CONTACTS_MAX,
+    ClientSettingChanges, ClientSettings, ConsumableSupply, Contact, ContactKind, ContactPresence, ContactRefusal,
+    DeliveredVehicle, Garage, GarageVehicle, Money, VehicleConsumable, VehicleRefill, CONTACTS_MAX,
 };
 use crate::res::item_descr::{DescrError, IntCompactDescr};
 
@@ -72,14 +72,26 @@ impl WotDatabase for SqliteDatabase {
         self.write(|transaction| buy_vehicle(transaction, account_id, vehicle_id, delivered, price).map_err(sqlite_error))
     }
 
-    fn garage_refill(&self, account_id: AccountId, refill: &ShellRefill, price: Money) -> io::Result<()> {
+    fn garage_refill(&self, account_id: AccountId, refill: &VehicleRefill, price: Money) -> io::Result<()> {
         self.write(|transaction| refill_vehicle(transaction, account_id, refill, price).map_err(sqlite_error))
     }
 
-    fn garage_change_money(&self, account_id: AccountId, change: Money) -> io::Result<()> {
-        self.write(|transaction| {
-            pay(transaction, account_id.0 as i64, -change).map_err(sqlite_error)
-        })
+    fn garage_use_consumable(
+        &self,
+        account_id: AccountId,
+        vehicle_id: i64,
+        descr: IntCompactDescr,
+        price: Money,
+    ) -> io::Result<ConsumableSupply> {
+        self.write(|transaction| use_consumable(transaction, account_id, vehicle_id, descr, price).map_err(sqlite_error))
+    }
+
+    fn garage_money(&self, account_id: AccountId) -> io::Result<Money> {
+        self.write(|transaction| read_money(transaction, account_id).map_err(sqlite_error))
+    }
+
+    fn garage_give_money(&self, account_id: AccountId, given: Money) -> io::Result<Money> {
+        self.write(|transaction| give_money(transaction, account_id, given).map_err(sqlite_error))
     }
 
     fn contacts(&self, account_id: AccountId) -> io::Result<Vec<Contact>> {
@@ -143,15 +155,8 @@ fn change_settings(transaction: &Transaction<'_>, account_id: AccountId, changes
 /// See [`WotDatabase::garage`].
 fn read_garage(transaction: &Transaction<'_>, account_id: AccountId) -> rusqlite::Result<Garage> {
 
+    let money = read_money(transaction, account_id)?;
     let account_id = account_id.0 as i64;
-
-    transaction
-        .prepare_cached("INSERT INTO garages (account_id) VALUES (?1) ON CONFLICT (account_id) DO NOTHING")?
-        .execute([account_id])?;
-
-    let money = transaction
-        .prepare_cached("SELECT credits, gold FROM garages WHERE account_id = ?1")?
-        .query_row([account_id], |row| Ok(Money { credits: row.get(0)?, gold: row.get(1)? }))?;
 
     let mut vehicles = transaction
         .prepare_cached("SELECT id, descr, crew_places FROM vehicles WHERE account_id = ?1")?
@@ -160,6 +165,7 @@ fn read_garage(transaction: &Transaction<'_>, account_id: AccountId) -> rusqlite
                 descr: descr::<Vec<u8>, _>(row, 1)?,
                 crew: vec![None; row.get(2)?],
                 shells: Vec::new(),
+                consumables: Vec::new(),
             };
             Ok((row.get(0)?, vehicle))
         })?
@@ -178,6 +184,24 @@ fn read_garage(transaction: &Transaction<'_>, account_id: AccountId) -> rusqlite
             }
         } else {
             depot_shells.insert(shell_descr, count);
+        }
+    }
+
+    let mut depot_consumables = HashMap::new();
+    let mut consumables = transaction.prepare_cached(
+        "SELECT descr, count, vehicle_id, place FROM consumables WHERE account_id = ?1 ORDER BY vehicle_id, place",
+    )?;
+    let mut rows = consumables.query([account_id])?;
+    while let Some(row) = rows.next()? {
+        let consumable_descr = descr::<i64, _>(row, 0)?;
+        let count = row.get(1)?;
+        if let Some(vehicle_id) = row.get::<_, Option<i64>>(2)? {
+            if let Some(vehicle) = vehicles.get_mut(&vehicle_id) {
+                vehicle.consumables.resize(row.get(3)?, None);
+                vehicle.consumables.push(Some(VehicleConsumable { descr: consumable_descr, carried: count > 0 }));
+            }
+        } else {
+            depot_consumables.insert(consumable_descr, count);
         }
     }
 
@@ -200,7 +224,27 @@ fn read_garage(transaction: &Transaction<'_>, account_id: AccountId) -> rusqlite
         vehicles,
         tankmen,
         depot_shells,
+        depot_consumables,
     })
+
+}
+
+/// See [`WotDatabase::garage_money`].
+fn read_money(transaction: &Transaction<'_>, account_id: AccountId) -> rusqlite::Result<Money> {
+
+    let account_id = account_id.0 as i64;
+    transaction
+        .prepare_cached("INSERT INTO garages (account_id) VALUES (?1) ON CONFLICT (account_id) DO NOTHING")?
+        .execute([account_id])?;
+
+    transaction
+        .prepare_cached("SELECT credits, gold, bonds, free_xp FROM garages WHERE account_id = ?1")?
+        .query_row([account_id], |row| Ok(Money {
+            credits: row.get(0)?,
+            gold: row.get(1)?,
+            bonds: row.get(2)?,
+            free_xp: row.get(3)?,
+        }))
 
 }
 
@@ -229,6 +273,7 @@ fn buy_vehicle(
     )?;
 
     insert_vehicle_shells(transaction, account_id, vehicle_id, &vehicle.shells)?;
+    insert_vehicle_consumables(transaction, account_id, vehicle_id, &vehicle.consumables)?;
 
     for (tankman_id, descr) in &delivered.tankmen {
         let place = vehicle.crew.iter().position(|&id| id == Some(*tankman_id));
@@ -245,10 +290,19 @@ fn buy_vehicle(
 /// Take this price from the money of this account.
 fn pay(transaction: &Transaction<'_>, account_id: i64, price: Money) -> rusqlite::Result<()> {
     transaction.execute(
-        "UPDATE garages SET credits = credits - ?2, gold = gold - ?3 WHERE account_id = ?1",
-        params![account_id, price.credits, price.gold],
+        "UPDATE garages SET credits = credits - ?2, gold = gold - ?3, bonds = bonds - ?4, free_xp = free_xp - ?5
+        WHERE account_id = ?1",
+        params![account_id, price.credits, price.gold, price.bonds, price.free_xp],
     )?;
     Ok(())
+}
+
+/// See [`WotDatabase::garage_give_money`].
+fn give_money(transaction: &Transaction<'_>, account_id: AccountId, given: Money) -> rusqlite::Result<Money> {
+    let money = read_money(transaction, account_id)?;
+    let money_after = money.with_given(given);
+    pay(transaction, account_id.0 as i64, money - money_after)?;
+    Ok(money_after)
 }
 
 /// Add the shells of a vehicle of this account, which has none there yet.
@@ -270,35 +324,130 @@ fn insert_vehicle_shells(
 
 }
 
+/// Add the consumables of a vehicle of this account, which has none there yet.
+fn insert_vehicle_consumables(
+    transaction: &Transaction<'_>,
+    account_id: i64,
+    vehicle_id: i64,
+    consumables: &[Option<VehicleConsumable>],
+) -> rusqlite::Result<()> {
+
+    for (place, consumable) in consumables.iter().enumerate() {
+        if let Some(consumable) = consumable {
+            transaction.execute(
+                "INSERT INTO consumables (account_id, descr, count, vehicle_id, place) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![account_id, consumable.descr.to_int(), consumable.carried, vehicle_id, place as i64],
+            )?;
+        }
+    }
+
+    Ok(())
+
+}
+
 /// See [`WotDatabase::garage_refill`].
-fn refill_vehicle(transaction: &Transaction<'_>, account_id: AccountId, refill: &ShellRefill, price: Money) -> rusqlite::Result<()> {
+fn refill_vehicle(transaction: &Transaction<'_>, account_id: AccountId, refill: &VehicleRefill, price: Money) -> rusqlite::Result<()> {
 
     let account_id = account_id.0 as i64;
     pay(transaction, account_id, price)?;
 
-    transaction.execute(
-        "DELETE FROM shells WHERE account_id = ?1 AND vehicle_id = ?2",
-        params![account_id, refill.vehicle_id],
-    )?;
-    insert_vehicle_shells(transaction, account_id, refill.vehicle_id, &refill.shells)?;
+    if let Some(shells) = &refill.shells {
+        transaction.execute(
+            "DELETE FROM shells WHERE account_id = ?1 AND vehicle_id = ?2",
+            params![account_id, refill.vehicle_id],
+        )?;
+        insert_vehicle_shells(transaction, account_id, refill.vehicle_id, &shells.shells)?;
+        change_depot(transaction, account_id, "shells", &shells.depot_shells)?;
+    }
 
-    for &(shell_descr, count) in &refill.depot_shells {
+    if let Some(consumables) = &refill.consumables {
+        transaction.execute(
+            "DELETE FROM consumables WHERE account_id = ?1 AND vehicle_id = ?2",
+            params![account_id, refill.vehicle_id],
+        )?;
+        insert_vehicle_consumables(transaction, account_id, refill.vehicle_id, &consumables.consumables)?;
+        change_depot(transaction, account_id, "consumables", &consumables.depot_consumables)?;
+    }
+
+    Ok(())
+
+}
+
+/// Have so many of each of these items in the depot of this account, in this table, `shells` or `consumables`.
+fn change_depot(
+    transaction: &Transaction<'_>,
+    account_id: i64,
+    table: &str,
+    counts: &[(IntCompactDescr, u32)],
+) -> rusqlite::Result<()> {
+
+    for &(descr, count) in counts {
 
         transaction.execute(
-            "DELETE FROM shells WHERE account_id = ?1 AND descr = ?2 AND vehicle_id IS NULL",
-            params![account_id, shell_descr.to_int()],
+            &format!("DELETE FROM {table} WHERE account_id = ?1 AND descr = ?2 AND vehicle_id IS NULL"),
+            params![account_id, descr.to_int()],
         )?;
 
         if count > 0 {
             transaction.execute(
-                "INSERT INTO shells (account_id, descr, count) VALUES (?1, ?2, ?3)",
-                params![account_id, shell_descr.to_int(), count],
+                &format!("INSERT INTO {table} (account_id, descr, count) VALUES (?1, ?2, ?3)"),
+                params![account_id, descr.to_int(), count],
             )?;
         }
 
     }
 
     Ok(())
+
+}
+
+/// See [`WotDatabase::garage_use_consumable`].
+fn use_consumable(
+    transaction: &Transaction<'_>,
+    account_id: AccountId,
+    vehicle_id: i64,
+    descr: IntCompactDescr,
+    price: Money,
+) -> rusqlite::Result<ConsumableSupply> {
+
+    let account_id = account_id.0 as i64;
+    let used = transaction.execute(
+        "UPDATE consumables SET count = 0 WHERE account_id = ?1 AND vehicle_id = ?2 AND descr = ?3 AND count > 0",
+        params![account_id, vehicle_id, descr.to_int()],
+    )?;
+    if used == 0 {
+        return Ok(ConsumableSupply::Missing);
+    }
+
+    let from_depot = transaction.execute(
+        "UPDATE consumables SET count = count - 1 WHERE account_id = ?1 AND descr = ?2 AND vehicle_id IS NULL AND count > 0",
+        params![account_id, descr.to_int()],
+    )?;
+
+    let supply =
+        if from_depot > 0 {
+            transaction.execute(
+                "DELETE FROM consumables WHERE account_id = ?1 AND vehicle_id IS NULL AND count = 0",
+                params![account_id],
+            )?;
+            ConsumableSupply::Depot
+        } else {
+            let bought = transaction.execute(
+                "UPDATE garages SET credits = credits - ?2, gold = gold - ?3, bonds = bonds - ?4, free_xp = free_xp - ?5
+                WHERE account_id = ?1 AND credits >= ?2 AND gold >= ?3 AND bonds >= ?4 AND free_xp >= ?5",
+                params![account_id, price.credits, price.gold, price.bonds, price.free_xp],
+            )?;
+            if bought == 0 {
+                return Ok(ConsumableSupply::Missing);
+            }
+            ConsumableSupply::Bought
+        };
+
+    transaction.execute(
+        "UPDATE consumables SET count = 1 WHERE account_id = ?1 AND vehicle_id = ?2 AND descr = ?3",
+        params![account_id, vehicle_id, descr.to_int()],
+    )?;
+    Ok(supply)
 
 }
 
@@ -488,16 +637,16 @@ mod tests {
         let database = open(Path::new(":memory:")).unwrap();
         database.account_create("Theo", "hash", None).unwrap().unwrap();
         let mut garage = database.garage(AccountId(1)).unwrap();
-        assert_eq!(garage, Garage { money: garage.money, ..Garage::default() });
+        assert_eq!(garage, Garage { money: Money::of_credits(10_000), ..Garage::default() });
 
-        let price = Money { credits: 6_100_000, gold: 200 };
+        let price = Money::of_credits(6_100);
         let first = DeliveredVehicle::sample(1);
         database.garage_buy_vehicle(AccountId(1), garage.buy(first.clone(), price), &first, price).unwrap();
         let second = DeliveredVehicle::sample(garage.next_tankman_id());
         database.garage_buy_vehicle(AccountId(1), garage.buy(second.clone(), Money::default()), &second, Money::default()).unwrap();
         assert_eq!(database.garage(AccountId(1)).unwrap(), garage);
 
-        let too_much = Money { credits: 0, gold: garage.money.gold + 1 };
+        let too_much = Money::of_gold(garage.money.gold + 1);
         let third = DeliveredVehicle::sample(100);
         assert!(database.garage_buy_vehicle(AccountId(1), 3, &third, too_much).is_err());
         assert_eq!(database.garage(AccountId(1)).unwrap(), garage);
@@ -518,37 +667,94 @@ mod tests {
 
         let [(first, _), (second, _)] = delivered.vehicle.shells[..] else { panic!("not two shells") };
         for shells in [vec![(second, 12), (first, 3)], vec![(first, 20), (second, 0)]] {
-            let price = Money { credits: 700, gold: 0 };
-            let refill = garage.shell_refill(vehicle_id, shells).unwrap();
+            let price = Money::of_credits(700);
+            let refill = VehicleRefill {
+                vehicle_id,
+                shells: garage.shell_refill(vehicle_id, shells),
+                consumables: None,
+            };
             garage.refill(&refill, price);
             database.garage_refill(AccountId(1), &refill, price).unwrap();
             assert_eq!(database.garage(AccountId(1)).unwrap(), garage);
         }
 
-        let too_much = Money { credits: garage.money.credits + 1, gold: 0 };
-        let refill = garage.shell_refill(vehicle_id, vec![(second, 25)]).unwrap();
+        let too_much = Money::of_credits(garage.money.credits + 1);
+        let refill = VehicleRefill {
+            vehicle_id,
+            shells: garage.shell_refill(vehicle_id, vec![(second, 25)]),
+            consumables: None,
+        };
         assert!(database.garage_refill(AccountId(1), &refill, too_much).is_err());
         assert_eq!(database.garage(AccountId(1)).unwrap(), garage);
 
     }
 
-    /// Money is given and taken, and never more than there is.
+    /// Consumables put in a vehicle are read back, in their places, and one used up is replaced from the depot first, then
+    /// with money, then not at all.
     #[test]
-    fn changed_money() {
+    fn used_consumables() {
 
         let database = open(Path::new(":memory:")).unwrap();
         database.account_create("Theo", "hash", None).unwrap().unwrap();
         let mut garage = database.garage(AccountId(1)).unwrap();
+        let delivered = DeliveredVehicle::sample(1);
+        let vehicle_id = garage.buy(delivered.clone(), Money::default());
+        database.garage_buy_vehicle(AccountId(1), vehicle_id, &delivered, Money::default()).unwrap();
 
-        for given in [Money { credits: 500, gold: -20 }, Money { credits: i64::MAX, gold: i64::MIN }] {
-            let change = garage.money_change(given);
-            garage.change_money(change);
-            database.garage_change_money(AccountId(1), change).unwrap();
+        let [first, second] = [1531, 1019].map(|descr| IntCompactDescr::from_int(descr).unwrap());
+        for descrs in [vec![Some(second)], vec![None, Some(first)], vec![Some(first), None, None]] {
+            let refill = VehicleRefill {
+                vehicle_id,
+                shells: None,
+                consumables: garage.consumable_refill(vehicle_id, descrs, &[]),
+            };
+            garage.refill(&refill, Money::default());
+            database.garage_refill(AccountId(1), &refill, Money::default()).unwrap();
             assert_eq!(database.garage(AccountId(1)).unwrap(), garage);
         }
+        assert_eq!(garage.depot_consumables, HashMap::from([(second, 1)]));
 
-        assert_eq!(garage.money, Money { credits: 1_000_000_000, gold: 0 });
-        assert!(database.garage_change_money(AccountId(1), Money { credits: 0, gold: -1 }).is_err());
+        // One more of the first in the depot, and money for a single other one.
+        let price = Money::of_credits(20_000);
+        garage.money = database.garage_give_money(AccountId(1), Money::of_credits(20_000)).unwrap();
+        database.connection().execute("INSERT INTO consumables (account_id, descr, count) VALUES (1, 1531, 1)", []).unwrap();
+
+        let used = |descr| database.garage_use_consumable(AccountId(1), vehicle_id, descr, price).unwrap();
+        assert_eq!(used(second), ConsumableSupply::Missing);
+        assert_eq!(used(first), ConsumableSupply::Depot);
+        assert_eq!(used(first), ConsumableSupply::Bought);
+        garage.money -= price;
+        assert_eq!(database.garage(AccountId(1)).unwrap(), garage);
+
+        assert_eq!(database.garage_use_consumable(AccountId(1), vehicle_id, first, price).unwrap(), ConsumableSupply::Missing);
+        garage.vehicles.get_mut(&vehicle_id).unwrap().consumables[0].as_mut().unwrap().carried = false;
+        assert_eq!(database.garage(AccountId(1)).unwrap(), garage);
+
+    }
+
+    /// Money is given and taken, never more than there is, to an account without a garage yet too.
+    #[test]
+    fn given_money() {
+
+        let database = open(Path::new(":memory:")).unwrap();
+        database.account_create("Theo", "hash", None).unwrap().unwrap();
+
+        for (given, expected) in [
+            (
+                Money { credits: -500, gold: 20, bonds: 7, free_xp: 8 },
+                Money { credits: 9_500, gold: 20, bonds: 7, free_xp: 8 },
+            ),
+            (
+                Money { credits: i64::MAX, gold: i64::MIN, bonds: -8, free_xp: i64::MAX },
+                Money { credits: 1_000_000_000, gold: 0, bonds: 0, free_xp: 1_000_000_000 },
+            ),
+        ] {
+            assert_eq!(database.garage_give_money(AccountId(1), given).unwrap(), expected);
+            assert_eq!(database.garage_money(AccountId(1)).unwrap(), expected);
+            assert_eq!(database.garage(AccountId(1)).unwrap().money, expected);
+        }
+
+        assert!(database.garage_give_money(AccountId(2), Money::of_gold(1)).is_err());
 
     }
 

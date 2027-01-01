@@ -7,9 +7,14 @@
 CREATE TABLE garages (
     -- The account it is of.
     account_id INTEGER PRIMARY KEY REFERENCES accounts (id) ON DELETE CASCADE,
-    -- Its money: a new account has plenty, to buy its first vehicles.
-    credits INTEGER NOT NULL DEFAULT 100000000 CHECK (credits >= 0),
-    gold INTEGER NOT NULL DEFAULT 1000000 CHECK (gold >= 0)
+    -- Its credits: a new account has a few, for its first vehicle, and none of the rest.
+    credits INTEGER NOT NULL DEFAULT 10000 CHECK (credits >= 0),
+    -- Its gold.
+    gold INTEGER NOT NULL DEFAULT 0 CHECK (gold >= 0),
+    -- Its bonds, which the game calls `crystal`.
+    bonds INTEGER NOT NULL DEFAULT 0 CHECK (bonds >= 0),
+    -- Its free experience.
+    free_xp INTEGER NOT NULL DEFAULT 0 CHECK (free_xp >= 0)
 );
 
 -- The settings each player's client keeps on the server, its `intUserSettings`.
@@ -108,3 +113,24 @@ CREATE TABLE ignores (
 
 -- Deleting an account looks for those ignoring it.
 CREATE INDEX ignores_ignored ON ignores (ignored_id);
+
+-- The consumables of each account, held by a vehicle or in the depot.
+CREATE TABLE consumables (
+    -- The account they are of.
+    account_id INTEGER NOT NULL REFERENCES accounts (id) ON DELETE CASCADE,
+    -- Its integer compact descriptor: which consumable it is.
+    descr INTEGER NOT NULL,
+    -- How many of it, one at most in a vehicle, 0 for one that it used up and its player still wants there.
+    count INTEGER NOT NULL CHECK (count >= 0),
+    -- The inventory id of the vehicle holding it, null in the depot.
+    vehicle_id INTEGER,
+    -- Its place in its vehicle, from 0, null in the depot.
+    place INTEGER,
+    UNIQUE (account_id, vehicle_id, place),
+    FOREIGN KEY (account_id, vehicle_id) REFERENCES vehicles (account_id, id),
+    CHECK ((vehicle_id IS NULL) = (place IS NULL)),
+    CHECK (vehicle_id IS NULL OR count <= 1)
+);
+
+-- The depot counts each consumable once.
+CREATE UNIQUE INDEX depot_consumables ON consumables (account_id, descr) WHERE vehicle_id IS NULL;

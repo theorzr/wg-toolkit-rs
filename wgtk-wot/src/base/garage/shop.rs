@@ -21,9 +21,9 @@ use super::account::{self, Money};
 
 /// What each member of a new crew costs by its training, `tankmanCost`: 50 %, 75 % or 100 %.
 const TANKMAN_COSTS: [Money; 3] = [
-    Money { credits: 0, gold: 0 },
-    Money { credits: 20_000, gold: 0 },
-    Money { credits: 0, gold: 200 },
+    Money::NONE,
+    Money::of_credits(20_000),
+    Money::of_gold(200),
 ];
 /// The `rentPeriod` of a vehicle bought for good.
 const NOT_RENTED: i32 = -1;
@@ -75,8 +75,9 @@ pub struct VehicleLayoutRequest {
     pub vehicle_id: i64,
     /// Its shells in their new order, and how many of each, none if they don't change.
     pub shells: Option<Vec<(IntCompactDescr, u32)>>,
-    /// Whether it gets equipment too: consumables or boosters.
-    pub has_equipment: bool,
+    /// The consumable of each of its places, then the booster of each of those of its boosters if given, none in an empty
+    /// one, or none at all if they don't change.
+    pub consumables: Option<Vec<Option<IntCompactDescr>>>,
 }
 
 impl Shop {
@@ -122,7 +123,7 @@ impl Shop {
     }
 
     /// What this purchase of the vehicle of this definition costs, as the client's
-    /// `getSumPrice` counts it, none if it isn't all sold for credits or gold.
+    /// `getSumPrice` counts it, none if it isn't all sold for credits, gold or bonds.
     pub fn vehicle_price(&self, purchase: &VehiclePurchase, vehicle_def: &VehicleDef) -> Option<Money> {
 
         let mut total = self.item_price(purchase.vehicle_descr)?;
@@ -140,12 +141,13 @@ impl Shop {
 
     }
 
-    /// The price of an item, if in credits or gold.
+    /// The price of an item, if in credits, gold or bonds.
     pub fn item_price(&self, descr: IntCompactDescr) -> Option<Money> {
         let price = self.prices.get(&descr)?;
         match price.currency {
-            "credits" => Some(Money { credits: price.amount, gold: 0 }),
-            "gold" => Some(Money { credits: 0, gold: price.amount }),
+            "credits" => Some(Money::of_credits(price.amount)),
+            "gold" => Some(Money::of_gold(price.amount)),
+            "crystal" => Some(Money::of_bonds(price.amount)),
             _ => None,
         }
     }
@@ -186,14 +188,14 @@ impl VehicleLayoutRequest {
 
     /// Read the arguments of `CMD_SET_AND_FILL_LAYOUTS`, none if invalid: `[shop's revision, vehicle's
     /// inventory id, shells' length, shell, count..., equipment type, equipment's length, equipment,
-    /// count...]`. A shell bought for its other price has its descriptor negated, an empty place for
+    /// count...]`. One bought for its other price has its descriptor negated, an empty place for
     /// equipment is 0.
     pub fn from_args(args: &[i32]) -> Option<Self> {
 
         let &[_, vehicle_id, shells_len, ref args @ ..] = args else { return None };
         let (shells, args) = args.split_at_checked(usize::try_from(shells_len).ok()?)?;
         let &[_equipment_type, equipment_len, ref equipment @ ..] = args else { return None };
-        if shells.len() % 2 != 0 || usize::try_from(equipment_len).ok()? != equipment.len() {
+        if shells.len() % 2 != 0 || equipment.len() % 2 != 0 || usize::try_from(equipment_len).ok()? != equipment.len() {
             return None;
         }
 
@@ -205,10 +207,21 @@ impl VehicleLayoutRequest {
             })
             .collect::<Option<Vec<_>>>()?;
 
+        let consumables = equipment.chunks_exact(2)
+            .map(|equipment| {
+                if equipment[0] == 0 {
+                    return Some(None);
+                }
+                IntCompactDescr::from_int(equipment[0].unsigned_abs().into())
+                    .filter(|descr| descr.item_type == ItemType::Equipment)
+                    .map(Some)
+            })
+            .collect::<Option<Vec<_>>>()?;
+
         Some(Self {
             vehicle_id: vehicle_id.into(),
             shells: (!shells.is_empty()).then_some(shells),
-            has_equipment: equipment.iter().step_by(2).any(|&descr| descr != 0),
+            consumables: (!consumables.is_empty()).then_some(consumables),
         })
 
     }
@@ -352,7 +365,7 @@ mod tests {
 
     }
 
-    /// The shells put in a vehicle are read from their command, with the equipment's empty places or
+    /// The shells and the consumables put in a vehicle are read from their command, with empty places or
     /// without any, and one cut short is refused.
     #[test]
     fn read_layout() {
@@ -362,14 +375,18 @@ mod tests {
         let request = VehicleLayoutRequest {
             vehicle_id: 7,
             shells: Some(vec![(shell_descrs[0], 20), (shell_descrs[1], 0)]),
-            has_equipment: false,
+            consumables: None,
         };
 
         assert_eq!(VehicleLayoutRequest::from_args(&[1, 7, 4, first, 20, -second, 0, 0, 0]), Some(request.clone()));
-        assert_eq!(VehicleLayoutRequest::from_args(&[1, 7, 4, first, 20, second, 0, 1, 4, 0, 0, 0, 0]), Some(request));
+        assert_eq!(VehicleLayoutRequest::from_args(&[1, 7, 4, first, 20, second, 0, 0, 4, 1531, 1, 0, 0]), Some(VehicleLayoutRequest {
+            consumables: Some(vec![Some(IntCompactDescr::from_int(1531).unwrap()), None]),
+            ..request
+        }));
 
-        let equipment = VehicleLayoutRequest::from_args(&[1, 7, 0, 1, 2, 251, 1]).unwrap();
-        assert!(equipment.shells.is_none() && equipment.has_equipment);
+        let emptied = VehicleLayoutRequest::from_args(&[1, 7, 0, 0, 2, 0, 0]).unwrap();
+        assert_eq!((emptied.shells, emptied.consumables), (None, Some(vec![None])));
+        assert_eq!(VehicleLayoutRequest::from_args(&[1, 7, 0, 0, 2, first, 1]), None);
 
         assert_eq!(VehicleLayoutRequest::from_args(&[1, 7, 4, first, 20]), None);
         assert_eq!(VehicleLayoutRequest::from_args(&[1, 7, 2, first, -1, 0, 0]), None);

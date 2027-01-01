@@ -277,7 +277,11 @@ mod tests {
 
     /// The player of the account of this entity id enters this queue, in a vehicle of this class.
     fn add_player(queue: &mut RandomQueue, id: u32, vehicle_class: VehicleClass) {
-        let vehicle = CrewedVehicle { vehicle: DeliveredVehicle::sample(i64::from(id)).vehicle, crew_descrs: Vec::new() };
+        let vehicle = CrewedVehicle {
+            vehicle_id: 1,
+            vehicle: DeliveredVehicle::sample(i64::from(id)).vehicle,
+            crew_descrs: Vec::new(),
+        };
         let player = Player::new(AccountId(id.into()), "Player", AccountPermissions::default());
         queue.add_player(account(id), player, vehicle, vehicle_class);
     }

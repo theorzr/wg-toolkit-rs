@@ -19,9 +19,13 @@ use wgtk::enum_codec;
 use super::collision::{ArmorMaterial, CollisionModel, VehicleCollision, VehiclePart};
 use super::item_descr::{IntCompactDescr, ItemType, VehicleDescr};
 use super::external::{ExternalModule, TrackZones};
+use super::consumable::ConsumableDef;
 use super::module::VehicleModuleKind;
 use super::internal::InternalModule;
 
+
+/// The slot of a consumable among a vehicle's `supplySlots`, as `supply_slot_types.xml` numbers it.
+const CONSUMABLE_SLOT_ID: &str = "6";
 
 /// `HP_TO_WATTS`: an engine's power is given in horsepower.
 const HP_TO_WATTS: f32 = 735.5;
@@ -109,6 +113,10 @@ pub struct VehicleDef {
     pub name: String,
     /// Its class, the first of its tags.
     pub class: VehicleClass,
+    /// Its tags, `heavyTank` or `builtinRepairkit_user` say.
+    pub tags: Vec<String>,
+    /// How many consumables it carries at most: none for the first vehicles of a nation.
+    pub consumable_places: usize,
     /// Its descriptor, with its default modules.
     pub descr: VehicleDescr,
     /// Each crew member's main role, as a role index, in the vehicle's crew order.
@@ -2858,6 +2866,12 @@ impl VehicleDef {
             .and_then(pxml::Value::as_string)
             .map(str::to_string);
 
+        let consumable_places = vehicle.get_child_string("supplySlots")
+            .unwrap_or_default()
+            .split_whitespace()
+            .filter(|&slot_id| slot_id == CONSUMABLE_SLOT_ID)
+            .count();
+
         let vision_def = VisionDef {
             view_range: turret.get_child_float("circularVisionRadius")
                 .ok_or_else(|| invalid(format!("{name} has no turret circularVisionRadius")))?,
@@ -2873,6 +2887,8 @@ impl VehicleDef {
         Ok(Self {
             name: name.to_string(),
             class,
+            tags: tags.into_iter().map(str::to_string).collect(),
+            consumable_places,
             descr,
             crew_roles,
             shells,
@@ -2929,6 +2945,35 @@ impl VehicleDef {
         } else {
             None
         }
+
+    }
+
+    /// Why it can't carry these consumables, one in each place, if it can't, all those there are being these. The client
+    /// gives the places of its boosters after them.
+    pub fn consumables_refusal(
+        &self,
+        consumables: &[Option<IntCompactDescr>],
+        consumable_defs: &[ConsumableDef],
+    ) -> Option<&'static str> {
+
+        if consumables.iter().skip(self.consumable_places).any(Option::is_some) {
+            return Some("This vehicle can't carry so many consumables, and this server has no boosters yet");
+        }
+
+        for (place, descr) in consumables.iter().enumerate() {
+            let Some(descr) = descr else { continue };
+            let Some(def) = consumable_defs.iter().find(|def| def.compact_descr == *descr) else {
+                return Some("This consumable does nothing on this server yet");
+            };
+            if !def.filter.allows(&self.tags) {
+                return Some("This vehicle can't carry this consumable");
+            }
+            if consumables[..place].contains(&Some(*descr)) {
+                return Some("The same consumable is given twice");
+            }
+        }
+
+        None
 
     }
 
@@ -4171,6 +4216,36 @@ pub fn invalid(message: String) -> io::Error {
 mod tests {
 
     use super::*;
+
+    /// With the game's `res` directory in `WGT_RES_PATH`: a Maus carries three consumables, each once and a large repair kit
+    /// among them, a Cobra its built-in one instead, and a T1 Cunningham none.
+    #[test]
+    fn real_consumable_places() {
+
+        let Ok(res) = std::env::var("WGT_RES_PATH") else { return };
+        let fs = ResFilesystem::new(res).unwrap();
+        let consumable_defs = ConsumableDef::load_all(&fs).unwrap();
+        let descr = |id| Some(IntCompactDescr { item_type: ItemType::Equipment, nation: 15, id });
+        let [maus, cobra, cunningham] = ["germany:G42_Maus", "uk:GB106_Cobra", "usa:A01_T1_Cunningham"]
+            .map(|name| VehicleDef::load_by_full_name(&fs, name).unwrap());
+
+        assert_eq!([maus.consumable_places, cobra.consumable_places, cunningham.consumable_places], [3, 3, 0]);
+        for (vehicle_def, consumables, allowed) in [
+            (&maus, vec![descr(5), None, descr(3), None], true),
+            (&maus, vec![descr(5), descr(4), descr(5)], false),
+            (&maus, vec![None, None, None, descr(5)], false),
+            (&maus, vec![descr(180)], false),
+            (&maus, vec![descr(9)], false),
+            (&cobra, vec![descr(180), descr(3)], true),
+            (&cobra, vec![descr(5)], false),
+            (&cunningham, vec![descr(4)], false),
+            (&cunningham, vec![None], true),
+        ] {
+            let refusal = vehicle_def.consumables_refusal(&consumables, &consumable_defs);
+            assert_eq!(refusal.is_none(), allowed, "{}, {consumables:?}: {refusal:?}", vehicle_def.name);
+        }
+
+    }
 
     /// With the game's `res` directory in `WGT_RES_PATH`: the T110E4's mobility, as its
     /// definitions, its physics section and the shared modules give it.

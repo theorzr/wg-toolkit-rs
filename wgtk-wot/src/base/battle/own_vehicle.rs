@@ -7,19 +7,14 @@ use wgtk::app::entity::{ClientMethod, EntityId, Method, Property};
 use wgtk::app::base::{Component, Registration};
 use wgtk::script_dict;
 
-use crate::res::item_def::AimingDef;
+use crate::res::item_def::{AimingDef, ShotDef};
 
+use super::consumable::{Consumable, ConsumableStage, Consumables};
 use super::efficiency::{BattleEvent, BattleEventsSummary};
 use super::firing::dual::{DualGunState, DualGunStatus};
 use super::module::{ModuleRepair, VehicleDamageInfo};
 use super::gun::{Gun, GunComponents};
 use super::vehicle::Vehicle;
-
-
-/// The consumables of the captured battle (repair kit, first aid kit, fire
-/// extinguisher), by integer descriptor, which every vehicle gets until accounts have
-/// their own.
-const CONSUMABLES: [i64; 3] = [1531, 1019, 507];
 
 
 /// A setting of a vehicle its client changes, numbered as it knows it,
@@ -34,6 +29,8 @@ pub enum VehicleSettingCode {
     Autorotation = 2,
     /// Its siege mode on or off, `SIEGE_MODE_ENABLED`.
     SiegeMode = 3,
+    /// A consumable to use, by its id, `ACTIVATE_EQUIPMENT`.
+    UseConsumable = 16,
     /// Reloading a magazine that is not full.
     ReloadPartialClip = 17,
     /// Emptying a full magazine, for the mechanics that do.
@@ -49,6 +46,7 @@ impl VehicleSettingCode {
             1 => Some(Self::NextShells),
             2 => Some(Self::Autorotation),
             3 => Some(Self::SiegeMode),
+            16 => Some(Self::UseConsumable),
             17 => Some(Self::ReloadPartialClip),
             18 => Some(Self::ResetFullClip),
             _ => None,
@@ -120,7 +118,7 @@ impl OwnVehicle {
     pub const SYNC_VEHICLE_ATTRS: Property<Self, VehicleSyncAttrs> = Property::new("syncVehicleAttrs");
     /// How its turret and gun aim.
     pub const TARGETING_INFO: Property<Self, Option<TargetingInfo>> = Property::new("targetingInfo");
-    /// Its shells and how many are left.
+    /// Its shells and how many are left, then its consumables. Its client reads what changes of it item by item.
     pub const VEHICLE_AMMO_LIST: Property<Self, Vec<VehicleAmmo>> = Property::new("vehicleAmmoList");
     /// The shell loaded, then the next one.
     pub const VEHICLE_SETTINGS: Property<Self, Vec<VehicleSetting>> = Property::new("vehicleSettings");
@@ -237,11 +235,11 @@ script_dict! {
         pub endTime: f32,
         /// Its slot.
         pub index: u8,
-        /// The stage it was in.
+        /// The [`ConsumableStage`] it was in, 0 for a shell.
         pub previousStage: u16,
         /// How many are left.
         pub quantity: u16,
-        /// How many are in its gun's magazine.
+        /// How many are in its gun's magazine, or the [`ConsumableStage`] it is in.
         pub quantityInClip: u16,
         /// How long its cooldown lasts, in seconds.
         pub totalTime: i16,
@@ -250,24 +248,38 @@ script_dict! {
 
 impl VehicleAmmo {
 
-    /// Those of a vehicle with this gun: its shells, then the standard consumables.
-    pub fn list_of(gun: &Gun) -> Vec<Self> {
+    /// Those of a vehicle with this gun and these consumables: its shells, then them.
+    pub fn of_shells_and_consumables(gun: &Gun, consumables: &Consumables) -> Vec<Self> {
         gun.ammo_state()
-            .map(|(def, count, in_magazine)| Self::new(def.compact_descr.to_int(), count as u16, in_magazine as u16, 0, 0))
-            .chain(CONSUMABLES.iter().map(|&descr| Self::new(descr, u16::MAX, 3, 3, 60)))
+            .map(|(shot_def, count, in_magazine)| Self::of_shell(shot_def, count, in_magazine))
+            .chain(consumables.iter().map(|consumable| Self::of_consumable(consumable, consumable.stage())))
             .collect()
     }
 
-    /// A shell or a consumable by integer descriptor.
-    fn new(compact_descr: i64, quantity: u16, in_clip: u16, stage: u16, total_time: i16) -> Self {
+    /// This shell, so many of it left, and so many of them in the magazine, see [`Gun::ammo_state`].
+    pub fn of_shell(shot_def: &ShotDef, count: u32, in_magazine: u32) -> Self {
         Self {
-            compactDescr: compact_descr as i32,
+            compactDescr: shot_def.compact_descr.to_int() as i32,
             endTime: 0.0,
             index: 0,
-            previousStage: stage,
-            quantity,
-            quantityInClip: in_clip,
-            totalTime: total_time,
+            previousStage: 0,
+            quantity: count as u16,
+            quantityInClip: in_magazine as u16,
+            totalTime: 0,
+        }
+    }
+
+    /// This consumable, coming from this stage.
+    pub fn of_consumable(consumable: &Consumable, previous_stage: ConsumableStage) -> Self {
+        let def = consumable.def();
+        Self {
+            compactDescr: def.compact_descr.to_int() as i32,
+            endTime: consumable.cooldown_end().unwrap_or(0.0) as f32,
+            index: 0,
+            previousStage: previous_stage as u16,
+            quantity: consumable.uses_left(),
+            quantityInClip: consumable.stage() as u16,
+            totalTime: def.cooldown as i16,
         }
     }
 
@@ -289,7 +301,7 @@ script_dict! {
 impl VehicleSetting {
 
     /// Those of a vehicle with this gun: its shell loaded, then the next one.
-    pub fn list_of(vehicle_id: EntityId, gun: &Gun) -> Vec<Self> {
+    pub fn of_shells(vehicle_id: EntityId, gun: &Gun) -> Vec<Self> {
         let (loaded, next) = gun.shells();
         [(VehicleSettingCode::CurrentShells, loaded), (VehicleSettingCode::NextShells, next)].into_iter()
             .map(|(code, shell)| Self {

@@ -82,7 +82,9 @@ use garage::shop::Shop;
 use training::Training;
 use account::Account;
 
-pub use garage::account::{DeliveredVehicle, Garage, GarageVehicle, Money, ShellRefill};
+pub use garage::account::{
+    ConsumableSupply, DeliveredVehicle, Garage, GarageVehicle, Money, VehicleConsumable, VehicleRefill,
+};
 pub use garage::contact::{Contact, ContactKind, ContactPresence, ContactRefusal, CONTACTS_MAX};
 pub use garage::setting::{ClientSettingChanges, ClientSettings};
 pub use wgtk::app::base::TICK;
@@ -91,7 +93,7 @@ pub use debug::DebugChannel;
 
 /// The version of what base apps tell each other: those of a cluster all have the same, a
 /// base app of another one refusing to start. To increase with each change of it.
-const CLUSTER_VERSION: u32 = 2;
+const CLUSTER_VERSION: u32 = 3;
 
 
 /// Run a base app with these arguments, from the game in this directory, until it stops, drained.

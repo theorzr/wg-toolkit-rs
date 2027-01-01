@@ -25,9 +25,10 @@ use std::io;
 use wgtk::app::db::{AccountId, Database};
 
 use crate::base::{
-    ClientSettingChanges, ClientSettings, Contact, ContactKind, ContactRefusal, DeliveredVehicle, Garage, Money,
-    ShellRefill,
+    ClientSettingChanges, ClientSettings, ConsumableSupply, Contact, ContactKind, ContactRefusal, DeliveredVehicle, Garage,
+    Money, VehicleRefill,
 };
+use crate::res::item_descr::IntCompactDescr;
 
 
 /// The database of a cluster of this server: a [`Database`] also keeping what the players have,
@@ -64,12 +65,26 @@ pub trait WotDatabase: Database {
         price: Money,
     ) -> io::Result<()>;
 
-    /// Put these shells in a vehicle of this account, keep what is left of them in its depot, and take
-    /// the price of those bought from its money. It fails if there isn't enough of it.
-    fn garage_refill(&self, account_id: AccountId, refill: &ShellRefill, price: Money) -> io::Result<()>;
+    /// Put these shells and consumables in a vehicle of this account, keep what is left of them in its
+    /// depot, and take the price of those bought from its money. It fails if there isn't enough of it.
+    fn garage_refill(&self, account_id: AccountId, refill: &VehicleRefill, price: Money) -> io::Result<()>;
 
-    /// Change the money of this account by this much, taken from it if negative. It fails if there isn't enough of it.
-    fn garage_change_money(&self, account_id: AccountId, change: Money) -> io::Result<()>;
+    /// A vehicle of this account used up this consumable in a battle: it is replaced by one of the depot, else by one
+    /// bought at this price, else its place is left without it. How it was.
+    fn garage_use_consumable(
+        &self,
+        account_id: AccountId,
+        vehicle_id: i64,
+        descr: IntCompactDescr,
+        price: Money,
+    ) -> io::Result<ConsumableSupply>;
+
+    /// The money of this account, a new one's if it has no garage yet.
+    fn garage_money(&self, account_id: AccountId) -> io::Result<Money>;
+
+    /// Give this much money to this account, taken from it if negative, see [`Money::with_given`]: what it has then. It
+    /// fails if there is no such account.
+    fn garage_give_money(&self, account_id: AccountId, given: Money) -> io::Result<Money>;
 
     // -- Contacts --
 

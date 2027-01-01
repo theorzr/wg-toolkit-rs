@@ -22,6 +22,8 @@ use crate::res::collision::{VehicleCollision, VehiclePart};
 use crate::base::debug::{self, DebugChannel, DebugPlace};
 use crate::res::module::VehicleModuleKind;
 use crate::res::item_descr::IntCompactDescr;
+use crate::res::consumable::ConsumableKind;
+use crate::base::garage::account::GarageVehicleId;
 use crate::base::garage::player::Player;
 use crate::base::BaseState;
 
@@ -64,6 +66,7 @@ use super::gun::{Gun, GunComponents};
 use super::reload::fury::BattleFury;
 use super::shell::NO_PREFAB_EFFECTS;
 use super::loadout::VehicleLoadout;
+use super::consumable::Consumables;
 use super::{view_delay, Battle};
 use super::wheel::wheels_motion;
 use super::step::VehicleStep;
@@ -216,6 +219,10 @@ pub struct Vehicle {
     siege: Option<Siege>,
     /// Its modules that shells damage: its tracks, its gun, its optics, its engine and its ammunition racks.
     modules: VehicleModules,
+    /// Its consumables, which its client uses, none for a bot.
+    consumables: Consumables,
+    /// Which one it is of the garage of its player, none for a bot.
+    garage_vehicle_id: Option<GarageVehicleId>,
     /// Whether one of its components, asked something by its client, changed how it moves,
     /// aims or reloads: it does so from its next step on, see [`Self::command_component`].
     modifiers_due: bool,
@@ -529,6 +536,15 @@ impl Vehicle {
         ctx.enter_space(vehicle, space, vehicle_init(start, Some(avatar.any())));
 
         let ammo = loadout.shot_defs.iter().cloned().zip(loadout.ammo.iter().map(|&(_, count)| count)).collect();
+        let gun = Gun::new(ammo, loadout.aiming_def.reload_time)
+            .with_magazine(loadout.magazine_def.clone())
+            .with_quick_change_factor(QUICK_SHELL_CHANGER_FACTOR);
+
+        let consumables = Consumables::new(loadout.consumable_defs.clone());
+        let modules = VehicleModules::new(&loadout.modules_def).with_repair_speed(consumables.repair_speed_factor());
+        let garage_vehicle_id = GarageVehicleId { account_id: player.id, vehicle_id: loadout.vehicle_id };
+        let siege = loadout.siege_def.clone().map(|siege_def| Siege::new(siege_def, loadout.shot_defs.clone()));
+
         Self {
             entity: vehicle,
             battle,
@@ -537,9 +553,7 @@ impl Vehicle {
             info_index,
             driver: Driver::Client(ClientDriver::new(avatar)),
             physics_id: world.add(driven),
-            gun: Gun::new(ammo, loadout.aiming_def.reload_time)
-                .with_magazine(loadout.magazine_def.clone())
-                .with_quick_change_factor(QUICK_SHELL_CHANGER_FACTOR),
+            gun,
             collision: loadout.collision.clone(),
             vision_def: loadout.vision_def.clone(),
             mobility_def: loadout.mobility_def.clone(),
@@ -557,8 +571,10 @@ impl Vehicle {
             invincible: None,
             mobility_factors: MobilityFactors::default(),
             stun: None,
-            modules: VehicleModules::new(&loadout.modules_def),
-            siege: loadout.siege_def.clone().map(|siege_def| Siege::new(siege_def, loadout.shot_defs.clone())),
+            modules,
+            consumables,
+            garage_vehicle_id: Some(garage_vehicle_id),
+            siege,
             modifiers_due: false,
             under_water: None,
             gun_locked: false,
@@ -654,6 +670,8 @@ impl Vehicle {
             mobility_factors: MobilityFactors::default(),
             stun: None,
             modules: VehicleModules::new(&def.modules_def),
+            consumables: Consumables::default(),
+            garage_vehicle_id: None,
             siege: def.siege_def.clone().map(|siege_def| Siege::new(siege_def, def.shot_defs.clone())),
             modifiers_due: false,
             under_water: None,
@@ -810,8 +828,8 @@ impl Vehicle {
 
         // What the real server sends right after, as updates: the ammunition, the
         // shells loaded, the reload and the health.
-        ctx.set(vehicle, OwnVehicle::VEHICLE_AMMO_LIST, VehicleAmmo::list_of(&self.gun));
-        ctx.set(vehicle, OwnVehicle::VEHICLE_SETTINGS, VehicleSetting::list_of(entity_id, &self.gun));
+        ctx.set(vehicle, OwnVehicle::VEHICLE_AMMO_LIST, VehicleAmmo::of_shells_and_consumables(&self.gun, &self.consumables));
+        ctx.set(vehicle, OwnVehicle::VEHICLE_SETTINGS, VehicleSetting::of_shells(entity_id, &self.gun));
         ctx.set(vehicle, OwnVehicle::VEHICLE_GUN_RELOAD_TIME, GunReloadTime::of(&self.gun, now));
         if self.gun.auto_reloads() {
             self.with_gun(ctx, |gun, ctx, components| gun.show_shell_loading(ctx, components, vehicle, now));
@@ -1117,6 +1135,7 @@ impl Vehicle {
                 siege.step(ctx, step, &mut vehicle.gun);
             }
             vehicle.modules.step(ctx, step);
+            vehicle.consumables.step(ctx, step, &vehicle.gun);
             if let Some(mut boosters) = ctx.component::<RocketAccelerationController>(vehicle.entity) {
                 boosters.step(ctx, step);
             }
@@ -1516,8 +1535,8 @@ impl Vehicle {
     /// next, or the one it is loaded with, which the gun then reloads, or it reloads its
     /// magazine, or resets it full, see [`Gun::reload_magazine`]. The client predicts the
     /// change, so it is given the gun back even when it doesn't change, to undo what it
-    /// predicted then. Its battle switches the others, its siege mode and its hull
-    /// auto-rotation.
+    /// predicted then. Its battle does the others: its siege mode, its hull auto-rotation and its
+    /// consumables.
     pub fn change_setting(
         &mut self,
         ctx: &mut Ctx<Battle>,
@@ -1547,7 +1566,8 @@ impl Vehicle {
                 reloads
             }
             VehicleSettingCode::Autorotation |
-            VehicleSettingCode::SiegeMode => {
+            VehicleSettingCode::SiegeMode |
+            VehicleSettingCode::UseConsumable => {
                 debug!(%avatar, "Ignored a setting: {setting:?} = {value}");
                 return;
             }
@@ -1556,9 +1576,75 @@ impl Vehicle {
         if reloads {
             self.with_gun(ctx, |gun, ctx, components| gun.show(ctx, components, vehicle, now));
         } else if ctx.is_component_shown::<OwnVehicle>(vehicle) {
-            ctx.set(vehicle, OwnVehicle::VEHICLE_SETTINGS, VehicleSetting::list_of(vehicle.entity_id(), &self.gun));
+            ctx.set(vehicle, OwnVehicle::VEHICLE_SETTINGS, VehicleSetting::of_shells(vehicle.entity_id(), &self.gun));
         }
 
+    }
+
+    // -- Its consumables --
+
+    /// Its client uses the consumable of this id, its battle fighting: one that it carries, ready, and that has
+    /// something to do, else it is kept. What it takes from its garage, see [`Consumables::spent_descr`].
+    pub fn use_consumable(
+        &mut self,
+        ctx: &mut Ctx<Battle>,
+        step: &mut VehicleStep,
+        consumable_id: i32,
+    ) -> Option<IntCompactDescr> {
+
+        let entity_id = self.entity.entity_id();
+        if !step.fights() {
+            debug!(%entity_id, "Refused a consumable: destroyed, or the battle is not on");
+            return None;
+        }
+
+        let ready = u16::try_from(consumable_id).ok()
+            .and_then(|id| Some((id, self.consumables.ready_kind(id)?)));
+        let Some((consumable_id, kind)) = ready else {
+            debug!(%entity_id, "Refused a consumable: not carried, or not ready: {consumable_id}");
+            return None;
+        };
+
+        // No vehicle burns yet.
+        let useful = match kind {
+            ConsumableKind::RepairKit => self.modules.repair_all(ctx, step),
+            ConsumableKind::FirstAidKit => self.heal_crew(ctx, step),
+            ConsumableKind::Extinguisher => false,
+        };
+
+        if !useful {
+            debug!(%entity_id, "Refused a consumable: nothing to do: {kind:?}");
+            return None;
+        }
+
+        let spent_descr = self.consumables.spent_descr(consumable_id);
+        self.consumables.used(ctx, step, &self.gun, consumable_id);
+        info!(%entity_id, "Used a consumable: {kind:?}");
+        spent_descr
+
+    }
+
+    /// Which one it is of the garage of its player, none for a bot.
+    pub fn garage_vehicle_id(&self) -> Option<GarageVehicleId> {
+        self.garage_vehicle_id
+    }
+
+    /// Its crew is healed: no longer stunned. Whether it was.
+    fn heal_crew(&mut self, ctx: &mut Ctx<Battle>, step: &mut VehicleStep) -> bool {
+
+        if self.stun.take().is_none() {
+            return false;
+        }
+
+        ctx.set(self.entity, Self::STUN_INFO, 0.0);
+        step.modifiers_changed = true;
+        true
+
+    }
+
+    /// What the length of its crew's stuns is multiplied by, its consumables shortening them.
+    pub fn stun_duration_factor(&self) -> f32 {
+        self.consumables.stun_duration_factor()
     }
 
     // -- Its crew and mobility --

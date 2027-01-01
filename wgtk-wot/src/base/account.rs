@@ -25,11 +25,12 @@ use crate::res::account_command::{
 };
 use crate::res::item_def::{VehicleClass, VehicleDef};
 use crate::res::item_descr::IntCompactDescr;
+use crate::res::consumable::ConsumableDef;
 
 use super::prebattle::{
     Prebattle, PrebattleArenaVoip, PrebattleCommand, PrebattleJoinFailure, PrebattleRoster, PrebattleSettingChange, PrebattleSettings,
 };
-use super::garage::account::{self, CrewedVehicle, DeliveredVehicle, Garage, Money, Passports};
+use super::garage::account::{self, CrewedVehicle, DeliveredVehicle, Garage, Money, Passports, VehicleRefill};
 use super::garage::server_chat::{self, AccountRequest, ServerChatRequest, SERVER_CHANNEL_ID};
 use super::garage::chat::{ChatActionData, GarageChatCommand, GarageChatResponse, NO_REQUEST_ID};
 use super::garage::contact::{Contact, ContactKind, ContactPresence, ContactRefusal};
@@ -37,7 +38,7 @@ use super::random_queue::{queue_info, RandomQueue, RANDOM_QUEUE_TYPE};
 use super::{invalid_data, pickle_dict, popup_notification, BaseState};
 use super::garage::setting::{ClientSettingChanges, ClientSettings};
 use super::messenger::{ChatAction, ChatArgs, BROADCAST_UNIT_MESSAGE, FIND_USERS_BY_NAME};
-use super::garage::shop::{VehicleLayoutRequest, VehiclePurchase};
+use super::garage::shop::{Shop, VehicleLayoutRequest, VehiclePurchase};
 use super::battle::avatar::Avatar;
 use super::battle::{Battle, Team};
 use super::garage::player::Player;
@@ -321,7 +322,8 @@ impl Entity for Account {
             .on(Self::PREBATTLE_BACK, Self::prebattle_back)
             .on(Self::BATTLE_CREATED, Self::battle_created)
             .on(Self::AVATAR_READY, Self::avatar_ready)
-            .on(Self::BATTLE_OVER, Self::battle_over);
+            .on(Self::BATTLE_OVER, Self::battle_over)
+            .on(Self::MONEY_GIVEN, Self::money_given);
 
     }
 
@@ -521,6 +523,8 @@ impl Account {
     /// Its battle is over for it, which its player is told, with this if anything: called as the account is
     /// made again for a client back from its battle, or if that client never left its garage.
     pub const BATTLE_OVER: ClusterMethod<Self, (Option<String>,)> = Method::cluster("battle_over");
+    /// Another player gave it money, or took some, in the database: it reads it again there.
+    pub const MONEY_GIVEN: ClusterMethod<Self, ()> = Method::cluster("money_given");
 
     // -- Its client --
 
@@ -883,11 +887,12 @@ impl Account {
             move |state| {
                 let vehicle_def = VehicleDef::load_by_id(&state.fs, vehicle_descr.nation, vehicle_descr.id)?;
                 let passports = Passports::load(&state.fs, vehicle_descr.nation)?;
-                Ok((vehicle_def, passports))
+                let consumable_defs = ConsumableDef::load_all(&state.fs)?;
+                Ok((vehicle_def, consumable_defs, passports))
             },
             move |account, ctx, loaded: io::Result<_>| {
-                let delivered = loaded.and_then(|(vehicle_def, passports)| {
-                    account.deliver_vehicle(ctx, request_id, &purchase, &vehicle_def, &passports)
+                let delivered = loaded.and_then(|(vehicle_def, consumable_defs, passports)| {
+                    account.deliver_vehicle(ctx, request_id, &purchase, &vehicle_def, &consumable_defs, &passports)
                 });
                 account.end_command(ctx, request_id, CMD_BUY_VEHICLE, delivered);
             },
@@ -908,12 +913,13 @@ impl Account {
         request_id: i16,
         purchase: &VehiclePurchase,
         vehicle_def: &VehicleDef,
+        consumable_defs: &[ConsumableDef],
         passports: &Passports,
     ) -> io::Result<()> {
 
         let state = ctx.state();
         let price = state.shop.vehicle_price(purchase, vehicle_def)
-            .ok_or_else(|| invalid_data("this vehicle has no price in credits or gold"))?;
+            .ok_or_else(|| invalid_data("this vehicle has no price in credits, gold or bonds"))?;
 
         let refusal = self.purchase_refusal(state, purchase)
             .or_else(|| (!self.garage.money.covers(price)).then_some("You don't have enough money for this vehicle"));
@@ -922,7 +928,7 @@ impl Account {
             return Ok(());
         }
 
-        let vehicle_id = self.add_vehicle(ctx, vehicle_def, passports, price);
+        let vehicle_id = self.add_vehicle(ctx, vehicle_def, consumable_defs, passports, price);
         info!(account_id = %self.player.id, vehicle_id, ?price, "Sold a vehicle: {}", vehicle_def.name);
 
         self.accept_command(ctx, request_id);
@@ -932,10 +938,17 @@ impl Account {
 
     /// Add this vehicle to its garage with its crew, for this price that it has the money for, saved in the database and shown
     /// by its client. Its inventory id.
-    fn add_vehicle(&mut self, ctx: &mut Ctx<Self>, vehicle_def: &VehicleDef, passports: &Passports, price: Money) -> i64 {
+    fn add_vehicle(
+        &mut self,
+        ctx: &mut Ctx<Self>,
+        vehicle_def: &VehicleDef,
+        consumable_defs: &[ConsumableDef],
+        passports: &Passports,
+        price: Money,
+    ) -> i64 {
 
         let account_id = self.player.id;
-        let delivered = DeliveredVehicle::new(vehicle_def, passports, self.garage.next_tankman_id());
+        let delivered = DeliveredVehicle::new(vehicle_def, consumable_defs, passports, self.garage.next_tankman_id());
         let vehicle_id = self.garage.buy(delivered.clone(), price);
         let diff = self.garage.bought_value(vehicle_id, &ctx.state().shop);
 
@@ -970,35 +983,33 @@ impl Account {
         }
     }
 
-    /// It puts shells in one of its vehicles, see [`VehicleLayoutRequest::from_args`]. The definition of the vehicle is read apart,
-    /// then it is done by [`Self::refill_shells`].
+    /// It puts shells and consumables in one of its vehicles, see [`VehicleLayoutRequest::from_args`]. The definitions of the
+    /// vehicle and of the consumables are read apart, then it is done by [`Self::refill_vehicle`].
     fn fill_vehicle(&mut self, ctx: &mut Ctx<Self>, request_id: i16, args: &[i32]) -> io::Result<()> {
 
         let request = VehicleLayoutRequest::from_args(args)
             .ok_or_else(|| invalid_data("Filling a vehicle with nothing known"))?;
 
-        let vehicle_id = request.vehicle_id;
-        if request.has_equipment {
-            self.refuse_refill(ctx, request_id, vehicle_id, "This server has no consumables nor boosters yet");
+        let Some(vehicle) = self.garage.vehicle(request.vehicle_id) else {
+            self.refuse_refill(ctx, request_id, request.vehicle_id, "You don't have this vehicle");
+            return Ok(());
+        };
+
+        if request.shells.is_none() && request.consumables.is_none() {
+            self.accept_command(ctx, request_id);
             return Ok(());
         }
 
-        let Some(vehicle) = self.garage.vehicle(vehicle_id) else {
-            self.refuse_refill(ctx, request_id, vehicle_id, "You don't have this vehicle");
-            return Ok(());
-        };
-
-        let Some(shells) = request.shells else {
-            self.accept_command(ctx, request_id);
-            return Ok(());
-        };
-
         let vehicle_descr = vehicle.descr.int_descr();
         ctx.run_apart(
-            move |state| VehicleDef::load_by_id(&state.fs, vehicle_descr.nation, vehicle_descr.id),
-            move |account, ctx, loaded| {
-                let refilled = loaded.and_then(|vehicle_def| {
-                    account.refill_shells(ctx, request_id, vehicle_id, &vehicle_def, shells)
+            move |state| {
+                let vehicle_def = VehicleDef::load_by_id(&state.fs, vehicle_descr.nation, vehicle_descr.id)?;
+                let consumable_defs = ConsumableDef::load_all(&state.fs)?;
+                Ok((vehicle_def, consumable_defs))
+            },
+            move |account, ctx, loaded: io::Result<_>| {
+                let refilled = loaded.and_then(|(vehicle_def, consumable_defs)| {
+                    account.refill_vehicle(ctx, request_id, request, &vehicle_def, &consumable_defs)
                 });
                 account.end_command(ctx, request_id, CMD_SET_AND_FILL_LAYOUTS, refilled);
             },
@@ -1008,57 +1019,91 @@ impl Account {
 
     }
 
-    /// Put these shells in its vehicle, now that its definition is read, buying those it doesn't have, and save it in the
-    /// database.
-    fn refill_shells(
+    /// Put these shells and consumables in its vehicle, now that its definition is read, buying those it doesn't have, and save
+    /// it in the database: all of it, or nothing if something is refused.
+    fn refill_vehicle(
         &mut self,
         ctx: &mut Ctx<Self>,
         request_id: i16,
-        vehicle_id: i64,
+        request: VehicleLayoutRequest,
         vehicle_def: &VehicleDef,
-        shells: Vec<(IntCompactDescr, u32)>,
+        consumable_defs: &[ConsumableDef],
     ) -> io::Result<()> {
 
-        if let Some(refusal) = vehicle_def.ammo_refusal(&shells) {
+        let vehicle_id = request.vehicle_id;
+        let refusal = request.shells.as_ref()
+            .and_then(|shells| vehicle_def.ammo_refusal(shells))
+            .or_else(|| vehicle_def.consumables_refusal(request.consumables.as_ref()?, consumable_defs));
+        if let Some(refusal) = refusal {
             self.refuse_refill(ctx, request_id, vehicle_id, refusal);
             return Ok(());
         }
 
-        let refill = self.garage.shell_refill(vehicle_id, shells)
-            .ok_or_else(|| invalid_data("this vehicle is gone"))?;
+        if self.garage.vehicle(vehicle_id).is_none() {
+            return Err(invalid_data("this vehicle is gone"));
+        }
 
+        let refill = VehicleRefill {
+            vehicle_id,
+            shells: request.shells.and_then(|shells| self.garage.shell_refill(vehicle_id, shells)),
+            consumables: request.consumables
+                .and_then(|descrs| self.garage.consumable_refill(vehicle_id, descrs, consumable_defs)),
+        };
+
+        let shop = &ctx.state().shop;
         let mut price = Money::default();
-        let mut bought = Vec::new();
-        for &(shell_descr, count) in &refill.bought_shells {
-            let shell_price = ctx.state().shop.item_price(shell_descr)
-                .ok_or_else(|| invalid_data("this shell has no price in credits or gold"))?
-                * i64::from(count);
-
-            price += shell_price;
-            bought.push(wgtk::pickle!(((shell_descr.to_int()), ((shell_price.credits), (shell_price.gold)), (count))));
+        let mut bought_shells = Vec::new();
+        for &(shell_descr, count) in refill.shells.iter().flat_map(|shells| &shells.bought_shells) {
+            bought_shells.push(Self::bought_value(shop, shell_descr, count, &mut price)?);
+        }
+        let mut bought_consumables = Vec::new();
+        for &descr in refill.consumables.iter().flat_map(|consumables| &consumables.bought_descrs) {
+            bought_consumables.push(Self::bought_value(shop, descr, 1, &mut price)?);
         }
 
         if !self.garage.money.covers(price) {
-            self.refuse_refill(ctx, request_id, vehicle_id, "You don't have enough money for these shells");
+            self.refuse_refill(ctx, request_id, vehicle_id, "You don't have enough money for this");
             return Ok(());
         }
 
         let account_id = self.player.id;
         self.garage.refill(&refill, price);
         let diff = self.garage.refilled_value(&refill);
-        info!(%account_id, vehicle_id, ?price, "Changed the shells of a vehicle: {}", vehicle_def.name);
+        info!(
+            %account_id,
+            vehicle_id,
+            ?price,
+            shells = refill.shells.is_some(),
+            consumables = refill.consumables.is_some(),
+            "Refilled a vehicle: {}", vehicle_def.name,
+        );
 
         ctx.run_apart(
             move |state| state.database.garage_refill(account_id, &refill, price),
-            |account, _, refilled| account.log_saved("vehicle's shells", refilled),
+            |account, _, refilled| account.log_saved("vehicle's shells and consumables", refilled),
         );
 
         self.update_client(ctx, diff);
         if request_id != REQUEST_ID_NO_RESPONSE {
-            let ext = Pickle(pickle_dict([("shells", PickleValue::List(bought))]));
+            let ext = Pickle(pickle_dict([
+                ("shells", PickleValue::List(bought_shells)),
+                ("eqs", PickleValue::List(bought_consumables)),
+            ]));
             ctx.call(ctx.me(), Self::ON_CMD_RESPONSE_EXT, (request_id, RES_SUCCESS, String::new(), ext));
         }
         Ok(())
+
+    }
+
+    /// So many of this item bought in this shop, as its client is told it, what they cost added to this price.
+    fn bought_value(shop: &Shop, descr: IntCompactDescr, count: u32, price: &mut Money) -> io::Result<PickleValue> {
+
+        let item_price = shop.item_price(descr)
+            .ok_or_else(|| invalid_data("this item has no price in credits, gold or bonds"))?
+            * i64::from(count);
+
+        *price += item_price;
+        Ok(wgtk::pickle!(((descr.to_int()), ((item_price.credits), (item_price.gold), (item_price.bonds)), (count))))
 
     }
 
@@ -1469,8 +1514,8 @@ impl Account {
             Ok(ServerChatRequest::Account(request)) => {
                 self.run_account_request(ctx, request);
             }
-            Ok(ServerChatRequest::Money(given)) => {
-                self.give_money(ctx, given);
+            Ok(ServerChatRequest::Give { name, given }) => {
+                self.give_money(ctx, name, given);
             }
             Ok(ServerChatRequest::Vehicle(vehicle_name)) => {
                 self.give_vehicle(ctx, vehicle_name);
@@ -1561,22 +1606,80 @@ impl Account {
 
     }
 
-    /// It is given this much money, or loses it if negative, within [`Garage::money_change`].
-    fn give_money(&mut self, ctx: &mut Ctx<Self>, given: Money) {
+    /// It gives this much money, taken if negative, to the player of this name, whatever its case, wherever it is: one at a
+    /// time. That is done in the database, which the account of that player, if it is in its garage, reads its money from
+    /// again, see [`Self::MONEY_GIVEN`].
+    fn give_money(&mut self, ctx: &mut Ctx<Self>, name: String, given: Money) {
+
+        self.awaits_server_chat = true;
+        ctx.run_apart(
+            move |state| {
+                let Some(receiver) = state.database.account_record(&name)? else {
+                    return Ok(Err(name));
+                };
+                let money = state.database.garage_give_money(receiver.id, given)?;
+                Ok(Ok((receiver.id, receiver.name, money)))
+            },
+            move |account, ctx, given_to: io::Result<_>| {
+                account.awaits_server_chat = false;
+                match given_to {
+                    Ok(Ok((receiver_id, receiver_name, money))) => {
+                        info!(account_id = %account.player.id, %receiver_id, ?given, "Gave money to a player");
+                        account.answer_server_chat(ctx, &format!("{receiver_name} now has {money}"));
+                        account.tell_money_given(ctx, receiver_id);
+                    }
+                    Ok(Err(name)) => {
+                        account.answer_server_chat(ctx, &format!("There is no player named {name}"));
+                    }
+                    Err(e) => {
+                        warn!(account_id = %account.player.id, "Failed to give money to a player: {e}");
+                        account.answer_server_chat(ctx, "The server failed to do it: try again later");
+                    }
+                }
+            },
+        );
+
+    }
+
+    /// Tell this account that the database has other money for it, if it is in its garage.
+    fn tell_money_given(&mut self, ctx: &mut Ctx<Self>, receiver_id: AccountId) {
+        if receiver_id == self.player.id {
+            self.read_money(ctx, false);
+        } else if let Some(receiver) = ctx.account::<Self>(receiver_id) {
+            ctx.call(receiver, Self::MONEY_GIVEN, ());
+        }
+    }
+
+    /// See [`Self::MONEY_GIVEN`].
+    fn money_given(&mut self, ctx: &mut Ctx<Self>) {
+        self.read_money(ctx, true);
+    }
+
+    /// Read its money again from the database, and show it to its client, with a notification or not. What it paid before is
+    /// saved by then, as the jobs of an account are done in order: if it paid something else meanwhile, it is read once more.
+    fn read_money(&mut self, ctx: &mut Ctx<Self>, notifies: bool) {
 
         let account_id = self.player.id;
-        let change = self.garage.money_change(given);
-        self.garage.change_money(change);
+        let money_before = self.garage.money;
 
         ctx.run_apart(
-            move |state| state.database.garage_change_money(account_id, change),
-            |account, _, changed| account.log_saved("money", changed),
+            move |state| state.database.garage_money(account_id),
+            move |account, ctx, money| match money {
+                Ok(_) if account.garage.money != money_before => {
+                    account.read_money(ctx, notifies);
+                }
+                Ok(money) => {
+                    account.garage.money = money;
+                    account.update_client(ctx, account.garage.money_value());
+                    if notifies {
+                        account.notify(ctx, "Your money changed", &format!("You now have {money}."));
+                    }
+                }
+                Err(e) => {
+                    warn!(%account_id, "Failed to read a player's money: {e}");
+                }
+            },
         );
-        info!(%account_id, ?change, "Gave money to a player");
-
-        self.update_client(ctx, self.garage.money_value());
-        let money = self.garage.money;
-        self.answer_server_chat(ctx, &format!("You now have {} credits and {} gold", money.credits, money.gold));
 
     }
 
@@ -1588,13 +1691,18 @@ impl Account {
             move |state| {
                 let vehicle_def = VehicleDef::load_by_full_name(&state.fs, &vehicle_name)?;
                 let passports = Passports::load(&state.fs, vehicle_def.descr.nation)?;
-                Ok((vehicle_def, passports))
+                let consumable_defs = ConsumableDef::load_all(&state.fs)?;
+                Ok((vehicle_def, consumable_defs, passports))
             },
             |account, ctx, loaded: io::Result<_>| {
                 account.awaits_server_chat = false;
                 let answer = match loaded {
-                    Ok((vehicle_def, passports)) => account.receive_vehicle(ctx, &vehicle_def, &passports),
-                    Err(e) => format!("There is no such vehicle: {e}"),
+                    Ok((vehicle_def, consumable_defs, passports)) => {
+                        account.receive_vehicle(ctx, &vehicle_def, &consumable_defs, &passports)
+                    }
+                    Err(e) => {
+                        format!("There is no such vehicle: {e}")
+                    }
                 };
                 account.answer_server_chat(ctx, &answer);
             },
@@ -1603,7 +1711,13 @@ impl Account {
     }
 
     /// Add this vehicle that it is given to its garage, now that its definition is read: what it is told of it.
-    fn receive_vehicle(&mut self, ctx: &mut Ctx<Self>, vehicle_def: &VehicleDef, passports: &Passports) -> String {
+    fn receive_vehicle(
+        &mut self,
+        ctx: &mut Ctx<Self>,
+        vehicle_def: &VehicleDef,
+        consumable_defs: &[ConsumableDef],
+        passports: &Passports,
+    ) -> String {
 
         if self.garage.has_vehicle(vehicle_def.descr.int_descr()) {
             return "You already have this vehicle".to_string();
@@ -1611,7 +1725,7 @@ impl Account {
             return "Your garage is full".to_string();
         }
 
-        let vehicle_id = self.add_vehicle(ctx, vehicle_def, passports, Money::default());
+        let vehicle_id = self.add_vehicle(ctx, vehicle_def, consumable_defs, passports, Money::default());
         info!(account_id = %self.player.id, vehicle_id, "Gave a vehicle to a player: {}", vehicle_def.name);
         format!("{} is in your garage", vehicle_def.name)
 

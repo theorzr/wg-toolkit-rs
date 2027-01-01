@@ -11,6 +11,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::{Add, AddAssign, Mul, Neg, Sub, SubAssign};
+use std::fmt::{self, Display, Formatter};
 use std::io;
 
 use flate2::write::ZlibEncoder;
@@ -18,20 +19,20 @@ use flate2::Compression;
 use bitflags::bitflags;
 
 use wgtk::res::fs::ResFilesystem;
+use wgtk::app::db::AccountId;
 use wgtk::pickle::{self, Value};
 use wgtk::pxml::Element;
 use wgtk::struct_codec;
 
 use crate::res::item_descr::{IntCompactDescr, ItemType, TankmanDescr, VehicleDescr};
 use crate::res::item_def::{self, VehicleDef, NATIONS};
+use crate::res::consumable::ConsumableDef;
 
 use super::setting::ClientSettings;
 use super::shop::Shop;
 
 
-/// The free experience of every account. Our choice.
-const FREE_XP: i64 = 1_000_000;
-/// How many credits, or gold, an account can be given at most. Our choice, far from what its client can't show.
+/// How much of each kind of its [`Money`] an account can be given at most. Our choice, far from what its client can't show.
 const MONEY_MAX: i64 = 1_000_000_000;
 /// How many vehicles every account may have. Our choice, plenty.
 const SLOTS: i64 = 100;
@@ -98,6 +99,8 @@ struct_codec! {
         pub tankmen: BTreeMap<i64, TankmanDescr>,
         /// Its shells in the depot, how many of each: the others are held by its vehicles.
         pub depot_shells: HashMap<IntCompactDescr, u32>,
+        /// Its consumables in the depot, how many of each: the others are held by its vehicles.
+        pub depot_consumables: HashMap<IntCompactDescr, u32>,
     }
 }
 
@@ -109,11 +112,15 @@ struct_codec! {
         pub credits: i64,
         /// Gold.
         pub gold: i64,
+        /// Bonds, the game's `crystal`.
+        pub bonds: i64,
+        /// Free experience.
+        pub free_xp: i64,
     }
 }
 
 struct_codec! {
-    /// A vehicle of the account, no equipment on it.
+    /// A vehicle of the account.
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct GarageVehicle {
         /// Its descriptor: nation, type and modules.
@@ -122,6 +129,19 @@ struct_codec! {
         pub crew: Vec<Option<i64>>,
         /// The shells in it, by integer descriptor, and how many of each.
         pub shells: Vec<(IntCompactDescr, u32)>,
+        /// The consumable of each of its places, none in an empty one, without its last empty places.
+        pub consumables: Vec<Option<VehicleConsumable>>,
+    }
+}
+
+struct_codec! {
+    /// A consumable that a player chose for a place of a vehicle.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct VehicleConsumable {
+        /// Which one.
+        pub descr: IntCompactDescr,
+        /// Whether the vehicle has it: it was used up in a battle otherwise, and couldn't be replaced.
+        pub carried: bool,
     }
 }
 
@@ -130,11 +150,22 @@ struct_codec! {
     /// garage meanwhile.
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct CrewedVehicle {
+        /// Its inventory id.
+        pub vehicle_id: i64,
         /// The vehicle.
         pub vehicle: GarageVehicle,
         /// Its crew's descriptors, in crew order.
         pub crew_descrs: Vec<TankmanDescr>,
     }
+}
+
+/// Which vehicle of which garage one in a battle is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GarageVehicleId {
+    /// The account of the garage.
+    pub account_id: AccountId,
+    /// The vehicle's inventory id there.
+    pub vehicle_id: i64,
 }
 
 /// A vehicle just bought, with the tankmen of its crew.
@@ -146,18 +177,49 @@ pub struct DeliveredVehicle {
     pub tankmen: BTreeMap<i64, TankmanDescr>,
 }
 
+/// What is put in a vehicle of a garage.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VehicleRefill {
+    /// The vehicle's inventory id.
+    pub vehicle_id: i64,
+    /// Its shells, if they change.
+    pub shells: Option<ShellRefill>,
+    /// Its consumables, if they change.
+    pub consumables: Option<ConsumableRefill>,
+}
+
 /// Shells put in a vehicle of a garage: those it had and those of the depot are used first, the
 /// others are bought.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShellRefill {
-    /// The vehicle's inventory id.
-    pub vehicle_id: i64,
     /// Its shells from now on, in order, and how many of each.
     pub shells: Vec<(IntCompactDescr, u32)>,
     /// How many of each of them are left in the depot then.
     pub depot_shells: Vec<(IntCompactDescr, u32)>,
     /// The shells to buy, and how many of each.
     pub bought_shells: Vec<(IntCompactDescr, u32)>,
+}
+
+/// Consumables put in a vehicle of a garage: as with its shells, only those that the account doesn't have are bought.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConsumableRefill {
+    /// Its consumables from now on, as [`GarageVehicle::consumables`], all carried.
+    pub consumables: Vec<Option<VehicleConsumable>>,
+    /// How many of each of them, and of those taken out, are left in the depot then.
+    pub depot_consumables: Vec<(IntCompactDescr, u32)>,
+    /// The consumables to buy, one of each.
+    pub bought_descrs: Vec<IntCompactDescr>,
+}
+
+/// How a consumable used up in a battle was replaced in its vehicle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConsumableSupply {
+    /// By another one of the depot.
+    Depot,
+    /// By another one bought.
+    Bought,
+    /// It wasn't: there isn't enough money for it.
+    Missing,
 }
 
 impl Garage {
@@ -192,7 +254,7 @@ impl Garage {
             .cloned()
             .collect();
 
-        Some(CrewedVehicle { vehicle: vehicle.clone(), crew_descrs })
+        Some(CrewedVehicle { vehicle_id, vehicle: vehicle.clone(), crew_descrs })
 
     }
 
@@ -221,11 +283,8 @@ impl Garage {
 
         [
             ("inventory", Value::Dict(Self::tables_inventory(bought, crew))),
-            ("stats", wgtk::pickle!({
-                "credits": (self.money.credits),
-                "gold": (self.money.gold),
-                "unlocks": (Value::Set(unlocks.collect())),
-            })),
+            ("stats", Value::dict(self.money.stats_values().into_iter()
+                .chain([("unlocks", Value::Set(unlocks.collect()))]))),
             ("cache", wgtk::pickle!({
                 "vehsLock": (Self::vehicle_locks_value(bought, shop)),
             })),
@@ -233,26 +292,9 @@ impl Garage {
 
     }
 
-    /// What this much money changes its own by, lost if negative: no amount goes below none, nor above
-    /// [`MONEY_MAX`] by it.
-    pub fn money_change(&self, given: Money) -> Money {
-        Money {
-            credits: change_amount(self.money.credits, given.credits),
-            gold: change_amount(self.money.gold, given.gold),
-        }
-    }
-
-    /// Change its money by this much, see [`Self::money_change`].
-    pub fn change_money(&mut self, change: Money) {
-        self.money += change;
-    }
-
     /// The section of the account's data that its money is in.
     pub fn money_value(&self) -> [(&'static str, Value); 1] {
-        [("stats", wgtk::pickle!({
-            "credits": (self.money.credits),
-            "gold": (self.money.gold),
-        }))]
+        [("stats", Value::dict(self.money.stats_values()))]
     }
 
     /// What putting these shells in this vehicle takes, none if there is no such vehicle. Those that it
@@ -276,60 +318,103 @@ impl Garage {
             }
         }
 
-        Some(ShellRefill {
-            vehicle_id,
-            shells,
-            depot_shells,
-            bought_shells,
+        Some(ShellRefill { shells, depot_shells, bought_shells })
+
+    }
+
+    /// What putting these consumables in the places of this vehicle takes, none if there is no such vehicle, all those
+    /// there are being these. Those that it has but aren't given are all taken out of it.
+    pub fn consumable_refill(
+        &self,
+        vehicle_id: i64,
+        mut descrs: Vec<Option<IntCompactDescr>>,
+        consumable_defs: &[ConsumableDef],
+    ) -> Option<ConsumableRefill> {
+
+        let vehicle = self.vehicle(vehicle_id)?;
+        while let Some(None) = descrs.last() {
+            descrs.pop();
+        }
+
+        let taken_out = vehicle.consumables.iter()
+            .flatten()
+            .map(|consumable| consumable.descr)
+            .filter(|&descr| !descrs.contains(&Some(descr)));
+
+        let mut depot_consumables = Vec::new();
+        let mut bought_descrs = Vec::new();
+        for descr in descrs.iter().copied().flatten().chain(taken_out) {
+
+            // Those coming with their vehicle are neither bought nor kept elsewhere.
+            if consumable_defs.iter().any(|def| def.compact_descr == descr && def.builtin) {
+                continue;
+            }
+
+            let needed = u32::from(descrs.contains(&Some(descr)));
+            let owned = u32::from(vehicle.carries_consumable(descr)) + self.depot_consumables.get(&descr).copied().unwrap_or(0);
+            depot_consumables.push((descr, owned.saturating_sub(needed)));
+            if needed > owned {
+                bought_descrs.push(descr);
+            }
+
+        }
+
+        Some(ConsumableRefill {
+            consumables: descrs.into_iter()
+                .map(|descr| Some(VehicleConsumable { descr: descr?, carried: true }))
+                .collect(),
+            depot_consumables,
+            bought_descrs,
         })
 
     }
 
-    /// Put these shells in their vehicle, those bought at this price, which it has the money for.
-    pub fn refill(&mut self, refill: &ShellRefill, price: Money) {
+    /// Put all this in its vehicle, what is bought of it at this price, which it has the money for.
+    pub fn refill(&mut self, refill: &VehicleRefill, price: Money) {
 
         self.money -= price;
-        if let Some(vehicle) = self.vehicles.get_mut(&refill.vehicle_id) {
-            vehicle.shells = refill.shells.clone();
+        let Some(vehicle) = self.vehicles.get_mut(&refill.vehicle_id) else { return };
+
+        if let Some(shells) = &refill.shells {
+            vehicle.shells = shells.shells.clone();
+            change_depot(&mut self.depot_shells, &shells.depot_shells);
         }
 
-        for &(shell_descr, count) in &refill.depot_shells {
-            if count > 0 {
-                self.depot_shells.insert(shell_descr, count);
-            } else {
-                self.depot_shells.remove(&shell_descr);
-            }
+        if let Some(consumables) = &refill.consumables {
+            vehicle.consumables = consumables.consumables.clone();
+            change_depot(&mut self.depot_consumables, &consumables.depot_consumables);
         }
 
     }
 
-    /// The sections of the account's data that this refill, just done, changes: the vehicle's shells,
-    /// those of the depot, none being left of a shell there removing it, and the money.
-    pub fn refilled_value(&self, refill: &ShellRefill) -> [(&'static str, Value); 2] {
+    /// The sections of the account's data that this refill, just done, changes: what the vehicle has, what is left in
+    /// the depot, none being left of an item there removing it, and the money.
+    pub fn refilled_value(&self, refill: &VehicleRefill) -> [(&'static str, Value); 2] {
 
-        let depot_shells = refill.depot_shells.iter()
-            .map(|&(descr, count)| (Value::from(descr.to_int()), if count > 0 { Value::from(count) } else { Value::None }))
-            .collect();
+        let mut vehicle_tables = BTreeMap::new();
+        let mut inventory = BTreeMap::new();
+        if let Some(vehicle) = self.vehicle(refill.vehicle_id) {
 
-        let vehicle_id = Value::from(refill.vehicle_id);
-        let vehicle_tables = self.vehicle(refill.vehicle_id)
-            .map(|vehicle| BTreeMap::from([
-                ("shells", BTreeMap::from([(vehicle_id.clone(), vehicle.shells_value())])),
-                ("shellsLayout", BTreeMap::from([(vehicle_id, vehicle.shells_layout_value())])),
-            ]))
-            .unwrap_or_default();
+            let vehicle_id = Value::from(refill.vehicle_id);
+            if let Some(shells) = &refill.shells {
+                vehicle_tables.insert("shells", BTreeMap::from([(vehicle_id.clone(), vehicle.shells_value())]));
+                vehicle_tables.insert("shellsLayout", BTreeMap::from([(vehicle_id.clone(), vehicle.shells_layout_value())]));
+                inventory.insert(Value::from(ItemType::Shell as i64), depot_change_value(&shells.depot_shells));
+            }
 
-        let inventory = BTreeMap::from([
-            (Value::from(ItemType::Shell as i64), Value::Dict(depot_shells)),
-            (Value::from(ItemType::Vehicle as i64), tables_value(vehicle_tables)),
-        ]);
+            if let Some(consumables) = &refill.consumables {
+                vehicle_tables.insert("eqs", BTreeMap::from([(vehicle_id.clone(), vehicle.consumables_value())]));
+                vehicle_tables.insert("eqsLayout", BTreeMap::from([(vehicle_id, vehicle.consumables_layout_value())]));
+                inventory.insert(Value::from(ItemType::Equipment as i64), depot_change_value(&consumables.depot_consumables));
+            }
+
+        }
+
+        inventory.insert(Value::from(ItemType::Vehicle as i64), tables_value(vehicle_tables));
 
         [
             ("inventory", Value::Dict(inventory)),
-            ("stats", wgtk::pickle!({
-                "credits": (self.money.credits),
-                "gold": (self.money.gold),
-            })),
+            ("stats", Value::dict(self.money.stats_values())),
         ]
 
     }
@@ -350,7 +435,7 @@ impl Garage {
 
     /// The items the account has, by item type: the vehicles' and the tankmen's tables, see
     /// [`Self::tables_inventory`], the crew skins' tables, and the other items in the depot,
-    /// how many of each by integer descriptor: only shells for now.
+    /// how many of each by integer descriptor: only shells and consumables for now.
     fn inventory(&self) -> Value {
 
         let mut inventory = Self::tables_inventory(&self.vehicles, &self.tankmen);
@@ -370,7 +455,6 @@ impl Garage {
             ItemType::FuelTank,
             ItemType::Radio,
             ItemType::OptionalDevice,
-            ItemType::Equipment,
             ItemType::Customization,
             ItemType::CrewBook,
         ];
@@ -378,11 +462,8 @@ impl Garage {
             inventory.insert(Value::from(item_type as i64), wgtk::pickle!({}));
         }
 
-        let shell_counts = self.depot_shells.iter()
-            .map(|(descr, &count)| (Value::from(descr.to_int()), Value::from(count)))
-            .collect();
-
-        inventory.insert(Value::from(ItemType::Shell as i64), Value::Dict(shell_counts));
+        inventory.insert(Value::from(ItemType::Shell as i64), depot_value(&self.depot_shells));
+        inventory.insert(Value::from(ItemType::Equipment as i64), depot_value(&self.depot_consumables));
 
         Value::Dict(inventory)
 
@@ -440,16 +521,13 @@ impl Garage {
     /// The account's money, its research (every vehicle of this shop, and the modules of
     /// its own) and its limits, a new account's.
     fn stats(&self, shop: &Shop) -> Value {
+
         let unlocks = self.vehicles.values()
             .flat_map(|vehicle| vehicle.descr.module_int_descrs())
             .chain(shop.vehicle_descrs())
             .map(|cd| Value::from(cd.to_int()));
 
-        wgtk::pickle!({
-            "credits": (self.money.credits),
-            "gold": (self.money.gold),
-            "crystal": 0,
-            "freeXP": FREE_XP,
+        let mut stats = wgtk::pickle!({
             "equipCoin": 0,
             "eventCoin": 0,
             "bpcoin": 0,
@@ -489,29 +567,123 @@ impl Garage {
             "vehicleSellsLeft": 5,
             "fortResource": 0,
             "tkillIsSuspected": false,
-        })
+        });
+
+        if let Value::Dict(stats) = &mut stats {
+            stats.extend(self.money.stats_values().map(|(name, amount)| (Value::from(name), amount)));
+        }
+
+        stats
+
     }
 
 }
 
-/// What this amount is changed by when given this much more, or less, staying between none and [`MONEY_MAX`].
-fn change_amount(amount: i64, given: i64) -> i64 {
-    amount.saturating_add(given).clamp(0, amount.max(MONEY_MAX)) - amount
+/// Have so many of each of these items in this depot, none of one removing it.
+fn change_depot(depot: &mut HashMap<IntCompactDescr, u32>, counts: &[(IntCompactDescr, u32)]) {
+    for &(descr, count) in counts {
+        if count > 0 {
+            depot.insert(descr, count);
+        } else {
+            depot.remove(&descr);
+        }
+    }
+}
+
+/// What the client is told to have so many of each of these items in the depot, as [`change_depot`] does.
+fn depot_change_value(counts: &[(IntCompactDescr, u32)]) -> Value {
+    Value::Dict(counts.iter()
+        .map(|&(descr, count)| (Value::from(descr.to_int()), if count > 0 { Value::from(count) } else { Value::None }))
+        .collect())
+}
+
+/// How many of each item are in this depot, as the client reads them.
+fn depot_value(depot: &HashMap<IntCompactDescr, u32>) -> Value {
+    Value::Dict(depot.iter()
+        .map(|(descr, &count)| (Value::from(descr.to_int()), Value::from(count)))
+        .collect())
+}
+
+/// What this amount is once given this much more, or less, staying between none and [`MONEY_MAX`].
+fn given_amount(amount: i64, given: i64) -> i64 {
+    amount.saturating_add(given).clamp(0, amount.max(MONEY_MAX))
 }
 
 impl Money {
 
-    /// Whether it pays this price.
-    pub fn covers(self, price: Self) -> bool {
-        self.credits >= price.credits && self.gold >= price.gold
+    /// None at all.
+    pub const NONE: Self = Self {
+        credits: 0,
+        gold: 0,
+        bonds: 0,
+        free_xp: 0,
+    };
+
+    /// So many credits.
+    pub const fn of_credits(credits: i64) -> Self {
+        Self { credits, ..Self::NONE }
     }
 
+    /// So much gold.
+    pub const fn of_gold(gold: i64) -> Self {
+        Self { gold, ..Self::NONE }
+    }
+
+    /// So many bonds.
+    pub const fn of_bonds(bonds: i64) -> Self {
+        Self { bonds, ..Self::NONE }
+    }
+
+    /// So much free experience.
+    pub const fn of_free_xp(free_xp: i64) -> Self {
+        Self { free_xp, ..Self::NONE }
+    }
+
+    /// Whether it pays this price.
+    pub fn covers(self, price: Self) -> bool {
+        self.credits >= price.credits &&
+            self.gold >= price.gold &&
+            self.bonds >= price.bonds &&
+            self.free_xp >= price.free_xp
+    }
+
+    /// What it is once given this much more, taken if negative: no amount goes below none, nor above [`MONEY_MAX`] by it.
+    pub fn with_given(self, given: Self) -> Self {
+        Self {
+            credits: given_amount(self.credits, given.credits),
+            gold: given_amount(self.gold, given.gold),
+            bonds: given_amount(self.bonds, given.bonds),
+            free_xp: given_amount(self.free_xp, given.free_xp),
+        }
+    }
+
+    /// Each of its amounts, by its name in the `stats` of the account's data.
+    fn stats_values(self) -> [(&'static str, Value); 4] {
+        [
+            ("credits", Value::from(self.credits)),
+            ("gold", Value::from(self.gold)),
+            ("crystal", Value::from(self.bonds)),
+            ("freeXP", Value::from(self.free_xp)),
+        ]
+    }
+
+}
+
+impl Display for Money {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        write!(f, "{} credits, {} gold, {} bonds and {} free experience", self.credits, self.gold, self.bonds, self.free_xp)
+    }
 }
 
 impl Add for Money {
     type Output = Self;
     fn add(self, other: Self) -> Self {
-        Self { credits: self.credits + other.credits, gold: self.gold + other.gold }
+        Self {
+            credits: self.credits + other.credits,
+            gold: self.gold + other.gold,
+            bonds: self.bonds + other.bonds,
+            free_xp: self.free_xp + other.free_xp,
+        }
     }
 }
 
@@ -524,7 +696,7 @@ impl AddAssign for Money {
 impl Sub for Money {
     type Output = Self;
     fn sub(self, other: Self) -> Self {
-        Self { credits: self.credits - other.credits, gold: self.gold - other.gold }
+        self + -other
     }
 }
 
@@ -537,23 +709,33 @@ impl SubAssign for Money {
 impl Neg for Money {
     type Output = Self;
     fn neg(self) -> Self {
-        Self { credits: -self.credits, gold: -self.gold }
+        self * -1
     }
 }
 
 impl Mul<i64> for Money {
     type Output = Self;
     fn mul(self, count: i64) -> Self {
-        Self { credits: self.credits * count, gold: self.gold * count }
+        Self {
+            credits: self.credits * count,
+            gold: self.gold * count,
+            bonds: self.bonds * count,
+            free_xp: self.free_xp * count,
+        }
     }
 }
 
 impl DeliveredVehicle {
 
-    /// A new vehicle of this definition: its default modules and shells, and a new crew
-    /// trained for it, with full role experience and no skill, whose inventory ids are from
-    /// this one. The passports are those of its nation.
-    pub fn new(vehicle_def: &VehicleDef, passports: &Passports, first_tankman_id: i64) -> Self {
+    /// A new vehicle of this definition: its default modules and shells, those of these consumables
+    /// built in it, and a new crew trained for it, with full role experience and no skill, whose
+    /// inventory ids are from this one. The passports are those of its nation.
+    pub fn new(
+        vehicle_def: &VehicleDef,
+        consumable_defs: &[ConsumableDef],
+        passports: &Passports,
+        first_tankman_id: i64,
+    ) -> Self {
 
         let nation = vehicle_def.descr.nation;
         let tankmen = vehicle_def.crew_roles.iter()
@@ -580,6 +762,11 @@ impl DeliveredVehicle {
             descr: vehicle_def.descr.clone(),
             crew: tankmen.keys().copied().map(Some).collect(),
             shells: vehicle_def.default_ammo(),
+            consumables: consumable_defs.iter()
+                .filter(|def| def.builtin && def.filter.allows(&vehicle_def.tags))
+                .map(|def| Some(VehicleConsumable { descr: def.compact_descr, carried: true }))
+                .take(vehicle_def.consumable_places)
+                .collect(),
         };
 
         Self { vehicle, tankmen }
@@ -628,7 +815,14 @@ impl DeliveredVehicle {
             .collect();
 
         let crew = tankmen.keys().copied().map(Some).collect();
-        Self { vehicle: GarageVehicle { descr, crew, shells }, tankmen }
+        let vehicle = GarageVehicle {
+            descr,
+            crew,
+            shells,
+            consumables: Vec::new(),
+        };
+
+        Self { vehicle, tankmen }
 
     }
 
@@ -647,8 +841,8 @@ impl GarageVehicle {
             crew_ids,
             self.shells_value(),
             self.shells_layout_value(),
-            wgtk::pickle!([]),
-            empty_layout(),
+            self.consumables_value(),
+            self.consumables_layout_value(),
             empty_layout(),
             wgtk::pickle!([]),
             empty_layout(),
@@ -671,15 +865,40 @@ impl GarageVehicle {
             .map_or(0, |&(_, count)| count)
     }
 
+    /// Whether this consumable is in it, not used up.
+    fn carries_consumable(&self, descr: IntCompactDescr) -> bool {
+        self.consumables.iter()
+            .flatten()
+            .any(|consumable| consumable.carried && consumable.descr == descr)
+    }
+
     /// The vehicle's setups, as the battle gives them to its vehicle: its loadouts of
-    /// shells, equipment, optional devices and boosters, only of shells for now.
+    /// shells, equipment, optional devices and boosters, only of shells and consumables for now.
     pub fn setups(&self) -> Value {
         wgtk::pickle!({
             "boostersSetups": [[]],
             "devicesSetups": [[]],
-            "eqsSetups": [[]],
+            "eqsSetups": [(self.consumables_value())],
             "shellsSetups": [(self.shells_value())],
         })
+    }
+
+    /// The consumables that it has as the account lists them, by place, 0 in an empty one.
+    fn consumables_value(&self) -> Value {
+        Value::List(self.consumables.iter()
+            .map(|consumable| match consumable {
+                Some(consumable) if consumable.carried => Value::from(consumable.descr.to_int()),
+                _ => Value::from(0),
+            })
+            .collect())
+    }
+
+    /// Its layout of consumables, those chosen for it, as [`Self::consumables_value`].
+    fn consumables_layout_value(&self) -> Value {
+        let descrs = self.consumables.iter()
+            .map(|consumable| Value::from(consumable.map_or(0, |consumable| consumable.descr.to_int())))
+            .collect();
+        Value::List(vec![Value::List(descrs)])
     }
 
     /// Its shells as the account lists them, `[shell, count, ...]`.
@@ -819,6 +1038,7 @@ pub fn resource_description(data: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
 
+    use crate::res::consumable::{ConsumableFilter, ConsumableKind};
     use crate::res::item_price::{ItemPrices, ListedVehicle};
     use crate::res::item_def::VehicleClass;
 
@@ -828,17 +1048,17 @@ mod tests {
     #[test]
     fn bought_vehicles() {
 
-        let money = Money { credits: 100, gold: 10 };
+        let money = Money { credits: 100, gold: 10, ..Money::NONE };
         let mut garage = Garage { money, ..Garage::default() };
-        assert!(!garage.money.covers(Money { credits: 0, gold: 11 }));
+        assert!(!garage.money.covers(Money::of_gold(11)));
         assert_eq!(garage.next_tankman_id(), 1);
 
         let delivered = DeliveredVehicle::sample(1);
-        assert_eq!(garage.buy(delivered.clone(), Money { credits: 40, gold: 10 }), 1);
+        assert_eq!(garage.buy(delivered.clone(), Money { credits: 40, gold: 10, ..Money::NONE }), 1);
         assert_eq!(garage.next_tankman_id(), 3);
         assert_eq!(garage.buy(DeliveredVehicle::sample(3), Money::default()), 2);
 
-        assert_eq!(garage.money, Money { credits: 60, gold: 0 });
+        assert_eq!(garage.money, Money::of_credits(60));
         assert_eq!(garage.vehicle(1), Some(&delivered.vehicle));
         assert!(garage.has_vehicle(delivered.vehicle.descr.int_descr()));
 
@@ -871,12 +1091,32 @@ mod tests {
 
     }
 
+    /// The client is given all the money, whole or changed, and a price is paid in each of its kinds.
+    #[test]
+    fn all_money() {
+
+        let money = Money { credits: 4, gold: 3, bonds: 2, free_xp: 1 };
+        for price in [Money::of_credits(5), Money::of_gold(4), Money::of_bonds(3), Money::of_free_xp(2)] {
+            assert!(!money.covers(price) && (money + price).covers(price));
+            assert_eq!(money + price - price, money);
+        }
+
+        let garage = Garage { money, ..Garage::default() };
+        let Value::Dict(stats) = garage.stats(&Shop::new(&ItemPrices::default()).unwrap()) else { panic!("not a dict") };
+        let [(_, Value::Dict(changed))] = garage.money_value() else { panic!("not a dict") };
+        for (name, amount) in [("credits", 4i64), ("gold", 3), ("crystal", 2), ("freeXP", 1)] {
+            assert_eq!(stats[&Value::from(name)], Value::from(amount));
+            assert_eq!(changed[&Value::from(name)], Value::from(amount));
+        }
+
+    }
+
     /// Shells put in a vehicle come from it and from the depot first, those taken out go there, and
     /// only the others are bought.
     #[test]
     fn refilled_shells() {
 
-        let mut garage = Garage { money: Money { credits: 100, gold: 0 }, ..Garage::default() };
+        let mut garage = Garage { money: Money::of_credits(100), ..Garage::default() };
         let vehicle_id = garage.buy(DeliveredVehicle::sample(1), Money::default());
         let [(first, _), (second, _)] = garage.vehicle(vehicle_id).unwrap().shells[..] else { panic!("not two shells") };
         garage.depot_shells.insert(second, 4);
@@ -884,19 +1124,66 @@ mod tests {
 
         let refill = garage.shell_refill(vehicle_id, vec![(second, 12)]).unwrap();
         assert_eq!(refill, ShellRefill {
-            vehicle_id,
             shells: vec![(second, 12), (first, 0)],
             depot_shells: vec![(second, 0), (first, 20)],
             bought_shells: vec![(second, 3)],
         });
 
-        garage.refill(&refill, Money { credits: 30, gold: 0 });
-        assert_eq!(garage.money, Money { credits: 70, gold: 0 });
-        assert_eq!(garage.vehicle(vehicle_id).unwrap().shells, refill.shells);
+        let shells = refill.shells.clone();
+        let refill = VehicleRefill { vehicle_id, shells: Some(refill), consumables: None };
+        garage.refill(&refill, Money::of_credits(30));
+        assert_eq!(garage.money, Money::of_credits(70));
+        assert_eq!(garage.vehicle(vehicle_id).unwrap().shells, shells);
         assert_eq!(garage.depot_shells, HashMap::from([(first, 20)]));
 
         let back = garage.shell_refill(vehicle_id, vec![(first, 15), (second, 12)]).unwrap();
         assert!(back.bought_shells.is_empty());
+
+    }
+
+    /// Consumables put in a vehicle come from it and from the depot first, those taken out go there, but for the
+    /// built-in ones, and one used up is bought again.
+    #[test]
+    fn refilled_consumables() {
+
+        let [first, second, builtin] = [5, 3, 180].map(|id| IntCompactDescr { item_type: ItemType::Equipment, nation: 15, id });
+        let builtin_def = ConsumableDef {
+            compact_descr: builtin,
+            kind: ConsumableKind::RepairKit,
+            filter: ConsumableFilter::Any,
+            builtin: true,
+            cooldown: 60.0,
+            repair_speed_factor: 1.15,
+            stun_duration_factor: 1.0,
+        };
+        let defs = [builtin_def];
+
+        let mut garage = Garage::default();
+        let vehicle_id = garage.buy(DeliveredVehicle::sample(1), Money::default());
+        garage.depot_consumables.insert(first, 1);
+        assert_eq!(garage.consumable_refill(vehicle_id + 1, vec![Some(first)], &defs), None);
+
+        let refill = garage.consumable_refill(vehicle_id, vec![Some(first), None, Some(second), None], &defs).unwrap();
+        assert_eq!(refill.consumables.len(), 3);
+        assert_eq!(refill.depot_consumables, [(first, 0), (second, 0)]);
+        assert_eq!(refill.bought_descrs, [second]);
+
+        garage.refill(&VehicleRefill { vehicle_id, shells: None, consumables: Some(refill) }, Money::default());
+        assert!(garage.depot_consumables.is_empty());
+        let vehicle = garage.vehicles.get_mut(&vehicle_id).unwrap();
+        assert_eq!(vehicle.consumables_value(), wgtk::pickle!([1531, 0, 1019]));
+        vehicle.consumables[2].as_mut().unwrap().carried = false;
+        assert_eq!(vehicle.consumables_value(), wgtk::pickle!([1531, 0, 0]));
+        assert_eq!(vehicle.consumables_layout_value(), wgtk::pickle!([[1531, 0, 1019]]));
+
+        let refill = garage.consumable_refill(vehicle_id, vec![Some(builtin), Some(second)], &defs).unwrap();
+        assert_eq!(refill.depot_consumables, [(second, 0), (first, 1)]);
+        assert_eq!(refill.bought_descrs, [second]);
+        garage.refill(&VehicleRefill { vehicle_id, shells: None, consumables: Some(refill) }, Money::default());
+
+        let refill = garage.consumable_refill(vehicle_id, vec![None], &defs).unwrap();
+        assert!(refill.consumables.is_empty() && refill.bought_descrs.is_empty());
+        assert_eq!(refill.depot_consumables, [(second, 1)]);
 
     }
 

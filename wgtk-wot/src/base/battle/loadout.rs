@@ -15,12 +15,15 @@ use crate::res::item_def::{
 use crate::res::item_descr::{IntCompactDescr, TankmanDescr};
 use crate::base::garage::account::CrewedVehicle;
 use crate::res::collision::VehicleCollision;
+use crate::res::consumable::ConsumableDef;
 
 
 /// The configuration of the vehicle a client went to battle with: what the battle tells
 /// about it, and what the server simulates it with.
 #[derive(Debug, Clone)]
 pub struct VehicleLoadout {
+    /// Its inventory id in the garage of its player.
+    pub vehicle_id: i64,
     /// Its compact descriptor: its type and modules, which the clients show it by.
     pub descr: Vec<u8>,
     /// Its class, which its team's spawn slots start it by.
@@ -53,6 +56,8 @@ pub struct VehicleLoadout {
     pub shot_defs: Vec<ShotDef>,
     /// Its parts' collision models and armour, which shells hit.
     pub collision: Arc<VehicleCollision>,
+    /// Its consumables, in the order of its slots.
+    pub consumable_defs: Vec<ConsumableDef>,
     /// Its siege mode, if it has one.
     pub siege_def: Option<SiegeDef>,
     /// Its rocket boosters, if it has some.
@@ -91,7 +96,16 @@ impl VehicleLoadout {
             .map(|shot_def| (shot_def.compact_descr.to_int(), vehicle.shell_count(shot_def.compact_descr)))
             .collect();
 
+        let all_consumable_defs = ConsumableDef::load_all(fs)?;
+        let consumable_defs = vehicle.consumables.iter()
+            .flatten()
+            .filter(|consumable| consumable.carried)
+            .filter_map(|consumable| all_consumable_defs.iter().find(|def| def.compact_descr == consumable.descr))
+            .cloned()
+            .collect();
+
         Ok(Self {
+            vehicle_id: crewed.vehicle_id,
             descr: vehicle.descr.encode(),
             class: def.class,
             max_health: def.max_health,
@@ -108,6 +122,7 @@ impl VehicleLoadout {
             gun_prefab: def.gun_prefab,
             vision_def: def.vision_def,
             collision: def.collision,
+            consumable_defs,
             siege_def: def.siege_def,
             rocket_acceleration_def: def.rocket_acceleration_def,
             rechargeable_nitro_def: def.rechargeable_nitro_def,

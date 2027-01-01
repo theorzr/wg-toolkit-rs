@@ -482,8 +482,8 @@ impl Gun {
             return;
         }
 
-        ctx.set(vehicle, OwnVehicle::VEHICLE_AMMO_LIST, VehicleAmmo::list_of(self));
-        ctx.set(vehicle, OwnVehicle::VEHICLE_SETTINGS, VehicleSetting::list_of(vehicle.entity_id(), self));
+        self.show_shell_counts(ctx, vehicle);
+        ctx.set(vehicle, OwnVehicle::VEHICLE_SETTINGS, VehicleSetting::of_shells(vehicle.entity_id(), self));
         if self.reload.is_some() {
             self.show_reload(ctx, vehicle, now);
         }
@@ -523,8 +523,8 @@ impl Gun {
             return;
         }
 
-        ctx.set(vehicle, OwnVehicle::VEHICLE_AMMO_LIST, VehicleAmmo::list_of(self));
-        ctx.set(vehicle, OwnVehicle::VEHICLE_SETTINGS, VehicleSetting::list_of(vehicle.entity_id(), self));
+        self.show_shell_counts(ctx, vehicle);
+        ctx.set(vehicle, OwnVehicle::VEHICLE_SETTINGS, VehicleSetting::of_shells(vehicle.entity_id(), self));
         if burst_reload_started {
             self.show_reload(ctx, vehicle, now);
         }
@@ -551,7 +551,7 @@ impl Gun {
         }
 
         if shell_loaded || (loaded && self.has_magazine()) {
-            ctx.set(vehicle, OwnVehicle::VEHICLE_AMMO_LIST, VehicleAmmo::list_of(self));
+            self.show_shell_counts(ctx, vehicle);
         }
         if shell_loaded {
             self.show_shell_loading(ctx, components, vehicle, now);
@@ -573,6 +573,15 @@ impl Gun {
     ) {
         if ctx.is_component_shown::<OwnVehicle>(vehicle) {
             ctx.set(vehicle, OwnVehicle::VEHICLE_CLIP_RELOAD_TIME, ClipReloadTime::of(self, components, now));
+        }
+    }
+
+    /// Tell the client driving its `vehicle`, which has its `OwnVehicle`, how many of each of its shells are left: one by
+    /// one, so that the consumables after them are left as they are.
+    fn show_shell_counts(&self, ctx: &mut Ctx<Battle>, vehicle: EntityRef<Vehicle>) {
+        for (shell_index, (shot_def, count, in_magazine)) in self.ammo_state().enumerate() {
+            let ammo = VehicleAmmo::of_shell(shot_def, count, in_magazine);
+            ctx.set(vehicle, OwnVehicle::VEHICLE_AMMO_LIST.at(shell_index), ammo);
         }
     }
 

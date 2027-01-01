@@ -145,6 +145,14 @@ impl VehicleModules {
         }
     }
 
+    /// The crew repairs them this many times faster.
+    pub fn with_repair_speed(mut self, factor: f32) -> Self {
+        for module in &mut self.modules {
+            module.def.repair_time /= factor;
+        }
+        self
+    }
+
     /// The client driving their `vehicle` has it: it is told how they are at game time `now`.
     pub fn appear(&mut self, ctx: &mut Ctx<Battle>, vehicle: EntityRef<Vehicle>, now: f64) {
 
@@ -191,6 +199,27 @@ impl VehicleModules {
 
         step.driven.hull.immobilized = self.stops_vehicle();
         step.driven.turret.set_gun_destroyed(self.state(VehicleModuleKind::Gun) == ModuleState::Destroyed);
+
+    }
+
+    /// A repair kit repairs them all in full, if one is damaged or destroyed: the clients are told of those that were.
+    /// Whether it did.
+    pub fn repair_all(&mut self, ctx: &mut Ctx<Battle>, step: &mut VehicleStep) -> bool {
+
+        if self.modules.iter().all(|module| module.state() == ModuleState::Whole) {
+            return false;
+        }
+
+        for module_index in 0..self.modules.len() {
+            let module = &mut self.modules[module_index];
+            let kind = module.kind;
+            if module.repair_in_full(step.now) {
+                self.show_repaired(ctx, step.vehicle, kind, ModuleState::Whole);
+            }
+        }
+
+        step.modifiers_changed = true;
+        true
 
     }
 
@@ -478,6 +507,16 @@ impl VehicleModule {
 
     }
 
+    /// It gets its whole health at once, at game time `now`, working again if it was destroyed. Whether that changes how
+    /// it is.
+    fn repair_in_full(&mut self, now: f64) -> bool {
+        let before = self.state();
+        self.health = self.def.max_health;
+        self.since = now;
+        self.destroyed = false;
+        self.state() != before
+    }
+
     /// Its repair at game time `now`, as its client is told it.
     fn repair(&self, now: f64) -> ModuleRepair {
         let progress = self.health_at(now) / self.def.repaired_health;
@@ -663,6 +702,19 @@ mod tests {
             assert_eq!(track.state(), state);
             assert!(track.end_repair(12.1));
             assert_eq!(track.state(), ModuleState::Whole);
+        }
+
+    }
+
+    /// A repair kit makes a damaged or a destroyed track whole, and changes nothing of a whole one but its health.
+    #[test]
+    fn repaired_by_kit() {
+
+        let mut track = track();
+        for (damage, changed) in [(50.0, false), (105.0, true), (400.0, true)] {
+            track.damage(damage, 0.0);
+            assert_eq!(track.repair_in_full(1.0), changed, "{damage}");
+            assert_eq!((track.state(), track.health_at(1.0)), (ModuleState::Whole, 250.0));
         }
 
     }

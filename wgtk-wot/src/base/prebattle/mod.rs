@@ -1801,6 +1801,7 @@ mod tests {
             roles: PrebattleRoles::TRAINING_CREATOR,
             joined: 1766533346.25,
             vehicle: (control != PrebattleMemberControl::Bot).then(|| CrewedVehicle {
+                vehicle_id: 1,
                 vehicle: DeliveredVehicle::sample(id.into()).vehicle,
                 crew_descrs: Vec::new(),
             }),

@@ -122,6 +122,7 @@ mod damage;
 mod mobility;
 mod detection;
 mod module;
+mod consumable;
 mod modifier;
 mod step;
 mod replication;
@@ -174,8 +175,10 @@ use crate::base::debug::{self, DebugChannel, DebugChannels, DebugFrame};
 use crate::base::messenger::{BattleChannel, ChatAction};
 use crate::base::prebattle::{Prebattle, PrebattleData};
 use crate::base::{invalid_data, BaseState, TICK};
+use crate::base::garage::account::GarageVehicleId;
 use crate::base::map::{Map, MapId, MapSpaceUse};
 use crate::res::arena_def::ArenaGameplay;
+use crate::res::item_descr::IntCompactDescr;
 use crate::res::collision::VehiclePart;
 use crate::res::item_def::ShellKind;
 use crate::base::account::Account;
@@ -1004,7 +1007,8 @@ impl Battle {
 
     /// A client changes one of its vehicle's settings, by its `VEHICLE_SETTING` code,
     /// see [`Vehicle::change_setting`], switches its siege mode, see
-    /// [`Vehicle::switch_siege`], or its hull auto-rotation, see
+    /// [`Vehicle::switch_siege`], uses one of its consumables, see
+    /// [`Vehicle::use_consumable`], or switches its hull auto-rotation, see
     /// `Turret::hull_auto_rotate`.
     fn change_setting(&mut self, ctx: &mut Ctx<Self>, avatar: EntityRef<Avatar>, code: u8, value: i32) {
 
@@ -1022,6 +1026,15 @@ impl Battle {
             VehicleSettingCode::SiegeMode => {
                 self.command_vehicle(ctx, &mut own_vehicle, |vehicle, ctx, step| vehicle.switch_siege(ctx, step, value != 0));
             }
+            VehicleSettingCode::UseConsumable => {
+                let mut spent_descr = None;
+                self.command_vehicle(ctx, &mut own_vehicle, |vehicle, ctx, step| {
+                    spent_descr = vehicle.use_consumable(ctx, step, value);
+                });
+                if let (Some(descr), Some(garage_vehicle_id)) = (spent_descr, own_vehicle.garage_vehicle_id()) {
+                    self.spend_consumable(ctx, garage_vehicle_id, descr);
+                }
+            }
             VehicleSettingCode::Autorotation => {
                 self.world.vehicle_mut(own_vehicle.physics_id).turret.hull_auto_rotate = value != 0;
                 info!(%avatar, on = value != 0, "Switched the hull auto-rotation");
@@ -1033,6 +1046,32 @@ impl Battle {
                 own_vehicle.change_setting(ctx, avatar, now, setting, value);
             }
         }
+
+    }
+
+    /// A vehicle used up this consumable of its garage, which the database replaces, see
+    /// [`WotDatabase::garage_use_consumable`]. Those of a training room keep theirs.
+    ///
+    /// [`WotDatabase::garage_use_consumable`]: crate::db::WotDatabase::garage_use_consumable
+    fn spend_consumable(&self, ctx: &mut Ctx<Self>, garage_vehicle_id: GarageVehicleId, descr: IntCompactDescr) {
+
+        if self.prebattle.is_some() {
+            return;
+        }
+
+        let account_id = garage_vehicle_id.account_id;
+        let vehicle_id = garage_vehicle_id.vehicle_id;
+        ctx.run_apart(
+            move |state| {
+                let price = state.shop.item_price(descr)
+                    .ok_or_else(|| invalid_data("this consumable has no price in credits, gold or bonds"))?;
+                state.database.garage_use_consumable(account_id, vehicle_id, descr, price)
+            },
+            move |_, _, supply| match supply {
+                Ok(supply) => info!(%account_id, vehicle_id, "Took a used consumable from a garage, replaced by: {supply:?}"),
+                Err(e) => warn!(%account_id, vehicle_id, "Failed to take a used consumable from a garage: {e}"),
+            },
+        );
 
     }
 
@@ -1805,6 +1844,7 @@ impl Battle {
             let result = results.iter_mut().find(|result| result.entity_id == target.entity_id);
             let took = result.as_ref().map_or(0, |result| result.dealt);
             let (duration, effect) = stun.of_damage(took as f32 / shot.def.damage_near);
+            let duration = duration * vehicle.stun_duration_factor();
             let driven = self.world.vehicle_mut(vehicle.physics_id);
             if !vehicle.stun(ctx, driven, now + duration as f64, effect, stun.effects.clone()) {
                 continue;

@@ -10,8 +10,7 @@
 //!   /accept <name>                         have a player that asked as a friend
 //!   /refuse <name>                         don't
 //!   /privacy                               what is kept of it
-//!   /credits <amount>                      get credits, or lose some
-//!   /gold <amount>                         get gold, or lose some
+//!   /give <player> <kind> <amount>         give credits, gold, bonds or freexp to a player, or take some
 //!   /vehicle <nation>:<name>               get a vehicle with its crew
 //! ```
 //!
@@ -59,22 +58,20 @@ const ACCEPT_COMMAND: &str = "accept";
 const REFUSE_COMMAND: &str = "refuse";
 /// The command telling what is kept of the player.
 const PRIVACY_COMMAND: &str = "privacy";
-/// The command giving credits.
-const CREDITS_COMMAND: &str = "credits";
-/// The command giving gold.
-const GOLD_COMMAND: &str = "gold";
+/// The command giving money to any player.
+const GIVE_COMMAND: &str = "give";
 /// The command giving a vehicle.
 const VEHICLE_COMMAND: &str = "vehicle";
 /// What the server keeps of a player, as `/privacy` tells it. It follows the tables of the database and what the apps log.
 const PRIVACY_NOTICE: &str = "What this server keeps of you, only to let you play:\n\
     - your name, your password, hashed, and your email if you gave one\n\
     - your permissions, and when you were last connected\n\
-    - your garage: money, vehicles, crews and shells\n\
+    - your garage: money, vehicles, crews, shells and consumables\n\
     - your game's settings\n\
     - your friends, and the players you ignore\n\
     Its logs have your name and your IP address, not what you write in chats.";
 /// The commands, those changing what the player has needing a permission each.
-const COMMANDS: [ChatCommand; 8] = [
+const COMMANDS: [ChatCommand; 7] = [
     ChatCommand {
         name: PASSWORD_COMMAND,
         usage: "<current> <new> <new again>",
@@ -106,16 +103,10 @@ const COMMANDS: [ChatCommand; 8] = [
         permission: None,
     },
     ChatCommand {
-        name: CREDITS_COMMAND,
-        usage: "<amount>",
-        help: "get credits, or lose some with a negative amount",
-        permission: Some("garage.credits"),
-    },
-    ChatCommand {
-        name: GOLD_COMMAND,
-        usage: "<amount>",
-        help: "get gold, or lose some with a negative amount",
-        permission: Some("garage.gold"),
+        name: GIVE_COMMAND,
+        usage: "<player> credits|gold|bonds|freexp <amount>",
+        help: "give money to a player, or take some with a negative amount",
+        permission: Some("garage.give"),
     },
     ChatCommand {
         name: VEHICLE_COMMAND,
@@ -142,8 +133,13 @@ pub enum ServerChatRequest {
     },
     /// Something of its account itself.
     Account(AccountRequest),
-    /// This much money, lost if negative.
-    Money(Money),
+    /// Give money to a player.
+    Give {
+        /// The name of the player.
+        name: String,
+        /// How much of it, taken if negative.
+        given: Money,
+    },
     /// The vehicle of this name, `<nation>:<name>`.
     Vehicle(String),
 }
@@ -194,11 +190,30 @@ impl ServerChatRequest {
             ACCEPT_COMMAND => Ok(Self::AnswerFriend { name: read_word(words)?, accepts: true }),
             REFUSE_COMMAND => Ok(Self::AnswerFriend { name: read_word(words)?, accepts: false }),
             PRIVACY_COMMAND => Ok(Self::Privacy),
-            CREDITS_COMMAND => Ok(Self::Money(Money { credits: read_amount(words)?, gold: 0 })),
-            GOLD_COMMAND => Ok(Self::Money(Money { credits: 0, gold: read_amount(words)? })),
+            GIVE_COMMAND => Self::read_give(words),
             VEHICLE_COMMAND => read_word(words).map(Self::Vehicle),
             _ => Err(format!("/{name} does nothing yet")),
         }
+
+    }
+
+    /// Read the words after `/give`.
+    fn read_give(words: SplitWhitespace<'_>) -> Result<Self, String> {
+
+        let [name, kind, amount] = words.collect::<Vec<_>>()[..] else {
+            return Err("Usage: /give <player> credits|gold|bonds|freexp <amount>".to_string());
+        };
+
+        let amount = amount.parse().map_err(|_| format!("Expected an amount, got {amount}"))?;
+        let given = match kind {
+            "credits" => Money::of_credits(amount),
+            "gold" => Money::of_gold(amount),
+            "bonds" => Money::of_bonds(amount),
+            "freexp" => Money::of_free_xp(amount),
+            _ => return Err(format!("Expected credits, gold, bonds or freexp, got {kind}")),
+        };
+
+        Ok(Self::Give { name: name.to_string(), given })
 
     }
 
@@ -383,12 +398,6 @@ fn in_channel(action: ChatActionData) -> ChatActionData {
     ChatActionData { channel: SERVER_CHANNEL_ID, ..action }
 }
 
-/// The amount that is the only word after a command.
-fn read_amount(words: SplitWhitespace<'_>) -> Result<i64, String> {
-    let amount = read_word(words)?;
-    amount.parse().map_err(|_| format!("Expected an amount, got {amount}"))
-}
-
 /// The only word after a command.
 fn read_word(mut words: SplitWhitespace<'_>) -> Result<String, String> {
     match (words.next(), words.next()) {
@@ -438,7 +447,7 @@ mod tests {
             ("/pasword old new new", "/pasword ***"),
             ("/email me@example.org old", "/email ***"),
             ("/email", "/email"),
-            ("/credits 100", "/credits 100"),
+            ("/give Theo credits 100", "/give Theo credits 100"),
             ("hello you", "hello you"),
         ];
 
@@ -475,12 +484,19 @@ mod tests {
         ));
         assert!(ServerChatRequest::read("/accept", &none).is_err());
 
-        assert!(ServerChatRequest::read("/credits 5", &none).is_err());
-        assert!(ServerChatRequest::read("/credits many", &garage).is_err());
-        assert!(matches!(
-            ServerChatRequest::read("/credits -5", &garage),
-            Ok(ServerChatRequest::Money(Money { credits: -5, gold: 0 })),
-        ));
+        assert!(ServerChatRequest::read("/give Theo credits 5", &none).is_err());
+        for line in ["/give Theo credits", "/give Theo silver 5", "/give Theo credits many", "/give Theo credits 5 6"] {
+            assert!(ServerChatRequest::read(line, &garage).is_err(), "{line}");
+        }
+        for (line, expected) in [
+            ("/give Theo credits -5", Money::of_credits(-5)),
+            ("/give Theo gold 6", Money::of_gold(6)),
+            ("/give Theo bonds 7", Money::of_bonds(7)),
+            ("/give Theo freexp 8", Money::of_free_xp(8)),
+        ] {
+            let request = ServerChatRequest::read(line, &garage).unwrap();
+            assert!(matches!(request, ServerChatRequest::Give { name, given } if name == "Theo" && given == expected), "{line}");
+        }
         assert!(matches!(ServerChatRequest::read("/vehicle uk:GB98", &garage), Ok(ServerChatRequest::Vehicle(name)) if name == "uk:GB98"));
 
     }
