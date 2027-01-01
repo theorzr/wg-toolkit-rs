@@ -19,7 +19,7 @@ use wgtk::enum_codec;
 use super::collision::{ArmorMaterial, CollisionModel, VehicleCollision, VehiclePart};
 use super::item_descr::{IntCompactDescr, ItemType, VehicleDescr};
 use super::external::{ExternalModule, TrackZones};
-use super::consumable::ConsumableDef;
+use super::consumable::{ConsumableDef, ConsumableKind};
 use super::module::VehicleModuleKind;
 use super::internal::InternalModule;
 
@@ -90,6 +90,10 @@ const OUTER_TRACK_PAIR: i64 = 1;
 /// How long a vehicle takes to switch to its siege mode, or back, in seconds, when its
 /// `siege_mode` section doesn't say: `_readSiegeModeParams`' default.
 const SIEGE_SWITCH_TIME: f32 = 2.0;
+
+/// How many times longer a vehicle whose engine is damaged takes to switch its siege mode when its definition
+/// doesn't say: `engineDamageCoeff`'s default.
+const SIEGE_DAMAGED_ENGINE_FACTOR: f32 = 2.0;
 
 /// The top level of a vehicle's heated shot, see [`OverheatStacksDef`]:
 /// `OverheatStacksParams`' fixed `levelMax`.
@@ -401,6 +405,10 @@ pub struct SiegeDef {
     pub switch_on: f32,
     /// How long switching back takes, in seconds.
     pub switch_off: f32,
+    /// How many times longer switching either way takes with its engine damaged or destroyed:
+    /// `siege_mode/engineDamageCoeff`, 2 unless it says otherwise, and 1 for a vehicle whose
+    /// `siege_mode/device` is another one.
+    pub damaged_engine_factor: f32,
     /// Whether it stops while switching, its engine off: `stopEngineOnSwitch`, true
     /// unless it says otherwise, and never for a vehicle that switches on its own, tagged
     /// `autoSiege`.
@@ -2699,6 +2707,18 @@ impl VehicleDef {
                 .and_then(|params| params.get_child_boolean("stopEngineOnSwitch"))
                 .unwrap_or(true);
 
+            let engine_switched = params
+                .and_then(|params| params.get_child_string("device"))
+                .is_none_or(|device| device == "engine");
+            let damaged_engine_factor =
+                if engine_switched {
+                    params
+                        .and_then(|params| params.get_child_float("engineDamageCoeff"))
+                        .unwrap_or(SIEGE_DAMAGED_ENGINE_FACTOR)
+                } else {
+                    1.0
+                };
+
             let siege_shots = siege_vehicle.get_child_element("turrets0")
                 .and_then(|turrets| turrets.get_child_element(&turret_name))
                 .and_then(|turret| turret.get_child_element("guns"))
@@ -2727,6 +2747,7 @@ impl VehicleDef {
                 aiming_def: aiming(&siege_vehicle, name, gun.shared, gun_length, projectile_speed_factor)?,
                 switch_on: siege_switch_time(params, "switchOnTime"),
                 switch_off: siege_switch_time(params, "switchOffTime"),
+                damaged_engine_factor,
                 stop_engine: stop_engine && !auto_siege,
                 auto_siege_def: auto_siege.then(|| AutoSiegeDef::read(params)),
                 shot_defs: siege_shot_defs,
@@ -2960,17 +2981,24 @@ impl VehicleDef {
             return Some("This vehicle can't carry so many consumables, and this server has no boosters yet");
         }
 
+        let mut has_fuel = false;
         for (place, descr) in consumables.iter().enumerate() {
+
             let Some(descr) = descr else { continue };
             let Some(def) = consumable_defs.iter().find(|def| def.compact_descr == *descr) else {
                 return Some("This consumable does nothing on this server yet");
             };
-            if !def.filter.allows(&self.tags) {
+            if !def.filter.allows(self.descr.nation, &self.tags) {
                 return Some("This vehicle can't carry this consumable");
             }
             if consumables[..place].contains(&Some(*descr)) {
                 return Some("The same consumable is given twice");
             }
+            if def.kind == ConsumableKind::Fuel && has_fuel {
+                return Some("This vehicle can't carry two fuels");
+            }
+            has_fuel |= def.kind == ConsumableKind::Fuel;
+
         }
 
         None
@@ -4217,8 +4245,8 @@ mod tests {
 
     use super::*;
 
-    /// With the game's `res` directory in `WGT_RES_PATH`: a Maus carries three consumables, each once and a large repair kit
-    /// among them, a Cobra its built-in one instead, and a T1 Cunningham none.
+    /// With the game's `res` directory in `WGT_RES_PATH`: a Maus carries three consumables, each once, a large repair kit,
+    /// a single fuel and its own nation's crew bonus among them, a Cobra its built-in one instead, and a T1 Cunningham none.
     #[test]
     fn real_consumable_places() {
 
@@ -4235,7 +4263,9 @@ mod tests {
             (&maus, vec![descr(5), descr(4), descr(5)], false),
             (&maus, vec![None, None, None, descr(5)], false),
             (&maus, vec![descr(180)], false),
-            (&maus, vec![descr(9)], false),
+            (&maus, vec![descr(9), descr(66), descr(5)], true),
+            (&maus, vec![descr(65), descr(66)], false),
+            (&maus, vec![descr(11)], false),
             (&cobra, vec![descr(180), descr(3)], true),
             (&cobra, vec![descr(5)], false),
             (&cunningham, vec![descr(4)], false),
@@ -4526,7 +4556,7 @@ mod tests {
         let def = VehicleDef::load(&fs, "sweden", "S11_Strv_103B").unwrap();
         let siege = def.siege_def.unwrap();
         assert!(siege.stop_engine && siege.auto_siege_def.is_none());
-        assert_eq!([siege.switch_on, siege.switch_off], [2.0, 1.3]);
+        assert_eq!([siege.switch_on, siege.switch_off, siege.damaged_engine_factor], [2.0, 1.3, 2.0]);
         assert_eq!(top_speeds_kmh(&siege.mobility_def), [10.0, 10.0]);
         assert_eq!(pitch_degrees(&def.aiming_def), [-1.0, -1.0]);
         assert_eq!(pitch_degrees(&siege.aiming_def), [-4.0, 2.0]);

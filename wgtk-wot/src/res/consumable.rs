@@ -6,7 +6,7 @@ use wgtk::res::fs::ResFilesystem;
 use wgtk::pxml::Element;
 
 use super::item_descr::{IntCompactDescr, ItemType};
-use super::item_def;
+use super::item_def::{self, NATIONS};
 
 
 /// The file of the consumables, with the game's other equipment.
@@ -15,7 +15,7 @@ const EQUIPMENTS_PATH: &str = "scripts/item_defs/vehicles/common/equipments.xml"
 /// The nation of the consumables, `nations.NONE_INDEX`: they are of none.
 const NO_NATION: u8 = 15;
 
-/// What using a consumable does.
+/// What a consumable does, as it is used or as long as it is carried.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConsumableKind {
     /// It repairs all the damaged modules, tagged `repairkit`.
@@ -24,6 +24,10 @@ pub enum ConsumableKind {
     FirstAidKit,
     /// It puts out a fire, tagged `extinguisher`.
     Extinguisher,
+    /// It is never used: its engine is stronger and its turret faster, tagged `fuel`.
+    Fuel,
+    /// It is never used: its crew is better, tagged `stimulator`.
+    CrewBonus,
 }
 
 /// Which vehicles may carry a consumable, its `vehicleFilter`.
@@ -35,6 +39,8 @@ pub enum ConsumableFilter {
     WithTag(String),
     /// Those without this tag.
     WithoutTag(String),
+    /// Those of this nation, by its index in [`NATIONS`].
+    OfNation(u8),
 }
 
 /// A consumable.
@@ -42,13 +48,13 @@ pub enum ConsumableFilter {
 pub struct ConsumableDef {
     /// Which one: its id is what a client asks to use it by.
     pub compact_descr: IntCompactDescr,
-    /// What using it does.
+    /// What it does.
     pub kind: ConsumableKind,
     /// Which vehicles may carry it.
     pub filter: ConsumableFilter,
     /// Whether it comes with its vehicles, tagged `builtin`: it is free, never used up nor kept in the depot.
     pub builtin: bool,
-    /// How long after being used it can be again, `cooldownSeconds`.
+    /// How long after being used it can be again, `cooldownSeconds`, 0 for one that is never used.
     pub cooldown: f32,
     /// What the speed of the crew's repairs is multiplied by as long as it is carried, 1 for most: a large
     /// repair kit's `bonusValue` more.
@@ -56,6 +62,14 @@ pub struct ConsumableDef {
     /// What the length of the crew's stuns is multiplied by as long as it is carried, 1 for most: a large first
     /// aid kit's `stunResistanceDuration` less.
     pub stun_duration_factor: f32,
+    /// What the engine's power is multiplied by as long as it is carried, 1 but for a fuel's `enginePowerFactor`.
+    pub engine_power_factor: f32,
+    /// What the turret's speed is multiplied by as long as it is carried, 1 but for a fuel's
+    /// `turretRotationSpeedFactor`.
+    pub turret_speed_factor: f32,
+    /// The levels that the whole crew has more as long as it is carried, 0 but for a crew bonus'
+    /// `crewLevelIncrease`.
+    pub crew_level_increase: f32,
 }
 
 impl ConsumableKind {
@@ -66,22 +80,33 @@ impl ConsumableKind {
             "repairkit" => Some(Self::RepairKit),
             "medkit" => Some(Self::FirstAidKit),
             "extinguisher" => Some(Self::Extinguisher),
+            "fuel" => Some(Self::Fuel),
+            "stimulator" => Some(Self::CrewBonus),
             _ => None,
         })
+    }
+
+    /// Whether it works by being carried alone, for a whole battle, which uses it up: it is never used by hand.
+    pub fn is_passive(self) -> bool {
+        matches!(self, Self::Fuel | Self::CrewBonus)
     }
 
 }
 
 impl ConsumableFilter {
 
-    /// Read it from the section of its consumable.
-    fn read(equipment: &Element) -> Self {
+    /// Read it from the section of its consumable, none if its nation is unknown.
+    fn read(equipment: &Element) -> Option<Self> {
         if let Some(tag) = Self::read_tag(equipment, "include") {
-            Self::WithTag(tag)
+            Some(Self::WithTag(tag))
         } else if let Some(tag) = Self::read_tag(equipment, "exclude") {
-            Self::WithoutTag(tag)
+            Some(Self::WithoutTag(tag))
+        } else if let Some(nations) = equipment.get_child_value_at(&["vehicleFilter", "include", "nations"]) {
+            let nation_name = nations.as_string()?.trim();
+            let nation = NATIONS.iter().position(|&name| name == nation_name)?;
+            Some(Self::OfNation(nation as u8))
         } else {
-            Self::Any
+            Some(Self::Any)
         }
     }
 
@@ -92,12 +117,13 @@ impl ConsumableFilter {
             .map(|tag| tag.trim().to_string())
     }
 
-    /// Whether a vehicle with these tags may carry it.
-    pub fn allows(&self, vehicle_tags: &[String]) -> bool {
+    /// Whether a vehicle of this nation, by its index in [`NATIONS`], with these tags may carry it.
+    pub fn allows(&self, vehicle_nation: u8, vehicle_tags: &[String]) -> bool {
         match self {
             Self::Any => true,
             Self::WithTag(tag) => vehicle_tags.contains(tag),
             Self::WithoutTag(tag) => !vehicle_tags.contains(tag),
+            Self::OfNation(nation) => *nation == vehicle_nation,
         }
     }
 
@@ -127,8 +153,12 @@ impl ConsumableDef {
         let repair_speed_bonus = match kind {
             ConsumableKind::RepairKit => script.get_child_float("bonusValue")?,
             ConsumableKind::FirstAidKit |
-            ConsumableKind::Extinguisher => 0.0,
+            ConsumableKind::Extinguisher |
+            ConsumableKind::Fuel |
+            ConsumableKind::CrewBonus => 0.0,
         };
+
+        let cooldown = if kind.is_passive() { 0.0 } else { script.get_child_float("cooldownSeconds")? };
 
         Some(Self {
             compact_descr: IntCompactDescr {
@@ -137,11 +167,14 @@ impl ConsumableDef {
                 id: equipment.get_child_integer("id")?.try_into().ok()?,
             },
             kind,
-            filter: ConsumableFilter::read(equipment),
+            filter: ConsumableFilter::read(equipment)?,
             builtin: tags.split_whitespace().any(|tag| tag == "builtin"),
-            cooldown: script.get_child_float("cooldownSeconds")?,
+            cooldown,
             repair_speed_factor: 1.0 + repair_speed_bonus,
             stun_duration_factor: 1.0 - script.get_child_float("stunResistanceDuration").unwrap_or(0.0),
+            engine_power_factor: script.get_child_float("enginePowerFactor").unwrap_or(1.0),
+            turret_speed_factor: script.get_child_float("turretRotationSpeedFactor").unwrap_or(1.0),
+            crew_level_increase: script.get_child_float("crewLevelIncrease").unwrap_or(0.0),
         })
 
     }
@@ -153,14 +186,15 @@ mod tests {
 
     use super::*;
 
-    /// With the game's `res` directory in `WGT_RES_PATH`: the consumables are these, and the large repair kit is for the
-    /// vehicles without a built-in one.
+    /// With the game's `res` directory in `WGT_RES_PATH`: the consumables to use are these, and the large repair kit is for
+    /// the vehicles without a built-in one.
     #[test]
     fn real_consumables() {
 
         let Ok(res) = std::env::var("WGT_RES_PATH") else { return };
         let fs = ResFilesystem::new(res).unwrap();
-        let defs = ConsumableDef::load_all(&fs).unwrap();
+        let mut defs = ConsumableDef::load_all(&fs).unwrap();
+        defs.retain(|def| !def.kind.is_passive());
         let expected = [
             (0, ConsumableKind::Extinguisher, 90.0, 1.0, 1.0),
             (1, ConsumableKind::Extinguisher, 60.0, 1.0, 1.0),
@@ -179,9 +213,34 @@ mod tests {
 
         let builtin_user = ["builtinRepairkit_user".to_string()];
         assert_eq!(defs[5].compact_descr.to_int(), 1531);
-        assert!(defs[4].filter.allows(&builtin_user) && defs[4].filter.allows(&[]));
-        assert!(!defs[5].filter.allows(&builtin_user) && defs[5].filter.allows(&[]));
-        assert!(defs[6].filter.allows(&builtin_user) && !defs[6].filter.allows(&[]));
+        assert!(defs[4].filter.allows(0, &builtin_user) && defs[4].filter.allows(0, &[]));
+        assert!(!defs[5].filter.allows(0, &builtin_user) && defs[5].filter.allows(0, &[]));
+        assert!(defs[6].filter.allows(0, &builtin_user) && !defs[6].filter.allows(0, &[]));
+
+    }
+
+    /// With the game's `res` directory in `WGT_RES_PATH`: there are two fuels, for any vehicle, and a crew bonus for each
+    /// nation.
+    #[test]
+    fn real_passive_consumables() {
+
+        let Ok(res) = std::env::var("WGT_RES_PATH") else { return };
+        let fs = ResFilesystem::new(res).unwrap();
+        let defs = ConsumableDef::load_all(&fs).unwrap();
+
+        let fuels = defs.iter()
+            .filter(|def| def.kind == ConsumableKind::Fuel)
+            .map(|def| (def.compact_descr.id, def.engine_power_factor, def.turret_speed_factor, def.filter.clone()))
+            .collect::<Vec<_>>();
+        assert_eq!(fuels, [(65, 1.05, 1.05, ConsumableFilter::Any), (66, 1.1, 1.1, ConsumableFilter::Any)]);
+
+        for nation in 0..NATIONS.len() as u8 {
+            let bonuses = defs.iter()
+                .filter(|def| def.kind == ConsumableKind::CrewBonus && def.filter.allows(nation, &[]))
+                .map(|def| (def.crew_level_increase, def.cooldown, def.builtin))
+                .collect::<Vec<_>>();
+            assert_eq!(bonuses, [(10.0, 0.0, false)], "{}", NATIONS[usize::from(nation)]);
+        }
 
     }
 

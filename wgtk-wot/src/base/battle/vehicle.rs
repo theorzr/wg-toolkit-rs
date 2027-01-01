@@ -1113,10 +1113,10 @@ impl Vehicle {
         self.mobility_factors
     }
 
-    /// How far it sees, in metres, its crew's stun and its optics destroyed shortening it.
+    /// How far it sees, in metres, its crew's stun and its optics destroyed shortening it, its crew's bonus extending it.
     pub fn view_range(&self) -> f32 {
         let factor = self.stun.as_ref().map_or(1.0, |stun| stun.effects.scaled(stun.effect).view_distance);
-        self.vision_def.view_range * factor * self.modules.view_range_factor()
+        self.vision_def.view_range * factor * self.modules.view_range_factor() * self.consumables.view_range_factor()
     }
 
     // -- Its mechanics --
@@ -1132,6 +1132,7 @@ impl Vehicle {
             step.modifiers_changed = mem::take(&mut vehicle.modifiers_due);
 
             if let Some(siege) = &mut vehicle.siege {
+                siege.set_engine_damaged(vehicle.modules.state(VehicleModuleKind::Engine) != ModuleState::Whole);
                 siege.step(ctx, step, &mut vehicle.gun);
             }
             vehicle.modules.step(ctx, step);
@@ -1605,11 +1606,13 @@ impl Vehicle {
             return None;
         };
 
-        // No vehicle burns yet.
+        // No vehicle burns yet, and the passive ones aren't used by hand.
         let useful = match kind {
             ConsumableKind::RepairKit => self.modules.repair_all(ctx, step),
             ConsumableKind::FirstAidKit => self.heal_crew(ctx, step),
-            ConsumableKind::Extinguisher => false,
+            ConsumableKind::Extinguisher |
+            ConsumableKind::Fuel |
+            ConsumableKind::CrewBonus => false,
         };
 
         if !useful {
@@ -1640,6 +1643,11 @@ impl Vehicle {
         step.modifiers_changed = true;
         true
 
+    }
+
+    /// Its fuel and its crew's bonus, used up by its battle as it starts, see [`Consumables::passive_descrs`].
+    pub fn passive_consumable_descrs(&self) -> impl Iterator<Item = IntCompactDescr> {
+        self.consumables.passive_descrs()
     }
 
     /// What the length of its crew's stuns is multiplied by, its consumables shortening them.
@@ -1739,7 +1747,7 @@ impl Vehicle {
     }
 
     /// How it moves, aims and reloads: as its definitions have it, or its siege mode's, its crew's
-    /// stun, its mobility factors, its modules and each of its mechanics changing it. None of its components may
+    /// stun, its mobility factors, its modules, its consumables and each of its mechanics changing it. None of its components may
     /// be in use meanwhile.
     fn modifiers(&self, ctx: &Ctx<Battle>) -> VehicleModifiers {
 
@@ -1752,6 +1760,7 @@ impl Vehicle {
         }
         self.mobility_factors.modify(&mut modifiers);
         self.modules.modify(&mut modifiers);
+        self.consumables.modify(&mut modifiers);
 
         if let Some(siege) = &self.siege {
             siege.modify(&mut modifiers);

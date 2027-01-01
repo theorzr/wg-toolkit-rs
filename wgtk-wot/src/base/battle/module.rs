@@ -252,7 +252,7 @@ impl VehicleModules {
     }
 
     /// How this one is: whole if their vehicle has none.
-    fn state(&self, kind: VehicleModuleKind) -> ModuleState {
+    pub fn state(&self, kind: VehicleModuleKind) -> ModuleState {
         self.modules.iter()
             .find(|module| module.kind == kind)
             .map_or(ModuleState::Whole, VehicleModule::state)

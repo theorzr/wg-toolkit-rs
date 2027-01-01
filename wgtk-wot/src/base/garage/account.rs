@@ -763,7 +763,7 @@ impl DeliveredVehicle {
             crew: tankmen.keys().copied().map(Some).collect(),
             shells: vehicle_def.default_ammo(),
             consumables: consumable_defs.iter()
-                .filter(|def| def.builtin && def.filter.allows(&vehicle_def.tags))
+                .filter(|def| def.builtin && def.filter.allows(vehicle_def.descr.nation, &vehicle_def.tags))
                 .map(|def| Some(VehicleConsumable { descr: def.compact_descr, carried: true }))
                 .take(vehicle_def.consumable_places)
                 .collect(),
@@ -1155,6 +1155,9 @@ mod tests {
             cooldown: 60.0,
             repair_speed_factor: 1.15,
             stun_duration_factor: 1.0,
+            engine_power_factor: 1.0,
+            turret_speed_factor: 1.0,
+            crew_level_increase: 0.0,
         };
         let defs = [builtin_def];
 

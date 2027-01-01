@@ -73,6 +73,8 @@ pub struct Siege {
     next_mode: SiegeMode,
     /// How long its last switching took, in seconds.
     switch_time: f32,
+    /// Whether its vehicle's engine is damaged or destroyed, which slows its switching.
+    engine_damaged: bool,
     /// The game time it ends switching at.
     until: f64,
     /// Whether its vehicle moves and aims as in its siege mode, from the end of switching on to
@@ -93,6 +95,7 @@ impl Siege {
             mode: SiegeMode::Drive,
             next_mode: SiegeMode::Drive,
             switch_time: 0.0,
+            engine_damaged: false,
             until: 0.0,
             in_effect: false,
             last_siege_shot: 0.0,
@@ -127,6 +130,12 @@ impl Siege {
         }
         self.finish_switching(ctx, step, gun);
 
+    }
+
+    /// Its vehicle's engine is damaged or destroyed, or whole again: its next switchings take longer,
+    /// or not, see [`SiegeDef::damaged_engine_factor`].
+    pub fn set_engine_damaged(&mut self, damaged: bool) {
+        self.engine_damaged = damaged;
     }
 
     /// Its client pressed its siege key, shortly or `held`: a vehicle with a pillbox mode
@@ -317,18 +326,23 @@ impl Siege {
     }
 
     /// How long switching from its mode to the given one takes, in seconds: its pillbox
-    /// mode's own times from and to it, see [`PillboxSiegeDef`].
+    /// mode's own times from and to it, see [`PillboxSiegeDef`], else its siege mode's, longer
+    /// with its engine damaged as it starts.
     fn switch_time_to(&self, mode: SiegeMode) -> f32 {
+
         let pillbox_def = self.def.pillbox_def.as_ref();
+        let engine_factor = if self.engine_damaged { self.def.damaged_engine_factor } else { 1.0 };
+
         match (self.mode, mode) {
             (SiegeMode::Drive, SiegeMode::Pillbox) => pillbox_def.map_or(0.0, |pillbox_def| pillbox_def.drive_to_pillbox),
             (SiegeMode::Siege, SiegeMode::Pillbox) => pillbox_def.map_or(0.0, |pillbox_def| pillbox_def.siege_to_pillbox),
             (SiegeMode::Pillbox, SiegeMode::Siege) => pillbox_def.map_or(0.0, |pillbox_def| pillbox_def.pillbox_to_siege),
             (SiegeMode::Pillbox, SiegeMode::Drive) => pillbox_def.map_or(0.0, |pillbox_def| pillbox_def.pillbox_to_drive),
-            (_, SiegeMode::Siege) => self.def.switch_on,
-            (_, SiegeMode::Drive) => self.def.switch_off,
+            (_, SiegeMode::Siege) => self.def.switch_on * engine_factor,
+            (_, SiegeMode::Drive) => self.def.switch_off * engine_factor,
             (SiegeMode::Pillbox, SiegeMode::Pillbox) => 0.0,
         }
+
     }
 
     /// The pillbox mode's definition, while it is in it.
@@ -516,6 +530,7 @@ mod tests {
             aiming_def: chieftain_aiming(),
             switch_on: 2.0,
             switch_off: 1.0,
+            damaged_engine_factor: 2.0,
             stop_engine: true,
             auto_siege_def: None,
             shot_defs: Vec::new(),
@@ -534,6 +549,22 @@ mod tests {
             }),
         };
         Siege { mode, next_mode, switch_time: 3.0, until: 7.0, ..Siege::new(def, Vec::new()) }
+    }
+
+    /// A damaged engine makes switching between driving and the siege mode twice longer, as in the game's replays of a
+    /// UDES 03, but not from and to the pillbox mode.
+    #[test]
+    fn damaged_engine() {
+        for (mode, next_mode, times) in [
+            (SiegeMode::Drive, SiegeMode::Siege, [2.0, 4.0]),
+            (SiegeMode::Siege, SiegeMode::Drive, [1.0, 2.0]),
+            (SiegeMode::Siege, SiegeMode::Pillbox, [3.0, 3.0]),
+        ] {
+            let mut siege = switching(mode, mode);
+            let whole_time = siege.switch_time_to(next_mode);
+            siege.set_engine_damaged(true);
+            assert_eq!([whole_time, siege.switch_time_to(next_mode)], times, "{mode:?} to {next_mode:?}");
+        }
     }
 
     /// The clients are told of each switch as the game's server tells them, in the replays of a

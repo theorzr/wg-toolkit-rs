@@ -1360,7 +1360,7 @@ impl Gun {
     }
 
     /// Have its whole reloads from now on take as long as this factor of their own, a
-    /// stunned crew's longer, the one going on as it is.
+    /// stunned crew's longer, one's with a bonus shorter, the one going on as it is.
     pub fn set_reload_factor(&mut self, factor: f32) {
         self.reload_factor = factor;
         if let Some(dual_gun) = &mut self.dual_gun {

@@ -1138,7 +1138,7 @@ impl Battle {
                 participant.show_period(ctx, period);
             }
             if matches!(period, ArenaPeriod::Battle(_)) {
-                Self::start_fighting(ctx, &mut vehicles);
+                self.start_fighting(ctx, &mut vehicles);
             }
         }
 
@@ -1214,13 +1214,25 @@ impl Battle {
     }
 
     /// It starts fighting: its guns, empty until now, reload whole from now, or are
-    /// loaded at once if its options start them loaded, see [`Vehicle::load_gun`].
-    fn start_fighting(ctx: &mut Ctx<Self>, vehicles: &mut [EntityGuard<Vehicle>]) {
+    /// loaded at once if its options start them loaded, see [`Vehicle::load_gun`]. Their fuels and
+    /// crew bonuses are used up, see [`Self::spend_consumable`].
+    fn start_fighting(&self, ctx: &mut Ctx<Self>, vehicles: &mut [EntityGuard<Vehicle>]) {
+
         let now = ctx.game_time();
         let loaded = ctx.state().battle_options.start_loaded;
+
         for vehicle in vehicles {
+
             vehicle.load_gun(ctx, now, loaded);
+
+            if let Some(garage_vehicle_id) = vehicle.garage_vehicle_id() {
+                for descr in vehicle.passive_consumable_descrs() {
+                    self.spend_consumable(ctx, garage_vehicle_id, descr);
+                }
+            }
+
         }
+
     }
 
     /// Step it by a tick: every vehicle's mechanics step, see [`Vehicle::step`], and it

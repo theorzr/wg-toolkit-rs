@@ -21,7 +21,7 @@ the vehicles are read from your copy of the game at startup.
     - Training rooms, with bots
     - Physics of the vehicles, tracked or wheeled
     - Ballistics, armour, ricochets, and damage to the modules *(WIP)*
-    - Consumables: repair kits and first aid kits, replaced in the garage once used *(WIP)*
+    - Consumables: repair kits, first aid kits, fuels and crew bonuses, replaced in the garage once used *(WIP)*
     - Spotting, through foliage too
     - Mechanics of their own that some vehicles have, autoloaders, dual guns or siege modes say *(WIP)*
     - A place kept for the players who lost their connection
