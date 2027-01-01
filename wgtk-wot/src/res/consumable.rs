@@ -62,6 +62,9 @@ pub struct ConsumableDef {
     /// What the length of the crew's stuns is multiplied by as long as it is carried, 1 for most: a large first
     /// aid kit's `stunResistanceDuration` less.
     pub stun_duration_factor: f32,
+    /// What the chance of a crew member to be injured is multiplied by as long as it is carried, 1 for most: less for a
+    /// large first aid kit, by what its `kpi` shows that it protects them, `crewHitChance`.
+    pub crew_hit_chance_factor: f32,
     /// What the chance of the engine to catch fire is multiplied by as long as it is carried, 1 but for an automatic
     /// extinguisher's `fireStartingChanceFactor`.
     pub fire_chance_factor: f32,
@@ -177,6 +180,7 @@ impl ConsumableDef {
             cooldown,
             repair_speed_factor: 1.0 + repair_speed_bonus,
             stun_duration_factor: 1.0 - script.get_child_float("stunResistanceDuration").unwrap_or(0.0),
+            crew_hit_chance_factor: 2.0 - Self::read_shown_factor(equipment, "crewHitChance").unwrap_or(1.0),
             fire_chance_factor: script.get_child_float("fireStartingChanceFactor").unwrap_or(1.0),
             automatic: script.get_child_boolean("autoactivate").unwrap_or(false),
             engine_power_factor: script.get_child_float("enginePowerFactor").unwrap_or(1.0),
@@ -184,6 +188,14 @@ impl ConsumableDef {
             crew_level_increase: script.get_child_float("crewLevelIncrease").unwrap_or(0.0),
         })
 
+    }
+
+    /// What one multiplies this by, as the players are shown it, `kpi`, if it does.
+    fn read_shown_factor(equipment: &Element, name: &str) -> Option<f32> {
+        equipment.get_child_element("kpi")?
+            .iter_child_elements()
+            .find(|(operation, shown)| *operation == "mul" && shown.get_child_string("name").map(str::trim) == Some(name))
+            .and_then(|(_, shown)| shown.get_child_float("value"))
     }
 
 }
@@ -216,6 +228,7 @@ mod tests {
         for (def, (id, kind, cooldown, repair_speed_factor, stun_duration_factor)) in defs.iter().zip(expected) {
             assert_eq!((def.compact_descr.id, def.kind, def.cooldown, def.builtin), (id, kind, cooldown, id == 180));
             assert_eq!((def.repair_speed_factor, def.stun_duration_factor), (repair_speed_factor, stun_duration_factor));
+            assert!((def.crew_hit_chance_factor - if id == 3 { 0.85 } else { 1.0 }).abs() < 1e-6);
             assert_eq!((def.automatic, def.fire_chance_factor), if id == 1 { (true, 0.9) } else { (false, 1.0) });
         }
 

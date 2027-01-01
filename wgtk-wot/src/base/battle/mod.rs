@@ -71,7 +71,7 @@
 //!   kind         its kind as the client knows it: random or training
 //!   participant  a player in it: its avatar, its vehicle, what its client sees
 //!   arena        what each client knows of all its vehicles
-//!   spotting     what each team spots of the other's vehicles
+//!   spotting     what each vehicle spots of its enemies, and tells its allies by radio
 //!   period       waiting, counting down, fighting
 //!   vehicle      a vehicle of it, a player's or a bot's: driven, shown, damaged, with its gun, its
 //!                mechanics and its components, and what its client asks it
@@ -89,6 +89,7 @@
 //!   mobility     siege modes, rocket boosters, liquid fuel boosters
 //!   detection    infrared scanners, laser target designators
 //!   module       a vehicle's modules that shells damage, its tracks, and its crew repairing them
+//!   crew         a vehicle's crew, which shells injure, and how well it does all it does
 //!   fire         a vehicle burning, its engine or its fuel tanks hit
 //!   modifier     how a vehicle moves, aims and reloads, as all these change it
 //!   step         a vehicle as they are stepped, or asked something by its client
@@ -124,6 +125,7 @@ mod damage;
 mod mobility;
 mod detection;
 mod module;
+mod crew;
 mod fire;
 mod consumable;
 mod modifier;
@@ -182,7 +184,6 @@ use crate::base::garage::account::GarageVehicleId;
 use crate::base::{invalid_data, BaseState, TICK};
 use crate::base::map::{Map, MapId, MapSpaceUse};
 use crate::res::arena_def::ArenaGameplay;
-use crate::res::collision::VehiclePart;
 use crate::res::item_def::ShellKind;
 use crate::base::account::Account;
 
@@ -952,20 +953,13 @@ impl Battle {
         turret.hold(turret.yaw, turret.pitch);
     }
 
-    /// The gun of this vehicle tracks a point given from where the client driving it shows it, which is where
-    /// it was [`view_delay`] ago, see [`ShotTargetHistory::position_at`].
-    fn track_point(&mut self, ctx: &Ctx<Self>, vehicle: &Vehicle, point: Vec3) {
-
-        let now = ctx.game_time();
-        let Some(avatar) = vehicle.client_driver().map(|driver| driver.avatar()) else { return };
-
-        let delay = view_delay(ctx, avatar);
-        let seen = self.history.position_at(vehicle.entity.entity_id(), VehiclePart::Chassis, now - f64::from(delay));
+    /// The gun of this vehicle tracks a point given from where the client driving it shows it, which the server takes from
+    /// where the vehicle is as it is told, as the captured one does, then keeps in the world. The client shows it a little
+    /// behind: taken from there, a wall beside a moving vehicle would be aimed at well off its client's own gun.
+    fn track_point(&mut self, vehicle: &Vehicle, point: Vec3) {
         let driven = self.world.vehicle_mut(vehicle.physics_id);
-        let seen = seen.unwrap_or(driven.hull.position);
-        debug!(%avatar, delay, "Tracked a point with the gun: {point:?}, from {seen:?}, now at {:?}", driven.hull.position);
-        driven.turret.track(seen + point);
-
+        debug!(entity_id = %vehicle.entity.entity_id(), "Tracked a point with the gun: {point:?}, from {:?}", driven.hull.position);
+        driven.turret.track(driven.hull.position + point);
     }
 
     /// Fire a client's gun, if loaded and the battle is on: the shell's tracer and the
@@ -1344,7 +1338,7 @@ impl Battle {
             participant.follow_watched_vehicle(ctx, vehicles, &self.world);
         }
         for (vehicle_index, vehicle) in vehicles.iter_mut().enumerate() {
-            vehicle.update_sixth_sense(ctx, self.spotting.is_observed(vehicle_index, now), now);
+            vehicle.update_sixth_sense(ctx, self.spotting.is_spotted(vehicle_index, now), now);
             vehicle.show_scan(ctx, self.spotting.is_under_scan(vehicle_index), self.spotting.is_scanned(vehicle_index));
         }
         for reveal in self.spotting.scanner_reveals() {
@@ -1675,8 +1669,7 @@ impl Battle {
         let vehicle = &mut vehicles[vehicle_index];
         let alive = vehicle.alive();
         let module_damage = alive.then(|| vehicle.damage_modules(ctx, shooter_id, shot, impact, now));
-        let ammo_bay_exploded = module_damage.as_ref().is_some_and(|module_damage| module_damage.ammo_bay_exploded);
-        let dealt = vehicle.take_damage(ctx, shooter_id, shot, impact, ammo_bay_exploded, now);
+        let dealt = vehicle.take_damage(ctx, shooter_id, shot, impact, module_damage.as_ref(), now);
 
         let module_trace = module_damage.as_ref().map_or(&[][..], |module_damage| &module_damage.trace);
         debug_hit(point, impact, module_trace, alive.then_some(dealt));
@@ -1761,7 +1754,7 @@ impl Battle {
         let target_id = target.entity_id();
         let Some(designator) = ctx.component::<TargetDesignator>(vehicles[designator_index].entity) else { return };
 
-        if self.spotting.is_spotted(team, target_index, now) {
+        if self.spotting.is_spotted(target_index, now) {
             let mark = designator.spotted_mark(creator_id, now);
             info!(
                 %battle,
@@ -1770,7 +1763,7 @@ impl Battle {
                 "Marked a spotted vehicle by a laser target designator: until {:.1}",
                 mark.until,
             );
-            self.spotting.reveal_vehicle(target_index, team, mark.until);
+            self.spotting.reveal_vehicle(target_index, mark.until);
             DesignatedTarget::mark_spotted(ctx, target, mark);
             return;
         }

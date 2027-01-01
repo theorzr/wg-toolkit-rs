@@ -20,16 +20,6 @@ use super::Battle;
 /// no limit, as captured.
 const UNLIMITED_USES: u16 = u16::MAX;
 
-/// The level of a crew member fully trained, `MAX_SKILL_LEVEL`, which our crews all fight as.
-const TRAINED_LEVEL: f32 = 100.0;
-
-/// The share of its commander's level that the rest of a crew has more, from `COMMANDER_ADDITION_RATIO`.
-const COMMANDER_ADDITION: f32 = 0.1;
-
-/// What a crew member does of its vehicle's own at no level, then what each whole training adds to it, as
-/// `VehicleDescrCrew` has them.
-const CREW_EFFICIENCY: [f32; 2] = [0.57, 0.43];
-
 /// Where a consumable is, numbered as the client knows it, `EQUIPMENT_STAGES`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConsumableStage {
@@ -99,45 +89,23 @@ impl Consumables {
         self.iter().map(|consumable| consumable.def.fire_chance_factor).product()
     }
 
-    /// What the view range is multiplied by, the commander seeing farther with a crew bonus.
-    pub fn view_range_factor(&self) -> f32 {
-        crew_efficiency(TRAINED_LEVEL + self.crew_level_increase()) / crew_efficiency(TRAINED_LEVEL)
+    /// What the chance of a crew member to be injured is multiplied by, its vehicle carrying them.
+    pub fn crew_hit_chance_factor(&self) -> f32 {
+        self.iter().map(|consumable| consumable.def.crew_hit_chance_factor).product()
     }
 
-    /// Their vehicle has a stronger engine and a faster turret with a fuel, and its crew does everything better with a
-    /// crew bonus: its driver turns it faster, the ground holding it back less, its gunner aims faster and better, and its
-    /// loader reloads faster. Each member is taken to have a single role.
+    /// The levels that the whole crew has more, its vehicle carrying them, see
+    /// [`VehicleCrew`](super::crew::VehicleCrew).
+    pub fn crew_level_increase(&self) -> f32 {
+        self.iter().map(|consumable| consumable.def.crew_level_increase).sum()
+    }
+
+    /// Their vehicle has a stronger engine and a faster turret with a fuel.
     pub fn modify(&self, modifiers: &mut VehicleModifiers) {
-
-        // The commander's own bonus adds to the others' too.
-        let own_level = TRAINED_LEVEL * (1.0 + COMMANDER_ADDITION);
-        let level_increase = self.crew_level_increase() * (1.0 + COMMANDER_ADDITION);
-        let crew_factor = crew_efficiency(own_level + level_increase) / crew_efficiency(own_level);
-
         for consumable in self.iter() {
             modifiers.mobility_def.engine_power *= consumable.def.engine_power_factor;
             modifiers.aiming_def.turret_rotation_speed *= consumable.def.turret_speed_factor;
         }
-
-        for speed in &mut modifiers.mobility_def.rotation_speed {
-            *speed *= crew_factor;
-        }
-        
-        for friction in &mut modifiers.mobility_def.rolling_friction {
-            *friction /= crew_factor;
-        }
-
-        modifiers.aiming_def.turret_rotation_speed *= crew_factor;
-        modifiers.aiming_def.gun_rotation_speed *= crew_factor;
-        modifiers.aiming_def.aiming_time /= crew_factor;
-        modifiers.disperse(1.0 / crew_factor);
-        modifiers.reload_factor /= crew_factor;
-
-    }
-
-    /// The levels that the whole crew has more, its vehicle carrying them.
-    fn crew_level_increase(&self) -> f32 {
-        self.iter().map(|consumable| consumable.def.crew_level_increase).sum()
     }
 
     /// Their battle starts fighting: the passive ones are used.
@@ -242,12 +210,6 @@ impl Consumable {
 
 }
 
-/// What a crew member of this level does of its vehicle's own, 1 once fully trained.
-fn crew_efficiency(level: f32) -> f32 {
-    let [untrained, training] = CREW_EFFICIENCY;
-    untrained + training * level / TRAINED_LEVEL
-}
-
 /// Tell the client driving this `vehicle`, with this `gun`, if one does, how the consumable of this slot is, coming from
 /// this stage.
 fn show(
@@ -283,6 +245,7 @@ mod tests {
             cooldown: 0.0,
             repair_speed_factor: 1.0,
             stun_duration_factor: 1.0,
+            crew_hit_chance_factor: 1.0,
             fire_chance_factor: 1.0,
             automatic: false,
             engine_power_factor: 1.0,
@@ -352,8 +315,8 @@ mod tests {
 
     }
 
-    /// An excellent fuel makes the engine and the turret 10 % better, and a crew bonus of 10 levels all that the crew
-    /// does about 4.5 %, its commander's view 4.3 %. Both are used up by a battle, a repair kit isn't.
+    /// An excellent fuel makes the engine and the turret 10 % better, and a crew bonus gives its levels. Both are used up by
+    /// a battle, a repair kit isn't.
     #[test]
     fn passive() {
 
@@ -366,31 +329,12 @@ mod tests {
         let bonus_def = ConsumableDef { crew_level_increase: 10.0, ..plain_def(2555, ConsumableKind::CrewBonus) };
         let kit_def = plain_def(1531, ConsumableKind::RepairKit);
 
-        let mut unchanged = own.clone();
-        let kits = Consumables::new(vec![kit_def.clone()]);
-        kits.modify(&mut unchanged);
-        assert_eq!((unchanged.reload_factor, unchanged.client_dispersion_factor), (1.0, 1.0));
-        assert_eq!(kits.view_range_factor(), 1.0);
-
         let mut modified = own.clone();
         let mut consumables = Consumables::new(vec![fuel_def, kit_def, bonus_def]);
         consumables.modify(&mut modified);
-
-        let crew_factor = 1.0903 / 1.043;
-        for (factor, expected) in [
-            (modified.mobility_def.engine_power / own.mobility_def.engine_power, 1.1),
-            (modified.mobility_def.rotation_speed[0] / own.mobility_def.rotation_speed[0], crew_factor),
-            (modified.mobility_def.rolling_friction[1] / own.mobility_def.rolling_friction[1], 1.0 / crew_factor),
-            (modified.aiming_def.turret_rotation_speed / own.aiming_def.turret_rotation_speed, 1.1 * crew_factor),
-            (modified.aiming_def.gun_rotation_speed / own.aiming_def.gun_rotation_speed, crew_factor),
-            (modified.aiming_def.aiming_time / own.aiming_def.aiming_time, 1.0 / crew_factor),
-            (modified.aiming_def.dispersion_angle / own.aiming_def.dispersion_angle, 1.0 / crew_factor),
-            (modified.client_dispersion_factor, 1.0 / crew_factor),
-            (modified.reload_factor, 1.0 / crew_factor),
-            (consumables.view_range_factor(), 1.043),
-        ] {
-            assert!((factor - expected).abs() < 1e-4, "{factor} instead of {expected}");
-        }
+        assert_eq!(modified.mobility_def.engine_power, own.mobility_def.engine_power * 1.1);
+        assert_eq!(modified.aiming_def.turret_rotation_speed, own.aiming_def.turret_rotation_speed * 1.1);
+        assert_eq!((modified.reload_factor, consumables.crew_level_increase()), (1.0, 10.0));
 
         assert_eq!(consumables.used_descrs().count(), 0);
         consumables.use_passive();

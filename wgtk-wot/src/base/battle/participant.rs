@@ -133,9 +133,9 @@ impl Participant {
         self.absent = true;
     }
 
-    /// Show it the battle's vehicles it knows of at game time `now`, or hide them: its
-    /// allies always, its enemies once its team spots them, see [`Spotting`], and
-    /// wrecks always, from when they are destroyed. It sees those within its view area,
+    /// Show it the battle's vehicles it knows of at game time `now`, or hide them: those
+    /// its vehicle sees or is told of by radio, enemies or allies, see [`Spotting`], but once it is
+    /// destroyed, all its allies and the enemies its team spots, and wrecks always, from when they are destroyed. It sees those within its view area,
     /// around its vehicle, or the one it watches, see [`Self::view_center`], and its
     /// minimap shows those alive beyond, where they are, every [`MINIMAP_INTERVAL`].
     /// Its own it always sees.
@@ -149,6 +149,7 @@ impl Participant {
     ) {
 
         let team = vehicles[self.vehicle_index].team;
+        let alive = vehicles[self.vehicle_index].alive();
         let view_center = self.view_center(ctx, vehicles, world);
         let updates_minimap = now >= self.next_minimap_update;
         if updates_minimap {
@@ -164,7 +165,17 @@ impl Participant {
             let position = world.vehicle(vehicle.physics_id).hull.position;
             let distance = Vec2::new(position.x - view_center.x, position.z - view_center.z).length();
             let view_radius = if self.shown[vehicle_index] { VIEW_AREA_LEAVE_RADIUS } else { VIEW_AREA_RADIUS };
-            let known = !vehicle.alive() || vehicle.team == team || spotting.is_spotted(team, vehicle_index, now);
+            let known =
+                if !vehicle.alive() {
+                    true
+                } else if vehicle.team == team {
+                    !alive || spotting.knows_ally(self.vehicle_index, vehicle_index, now)
+                } else if alive {
+                    spotting.knows_enemy(self.vehicle_index, vehicle_index, now)
+                } else {
+                    spotting.is_spotted(vehicle_index, now)
+                };
+
             let shown = known && distance <= view_radius;
             let on_minimap = known && !shown && vehicle.alive();
 

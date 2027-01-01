@@ -1,4 +1,4 @@
-//! What each team of a battle spots of the other's vehicles, which its clients see, by
+//! What each vehicle of a battle spots of its enemies, and its team with it, which its clients see, by
 //! the game's rules as the community documents them (the wiki's "Battle Mechanics",
 //! `Spotting Mechanics`): the client doesn't have them.
 //!
@@ -67,7 +67,21 @@
 //!
 //! # A team's sightings
 //!
-//! A team spots what any of its vehicles spots, still for LINGER once none does.
+//! A vehicle that spots an enemy tells its allies alive in radio contact with it, which know of it then as it does, still
+//! for LINGER once last told. Two are in contact within both of their radios' ranges added, on the ground plane, see
+//! `Vehicle::radio_range`, and none passes on what it is told:
+//!
+//! ```text
+//!   A, 300 m        B, 300 m        C, 300 m       A spots an enemy: B knows of it, C doesn't,
+//!   ●────── 500 m ──●────── 500 m ──●              though B is in contact with both
+//! ```
+//!
+//! It knows of its allies the same way: each tells where it is to those in contact with it, and one that sees another tells
+//! those in contact with itself. An ally is seen as an enemy is, near, or a checkpoint of it within the view range with
+//! nothing of the map in the way, but neither its camouflage nor the foliage hides it.
+//!
+//! What a team spots is what any of its vehicles does, or knows of still: a player whose vehicle is destroyed is shown
+//! that, and a vehicle is observed by its enemies then.
 
 use std::cmp::Ordering;
 
@@ -85,14 +99,13 @@ use super::detection::scanner::ScanSector;
 use super::vehicle::Vehicle;
 use super::driver::Driver;
 use super::physics::World;
-use super::team::Team;
 
 
 /// How close an enemy is always spotted, in metres on the ground plane from hull to hull,
 /// whatever is in the way: `VISIBILITY.MIN_RADIUS`.
 const MIN_RADIUS: f32 = 50.0;
 
-/// How long a team still spots an enemy once none of its vehicles does, in seconds: the
+/// How long a vehicle still knows of an enemy once last told of it, in seconds: the
 /// wiki's spotting duration.
 const LINGER: f64 = 10.0;
 
@@ -153,9 +166,14 @@ const DEBUG_HIDDEN_SHADE: f32 = 0.6;
 /// See the module's documentation.
 #[derive(Debug)]
 pub struct Spotting {
-    /// For each of the battle's vehicles, by index, when its enemies last spotted it, the
-    /// one team that may: none once destroyed.
-    sightings: Vec<Option<Sighting>>,
+    /// For each of the battle's vehicles, by index, the game time that each of them, by index, last spotted it or was told
+    /// of it at: none for its allies, nor once it is destroyed.
+    sightings: Vec<Vec<Option<f64>>>,
+    /// The same for its allies, itself among them: when each last saw it, was told of it, or was in contact with it.
+    ally_sightings: Vec<Vec<Option<f64>>>,
+    /// For each of the battle's vehicles, by index, whether each of them, by index, is in radio contact with it this tick:
+    /// itself and its allies, alive.
+    contacts: Vec<Vec<bool>>,
     /// For each of the battle's vehicles, by index, its enemies' best look at it this
     /// tick, see [`Self::best_look`].
     looks: Vec<Option<Look>>,
@@ -167,8 +185,8 @@ pub struct Spotting {
     ports: Vec<usize>,
     /// For each of the battle's vehicles, by index, until when its enemies spot it
     /// whatever they see, an infrared scanner's having spotted one of them, see
-    /// [`ScannerReveal`]: the team that does, and the game time it does until.
-    reveals: Vec<Option<Sighting>>,
+    /// [`ScannerReveal`]: the game time they all do until.
+    reveals: Vec<Option<f64>>,
     /// For each of the battle's vehicles, by index, the sector its infrared scanner
     /// scans this tick, if it does.
     sectors: Vec<Option<ScanSector>>,
@@ -284,15 +302,6 @@ struct SpottingEye {
     foliage_factor: f32,
 }
 
-/// When a team last spotted an enemy.
-#[derive(Debug, Clone, Copy)]
-struct Sighting {
-    /// The team that spotted it, the enemy's enemies.
-    by: Team,
-    /// The game time it last did at.
-    at: f64,
-}
-
 impl Spotting {
 
     /// No vehicle spotted yet, of a battle of `vehicle_count`, each looking first from a random
@@ -300,7 +309,9 @@ impl Spotting {
     pub fn new(vehicle_count: usize) -> Self {
         let mut rng = rand::thread_rng();
         Self {
-            sightings: vec![None; vehicle_count],
+            sightings: vec![vec![None; vehicle_count]; vehicle_count],
+            ally_sightings: vec![vec![None; vehicle_count]; vehicle_count],
+            contacts: vec![vec![false; vehicle_count]; vehicle_count],
             looks: vec![None; vehicle_count],
             points: vec![[Vec3::ZERO; 6]; vehicle_count],
             ports: (0..vehicle_count).map(|_| rng.gen_range(0..2)).collect(),
@@ -312,24 +323,25 @@ impl Spotting {
         }
     }
 
-    /// At game time `now`, what each team spots of the other's vehicles alive, see the
+    /// At game time `now`, what each vehicle spots of its enemies alive, and tells its allies of, see the
     /// module's documentation:
     ///
-    /// 1. Each vehicle's ports and checkpoints in the world, and the sector its
-    ///    infrared scanner scans, once for the tick.
+    /// 1. Each vehicle's ports and checkpoints in the world, the sector its
+    ///    infrared scanner scans, and who is in radio contact, once for the tick.
     /// 2. For each target alive, whether it fired lately, and its camouflage now, cut
     ///    to its share at a shot if it did.
     /// 3. Which enemies' sectors it is within, and so which of them scan it.
-    /// 4. An enemy alive within [`MIN_RADIUS`] of it, hull to hull, spots it, see
-    ///    [`near_look`], the nearest the look kept.
-    /// 5. Else each enemy alive looks at its checkpoints from its port of this tick, see
-    ///    [`look_at_vehicle`], as its sector has it if it is within it, until one spots one:
-    ///    then the target is spotted, and the look kept is that one. Else the look kept
-    ///    is the nearest to spotting it, see [`compare_looks`].
-    /// 6. Spotted, its enemies' sighting of it is now. Else their last one lingers.
-    ///    Hidden until then, and spotted by a scanner within its sector, it reveals
-    ///    the scanner, see [`ScannerReveal`].
-    /// 7. Each vehicle's other port looks the next tick.
+    /// 4. Each enemy alive within [`MIN_RADIUS`] of it, hull to hull, spots it, see
+    ///    [`near_look`].
+    /// 5. Each other enemy alive looks at its checkpoints from its port of this tick, see
+    ///    [`look_at_vehicle`], as its sector has it if it is within it. The look kept of them all
+    ///    is the best, see [`compare_looks`].
+    /// 6. Those spotting it know of it now, and who is in contact with them. The others' last
+    ///    sighting of it lingers. Hidden from all until then, and spotted by scanners within their
+    ///    sectors only, it reveals the first scanner, see [`ScannerReveal`].
+    /// 7. Its allies in contact with it know of it, and those told by one that sees it, see
+    ///    [`Self::update_ally_sightings`].
+    /// 8. Each vehicle's other port looks the next tick.
     ///
     /// A destroyed vehicle is forgotten.
     pub fn update(
@@ -356,13 +368,15 @@ impl Spotting {
         self.under_scan.fill(false);
         self.scanned.fill(false);
         self.scanner_reveals.clear();
+        self.update_contacts(vehicles, &viewed);
 
         for (target_index, target) in vehicles.iter().enumerate() {
 
             // 2. A wreck is forgotten: nobody spots it.
             self.looks[target_index] = None;
             if !target.alive() {
-                self.sightings[target_index] = None;
+                self.sightings[target_index].fill(None);
+                self.ally_sightings[target_index].fill(None);
                 self.reveals[target_index] = None;
                 continue;
             }
@@ -385,51 +399,55 @@ impl Spotting {
                 }
             }
 
-            // 5. Near an enemy alive, hull to hull, it is spotted, whatever is in the
-            //    way: nothing else is looked at.
-            let near = observers.clone()
-                .filter_map(|observer_index| near_look(vehicles[observer_index].view_range(), &viewed[observer_index], &viewed[target_index], camouflage))
-                .min_by(|a, b| a.distance.total_cmp(&b.distance));
-
-            // 6. Else each enemy alive looks at its checkpoints from its port of this tick,
-            //    as its sector has it within it, the first spotting one ending it all:
-            //    spotted once by one, it is by its team. The look kept, for the debug
-            //    drawing, is that one, else the nearest to.
-            let mut best = near;
+            // 5. Each enemy alive spots it near it, hull to hull, whatever is in the way, else
+            //    looks at its checkpoints from its port of this tick, as its sector has it
+            //    within it. Those that spot it tell their allies. The look kept, for the debug
+            //    drawing, is the best.
+            let hidden = !self.is_spotted(target_index, now);
+            let mut best = None;
             let mut scanner = None;
-            for observer_index in observers.filter(|_| near.is_none()) {
-                let sector = self.sectors[observer_index].as_ref().filter(|sector| sector.covers(center));
-                let from = SpottingEye {
-                    port: viewed[observer_index].ports[self.ports[observer_index]],
-                    gun: viewed[observer_index].sight,
-                    view_range: sector.map_or(vehicles[observer_index].view_range(), |sector| sector.range),
-                    foliage_factor: sector.map_or(1.0, |sector| sector.foliage_factor),
-                };
-                let moving_factor = sector.filter(|_| moving).map_or(1.0, |sector| sector.moving_factor);
-                let look = look_at_vehicle(world, from, &viewed[target_index], camouflage * moving_factor, revealed);
-                if best.is_none_or(|best| compare_looks(&look, &best) == Ordering::Less) {
+            let mut spotted_unscanned = false;
+            for observer_index in observers {
+
+                let near = near_look(vehicles[observer_index].view_range(), &viewed[observer_index], &viewed[target_index], camouflage);
+                let sector = self.sectors[observer_index].as_ref().filter(|sector| near.is_none() && sector.covers(center));
+                let look = near.unwrap_or_else(|| {
+                    let from = SpottingEye {
+                        port: viewed[observer_index].ports[self.ports[observer_index]],
+                        gun: viewed[observer_index].sight,
+                        view_range: sector.map_or(vehicles[observer_index].view_range(), |sector| sector.range),
+                        foliage_factor: sector.map_or(1.0, |sector| sector.foliage_factor),
+                    };
+                    let moving_factor = sector.filter(|_| moving).map_or(1.0, |sector| sector.moving_factor);
+                    look_at_vehicle(world, from, &viewed[target_index], camouflage * moving_factor, revealed)
+                });
+
+                if best.as_ref().is_none_or(|best| compare_looks(&look, best) == Ordering::Less) {
                     best = Some(look);
                 }
-                if look.spots() {
-                    scanner = sector.map(|sector| (observer_index, sector.self_reveal_time));
-                    break;
+                if !look.spots() {
+                    continue;
                 }
+
+                match sector {
+                    Some(sector) => scanner = scanner.or(Some((observer_index, sector.self_reveal_time))),
+                    None => spotted_unscanned = true,
+                }
+                tell_contacts(&mut self.sightings[target_index], &self.contacts[observer_index], now);
+
             }
             self.looks[target_index] = best;
 
-            // 7. Spotted: its enemies' sighting is now. Else their last one lingers,
-            //    spotting it still for LINGER, see `Self::is_spotted`. Hidden until then,
-            //    spotted by a scanner, it reveals the scanner.
-            if best.is_some_and(|best| best.spots()) {
-                let by = target.team.enemy();
-                if let Some((scanner_index, self_reveal_time)) = scanner.filter(|_| !self.is_spotted(by, target_index, now)) {
-                    self.scanner_reveals.push(ScannerReveal { scanner_index, target_index });
-                    if let Some(time) = self_reveal_time {
-                        self.reveal_vehicle(scanner_index, target.team, now + f64::from(time));
-                    }
+            // 6. Hidden until then, spotted by scanners only, it reveals the first.
+            if let Some((scanner_index, self_reveal_time)) = scanner.filter(|_| hidden && !spotted_unscanned) {
+                self.scanner_reveals.push(ScannerReveal { scanner_index, target_index });
+                if let Some(time) = self_reveal_time {
+                    self.reveal_vehicle(scanner_index, now + f64::from(time));
                 }
-                self.sightings[target_index] = Some(Sighting { by, at: now });
             }
+
+            // 7. Its allies know of it too.
+            self.update_ally_sightings(vehicles, world, &viewed, target_index, now);
 
         }
 
@@ -440,28 +458,100 @@ impl Spotting {
 
     }
 
-    /// Have `team` spot the battle's `vehicle_index`th vehicle until game time `until`, whatever
-    /// it sees, or longer if it already does: an infrared scanner's self reveal, a laser
+    /// Which of the battle's vehicles are in radio contact as they stand now, see the module's documentation.
+    fn update_contacts(&mut self, vehicles: &[EntityGuard<Vehicle>], viewed: &[Viewed]) {
+
+        let radio_ranges = vehicles.iter()
+            .map(|vehicle| vehicle.radio_range())
+            .collect::<Vec<_>>();
+
+        for (vehicle_index, vehicle) in vehicles.iter().enumerate() {
+            for (other_index, other) in vehicles.iter().enumerate() {
+                let allies = vehicle.team == other.team && vehicle.alive() && other.alive();
+                let reached = vehicle_index == other_index || are_in_contact(
+                    viewed[vehicle_index].center,
+                    radio_ranges[vehicle_index],
+                    viewed[other_index].center,
+                    radio_ranges[other_index],
+                );
+                self.contacts[vehicle_index][other_index] = allies && reached;
+            }
+        }
+
+    }
+
+    /// The allies of the battle's `target_index`th vehicle, alive, know of it at game time `now`: those in contact with it,
+    /// and those in contact with one that sees it, see the module's documentation. Only those that it takes are looked from.
+    fn update_ally_sightings(
+        &mut self,
+        vehicles: &[EntityGuard<Vehicle>],
+        world: &World,
+        viewed: &[Viewed],
+        target_index: usize,
+        now: f64,
+    ) {
+
+        tell_contacts(&mut self.ally_sightings[target_index], &self.contacts[target_index], now);
+
+        for (observer_index, observer) in vehicles.iter().enumerate() {
+
+            // None of another team, nor destroyed, has a contact, itself included.
+            let tells_more = observer.team == vehicles[target_index].team && self.contacts[observer_index].iter()
+                .zip(&self.contacts[target_index])
+                .any(|(&told, &in_contact)| told && !in_contact);
+
+            if !tells_more {
+                continue;
+            }
+
+            let from = SpottingEye {
+                port: viewed[observer_index].ports[self.ports[observer_index]],
+                gun: viewed[observer_index].sight,
+                view_range: observer.view_range(),
+                foliage_factor: 0.0,
+            };
+            let near = near_look(from.view_range, &viewed[observer_index], &viewed[target_index], 0.0);
+            if near.is_some() || look_at_vehicle(world, from, &viewed[target_index], 0.0, false).spots() {
+                tell_contacts(&mut self.ally_sightings[target_index], &self.contacts[observer_index], now);
+            }
+
+        }
+
+    }
+
+    /// Have all its enemies spot the battle's `vehicle_index`th vehicle until game time `until`, whatever
+    /// they see, or longer if they already do: an infrared scanner's self reveal, a laser
     /// target designator's mark.
-    pub fn reveal_vehicle(&mut self, vehicle_index: usize, team: Team, until: f64) {
+    pub fn reveal_vehicle(&mut self, vehicle_index: usize, until: f64) {
         let reveal = &mut self.reveals[vehicle_index];
-        if reveal.is_none_or(|reveal| reveal.at < until) {
-            *reveal = Some(Sighting { by: team, at: until });
+        if reveal.is_none_or(|revealed_until| revealed_until < until) {
+            *reveal = Some(until);
         }
     }
 
-    /// Whether `team` spots the battle's `vehicle_index`th vehicle at game time `now`: it did
-    /// within [`LINGER`]. Its own it doesn't, see [`Self::update`].
-    pub fn is_spotted(&self, team: Team, vehicle_index: usize, now: f64) -> bool {
-        self.sightings[vehicle_index].is_some_and(|sighting| sighting.by == team && now - sighting.at <= LINGER)
-            || self.reveals[vehicle_index].is_some_and(|reveal| reveal.by == team && now <= reveal.at)
+    /// Whether the battle's `vehicle_index`th vehicle knows of its `ally_index`th, an ally, at game time `now`: it was in
+    /// contact with it, saw it or was told of it within [`LINGER`].
+    pub fn knows_ally(&self, vehicle_index: usize, ally_index: usize, now: f64) -> bool {
+        self.ally_sightings[ally_index][vehicle_index].is_some_and(|sighted_at| now - sighted_at <= LINGER)
     }
 
-    /// Whether its enemies spot the battle's `vehicle_index`th vehicle at game time `now`, as
-    /// [`Self::is_spotted`] says: its own team never does.
-    pub fn is_observed(&self, vehicle_index: usize, now: f64) -> bool {
-        self.sightings[vehicle_index].is_some_and(|sighting| now - sighting.at <= LINGER)
-            || self.reveals[vehicle_index].is_some_and(|reveal| now <= reveal.at)
+    /// Whether the battle's `vehicle_index`th vehicle knows of its `target_index`th, an enemy, at game time `now`: it
+    /// spotted it or was told of it within [`LINGER`].
+    pub fn knows_enemy(&self, vehicle_index: usize, target_index: usize, now: f64) -> bool {
+        self.sightings[target_index][vehicle_index].is_some_and(|sighted_at| now - sighted_at <= LINGER)
+            || self.is_revealed(target_index, now)
+    }
+
+    /// Whether any of its enemies spots the battle's `vehicle_index`th vehicle at game time `now`, or knows of it still.
+    pub fn is_spotted(&self, vehicle_index: usize, now: f64) -> bool {
+        self.sightings[vehicle_index].iter().flatten().any(|sighted_at| now - sighted_at <= LINGER)
+            || self.is_revealed(vehicle_index, now)
+    }
+
+    /// Whether all its enemies spot the battle's `vehicle_index`th vehicle at game time `now`, see
+    /// [`Self::reveal_vehicle`].
+    fn is_revealed(&self, vehicle_index: usize, now: f64) -> bool {
+        self.reveals[vehicle_index].is_some_and(|revealed_until| now <= revealed_until)
     }
 
     /// Whether some enemy alive is within the sector of the battle's `vehicle_index`th
@@ -604,6 +694,22 @@ fn viewed(world: &World, history: &ShotTargetHistory, now: f64, vehicle: &Vehicl
         sight: sight.unwrap_or(mount),
     }
 
+}
+
+/// A vehicle sighted at game time `now` is by all those in contact with who sights it: when each last did, and which are
+/// in contact, by index.
+fn tell_contacts(sightings: &mut [Option<f64>], contacts: &[bool], now: f64) {
+    for (sighting, &in_contact) in sightings.iter_mut().zip(contacts) {
+        if in_contact {
+            *sighting = Some(now);
+        }
+    }
+}
+
+/// Whether two vehicles, there in the world, are within both of these ranges of their radios added, in metres on the
+/// ground plane.
+fn are_in_contact(position: Vec3, radio_range: f32, other_position: Vec3, other_radio_range: f32) -> bool {
+    (other_position - position).with_y(0.0).length() <= radio_range + other_radio_range
 }
 
 /// How an observer, seeing as far as `view_range`, looks at a target of the given
@@ -765,6 +871,46 @@ mod tests {
 
     use crate::base::battle::physics::fixture::blocks;
     use super::*;
+
+    /// Radios reach each other by both their ranges, one destroyed by the other's alone, whatever their heights.
+    #[test]
+    fn contact_by_both_ranges() {
+        let other = Vec3::new(300.0, 90.0, 400.0);
+        assert!(are_in_contact(Vec3::ZERO, 250.0, other, 250.0));
+        assert!(!are_in_contact(Vec3::ZERO, 250.0, other, 249.0));
+        assert!(are_in_contact(Vec3::ZERO, 0.0, other, 500.0) && !are_in_contact(Vec3::ZERO, 0.0, other, 499.0));
+    }
+
+    /// The second of three in a row tells the two others of an enemy, the fourth, the first tells the second alone, and
+    /// those told know of it for a while. Revealed, all do. The third is known to the first once the second sees it,
+    /// which has no enemy spot it.
+    #[test]
+    fn tells_contacts_only() {
+
+        let mut spotting = Spotting::new(4);
+        spotting.contacts = vec![
+            vec![true, true, false, false],
+            vec![true, true, true, false],
+            vec![false, true, true, false],
+            vec![false, false, false, true],
+        ];
+
+        tell_contacts(&mut spotting.sightings[3], &spotting.contacts[0], 100.0);
+        assert_eq!([0, 1, 2].map(|vehicle_index| spotting.knows_enemy(vehicle_index, 3, 109.0)), [true, true, false]);
+        assert!(spotting.is_spotted(3, 109.0) && !spotting.is_spotted(3, 111.0) && !spotting.is_spotted(0, 100.0));
+
+        tell_contacts(&mut spotting.sightings[3], &spotting.contacts[1], 105.0);
+        assert_eq!([0, 1, 2].map(|vehicle_index| spotting.knows_enemy(vehicle_index, 3, 114.0)), [true; 3]);
+
+        spotting.reveal_vehicle(3, 200.0);
+        assert!(spotting.knows_enemy(2, 3, 200.0) && !spotting.knows_enemy(2, 3, 201.0));
+
+        tell_contacts(&mut spotting.ally_sightings[2], &spotting.contacts[2], 300.0);
+        assert!(spotting.knows_ally(1, 2, 300.0) && !spotting.knows_ally(0, 2, 300.0));
+        tell_contacts(&mut spotting.ally_sightings[2], &spotting.contacts[1], 300.0);
+        assert!(spotting.knows_ally(0, 2, 310.0) && !spotting.knows_ally(0, 2, 311.0) && !spotting.is_spotted(2, 300.0));
+
+    }
 
     #[test]
     fn spots_near_hull_to_hull_only() {

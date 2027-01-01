@@ -9,4 +9,5 @@ pub mod collision;
 pub mod internal;
 pub mod external;
 pub mod module;
+pub mod crew;
 pub mod consumable;

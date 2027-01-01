@@ -88,14 +88,14 @@ mod tests {
     }
 
     /// The Chieftain Mk. 6 has racks in its hull and its turret, and the AMX 50 B, of an oscillating turret,
-    /// in its hull and with its gun. A turret has its own modules only, and so does a vehicle whose name
+    /// in its hull and with its gun. Only the Chieftain's turret ring is guessed. A turret has its own modules only, and so does a vehicle whose name
     /// starts as another's.
     #[test]
     fn modules_of_vehicle() {
 
         let chieftain = InternalModule::of_vehicle("uk", "GB84_Chieftain_Mk6", "Turret_1_GB84_Chieftain_Mk6");
         assert_eq!(rack_parts(&chieftain), [VehiclePart::Hull, VehiclePart::Turret]);
-        assert!(chieftain.iter().all(|module| !module.guessed));
+        assert!(chieftain.iter().all(|module| module.guessed == (module.kind == VehicleModuleKind::TurretRotator)));
 
         let amx = InternalModule::of_vehicle("france", "F10_AMX_50B", "Turret_1_F10_AMX_50B");
         assert_eq!(rack_parts(&amx), [VehiclePart::Hull, VehiclePart::Gun]);

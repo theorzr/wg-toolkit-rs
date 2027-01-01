@@ -22,6 +22,7 @@ use super::external::{ExternalModule, TrackZones};
 use super::consumable::{ConsumableDef, ConsumableKind};
 use super::module::VehicleModuleKind;
 use super::internal::InternalModule;
+use super::crew::CrewMemberDef;
 
 
 /// The slot of a consumable among a vehicle's `supplySlots`, as `supply_slot_types.xml` numbers it.
@@ -33,11 +34,6 @@ const HP_TO_WATTS: f32 = 735.5;
 /// The nations, `nations.NAMES` order: a nation's id is its index.
 pub const NATIONS: &[&str] = &[
     "ussr", "germany", "usa", "china", "france", "uk", "japan", "czech", "sweden", "poland", "italy",
-];
-
-/// The tankman roles, their index in `SKILL_NAMES`.
-pub const ROLES: &[(&str, u8)] = &[
-    ("commander", 1), ("radioman", 2), ("driver", 3), ("gunner", 4), ("loader", 5),
 ];
 
 /// `DEFAULT_PIERCING_POWER_RANDOMIZATION`.
@@ -123,8 +119,8 @@ pub struct VehicleDef {
     pub consumable_places: usize,
     /// Its descriptor, with its default modules.
     pub descr: VehicleDescr,
-    /// Each crew member's main role, as a role index, in the vehicle's crew order.
-    pub crew_roles: Vec<u8>,
+    /// Its crew members, in crew order.
+    pub crew_defs: Vec<CrewMemberDef>,
     /// The default gun's shells, by integer descriptor, with their default share of
     /// the ammunition.
     pub shells: Vec<(IntCompactDescr, f32)>,
@@ -592,6 +588,7 @@ impl VehicleModulesDef {
         let hull_armor = hull.and_then(|hull| hull.get_child_element("armor"));
         let ammo_bay = hull.and_then(|hull| hull.get_child_element("ammoBayHealth"));
         let optics = turret.get_child_element("surveyingDeviceHealth");
+        let ring = turret.get_child_element("turretRotatorHealth");
 
         let track_def = chassis.and_then(|chassis| ModuleHealthDef::read_tracks(track_pair(chassis)));
         let outer_track_def = chassis.and_then(outer_track_pair).and_then(ModuleHealthDef::read_tracks);
@@ -600,6 +597,9 @@ impl VehicleModulesDef {
         });
         let optics_def = ModuleHealthDef::read_device(materials, "surveyingDevice", turret.get_child_element("armor"), |key| {
             optics?.get_child_float(key)
+        });
+        let ring_def = ModuleHealthDef::read_device(materials, "turretRotator", hull_armor, |key| {
+            ring?.get_child_float(key)
         });
         let engine_def = ModuleHealthDef::read_device(materials, "engine", hull_armor, |key| engine.float(key));
         let fuel_tank_def = ModuleHealthDef::read_device(materials, "fuelTank", hull_armor, |key| fuel_tank.float(key));
@@ -619,6 +619,7 @@ impl VehicleModulesDef {
             (VehicleModuleKind::AmmoBay, ammo_bay_def),
             (VehicleModuleKind::FuelTank, fuel_tank_def),
             (VehicleModuleKind::Radio, radio_def),
+            (VehicleModuleKind::TurretRotator, ring_def),
         ];
 
         Self {
@@ -1477,7 +1478,7 @@ pub struct HullPitchDef {
     // what it changes in how they tilt.
 }
 
-/// How far the vehicle sees with its default turret, and how hard it is to see, as the
+/// How far the vehicle sees with its default turret, how hard it is to see, and how far its radio reaches, as the
 /// client's `vehicles.pyc` reads them: before crew, equipment and the camouflage paint's
 /// bonus.
 #[derive(Debug, Clone, PartialEq)]
@@ -1491,6 +1492,8 @@ pub struct VisionDef {
     /// The share of its camouflage it keeps right after firing: its default gun's
     /// `invisibilityFactorAtShot`, the vehicle's own for a shared gun if it sets one.
     pub camouflage_at_shot: f32,
+    /// How far its default radio reaches, in metres: its `distance`.
+    pub radio_range: f32,
 }
 
 /// How the default gun's shells come, beyond one per reload: from a magazine (`clip` to
@@ -2707,6 +2710,7 @@ impl VehicleDef {
             .and_then(pxml::Value::as_float)
             .ok_or_else(|| invalid("no least damage to start a fire".to_string()))?;
 
+        let crew_defs = CrewMemberDef::read_all(materials, &vehicle);
         let modules_def = VehicleModulesDef::read(
             materials,
             &vehicle,
@@ -2826,12 +2830,6 @@ impl VehicleDef {
             .is_some_and(|mechanics| mechanics.get_child("supportWeapon").is_some());
         let secondary_gun_def = SecondaryGunDef::read(turret, &guns_components, &shot_files, &gun, support_weapon)?;
 
-        let crew_roles = vehicle.get_child_element("crew")
-            .into_iter()
-            .flat_map(|crew| crew.iter_children_all())
-            .filter_map(|(role, _)| ROLES.iter().find(|(name, _)| name == role).map(|&(_, index)| index))
-            .collect();
-
         let descr = VehicleDescr {
             nation: nation_id,
             type_id: type_id as u16,
@@ -2927,6 +2925,8 @@ impl VehicleDef {
                 .and_then(pxml::Value::as_float)
                 .ok_or_else(|| invalid(format!("{name} has no invisibility/moving")))?,
             camouflage_at_shot: gun_float(gun.local, gun.shared, gun.name, &["invisibilityFactorAtShot"])?,
+            radio_range: radio.float("distance")
+                .ok_or_else(|| invalid(format!("{name} has no radio distance")))?,
         };
 
         Ok(Self {
@@ -2935,7 +2935,7 @@ impl VehicleDef {
             tags: tags.into_iter().map(str::to_string).collect(),
             consumable_places,
             descr,
-            crew_roles,
+            crew_defs,
             shells,
             shot_defs,
             max_ammo,
@@ -4388,6 +4388,10 @@ mod tests {
         assert_eq!((fuel_tank_def.hit_chance, fuel_tank_def.stops_shell), (0.45, true));
         let radio_def = health_def(&chieftain, VehicleModuleKind::Radio).unwrap();
         assert_eq!((radio_def.max_health, radio_def.repaired_health, radio_def.hit_chance), (180.0, 108.0, 0.45));
+        assert_eq!(chieftain.vision_def.radio_range, 750.0);
+        let ring_def = health_def(&chieftain, VehicleModuleKind::TurretRotator).unwrap();
+        assert_eq!((ring_def.max_health, ring_def.repaired_health), (170.0, 85.0));
+        assert_eq!((ring_def.hit_chance, ring_def.stops_shell), (0.45, true));
         assert_eq!((chieftain.modules_def.engine_fire_chance, chieftain.modules_def.engine_fire_damage), (0.1, 21.0));
 
         // The ends of its tracks, 7.2 m long, around its wheels of 0.32 m and 0.34 m, and those of the Projet Louis,

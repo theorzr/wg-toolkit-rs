@@ -1,5 +1,5 @@
 //! A vehicle's modules that shells damage, see [`VehicleModules`]: its tracks, its gun, its optics, its engine, its
-//! ammunition racks, its fuel tanks and its radio.
+//! ammunition racks, its fuel tanks, its radio and its turret's ring.
 //!
 //! ```text
 //!   state      its health                      then
@@ -16,7 +16,8 @@
 //!   engine          less powerful          doesn't move
 //!   ammo rack       reloads slower         explodes, destroying it, or reloads slower if it has no shell left
 //!   fuel tanks      as whole               burns, see the `fire` module
-//!   radio           as whole               as whole, signals reaching any distance
+//!   radio           reaches half as far    reaches nowhere, in contact with who reaches it
+//!   turret ring     turns half as fast     doesn't turn, its gun still pitching
 //! ```
 //!
 //! An engine may have its vehicle burn each time a shell damages it.
@@ -64,6 +65,15 @@ const DAMAGED_ENGINE_POWER: f32 = 0.5;
 /// What a vehicle's reload time is multiplied by while its ammunition rack is damaged: half the speed.
 const DAMAGED_AMMO_BAY_RELOAD: f32 = 2.0;
 
+/// What a vehicle's turret's speed is multiplied by while its ring is damaged, as captured.
+const DAMAGED_RING_TURRET_SPEED: f32 = 0.5;
+
+/// What a vehicle's radio's range is multiplied by while it is damaged. Our choice.
+const DAMAGED_RADIO_RANGE: f32 = 0.5;
+
+/// The extra of what happens to a whole vehicle, not to a module.
+const NO_EXTRA: u8 = 0;
+
 /// How a module is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModuleState {
@@ -82,12 +92,18 @@ enum ModuleDamageCode {
     DamagedByShot = 3,
     /// A shell destroyed it, `DEVICE_DESTROYED_AT_SHOT`.
     DestroyedByShot = 4,
+    /// A shell injured it, a crew member, `TANKMAN_HIT_AT_SHOT`.
+    InjuredByShot = 7,
     /// A shell had it explode, destroying its vehicle, `DEATH_FROM_DEVICE_EXPLOSION_AT_SHOT`.
     ExplodedByShot = 8,
     /// The crew repaired it, still damaged, `DEVICE_REPAIRED_TO_CRITICAL`.
     RepairedToDamaged = 15,
     /// The crew repaired it in full, `DEVICE_REPAIRED`.
     Repaired = 16,
+    /// A first aid kit healed it, a crew member, `TANKMAN_RESTORED`.
+    Healed = 19,
+    /// A shell injured the last of the crew, destroying its vehicle, `DEATH_FROM_INACTIVE_CREW_AT_SHOT`.
+    CrewLostByShot = 26,
 }
 
 /// What a shell meeting a module does, see [`VehicleModules::draw_hit`].
@@ -240,7 +256,8 @@ impl VehicleModules {
     }
 
     /// Their vehicle moves slower for each of its outer tracks destroyed, its engine is weaker once damaged, its gun
-    /// disperses more once damaged, and reloads slower once its ammunition rack is.
+    /// disperses more once damaged, and reloads slower once its ammunition rack is, and its turret turns slower once its
+    /// ring is damaged, not at all once it is destroyed.
     pub fn modify(&self, modifiers: &mut VehicleModifiers) {
 
         let destroyed_count = self.modules.iter()
@@ -260,11 +277,26 @@ impl VehicleModules {
             modifiers.reload_factor *= DAMAGED_AMMO_BAY_RELOAD;
         }
 
+        modifiers.aiming_def.turret_rotation_speed *= match self.state(VehicleModuleKind::TurretRotator) {
+            ModuleState::Whole => 1.0,
+            ModuleState::Damaged => DAMAGED_RING_TURRET_SPEED,
+            ModuleState::Destroyed => 0.0,
+        };
+
     }
 
     /// What their vehicle's view range is multiplied by, its optics destroyed or not.
     pub fn view_range_factor(&self) -> f32 {
         if self.state(VehicleModuleKind::Optics) == ModuleState::Destroyed { DESTROYED_OPTICS_VIEW_RANGE } else { 1.0 }
+    }
+
+    /// What their vehicle's radio's range is multiplied by, its radio damaged, destroyed or not.
+    pub fn radio_range_factor(&self) -> f32 {
+        match self.state(VehicleModuleKind::Radio) {
+            ModuleState::Whole => 1.0,
+            ModuleState::Damaged => DAMAGED_RADIO_RANGE,
+            ModuleState::Destroyed => 0.0,
+        }
     }
 
     /// How this one is: whole if their vehicle has none.
@@ -281,10 +313,10 @@ impl VehicleModules {
         })
     }
 
-    /// What a shell that met one of them does, by what was drawn for it, `roll`, from 0 to 1: it damages it under its
-    /// chance to, see [`Self::hit_chance`].
-    pub fn draw_hit(&self, module_hit: &ModuleHit, roll: f32) -> ModuleHitDraw {
-        if self.hit_chance(module_hit).is_some_and(|chance| roll < chance) {
+    /// What a shell that met one of them, or a crew member, does, by what was drawn for it, `roll`, from 0 to 1: it damages it
+    /// under this chance to, if it has one, see [`Self::hit_chance`].
+    pub fn draw_hit(&self, module_hit: &ModuleHit, chance: Option<f32>, roll: f32) -> ModuleHitDraw {
+        if chance.is_some_and(|chance| roll < chance) {
             ModuleHitDraw::Damages
         } else if !module_hit.by_explosion && self.module(module_hit.kind).is_some_and(|module| module.def.stops_shell) {
             ModuleHitDraw::Stops
@@ -370,6 +402,31 @@ impl VehicleModules {
             VehicleModuleKind::Engine => damage >= self.engine_fire_damage && roll < self.engine_fire_chance,
             _ => false,
         }
+    }
+
+    /// Tell the client driving their `vehicle`, if any, that a shell of `shooter_id` injured this crew member, or that it is
+    /// healed if there is none: its damage panel shows the crew with them.
+    pub fn show_crew_member(
+        &mut self,
+        ctx: &mut Ctx<Battle>,
+        vehicle: EntityRef<Vehicle>,
+        kind: VehicleModuleKind,
+        shooter_id: Option<EntityId>,
+    ) {
+        let code = if shooter_id.is_some() { ModuleDamageCode::InjuredByShot } else { ModuleDamageCode::Healed };
+        self.show_damage(ctx, vehicle, VehicleDamageInfo::new(kind, code, shooter_id.unwrap_or(EntityId(0))));
+    }
+
+    /// Tell the client driving their `vehicle`, if any, that it is destroyed, a shell of `shooter_id` having injured the last
+    /// of its crew.
+    pub fn show_crew_lost(&mut self, ctx: &mut Ctx<Battle>, vehicle: EntityRef<Vehicle>, shooter_id: EntityId) {
+        self.show_damage(ctx, vehicle, VehicleDamageInfo {
+            extraIndex: NO_EXTRA,
+            damageIndex: ModuleDamageCode::CrewLostByShot as u8,
+            entityID: shooter_id,
+            equipmentID: 0,
+            damageExtIndex: -1,
+        });
     }
 
     /// Tell every client of their `vehicle` that this one is repaired, and its own client how it is then.
@@ -657,7 +714,8 @@ mod tests {
         VehicleModule::new(VehicleModuleKind::LeftTrack, def)
     }
 
-    /// The modules of a vehicle of these tracks, with a gun, optics, an engine and an ammunition rack hit as they are.
+    /// The modules of a vehicle of these tracks, with a gun, optics, an engine, an ammunition rack, a turret ring and a
+    /// radio hit as they are.
     fn modules(track_def: ModuleHealthDef, outer_track_def: Option<ModuleHealthDef>) -> VehicleModules {
 
         let mut health_defs = [
@@ -667,6 +725,8 @@ mod tests {
             VehicleModuleKind::Optics,
             VehicleModuleKind::Engine,
             VehicleModuleKind::AmmoBay,
+            VehicleModuleKind::TurretRotator,
+            VehicleModuleKind::Radio,
         ].map(|kind| (kind, track_def.clone())).to_vec();
 
         if let Some(outer_track_def) = outer_track_def {
@@ -799,7 +859,7 @@ mod tests {
         for by_explosion in [false, true] {
             let module_hit = ModuleHit { kind: VehicleModuleKind::Gun, damage: 1.0, point: Vec3::ZERO, by_explosion };
             let draw = if by_explosion { ModuleHitDraw::Misses } else { ModuleHitDraw::Damages };
-            assert_eq!(modules.draw_hit(&module_hit, 0.5), draw);
+            assert_eq!(modules.draw_hit(&module_hit, modules.hit_chance(&module_hit), 0.5), draw);
         }
 
     }
@@ -828,9 +888,44 @@ mod tests {
 
         for (by_explosion, draw) in [(false, ModuleHitDraw::Stops), (true, ModuleHitDraw::Misses)] {
             let module_hit = ModuleHit { kind: VehicleModuleKind::Engine, damage: 1.0, point: Vec3::ZERO, by_explosion };
-            assert_eq!(modules.draw_hit(&module_hit, 0.5), draw);
+            assert_eq!(modules.draw_hit(&module_hit, modules.hit_chance(&module_hit), 0.5), draw);
         }
 
+    }
+
+    /// A turret turns half as fast on a damaged ring and not at all on a destroyed one, then half as fast again once the
+    /// crew repaired it, its gun pitching as fast all along.
+    #[test]
+    fn turret_ring() {
+
+        let mut modules = modules(track().def, None);
+        let own_modifiers = VehicleModifiers::new(chieftain_mobility(), chieftain_aiming());
+        let own_speed = own_modifiers.aiming_def.turret_rotation_speed;
+
+        for (damage, speed_factor) in [(0.0, 1.0), (100.0, 0.5), (400.0, 0.0)] {
+            module_mut(&mut modules, VehicleModuleKind::TurretRotator).damage(damage, 0.0);
+            let mut modifiers = own_modifiers.clone();
+            modules.modify(&mut modifiers);
+            assert_eq!(modifiers.aiming_def.turret_rotation_speed, own_speed * speed_factor);
+            assert_eq!(modifiers.aiming_def.gun_rotation_speed, own_modifiers.aiming_def.gun_rotation_speed);
+        }
+
+        assert!(!modules.stops_vehicle());
+        assert!(module_mut(&mut modules, VehicleModuleKind::TurretRotator).end_repair(12.1));
+        let mut modifiers = own_modifiers.clone();
+        modules.modify(&mut modifiers);
+        assert_eq!(modifiers.aiming_def.turret_rotation_speed, own_speed * 0.5);
+
+    }
+
+    /// A radio reaches half as far damaged, and nowhere destroyed.
+    #[test]
+    fn radio() {
+        let mut modules = modules(track().def, None);
+        for (damage, range_factor) in [(0.0, 1.0), (100.0, 0.5), (400.0, 0.0)] {
+            module_mut(&mut modules, VehicleModuleKind::Radio).damage(damage, 0.0);
+            assert_eq!(modules.radio_range_factor(), range_factor);
+        }
     }
 
     /// Fuel tanks burn as they are destroyed only, an engine one time out of five, if damaged enough.

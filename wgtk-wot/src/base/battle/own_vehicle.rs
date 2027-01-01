@@ -432,14 +432,14 @@ script_dict! {
 
 impl VehicleHealthInfo {
 
-    /// That of a vehicle with this health.
-    pub fn of(vehicle_id: EntityId, health: i64) -> Self {
+    /// That of a vehicle with this health, its crew active or not.
+    pub fn of(vehicle_id: EntityId, health: i64, crew_active: bool) -> Self {
         Self {
             deathReasonExtID: -1,
             deathReasonID: -1,
             health: health as i16,
             id: vehicle_id,
-            isCrewActive: true,
+            isCrewActive: crew_active,
             isRespawnActive: false,
         }
     }

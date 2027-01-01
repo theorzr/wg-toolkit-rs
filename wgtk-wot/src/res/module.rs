@@ -120,6 +120,20 @@ impl VehicleModuleKind {
         if self == Self::Transmission { Self::Engine } else { self }
     }
 
+    /// Whether it is a crew member.
+    pub fn is_crew_member(self) -> bool {
+        matches!(self,
+            Self::Commander |
+            Self::Driver |
+            Self::Gunner1 |
+            Self::Gunner2 |
+            Self::Loader1 |
+            Self::Loader2 |
+            Self::Radioman1 |
+            Self::Radioman2
+        )
+    }
+
     /// Whether it is a track, an outer one or not.
     pub fn is_track(self) -> bool {
         matches!(self, Self::LeftTrack | Self::RightTrack) || self.is_outer_track()

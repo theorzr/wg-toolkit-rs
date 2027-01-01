@@ -74,6 +74,7 @@ use super::step::VehicleStep;
 use super::fire::VehicleFire;
 use super::spawn::TeamStart;
 use super::avatar::Avatar;
+use super::crew::VehicleCrew;
 use super::team::Team;
 use super::bot::Bot;
 
@@ -219,8 +220,11 @@ pub struct Vehicle {
     stun: Option<CrewStun>,
     /// Its siege mode, if it has one, and where it is in switching it.
     siege: Option<Siege>,
-    /// Its modules that shells damage: its tracks, its gun, its optics, its engine and its ammunition racks.
+    /// Its modules that shells damage: its tracks, its gun, its optics, its engine, its ammunition racks, its fuel tanks,
+    /// its radio and its turret's ring.
     modules: VehicleModules,
+    /// Its crew, which shells injure.
+    crew: VehicleCrew,
     /// Its consumables, which its client uses, none for a bot.
     consumables: Consumables,
     /// Which one it is of the garage of its player, none for a bot.
@@ -544,6 +548,9 @@ impl Vehicle {
             .with_quick_change_factor(QUICK_SHELL_CHANGER_FACTOR);
 
         let consumables = Consumables::new(loadout.consumable_defs.clone());
+        let crew = VehicleCrew::new(&loadout.crew_defs)
+            .with_hit_chance(consumables.crew_hit_chance_factor())
+            .with_level_increase(consumables.crew_level_increase());
         let modules = VehicleModules::new(&loadout.modules_def)
             .with_repair_speed(consumables.repair_speed_factor())
             .with_fire_chance(consumables.fire_chance_factor());
@@ -578,6 +585,7 @@ impl Vehicle {
             mobility_factors: MobilityFactors::default(),
             stun: None,
             modules,
+            crew,
             consumables,
             garage_vehicle_id: Some(garage_vehicle_id),
             siege,
@@ -615,7 +623,7 @@ impl Vehicle {
         let driven = physics::Vehicle::new(start.position, start.direction, def.mobility_def.clone(), def.aiming_def.clone());
         let gun_angles = driven.turret.gun_angles_packed();
 
-        let public = PublicVehicleInfo::new(name, compact_descr, team, def.max_health as u16, def.crew_roles.len());
+        let public = PublicVehicleInfo::new(name, compact_descr, team, def.max_health as u16, def.crew_defs.len());
 
         let vehicle = ctx.me();
         info!(entity_id = %vehicle.entity_id(), ?team, "Created a bot: {}, at {:?}", def.name, start.position);
@@ -676,6 +684,7 @@ impl Vehicle {
             mobility_factors: MobilityFactors::default(),
             stun: None,
             modules: VehicleModules::new(&def.modules_def),
+            crew: VehicleCrew::new(&def.crew_defs),
             consumables: Consumables::default(),
             garage_vehicle_id: None,
             siege: def.siege_def.clone().map(|siege_def| Siege::new(siege_def, def.shot_defs.clone())),
@@ -840,7 +849,7 @@ impl Vehicle {
         if self.gun.auto_reloads() {
             self.with_gun(ctx, |gun, ctx, components| gun.show_shell_loading(ctx, components, vehicle, now));
         }
-        ctx.set(vehicle, OwnVehicle::VEHICLE_HEALTH_INFO, VehicleHealthInfo::of(entity_id, self.health));
+        ctx.set(vehicle, OwnVehicle::VEHICLE_HEALTH_INFO, VehicleHealthInfo::of(entity_id, self.health, self.crew.is_active()));
 
         self.modules.appear(ctx, vehicle, now);
 
@@ -913,7 +922,7 @@ impl Vehicle {
 
     /// Its client's gun tracks a point, given from where the client shows it.
     fn track_point(&mut self, ctx: &mut Ctx<Self>, point: Vec3) {
-        self.with_battle(ctx, |battle, ctx, vehicle| battle.track_point(ctx, vehicle, point));
+        self.with_battle(ctx, |battle, _, vehicle| battle.track_point(vehicle, point));
     }
 
     /// Its client's gun stops there, at this yaw and pitch.
@@ -954,8 +963,9 @@ impl Vehicle {
 
     // -- What it is --
 
+    /// Whether it isn't destroyed: it has some health left, and somebody of its crew.
     pub fn alive(&self) -> bool {
-        self.health > 0
+        self.health > 0 && self.crew.is_active()
     }
 
     /// Its bot, if one drives it.
@@ -1100,8 +1110,14 @@ impl Vehicle {
     }
 
     /// The health of the module of this kind at game time `now`, to follow its name, empty if shells don't damage it,
-    /// and the colour it is drawn in.
+    /// and the colour it is drawn in. A crew member has no health, being injured or not.
     fn debug_module_health(&self, kind: VehicleModuleKind, now: f64) -> (String, Vec4) {
+
+        if let Some(injured) = self.crew.is_injured(kind) {
+            let color = if injured { DEBUG_DESTROYED } else { debug_module_color(kind) };
+            return (if injured { " injured" } else { "" }.to_string(), color);
+        }
+
         match self.modules.health(kind.damaged_kind(), now) {
             Some((health, max_health, state)) => {
                 let color = if state == ModuleState::Destroyed { DEBUG_DESTROYED } else { debug_module_color(kind) };
@@ -1111,6 +1127,7 @@ impl Vehicle {
                 (String::new(), debug_module_color(kind))
             }
         }
+
     }
 
     /// What its engine's power, top speeds and traverse are multiplied by, see
@@ -1119,10 +1136,17 @@ impl Vehicle {
         self.mobility_factors
     }
 
-    /// How far it sees, in metres, its crew's stun and its optics destroyed shortening it, its crew's bonus extending it.
+    /// How far it sees, in metres, its crew's stun, its commander injured and its optics destroyed shortening it,
+    /// its crew's bonus extending it.
     pub fn view_range(&self) -> f32 {
         let factor = self.stun.as_ref().map_or(1.0, |stun| stun.effects.scaled(stun.effect).view_distance);
-        self.vision_def.view_range * factor * self.modules.view_range_factor() * self.consumables.view_range_factor()
+        self.vision_def.view_range * factor * self.modules.view_range_factor() * self.crew.view_range_factor()
+    }
+
+    /// How far its radio reaches, in metres, its radio damaged and its radio operator injured shortening it, its crew's
+    /// bonus extending it.
+    pub fn radio_range(&self) -> f32 {
+        self.vision_def.radio_range * self.modules.radio_range_factor() * self.crew.radio_range_factor()
     }
 
     // -- Its mechanics --
@@ -1318,11 +1342,11 @@ impl Vehicle {
     }
 
     /// Its commander's sixth sense, the enemies spotting it or not at game time `now`, see
-    /// [`ClientDriver::update_sixth_sense`]: a client's, while it is alive.
+    /// [`ClientDriver::update_sixth_sense`]: a client's, while it is alive and its commander unhurt.
     pub fn update_sixth_sense(&mut self, ctx: &mut Ctx<Battle>, observed: bool, now: f64) {
-        let alive = self.alive();
+        let senses = self.alive() && self.crew.has_commander();
         match &mut self.driver {
-            Driver::Client(driver) => driver.update_sixth_sense(ctx, self.entity, alive && observed, now),
+            Driver::Client(driver) => driver.update_sixth_sense(ctx, self.entity, senses && observed, now),
             Driver::Bot(_) |
             Driver::Nobody => {}
         }
@@ -1647,16 +1671,22 @@ impl Vehicle {
 
     }
 
-    /// Its crew is healed: no longer stunned. Whether it was.
+    /// Its crew is healed, nobody being injured nor stunned anymore. Whether that changes anything.
     fn heal_crew(&mut self, ctx: &mut Ctx<Battle>, step: &mut VehicleStep) -> bool {
 
-        if self.stun.take().is_none() {
-            return false;
+        let mut healed = false;
+        while let Some(kind) = self.crew.heal_next() {
+            self.modules.show_crew_member(ctx, self.entity, kind, None);
+            healed = true;
         }
 
-        ctx.set(self.entity, Self::STUN_INFO, 0.0);
-        step.modifiers_changed = true;
-        true
+        if self.stun.take().is_some() {
+            ctx.set(self.entity, Self::STUN_INFO, 0.0);
+            healed = true;
+        }
+
+        step.modifiers_changed |= healed;
+        healed
 
     }
 
@@ -1773,8 +1803,8 @@ impl Vehicle {
     }
 
     /// How it moves, aims and reloads: as its definitions have it, or its siege mode's, its crew's
-    /// stun, its mobility factors, its modules, its consumables and each of its mechanics changing it. None of its components may
-    /// be in use meanwhile.
+    /// stun, its mobility factors, its modules, its crew, its consumables and each of its mechanics changing it. None
+    /// of its components may be in use meanwhile.
     fn modifiers(&self, ctx: &Ctx<Battle>) -> VehicleModifiers {
 
         let mut modifiers = self.siege.as_ref()
@@ -1786,6 +1816,7 @@ impl Vehicle {
         }
         self.mobility_factors.modify(&mut modifiers);
         self.modules.modify(&mut modifiers);
+        self.crew.modify(&mut modifiers);
         self.consumables.modify(&mut modifiers);
 
         if let Some(siege) = &self.siege {
@@ -1979,7 +2010,7 @@ impl Vehicle {
         let old_health = self.health;
         self.health = 0;
         if ctx.is_component_shown::<OwnVehicle>(self.entity) {
-            ctx.set(self.entity, OwnVehicle::VEHICLE_HEALTH_INFO, VehicleHealthInfo::of(entity_id, 0));
+            ctx.set(self.entity, OwnVehicle::VEHICLE_HEALTH_INFO, VehicleHealthInfo::of(entity_id, 0, true));
         }
 
         ctx.set(self.entity, Self::HEALTH, 0);
@@ -2000,8 +2031,9 @@ impl Vehicle {
     /// shows one. A damaging hit counts as taken, a shell it stopped, alive, as blocked, once a shell, see
     /// [`VehicleEfficiency`]. A wreck takes none, its clients only see the hit; an
     /// invincible vehicle its own, down to 1 health point at least, see
-    /// [`Self::invincible`]. If the shell had its ammo bay explode, `ammo_bay_exploded`, see
-    /// [`Self::damage_modules`], it takes all its health. The damage it took, at most the health it had, which its
+    /// [`Self::invincible`]. `module_damage` is what the shell did to its modules before, see
+    /// [`Self::damage_modules`], none to a wreck: it takes all its health if its ammo bay exploded, and is destroyed whatever
+    /// health it has left if nobody of its crew is unhurt. The damage it took, at most the health it had, which its
     /// shooter counts as dealt.
     pub fn take_damage(
         &mut self,
@@ -2009,13 +2041,14 @@ impl Vehicle {
         shooter_id: EntityId,
         shot: &Shot,
         impact: &ShellImpact,
-        ammo_bay_exploded: bool,
+        module_damage: Option<&ModuleDamage>,
         now: f64,
     ) -> i64 {
 
         let entity_id = self.entity.entity_id();
         let old_health = self.health;
-        let alive = self.alive();
+        let alive = module_damage.is_some();
+        let ammo_bay_exploded = module_damage.is_some_and(|module_damage| module_damage.ammo_bay_exploded);
         let income_factor = ctx.component::<DesignatedTarget>(self.entity)
             .map_or(1.0, |designated_target| designated_target.damage_income_factor(now));
 
@@ -2043,7 +2076,7 @@ impl Vehicle {
         }
         if amount > 0 {
             if ctx.is_component_shown::<OwnVehicle>(self.entity) {
-                ctx.set(self.entity, OwnVehicle::VEHICLE_HEALTH_INFO, VehicleHealthInfo::of(entity_id, new_health));
+                ctx.set(self.entity, OwnVehicle::VEHICLE_HEALTH_INFO, VehicleHealthInfo::of(entity_id, new_health, true));
             }
             self.efficiency.took(shooter_id, amount, &shot.def);
         } else if alive && !impact.is_beside() && !impact.is_pierced() && !shot.ricocheted_off.contains(&entity_id) {
@@ -2065,15 +2098,33 @@ impl Vehicle {
         if let Some(sticker) = HitPoint::sticker(shot, impact, bounds) {
             self.add_sticker(ctx, sticker);
         }
+        if alive && !killed && !self.crew.is_active() {
+            self.show_crew_lost(ctx, shooter_id);
+        }
 
         amount
 
     }
 
-    /// Its modules that a shell of `shooter_id` hit take its damage at game time `now`, by chance for some, each varied
-    /// as its own is, see [`Self::take_damage`], its clients shown those it destroys: alive, even if it is invincible. A
-    /// decisive shell piercing it with less health than its damage destroys its ammunition rack for sure, see
-    /// [`Shot::decisive`].
+    /// Nobody of its crew is unhurt, a shell of `shooter_id` having injured the last one: every client shows it destroyed, with
+    /// the health it has left.
+    fn show_crew_lost(&mut self, ctx: &mut Ctx<Battle>, shooter_id: EntityId) {
+
+        let entity_id = self.entity.entity_id();
+        info!(battle = %ctx.me(), %entity_id, shooter = %shooter_id, "Destroyed a vehicle: nobody left of its crew");
+
+        self.modules.show_crew_lost(ctx, self.entity, shooter_id);
+        if ctx.is_component_shown::<OwnVehicle>(self.entity) {
+            ctx.set(self.entity, OwnVehicle::VEHICLE_HEALTH_INFO, VehicleHealthInfo::of(entity_id, self.health, false));
+        }
+        ctx.set(self.entity, Self::IS_CREW_ACTIVE, false);
+
+    }
+
+    /// Its modules and its crew that a shell of `shooter_id` hit take its damage at game time `now`, by chance for
+    /// some, each varied as its own is, see [`Self::take_damage`], its clients shown those it destroys: alive, even if it is
+    /// invincible, but for the last of its crew then. A decisive shell piercing it with less health than its damage destroys
+    /// its ammunition rack for sure, see [`Shot::decisive`].
     pub fn damage_modules(
         &mut self,
         ctx: &mut Ctx<Battle>,
@@ -2097,10 +2148,16 @@ impl Vehicle {
             }
 
             let roll = rand::thread_rng().gen_range(0.0..1.0);
-            let draw = self.modules.draw_hit(module_hit, roll);
+            let chance =
+                if module_hit.kind.is_crew_member() {
+                    self.crew.hit_chance(module_hit)
+                } else {
+                    self.modules.hit_chance(module_hit)
+                };
+
+            let draw = self.modules.draw_hit(module_hit, chance, roll);
             let damage = spread_damage(module_hit.damage) as f32;
             if debugging {
-                let chance = self.modules.hit_chance(module_hit);
                 trace.push(debug_module_hit(module_hit, &debug_module_draw(draw, roll, chance, damage)));
             }
 
@@ -2136,6 +2193,21 @@ impl Vehicle {
         for (module_hit, damage) in damages {
 
             let kind = module_hit.kind;
+            if kind.is_crew_member() {
+                if self.crew.injure(kind, self.invincible.is_some()) {
+                    info!(
+                        battle = %ctx.me(),
+                        entity_id = %self.entity.entity_id(),
+                        shooter = %shooter_id,
+                        "Injured a vehicle's crew member: {}",
+                        kind.name(),
+                    );
+                    self.modules.show_crew_member(ctx, self.entity, kind, Some(shooter_id));
+                    self.modifiers_due = true;
+                }
+                continue;
+            }
+
             let explodes = kind == VehicleModuleKind::AmmoBay && self.invincible.is_none() && self.gun.has_shells();
             let changed = self.modules.damage(
                 ctx,
@@ -2238,7 +2310,7 @@ impl Vehicle {
         
         let new_health = self.health;
         if ctx.is_component_shown::<OwnVehicle>(self.entity) {
-            ctx.set(self.entity, OwnVehicle::VEHICLE_HEALTH_INFO, VehicleHealthInfo::of(entity_id, new_health));
+            ctx.set(self.entity, OwnVehicle::VEHICLE_HEALTH_INFO, VehicleHealthInfo::of(entity_id, new_health, true));
         }
 
         ctx.set(self.entity, Self::HEALTH, new_health as i16);

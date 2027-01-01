@@ -128,7 +128,7 @@ impl Shop {
 
         let mut total = self.item_price(purchase.vehicle_descr)?;
         if let Some(tankman_cost) = purchase.tankman_cost {
-            total += tankman_cost * vehicle_def.crew_roles.len() as i64;
+            total += tankman_cost * vehicle_def.crew_defs.len() as i64;
         }
 
         if purchase.shells {

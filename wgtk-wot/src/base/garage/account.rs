@@ -805,13 +805,13 @@ impl DeliveredVehicle {
     ) -> Self {
 
         let nation = vehicle_def.descr.nation;
-        let tankmen = vehicle_def.crew_roles.iter()
+        let tankmen = vehicle_def.crew_defs.iter()
             .enumerate()
-            .map(|(i, &role)| (first_tankman_id + i as i64, TankmanDescr {
+            .map(|(i, member_def)| (first_tankman_id + i as i64, TankmanDescr {
                 nation,
                 flags: vec![0],
                 vehicle_type_id: vehicle_def.descr.type_id,
-                role,
+                role: member_def.main_role() as u8,
                 skills_efficiency_xp: 100_000,
                 skills: Vec::new(),
                 last_skill_level: 0,
@@ -1225,6 +1225,7 @@ mod tests {
             cooldown: 60.0,
             repair_speed_factor: 1.15,
             stun_duration_factor: 1.0,
+            crew_hit_chance_factor: 1.0,
             fire_chance_factor: 1.0,
             automatic: false,
             engine_power_factor: 1.0,

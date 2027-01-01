@@ -16,6 +16,7 @@ use crate::res::item_descr::{IntCompactDescr, TankmanDescr};
 use crate::base::garage::account::CrewedVehicle;
 use crate::res::collision::VehicleCollision;
 use crate::res::consumable::ConsumableDef;
+use crate::res::crew::CrewMemberDef;
 
 
 /// The configuration of the vehicle a client went to battle with: what the battle tells
@@ -38,6 +39,8 @@ pub struct VehicleLoadout {
     pub setup_indexes: PickleValue,
     /// How it moves: its speeds, engine power, weight, rolling friction and bounds.
     pub mobility_def: MobilityDef,
+    /// Its crew members, in crew order.
+    pub crew_defs: Vec<CrewMemberDef>,
     /// How much damage its modules take.
     pub modules_def: VehicleModulesDef,
     /// How its turret and gun aim: their speeds, limits, dispersion and reload.
@@ -113,6 +116,7 @@ impl VehicleLoadout {
             setups: vehicle.setups(),
             setup_indexes: wgtk::pickle!({}),
             mobility_def: def.mobility_def,
+            crew_defs: def.crew_defs,
             modules_def: def.modules_def,
             ammo,
             shot_defs,
