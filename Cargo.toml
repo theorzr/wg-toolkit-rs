@@ -4,7 +4,7 @@ resolver = "2"
 
 [workspace.package]
 edition = "2024"
-version = "0.5.0"
+version = "0.1.0"
 authors = ["Théo Rozier <contact@theorozier.fr>"]
 repository = "https://github.com/theorzr/wg-toolkit-rs"
 license = "MIT"
@@ -12,7 +12,7 @@ license = "MIT"
 [workspace.dependencies]
 
 # Special local dependencies...
-wgtk = { path = "wgtk", version = "=0.5.0" }
+wgtk = { path = "wgtk", version = "=0.1.0" }
 
 # Common crates mandatory for almost everything:
 thiserror = "1.0"

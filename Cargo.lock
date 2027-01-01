@@ -3446,7 +3446,7 @@ dependencies = [
 
 [[package]]
 name = "wgtk"
-version = "0.5.0"
+version = "0.1.0"
 dependencies = [
  "argon2",
  "base64",
@@ -3474,7 +3474,7 @@ dependencies = [
 
 [[package]]
 name = "wgtk-cli"
-version = "0.5.0"
+version = "0.1.0"
 dependencies = [
  "clap",
  "dokan",
@@ -3492,7 +3492,7 @@ dependencies = [
 
 [[package]]
 name = "wgtk-db"
-version = "0.5.0"
+version = "0.1.0"
 dependencies = [
  "clap",
  "eframe",
@@ -3501,7 +3501,7 @@ dependencies = [
 
 [[package]]
 name = "wgtk-login"
-version = "0.5.0"
+version = "0.1.0"
 dependencies = [
  "clap",
  "tracing",
@@ -3510,7 +3510,7 @@ dependencies = [
 
 [[package]]
 name = "wgtk-proxy"
-version = "0.5.0"
+version = "0.1.0"
 dependencies = [
  "blowfish",
  "clap",
@@ -3524,7 +3524,7 @@ dependencies = [
 
 [[package]]
 name = "wgtk-wot"
-version = "0.5.0"
+version = "0.1.0"
 dependencies = [
  "bitflags 2.13.4",
  "clap",
