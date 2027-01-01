@@ -24,7 +24,8 @@ To run a server, start with [`wgtk-wot`](wgtk-wot/README.md).
 
 ## Environment variables
 
-They save giving the same options to each program. An option given on the command line comes first.
+They save giving the same options to each program. An option given on the command line comes first. The
+database has no default: each program needs one or the other.
 
 | Variable | Option | What it is | Read by |
 |---|---|---|---|

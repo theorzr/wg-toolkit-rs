@@ -38,6 +38,7 @@ and again from each new build:
 
 ```sh
 export WGTK_GAME_DIR=<game>
+export WGTK_DB=wgtk.sqlite
 wgtk-run wgtk-login 'wgtk-wot base --bind 127.0.0.1:20017-20020'
 ```
 
@@ -45,7 +46,7 @@ wgtk-run wgtk-login 'wgtk-wot base --bind 127.0.0.1:20017-20020'
 deleted:
 
 ```sh
-wgtk-db sqlite wgtk.sqlite
+wgtk-db sqlite
 ```
 
 The client has to know the server: use the mod, or see `wgtk-wot --help`.

@@ -35,7 +35,7 @@ struct Cli {
     /// login and base app of the cluster, by which they know of each other. A player's first login
     /// creates its account, with the password it gives. Its permissions there, none until
     /// given some, say the chat commands it may use.
-    #[arg(long, default_value = "wgtk.sqlite", env = "WGTK_DB", value_name = "FILE")]
+    #[arg(long, env = "WGTK_DB", value_name = "FILE")]
     db: PathBuf,
     /// How many characters the password of a new account has at least. The accounts already
     /// there keep theirs.

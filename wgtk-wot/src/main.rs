@@ -67,7 +67,7 @@ pub struct BaseArgs {
     pub peer_bind: RangeSocketAddr,
     /// The file of the database what the players change is kept in, the same as the login
     /// apps' of the cluster.
-    #[arg(long, default_value = "wgtk.sqlite", env = "WGTK_DB", value_name = "FILE")]
+    #[arg(long, env = "WGTK_DB", value_name = "FILE")]
     pub db: PathBuf,
     /// A map random battles are on, by its name in the game's
     /// `scripts/arena_defs/_list_.xml`. Can be repeated: each battle is on one of them,
