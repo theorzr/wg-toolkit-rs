@@ -13,7 +13,7 @@ use wgtk::app::entity::{EntityId, EntityRef};
 
 use crate::base::{
     ClientSettingChanges, ClientSettings, ConsumableSupply, Contact, ContactKind, ContactPresence, ContactRefusal,
-    DeliveredVehicle, Garage, GarageVehicle, GarageVehicleId, Money, VehicleConsumable, VehicleRefill, CONTACTS_MAX,
+    DeliveredVehicle, DeviceRefit, Garage, GarageVehicle, GarageVehicleId, Money, VehicleConsumable, VehicleRefill, CONTACTS_MAX,
 };
 use crate::res::item_descr::{DescrError, IntCompactDescr};
 use crate::base::battle::Battle;
@@ -76,6 +76,14 @@ impl WotDatabase for SqliteDatabase {
 
     fn garage_refill(&self, account_id: AccountId, refill: &VehicleRefill, price: Money) -> io::Result<()> {
         self.write(|transaction| refill_vehicle(transaction, account_id, refill, price).map_err(sqlite_error))
+    }
+
+    fn garage_refit(&self, account_id: AccountId, refit: &DeviceRefit, price: Money) -> io::Result<()> {
+        self.write(|transaction| refit_vehicle(transaction, account_id, refit, price).map_err(sqlite_error))
+    }
+
+    fn garage_choose_slot(&self, account_id: AccountId, vehicle_id: i64, slot_id: u8, price: Money) -> io::Result<()> {
+        self.write(|transaction| choose_slot(transaction, account_id, vehicle_id, slot_id, price).map_err(sqlite_error))
     }
 
     fn garage_use_consumable(
@@ -169,13 +177,14 @@ fn read_garage(transaction: &Transaction<'_>, account_id: AccountId) -> rusqlite
     let account_id = account_id.0 as i64;
 
     let mut vehicles = transaction
-        .prepare_cached("SELECT id, descr, crew_places FROM vehicles WHERE account_id = ?1")?
+        .prepare_cached("SELECT id, descr, crew_places, chosen_slot_id FROM vehicles WHERE account_id = ?1")?
         .query_map([account_id], |row| {
             let vehicle = GarageVehicle {
                 descr: descr::<Vec<u8>, _>(row, 1)?,
                 crew: vec![None; row.get(2)?],
                 shells: Vec::new(),
                 consumables: Vec::new(),
+                chosen_slot_id: row.get(3)?,
             };
             Ok((row.get(0)?, vehicle))
         })?
@@ -215,6 +224,11 @@ fn read_garage(transaction: &Transaction<'_>, account_id: AccountId) -> rusqlite
         }
     }
 
+    let depot_devices = transaction
+        .prepare_cached("SELECT descr, count FROM devices WHERE account_id = ?1")?
+        .query_map([account_id], |row| Ok((descr::<i64, _>(row, 0)?, row.get(1)?)))?
+        .collect::<rusqlite::Result<HashMap<_, _>>>()?;
+
     let mut tankmen = BTreeMap::new();
     let mut all_tankmen = transaction
         .prepare_cached("SELECT id, descr, vehicle_id, place FROM tankmen WHERE account_id = ?1")?;
@@ -243,6 +257,7 @@ fn read_garage(transaction: &Transaction<'_>, account_id: AccountId) -> rusqlite
         tankmen,
         depot_shells,
         depot_consumables,
+        depot_devices,
     })
 
 }
@@ -417,6 +432,51 @@ fn change_depot(
 
     Ok(())
 
+}
+
+/// See [`WotDatabase::garage_refit`].
+fn refit_vehicle(transaction: &Transaction<'_>, account_id: AccountId, refit: &DeviceRefit, price: Money) -> rusqlite::Result<()> {
+
+    let account_id = account_id.0 as i64;
+    pay(transaction, account_id, price)?;
+    transaction.execute(
+        "UPDATE vehicles SET descr = ?3 WHERE account_id = ?1 AND id = ?2",
+        params![account_id, refit.vehicle_id, refit.vehicle_descr.encode()],
+    )?;
+
+    for &(device_descr, count) in &refit.depot_devices {
+        if count > 0 {
+            transaction.execute(
+                "INSERT OR REPLACE INTO devices (account_id, descr, count) VALUES (?1, ?2, ?3)",
+                params![account_id, device_descr.to_int(), count],
+            )?;
+        } else {
+            transaction.execute(
+                "DELETE FROM devices WHERE account_id = ?1 AND descr = ?2",
+                params![account_id, device_descr.to_int()],
+            )?;
+        }
+    }
+
+    Ok(())
+
+}
+
+/// See [`WotDatabase::garage_choose_slot`].
+fn choose_slot(
+    transaction: &Transaction<'_>,
+    account_id: AccountId,
+    vehicle_id: i64,
+    slot_id: u8,
+    price: Money,
+) -> rusqlite::Result<()> {
+    let account_id = account_id.0 as i64;
+    pay(transaction, account_id, price)?;
+    transaction.execute(
+        "UPDATE vehicles SET chosen_slot_id = ?3 WHERE account_id = ?1 AND id = ?2",
+        params![account_id, vehicle_id, slot_id],
+    )?;
+    Ok(())
 }
 
 /// See [`WotDatabase::garage_use_consumable`].
@@ -667,6 +727,7 @@ mod tests {
     use wgtk::app::entity::EntityId;
 
     use crate::res::account_command::{CMD_ADD_INT_USER_SETTINGS, CMD_DEL_INT_USER_SETTINGS};
+    use crate::res::item_descr::ItemType;
 
     use super::*;
 
@@ -769,6 +830,40 @@ mod tests {
 
         assert_eq!(database.garage_use_consumable(AccountId(1), vehicle_id, first, price).unwrap(), ConsumableSupply::Missing);
         garage.vehicles.get_mut(&vehicle_id).unwrap().consumables[0].as_mut().unwrap().carried = false;
+        assert_eq!(database.garage(AccountId(1)).unwrap(), garage);
+
+    }
+
+    /// Optional devices mounted on a vehicle, then taken off it or moved to another slot, are read back, those left in the depot
+    /// too, as is the slot chosen for it, and nothing changes if the money doesn't cover them.
+    #[test]
+    fn refitted_vehicle() {
+
+        let database = open(Path::new(":memory:")).unwrap();
+        database.account_create("Theo", "hash", None).unwrap().unwrap();
+        database.garage_give_money(AccountId(1), Money::of_credits(20_000)).unwrap();
+        let mut garage = database.garage(AccountId(1)).unwrap();
+        let delivered = DeliveredVehicle::sample(1);
+        let vehicle_id = garage.buy(delivered.clone(), Money::default());
+        database.garage_buy_vehicle(AccountId(1), vehicle_id, &delivered, Money::default()).unwrap();
+
+        let [first, second] = [77, 82].map(|id| IntCompactDescr { item_type: ItemType::OptionalDevice, nation: 15, id });
+        for device_descrs in [[Some(first), None, Some(second)], [Some(second), None, None], [None, Some(first), None]] {
+            let price = Money::of_credits(700);
+            let refit = garage.device_refit(vehicle_id, &device_descrs, None).unwrap();
+            garage.refit(&refit, price);
+            database.garage_refit(AccountId(1), &refit, price).unwrap();
+            assert_eq!(database.garage(AccountId(1)).unwrap(), garage);
+        }
+        assert_eq!(garage.depot_devices, HashMap::from([(second, 1)]));
+
+        garage.choose_slot(vehicle_id, 4, Money::of_credits(300));
+        database.garage_choose_slot(AccountId(1), vehicle_id, 4, Money::of_credits(300)).unwrap();
+        assert_eq!(database.garage(AccountId(1)).unwrap(), garage);
+
+        let refit = garage.device_refit(vehicle_id, &[None; 3], None).unwrap();
+        let too_much = Money::of_credits(garage.money.credits + 1);
+        assert!(database.garage_refit(AccountId(1), &refit, too_much).is_err());
         assert_eq!(database.garage(AccountId(1)).unwrap(), garage);
 
     }

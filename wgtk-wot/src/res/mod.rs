@@ -11,3 +11,4 @@ pub mod external;
 pub mod module;
 pub mod crew;
 pub mod consumable;
+pub mod device;

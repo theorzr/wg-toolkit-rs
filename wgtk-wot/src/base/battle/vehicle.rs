@@ -23,6 +23,7 @@ use crate::base::debug::{self, DebugChannel, DebugPlace};
 use crate::res::module::VehicleModuleKind;
 use crate::res::item_descr::IntCompactDescr;
 use crate::res::consumable::ConsumableKind;
+use crate::res::device::DeviceEffects;
 use crate::base::garage::account::GarageVehicleId;
 use crate::base::garage::player::Player;
 use crate::base::BaseState;
@@ -74,6 +75,7 @@ use super::step::VehicleStep;
 use super::fire::VehicleFire;
 use super::spawn::TeamStart;
 use super::avatar::Avatar;
+use super::device::Devices;
 use super::crew::VehicleCrew;
 use super::team::Team;
 use super::bot::Bot;
@@ -227,6 +229,8 @@ pub struct Vehicle {
     crew: VehicleCrew,
     /// Its consumables, which its client uses, none for a bot.
     consumables: Consumables,
+    /// Its optional devices, none for a bot.
+    devices: Devices,
     /// Which one it is of the garage of its player, none for a bot.
     garage_vehicle_id: Option<GarageVehicleId>,
     /// Whether one of its components, asked something by its client, changed how it moves,
@@ -325,6 +329,7 @@ impl Entity for Vehicle {
             .property(Self::ENGINE_MODE)
             .property(Self::AVATAR_ID)
             .property(Self::VEH_POST_PROGRESSION)
+            .property(Self::CUSTOM_ROLE_SLOT_TYPE_ID)
             .property(Self::PUBLIC_INFO)
             .property(Self::IS_STRAFING)
             .property(Self::IS_CREW_ACTIVE)
@@ -425,6 +430,8 @@ impl Vehicle {
     pub const AVATAR_ID: Property<Self, EntityId> = Property::new("avatarID");
     /// Its field modifications.
     pub const VEH_POST_PROGRESSION: Property<Self, Vec<i32>> = Property::new("vehPostProgression");
+    /// The slot for optional devices that its player chose for it, 0 for none.
+    pub const CUSTOM_ROLE_SLOT_TYPE_ID: Property<Self, u8> = Property::new("customRoleSlotTypeId");
     /// What every client knows of it.
     pub const PUBLIC_INFO: Property<Self, PublicVehicleInfo> = Property::new("publicInfo");
     /// Whether it slides across its heading.
@@ -499,8 +506,13 @@ impl Vehicle {
             loadout.mobility_def.clone(),
             loadout.aiming_def.clone(),
         );
-        let info = VehicleInfo::new(vehicle.entity_id(), &public, player.id);
+        let chosen_slot_id = loadout.chosen_slot_id.unwrap_or(0);
+        let info = VehicleInfo {
+            customRoleSlotTypeId: chosen_slot_id as i8,
+            ..VehicleInfo::new(vehicle.entity_id(), &public, player.id)
+        };
         Self::init(ctx, avatar.entity_id(), public, driven.turret.gun_angles_packed());
+        ctx.set(vehicle, Self::CUSTOM_ROLE_SLOT_TYPE_ID, chosen_slot_id);
 
         let gun_prefabs = [
             loadout.gun_prefab.as_deref(),
@@ -547,13 +559,16 @@ impl Vehicle {
             .with_magazine(loadout.magazine_def.clone())
             .with_quick_change_factor(QUICK_SHELL_CHANGER_FACTOR);
 
+        let devices = Devices::new(loadout.device_effects.clone());
+        let device_effects = devices.effects();
         let consumables = Consumables::new(loadout.consumable_defs.clone());
         let crew = VehicleCrew::new(&loadout.crew_defs)
-            .with_hit_chance(consumables.crew_hit_chance_factor())
-            .with_level_increase(consumables.crew_level_increase());
+            .with_hit_chance(consumables.crew_hit_chance_factor() * device_effects.crew_hit_chance_factor)
+            .with_level_increase(consumables.crew_level_increase() + device_effects.crew_level_increase);
         let modules = VehicleModules::new(&loadout.modules_def)
             .with_repair_speed(consumables.repair_speed_factor())
-            .with_fire_chance(consumables.fire_chance_factor());
+            .with_fire_chance(consumables.fire_chance_factor())
+            .with_devices(device_effects);
 
         let garage_vehicle_id = GarageVehicleId { account_id: player.id, vehicle_id: loadout.vehicle_id };
         let siege = loadout.siege_def.clone().map(|siege_def| Siege::new(siege_def, loadout.shot_defs.clone()));
@@ -587,6 +602,7 @@ impl Vehicle {
             modules,
             crew,
             consumables,
+            devices,
             garage_vehicle_id: Some(garage_vehicle_id),
             siege,
             modifiers_due: false,
@@ -686,6 +702,7 @@ impl Vehicle {
             modules: VehicleModules::new(&def.modules_def),
             crew: VehicleCrew::new(&def.crew_defs),
             consumables: Consumables::default(),
+            devices: Devices::new(DeviceEffects::NONE),
             garage_vehicle_id: None,
             siege: def.siege_def.clone().map(|siege_def| Siege::new(siege_def, def.shot_defs.clone())),
             modifiers_due: false,
@@ -716,6 +733,7 @@ impl Vehicle {
         ctx.set(vehicle, Self::DAMAGE_STICKERS, Vec::new());
         ctx.set(vehicle, Self::PUBLIC_STATE_MODIFIERS, Vec::new());
         ctx.set(vehicle, Self::VEH_POST_PROGRESSION, Vec::new());
+        ctx.set(vehicle, Self::CUSTOM_ROLE_SLOT_TYPE_ID, 0);
 
     }
 
@@ -852,6 +870,7 @@ impl Vehicle {
         ctx.set(vehicle, OwnVehicle::VEHICLE_HEALTH_INFO, VehicleHealthInfo::of(entity_id, self.health, self.crew.is_active()));
 
         self.modules.appear(ctx, vehicle, now);
+        self.devices.appear(ctx, vehicle);
 
         ctx.show_component::<GunMarkerComponent>(vehicle, Audience::OwnClient);
         ctx.set(vehicle, GunMarkerComponent::GUN_MARKER, None);
@@ -998,8 +1017,8 @@ impl Vehicle {
     /// How hard it is to see at game time `now`, `driven` in the world, see
     /// [`VisionDef`], and whether it fired within [`SHOT_REVEAL_TIME`] before: its
     /// moving camouflage once it moves faster than [`MOVING_SPEED`], else its still
-    /// one, cut to its share at a shot if it fired, when the foliage near it hides it
-    /// less too, see the `spotting` module.
+    /// one, and what its optional devices add to it, cut to its share at a shot if it fired,
+    /// when the foliage near it hides it less too, see the `spotting` module.
     pub fn camouflage(&self, driven: &physics::Vehicle, now: f64) -> (f32, bool) {
 
         let camouflage = if self.moving(driven) {
@@ -1007,6 +1026,7 @@ impl Vehicle {
         } else {
             self.vision_def.camouflage_still
         };
+        let camouflage = camouflage + self.devices.camouflage_increase();
 
         let fired = self.last_shot.is_some_and(|at| now - at <= SHOT_REVEAL_TIME);
         if fired {
@@ -1140,7 +1160,16 @@ impl Vehicle {
     /// its crew's bonus extending it.
     pub fn view_range(&self) -> f32 {
         let factor = self.stun.as_ref().map_or(1.0, |stun| stun.effects.scaled(stun.effect).view_distance);
-        self.vision_def.view_range * factor * self.modules.view_range_factor() * self.crew.view_range_factor()
+        self.vision_def.view_range
+            * factor
+            * self.modules.view_range_factor()
+            * self.crew.view_range_factor()
+            * self.devices.view_range_factor()
+    }
+
+    /// What its optional devices do together.
+    pub fn device_effects(&self) -> &DeviceEffects {
+        self.devices.effects()
     }
 
     /// How far its radio reaches, in metres, its radio damaged and its radio operator injured shortening it, its crew's
@@ -1152,8 +1181,8 @@ impl Vehicle {
     // -- Its mechanics --
 
     /// Step its mechanics before it moves, at game time `now`, while the battle is `fighting` or
-    /// not, `driven` in the world: its siege mode, its modules, its boosters, its infrared scanner, its laser
-    /// target designator, how enemy ones marked it, and its semi-automatic loading. Its gun then
+    /// not, `driven` in the world: its siege mode, its modules, its optional devices, its boosters, its infrared
+    /// scanner, its laser target designator, how enemy ones marked it, and its semi-automatic loading. Its gun then
     /// aims with the shell it has loaded, see [`Turret::load`](physics::Turret::load).
     pub fn step(&mut self, ctx: &mut Ctx<Battle>, driven: &mut physics::Vehicle, now: f64, fighting: bool) {
 
@@ -1166,6 +1195,8 @@ impl Vehicle {
                 siege.step(ctx, step, &mut vehicle.gun);
             }
             vehicle.modules.step(ctx, step);
+            let moving = vehicle.moving(step.driven);
+            vehicle.devices.step(ctx, step, moving);
             vehicle.consumables.step(ctx, step, &vehicle.gun);
             vehicle.use_automatic_extinguisher(ctx, step);
             
@@ -1706,9 +1737,9 @@ impl Vehicle {
         Some(BattleResult::new(garage_vehicle_id, self.consumables.used_descrs().collect()))
     }
 
-    /// What the length of its crew's stuns is multiplied by, its consumables shortening them.
+    /// What the length of a new stun of its crew is multiplied by, its consumables and its optional devices shortening it.
     pub fn stun_duration_factor(&self) -> f32 {
-        self.consumables.stun_duration_factor()
+        self.consumables.stun_duration_factor() * self.devices.stun_duration_factor(self.stun.is_some())
     }
 
     // -- Its crew and mobility --
@@ -1811,6 +1842,7 @@ impl Vehicle {
             .and_then(Siege::own_modifiers)
             .unwrap_or_else(|| VehicleModifiers::new(self.mobility_def.clone(), self.aiming_def.clone()));
 
+        self.devices.modify(&mut modifiers);
         if let Some(stun) = &self.stun {
             stun.modify(&mut modifiers);
         }

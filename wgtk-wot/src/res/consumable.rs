@@ -5,15 +5,12 @@ use std::io;
 use wgtk::res::fs::ResFilesystem;
 use wgtk::pxml::Element;
 
-use super::item_descr::{IntCompactDescr, ItemType};
+use super::item_descr::{IntCompactDescr, ItemType, NO_NATION};
 use super::item_def::{self, NATIONS};
 
 
 /// The file of the consumables, with the game's other equipment.
 const EQUIPMENTS_PATH: &str = "scripts/item_defs/vehicles/common/equipments.xml";
-
-/// The nation of the consumables, `nations.NONE_INDEX`: they are of none.
-const NO_NATION: u8 = 15;
 
 /// What a consumable does, as it is used or as long as it is carried.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -57,6 +57,7 @@ named_codes! {
     fn command_name(i16) {
         CMD_SYNC_DATA = 100,
         CMD_EQUIP = 101,
+        CMD_EQUIP_OPTDEV = 102,
         CMD_SET_AND_FILL_LAYOUTS = 108,
         CMD_SET_ACTIVE_VEH_SEASON = 121,
         CMD_SYNC_SHOP = 300,
@@ -87,6 +88,8 @@ named_codes! {
         CMD_GET_AVATAR_SYNC = 1602,
         CMD_LOG_CLIENT_XMPP_EVENTS = 1604,
         CMD_RESET_SESSION_STAT = 10035,
+        CMD_EQUIP_OPT_DEVS_SEQUENCE = 10060,
+        CMD_SET_CUSTOM_ROLE_SLOT = 10080,
     }
 }
 

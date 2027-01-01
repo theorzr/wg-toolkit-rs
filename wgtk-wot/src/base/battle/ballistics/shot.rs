@@ -779,6 +779,7 @@ mod tests {
             external_modules: Vec::new(),
             track_zones: None,
             outer_track_zones: None,
+            explosion_absorption_factor: 1.0,
         };
         let hull = Affine3A::from_translation(Vec3::new(x, 0.0, 100.0));
         ShotTarget {

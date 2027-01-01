@@ -38,6 +38,7 @@ use wgtk::script_dict;
 
 use crate::res::item_def::{ModuleHealthDef, VehicleModulesDef};
 use crate::res::module::VehicleModuleKind;
+use crate::res::device::DeviceEffects;
 
 use super::vehicle::{MobilityFactors, Vehicle};
 use super::ballistics::impact::ModuleHit;
@@ -127,6 +128,10 @@ pub struct VehicleModules {
     engine_fire_chance: f32,
     /// The least damage of a shell that may have its engine catch fire.
     engine_fire_damage: f32,
+    /// How much of its usual penalty its engine has once damaged, less with some optional devices.
+    engine_penalty_factor: f32,
+    /// How much of its usual penalty its ammunition rack has once damaged, as its engine.
+    ammo_bay_penalty_factor: f32,
     /// Its modules.
     modules: Vec<VehicleModule>,
     /// Its tracks that every client is shown destroyed, as its `publicStateModifiers`.
@@ -152,6 +157,8 @@ struct VehicleModule {
     since: f64,
     /// Whether its repair is slowed since then, its vehicle moving.
     slowed: bool,
+    /// Whether it gets its whole health back once the crew repaired it.
+    repaired_in_full: bool,
 }
 
 impl VehicleModules {
@@ -162,6 +169,8 @@ impl VehicleModules {
             damaged_gun_dispersion_factor: def.damaged_gun_dispersion_factor,
             engine_fire_chance: def.engine_fire_chance,
             engine_fire_damage: def.engine_fire_damage,
+            engine_penalty_factor: 1.0,
+            ammo_bay_penalty_factor: 1.0,
             modules: def.health_defs.iter()
                 .map(|(kind, health_def)| VehicleModule::new(*kind, health_def.clone()))
                 .collect(),
@@ -183,6 +192,36 @@ impl VehicleModules {
     pub fn with_fire_chance(mut self, factor: f32) -> Self {
         self.engine_fire_chance *= factor;
         self
+    }
+
+    /// They are as these optional devices of their vehicle have them: more solid, and repaired faster.
+    pub fn with_devices(mut self, effects: &DeviceEffects) -> Self {
+
+        for module in &mut self.modules {
+
+            let health_factor = match module.kind {
+                VehicleModuleKind::Engine => effects.engine_health_factor,
+                VehicleModuleKind::AmmoBay => effects.ammo_bay_health_factor,
+                VehicleModuleKind::FuelTank => effects.fuel_tank_health_factor,
+                kind if kind.is_track() => effects.track_health_factor,
+                _ => 1.0,
+            };
+            module.def.max_health *= health_factor;
+            module.def.repaired_health *= health_factor;
+            module.health = module.def.max_health;
+
+            if module.kind.is_track() {
+                module.def.repair_time /= effects.track_repair_speed_factor;
+                module.repaired_in_full = effects.repairs_tracks_in_full;
+            }
+
+        }
+
+        self.engine_penalty_factor = effects.engine_penalty_factor;
+        self.ammo_bay_penalty_factor = effects.ammo_bay_penalty_factor;
+        self.with_repair_speed(effects.repair_speed_factor)
+            .with_fire_chance(effects.fire_chance_factor)
+
     }
 
     /// The client driving their `vehicle` has it: it is told how they are at game time `now`.
@@ -271,10 +310,10 @@ impl VehicleModules {
             modifiers.disperse(self.damaged_gun_dispersion_factor);
         }
         if self.state(VehicleModuleKind::Engine) != ModuleState::Whole {
-            modifiers.mobility_def.engine_power *= DAMAGED_ENGINE_POWER;
+            modifiers.mobility_def.engine_power *= 1.0 - (1.0 - DAMAGED_ENGINE_POWER) * self.engine_penalty_factor;
         }
         if self.state(VehicleModuleKind::AmmoBay) != ModuleState::Whole {
-            modifiers.reload_factor *= DAMAGED_AMMO_BAY_RELOAD;
+            modifiers.reload_factor *= 1.0 + (DAMAGED_AMMO_BAY_RELOAD - 1.0) * self.ammo_bay_penalty_factor;
         }
 
         modifiers.aiming_def.turret_rotation_speed *= match self.state(VehicleModuleKind::TurretRotator) {
@@ -516,6 +555,7 @@ impl VehicleModule {
             health: def.max_health,
             since: 0.0,
             slowed: false,
+            repaired_in_full: false,
             def,
         }
     }
@@ -583,7 +623,7 @@ impl VehicleModule {
         }
 
         let before = self.state();
-        self.health = self.def.repaired_health;
+        self.health = if self.repaired_in_full { self.def.max_health } else { self.def.repaired_health };
         self.since = now;
         self.destroyed = false;
         self.state() != before

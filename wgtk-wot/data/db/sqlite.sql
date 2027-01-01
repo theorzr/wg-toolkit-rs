@@ -34,10 +34,13 @@ CREATE TABLE vehicles (
     account_id INTEGER NOT NULL REFERENCES accounts (id) ON DELETE CASCADE,
     -- The vehicle's inventory id, from 1 for each account.
     id INTEGER NOT NULL,
-    -- Its compact descriptor: its type and modules.
+    -- Its compact descriptor: its type, its modules and the optional devices mounted on it, which are in no other table.
     descr BLOB NOT NULL,
     -- How many places its crew has.
     crew_places INTEGER NOT NULL,
+    -- The slot for optional devices that its player chose for it, by its number in the game's files: 2 mobility, 3 stealth,
+    -- 4 firepower, 5 survivability. Null if none is.
+    chosen_slot_id INTEGER,
     PRIMARY KEY (account_id, id)
 ) WITHOUT ROWID;
 
@@ -151,3 +154,15 @@ CREATE TABLE battle_vehicles (
 
 -- A battle that is over looks for its vehicles, and deleting a base for those of its battles.
 CREATE INDEX battle_vehicles_battle ON battle_vehicles (base_id, entity_id);
+
+-- The optional devices of each account in the depot only. Those mounted on a vehicle aren't here: the game has a place for
+-- them in the vehicle's compact descriptor, see vehicles.descr.
+CREATE TABLE devices (
+    -- The account they are of.
+    account_id INTEGER NOT NULL REFERENCES accounts (id) ON DELETE CASCADE,
+    -- Its integer compact descriptor: which device it is.
+    descr INTEGER NOT NULL,
+    -- How many of it.
+    count INTEGER NOT NULL CHECK (count > 0),
+    PRIMARY KEY (account_id, descr)
+) WITHOUT ROWID;

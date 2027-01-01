@@ -12,8 +12,9 @@ use std::io;
 use wgtk::res::fs::ResFilesystem;
 use wgtk::pxml::{self, Element};
 
-use super::item_descr::{IntCompactDescr, ItemType};
+use super::item_descr::{IntCompactDescr, ItemType, NO_NATION};
 use super::item_def::{self, VehicleClass, NATIONS};
+use super::device::{self, SupplySlotDefs};
 
 
 /// The currencies a price can be in other than credits, as `_xml.readPrice` reads them.
@@ -32,9 +33,6 @@ const MODULES: &[(&str, &str, ItemType)] = &[
 /// The vehicles that can't go into battle, those that we don't have right yet: rows of `vehicle,reason`, the
 /// vehicle by its nation and its name, `sweden:S41_BV_111`, the reason only for us to know. Our choice.
 const LOCKED_VEHICLES: &str = include_str!("../../data/vehicle/locked.csv");
-
-/// The nation of optional devices and equipment, `nations.NONE_INDEX`.
-const NO_NATION: u8 = 15;
 
 
 /// An item's price.
@@ -57,6 +55,10 @@ pub struct ListedVehicle {
     pub reserved: bool,
     /// Whether it can't go into battle, being one of the [`LOCKED_VEHICLES`].
     pub locked: bool,
+    /// How many slots it has for optional devices.
+    pub device_slot_count: usize,
+    /// The step of its field modifications that lets its player choose one of them, if it has options for it.
+    pub slot_choice_step_id: Option<u16>,
 }
 
 /// The prices of every item, and the items not in the shop.
@@ -73,6 +75,8 @@ impl ItemPrices {
     pub fn load(fs: &ResFilesystem) -> io::Result<Self> {
 
         let mut prices = Self::default();
+        let slot_defs = SupplySlotDefs::load(fs)?;
+        let slot_choice_steps = device::read_slot_choice_steps(fs)?;
 
         for (nation, nation_name) in NATIONS.iter().enumerate() {
 
@@ -107,15 +111,19 @@ impl ItemPrices {
                 };
                 prices.add(descr, vehicle);
                 let tags = vehicle.get_child_string("tags").unwrap_or_default();
+                let vehicle = item_def::read_xml(fs, &format!("{dir}/{name}.xml"))?;
                 if let Some(class) = tags.split_whitespace().next().and_then(VehicleClass::from_tag) {
                     prices.vehicles.push(ListedVehicle {
                         descr,
                         class,
                         reserved: tags.split_whitespace().any(|tag| tag == "secret" || tag == "private"),
                         locked: locked_vehicle_names().any(|locked_name| locked_name == (nation_name, name)),
+                        device_slot_count: slot_defs.device_slots(&vehicle).count(),
+                        slot_choice_step_id: vehicle.get_child_string("postProgressionTree")
+                            .filter(|_| slot_defs.slot_options(&vehicle).next().is_some())
+                            .and_then(|tree| slot_choice_steps.get(tree.trim()).copied()),
                     });
                 }
-                let vehicle = item_def::read_xml(fs, &format!("{dir}/{name}.xml"))?;
                 for &(section, kind, item_type) in MODULES {
                     for (module_name, def) in local(vehicle.get_child_element(section)) {
                         prices.add(module_descr(&ids[kind], nation, item_type, module_name)?, def);

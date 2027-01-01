@@ -301,13 +301,14 @@ impl Turret {
     /// adds them up.
     ///
     /// ```text
-    ///   ideal = √( 1 + (speed·kₘ)² + (yaw_rate·kᵣ)² + (turret_rate·kₜ)² + shot² )
+    ///   ideal = √( 1 + added²·( (speed·kₘ)² + (yaw_rate·kᵣ)² + (turret_rate·kₜ)² + shot² ) )
     /// ```
     fn ideal_dispersion(&self, hull: &Hull, shot: f32) -> f32 {
         let movement = hull.speed * self.aiming_def.dispersion_movement;
         let rotation = hull.yaw_rate * self.aiming_def.dispersion_rotation;
         let turret = self.yaw_rate * self.aiming_def.dispersion_turret_rotation;
-        (1.0 + movement * movement + rotation * rotation + turret * turret + shot * shot).sqrt()
+        let added = movement * movement + rotation * rotation + turret * turret + shot * shot;
+        (1.0 + self.aiming_def.added_dispersion_factor.powi(2) * added).sqrt()
     }
 
     /// How far its hull is to turn for it to aim, in radians, positive rightward, toward

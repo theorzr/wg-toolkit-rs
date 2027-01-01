@@ -26,7 +26,7 @@ use wgtk::app::db::{AccountId, Database};
 use wgtk::app::entity::EntityRef;
 
 use crate::base::{
-    ClientSettingChanges, ClientSettings, ConsumableSupply, Contact, ContactKind, ContactRefusal, DeliveredVehicle, Garage,
+    ClientSettingChanges, ClientSettings, ConsumableSupply, Contact, ContactKind, ContactRefusal, DeliveredVehicle, DeviceRefit, Garage,
     GarageVehicleId, Money, VehicleRefill,
 };
 use crate::res::item_descr::IntCompactDescr;
@@ -70,6 +70,14 @@ pub trait WotDatabase: Database {
     /// Put these shells and consumables in a vehicle of this account, keep what is left of them in its
     /// depot, and take the price of those bought from its money. It fails if there isn't enough of it.
     fn garage_refill(&self, account_id: AccountId, refill: &VehicleRefill, price: Money) -> io::Result<()>;
+
+    /// Change the optional devices of a vehicle of this account, keep what is left of them in its depot, and take the price of
+    /// this, those bought and those taken off, from its money. It fails if there isn't enough of it.
+    fn garage_refit(&self, account_id: AccountId, refit: &DeviceRefit, price: Money) -> io::Result<()>;
+
+    /// Choose this slot for optional devices of a vehicle of this account, and take the price of it from its money. It fails if
+    /// there isn't enough of it.
+    fn garage_choose_slot(&self, account_id: AccountId, vehicle_id: i64, slot_id: u8, price: Money) -> io::Result<()>;
 
     /// A vehicle of this account used up this consumable in a battle: it is replaced by one of the depot, else by one
     /// bought at this price, else its place is left without it. How it was.

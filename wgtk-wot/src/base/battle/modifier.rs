@@ -5,7 +5,7 @@ use crate::res::item_def::{AimingDef, MobilityDef};
 
 /// How a vehicle moves, aims and reloads: as its definitions have it, or its siege mode's, then as its
 /// crew's stun and each of its mechanics change it, in its own `modify`. All of them multiply, so that
-/// their order doesn't matter.
+/// their order doesn't matter, but for its optional devices, which come first as they also add.
 #[derive(Debug, Clone)]
 pub struct VehicleModifiers {
     /// How it moves.

@@ -13,6 +13,7 @@ use super::consumable::{Consumable, ConsumableStage, Consumables};
 use super::efficiency::{BattleEvent, BattleEventsSummary};
 use super::firing::dual::{DualGunState, DualGunStatus};
 use super::module::{ModuleRepair, VehicleDamageInfo};
+use super::device::OptionalDeviceStatus;
 use super::gun::{Gun, GunComponents};
 use super::vehicle::Vehicle;
 
@@ -89,6 +90,7 @@ impl Component<Vehicle> for OwnVehicle {
             .property(Self::VEHICLE_HEALTH_INFO)
             .property(Self::VEHICLE_DAMAGE_INFO_LIST)
             .property(Self::DESTROYED_DEVICES_IS_REPAIRING)
+            .property(Self::VEHICLE_OPTIONAL_DEVICE_STATUS_LIST)
             .property(Self::SIEGE_STATE_STATUS)
             .property(Self::DUAL_GUN_STATUS)
             .property(Self::DUAL_GUN_STATE)
@@ -134,6 +136,8 @@ impl OwnVehicle {
     pub const VEHICLE_DAMAGE_INFO_LIST: Property<Self, Vec<VehicleDamageInfo>> = Property::new("vehicleDamageInfoList");
     /// The repair of each of its destroyed modules.
     pub const DESTROYED_DEVICES_IS_REPAIRING: Property<Self, Vec<ModuleRepair>> = Property::new("destroyedDevicesIsRepairing");
+    /// Whether each of its optional devices working while it stands still does, if it has some.
+    pub const VEHICLE_OPTIONAL_DEVICE_STATUS_LIST: Property<Self, Vec<OptionalDeviceStatus>> = Property::new("vehicleOptionalDeviceStatusList");
     /// Where it is in switching its siege mode, if it has one.
     pub const SIEGE_STATE_STATUS: Property<Self, Option<SiegeStateStatus>> = Property::new("siegeStateStatus");
     /// Its dual gun's volley, while it charges.

@@ -22,6 +22,7 @@ the vehicles are read from your copy of the game at startup.
     - Physics of the vehicles, tracked or wheeled
     - Ballistics, armour, ricochets, damage to the modules *(WIP)*, crew injuries, and fires
     - Consumables: repair kits, first aid kits, extinguishers, fuels and crew bonuses, replaced in the garage once the battle is over, the vehicle being locked until then *(WIP)*
+    - Equipment: bought, mounted and demounted in the garage, with its effects in battle, and the choice of a slot's category, but not its upgrades *(WIP)*
     - Spotting, through foliage too, shared by radio
     - Mechanics of their own that some vehicles have, autoloaders, dual guns or siege modes say *(WIP)*
     - A place kept for the players who lost their connection

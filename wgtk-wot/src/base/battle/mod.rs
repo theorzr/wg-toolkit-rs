@@ -128,6 +128,7 @@ mod module;
 mod crew;
 mod fire;
 mod consumable;
+mod device;
 mod modifier;
 mod step;
 mod replication;
@@ -139,7 +140,7 @@ mod shell;
 mod hit;
 pub mod area;
 mod spawn;
-mod chat;
+pub mod chat;
 mod team;
 
 use std::net::{SocketAddr, SocketAddrV4};

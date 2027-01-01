@@ -56,16 +56,21 @@ const VEHICLE_TABLES: [&str; 12] = [
     "extraSettings",
 ];
 /// The tables of the vehicles the client reads too, which have no entry when empty.
-const EMPTY_VEHICLE_TABLES: [&str; 8] = [
-    "customRoleSlots",
+const EMPTY_VEHICLE_TABLES: [&str; 6] = [
     "customizationExpiryTime",
     "enhancements",
     "igrCustomizationLayout",
     "layoutIndexes",
-    "postProgression",
     "rent",
     "repair",
 ];
+/// The table of the slot that the player chose for each vehicle, by integer descriptor.
+const CHOSEN_SLOT_TABLE: &str = "customRoleSlots";
+/// The table of the field modifications of each vehicle, by integer descriptor.
+const FIELD_MODIFICATION_TABLE: &str = "postProgression";
+/// The number of the feature of the field modifications that lets a player choose a slot, `roleSlot` in the game's
+/// `post_progression/features.xml`.
+const SLOT_CHOICE_FEATURE: i64 = 3;
 /// The table of the tankmen's compact descriptors, by inventory id.
 const TANKMAN_DESCR_TABLE: &str = "compDescr";
 /// The table of the tankmen's vehicle, by inventory id, those in the barracks not in it.
@@ -108,6 +113,8 @@ struct_codec! {
         pub depot_shells: HashMap<IntCompactDescr, u32>,
         /// Its consumables in the depot, how many of each: the others are held by its vehicles.
         pub depot_consumables: HashMap<IntCompactDescr, u32>,
+        /// Its optional devices in the depot, how many of each: the others are mounted on its vehicles.
+        pub depot_devices: HashMap<IntCompactDescr, u32>,
     }
 }
 
@@ -130,7 +137,7 @@ struct_codec! {
     /// A vehicle of the account.
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct GarageVehicle {
-        /// Its descriptor: nation, type and modules.
+        /// Its descriptor: nation, type, modules and optional devices.
         pub descr: VehicleDescr,
         /// The inventory id of the tankman in each place of its crew, none in an empty one.
         pub crew: Vec<Option<i64>>,
@@ -138,6 +145,8 @@ struct_codec! {
         pub shells: Vec<(IntCompactDescr, u32)>,
         /// The consumable of each of its places, none in an empty one, without its last empty places.
         pub consumables: Vec<Option<VehicleConsumable>>,
+        /// The slot for optional devices that its player chose for it, `customRoleSlotTypeId`, if any.
+        pub chosen_slot_id: Option<u8>,
     }
 }
 
@@ -218,6 +227,20 @@ pub struct ConsumableRefill {
     pub bought_descrs: Vec<IntCompactDescr>,
 }
 
+/// Optional devices mounted on a vehicle of a garage, or taken off it: as with its shells, only those that the account doesn't
+/// have are bought.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceRefit {
+    /// The vehicle's inventory id.
+    pub vehicle_id: i64,
+    /// Its descriptor from now on, which its devices are in.
+    pub vehicle_descr: VehicleDescr,
+    /// How many of each of those mounted or taken off are left in the depot then.
+    pub depot_devices: Vec<(IntCompactDescr, u32)>,
+    /// The devices to buy, one of each.
+    pub bought_descrs: Vec<IntCompactDescr>,
+}
+
 /// How a consumable used up in a battle was replaced in its vehicle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConsumableSupply {
@@ -289,7 +312,7 @@ impl Garage {
             .filter_map(|tankman_id| self.tankmen.get_key_value(tankman_id));
 
         [
-            ("inventory", Value::Dict(Self::tables_inventory(bought, crew))),
+            ("inventory", Value::Dict(Self::tables_inventory(bought, crew, shop))),
             ("stats", Value::dict(self.money.stats_values().into_iter()
                 .chain([("unlocks", Value::Set(unlocks.collect()))]))),
             ("cache", wgtk::pickle!({
@@ -404,6 +427,96 @@ impl Garage {
         )
     }
 
+    /// What having these optional devices in the slots of this vehicle takes, one for each slot, none if there is no such
+    /// vehicle. Those that it has but aren't given are taken off it and kept in the depot, but for the one `destroyed`.
+    pub fn device_refit(
+        &self,
+        vehicle_id: i64,
+        device_descrs: &[Option<IntCompactDescr>],
+        destroyed: Option<IntCompactDescr>,
+    ) -> Option<DeviceRefit> {
+
+        let mut vehicle_descr = self.vehicle(vehicle_id)?.descr.clone();
+        let mounted_descrs = vehicle_descr.device_int_descrs(device_descrs.len());
+
+        let mut depot_devices = Vec::new();
+        let mut bought_descrs = Vec::new();
+        for &descr in device_descrs.iter().flatten().filter(|&&descr| !mounted_descrs.contains(&Some(descr))) {
+            match self.depot_device_count(descr).checked_sub(1) {
+                Some(left) => depot_devices.push((descr, left)),
+                None => bought_descrs.push(descr),
+            }
+        }
+
+        for &descr in mounted_descrs.iter().flatten().filter(|&&descr| !device_descrs.contains(&Some(descr))) {
+            if destroyed != Some(descr) {
+                depot_devices.push((descr, self.depot_device_count(descr) + 1));
+            }
+        }
+
+        vehicle_descr.set_devices(device_descrs);
+        Some(DeviceRefit { vehicle_id, vehicle_descr, depot_devices, bought_descrs })
+
+    }
+
+    /// How many of this optional device are in the depot.
+    fn depot_device_count(&self, device_descr: IntCompactDescr) -> u32 {
+        self.depot_devices.get(&device_descr).copied().unwrap_or(0)
+    }
+
+    /// Have these optional devices on their vehicle, for this price in all, which it has the money for.
+    pub fn refit(&mut self, refit: &DeviceRefit, price: Money) {
+        self.money -= price;
+        if let Some(vehicle) = self.vehicles.get_mut(&refit.vehicle_id) {
+            vehicle.descr = refit.vehicle_descr.clone();
+            change_depot(&mut self.depot_devices, &refit.depot_devices);
+        }
+    }
+
+    /// The sections of the account's data that this refit, just done, changes, as [`Self::refilled_value`].
+    pub fn refitted_value(&self, refit: &DeviceRefit, shop: &Shop) -> [(&'static str, Value); 2] {
+
+        let mut vehicle_tables = BTreeMap::new();
+        if let Some(vehicle) = self.vehicle(refit.vehicle_id) {
+            let vehicle_id = Value::from(refit.vehicle_id);
+            vehicle_tables.insert("compDescr", BTreeMap::from([(vehicle_id.clone(), Value::Bytes(vehicle.descr.encode()))]));
+            vehicle_tables.insert("devicesLayout", BTreeMap::from([(vehicle_id, vehicle.devices_layout_value(shop))]));
+        }
+
+        [
+            ("inventory", Value::Dict(BTreeMap::from([
+                (Value::from(ItemType::Vehicle as i64), tables_value(vehicle_tables)),
+                (Value::from(ItemType::OptionalDevice as i64), depot_change_value(&refit.depot_devices)),
+            ]))),
+            ("stats", Value::dict(self.money.stats_values())),
+        ]
+
+    }
+
+    /// Choose this slot for optional devices of a vehicle, for this price, which it has the money for.
+    pub fn choose_slot(&mut self, vehicle_id: i64, slot_id: u8, price: Money) {
+        self.money -= price;
+        if let Some(vehicle) = self.vehicles.get_mut(&vehicle_id) {
+            vehicle.chosen_slot_id = Some(slot_id);
+        }
+    }
+
+    /// The sections of the account's data that the slot of this vehicle, just chosen, changes.
+    pub fn chosen_slot_value(&self, vehicle_id: i64) -> [(&'static str, Value); 2] {
+
+        let chosen_slots = self.vehicle(vehicle_id).into_iter()
+            .filter_map(GarageVehicle::chosen_slot_entry)
+            .collect();
+
+        [
+            ("inventory", Value::Dict(BTreeMap::from([
+                (Value::from(ItemType::Vehicle as i64), tables_value(BTreeMap::from([(CHOSEN_SLOT_TABLE, chosen_slots)]))),
+            ]))),
+            ("stats", Value::dict(self.money.stats_values())),
+        ]
+
+    }
+
     /// The inventory id of its vehicle in this battle, if any.
     pub fn vehicle_in_battle(&self, battle: EntityRef<Battle>) -> Option<i64> {
         self.battles.iter()
@@ -475,7 +588,7 @@ impl Garage {
     pub fn data(&self, revision: i64, settings: &ClientSettings, shop: &Shop) -> Value {
         wgtk::pickle!({
             "rev": revision,
-            "inventory": (self.inventory()),
+            "inventory": (self.inventory(shop)),
             "stats": (self.stats(shop)),
             "account": {"attrs": (ACCOUNT_ATTRS.bits())},
             "potapovQuests": (potapov_quests()),
@@ -486,10 +599,10 @@ impl Garage {
 
     /// The items the account has, by item type: the vehicles' and the tankmen's tables, see
     /// [`Self::tables_inventory`], the crew skins' tables, and the other items in the depot,
-    /// how many of each by integer descriptor: only shells and consumables for now.
-    fn inventory(&self) -> Value {
+    /// how many of each by integer descriptor: only shells, consumables and optional devices for now.
+    fn inventory(&self, shop: &Shop) -> Value {
 
-        let mut inventory = Self::tables_inventory(&self.vehicles, &self.tankmen);
+        let mut inventory = Self::tables_inventory(&self.vehicles, &self.tankmen, shop);
         inventory.extend([
             // `SkinInvData`: the skins by id, and those worn by tankman, which the
             // client reads without a default.
@@ -505,7 +618,6 @@ impl Garage {
             ItemType::Engine,
             ItemType::FuelTank,
             ItemType::Radio,
-            ItemType::OptionalDevice,
             ItemType::Customization,
             ItemType::CrewBook,
         ];
@@ -515,6 +627,7 @@ impl Garage {
 
         inventory.insert(Value::from(ItemType::Shell as i64), depot_value(&self.depot_shells));
         inventory.insert(Value::from(ItemType::Equipment as i64), depot_value(&self.depot_consumables));
+        inventory.insert(Value::from(ItemType::OptionalDevice as i64), depot_value(&self.depot_devices));
 
         Value::Dict(inventory)
 
@@ -545,16 +658,18 @@ impl Garage {
 
     }
 
-    /// The inventory of these vehicles and tankmen, by inventory id: the tables of their state
+    /// The inventory of these vehicles, as this shop has them, and tankmen, by inventory id: the tables of their state
     /// by inventory id, under their item type. A tankman of none of these vehicles is in the
     /// barracks.
     fn tables_inventory<'a>(
         vehicles: impl IntoIterator<Item = (&'a i64, &'a GarageVehicle)>,
         tankmen: impl IntoIterator<Item = (&'a i64, &'a TankmanDescr)>,
+        shop: &Shop,
     ) -> BTreeMap<Value, Value> {
 
         let mut vehicle_tables = VEHICLE_TABLES.into_iter()
             .chain(EMPTY_VEHICLE_TABLES)
+            .chain([CHOSEN_SLOT_TABLE, FIELD_MODIFICATION_TABLE])
             .map(|table| (table, BTreeMap::new()))
             .collect::<BTreeMap<_, BTreeMap<Value, Value>>>();
 
@@ -564,9 +679,12 @@ impl Garage {
 
         for (&id, vehicle) in vehicles {
 
-            for (table, value) in VEHICLE_TABLES.into_iter().zip(vehicle.table_values()) {
+            for (table, value) in VEHICLE_TABLES.into_iter().zip(vehicle.table_values(shop)) {
                 vehicle_tables.entry(table).or_default().insert(Value::from(id), value);
             }
+
+            vehicle_tables.entry(CHOSEN_SLOT_TABLE).or_default().extend(vehicle.chosen_slot_entry());
+            vehicle_tables.entry(FIELD_MODIFICATION_TABLE).or_default().extend(vehicle.field_modifications_entry(shop));
 
             for &tankman_id in vehicle.crew.iter().flatten() {
                 tankman_tables.entry(TANKMAN_VEHICLE_TABLE).or_default().insert(Value::from(tankman_id), Value::from(id));
@@ -594,6 +712,10 @@ impl Garage {
             .chain(shop.vehicle_descrs())
             .map(|cd| Value::from(cd.to_int()));
 
+        // Only those of an elite vehicle can have its slot chosen.
+        let elite_vehicles = shop.slot_choice_vehicle_descrs()
+            .map(|cd| Value::from(cd.to_int()));
+
         let mut stats = wgtk::pickle!({
             "equipCoin": 0,
             "eventCoin": 0,
@@ -601,7 +723,7 @@ impl Garage {
             "slots": SLOTS,
             "berths": BERTHS,
             "unlocks": (Value::Set(unlocks.collect())),
-            "eliteVehicles": (Value::Set(BTreeSet::new())),
+            "eliteVehicles": (Value::Set(elite_vehicles.collect())),
             "multipliedXPVehs": (Value::Set(BTreeSet::new())),
             "multipliedRankedBattlesVehs": (Value::Set(BTreeSet::new())),
             "vehTypeXP": {},
@@ -834,6 +956,7 @@ impl DeliveredVehicle {
                 .map(|def| Some(VehicleConsumable { descr: def.compact_descr, carried: true }))
                 .take(vehicle_def.consumable_places)
                 .collect(),
+            chosen_slot_id: None,
         };
 
         Self { vehicle, tankmen }
@@ -887,6 +1010,7 @@ impl DeliveredVehicle {
             crew,
             shells,
             consumables: Vec::new(),
+            chosen_slot_id: None,
         };
 
         Self { vehicle, tankmen }
@@ -897,8 +1021,8 @@ impl DeliveredVehicle {
 
 impl GarageVehicle {
 
-    /// Its value in each of the [`VEHICLE_TABLES`].
-    fn table_values(&self) -> [Value; 12] {
+    /// Its value in each of the [`VEHICLE_TABLES`], this shop knowing its slots.
+    fn table_values(&self, shop: &Shop) -> [Value; 12] {
 
         let crew_ids = Value::List(self.crew.iter().map(|id| id.map_or(Value::None, Value::from)).collect());
 
@@ -910,13 +1034,32 @@ impl GarageVehicle {
             self.shells_layout_value(),
             self.consumables_value(),
             self.consumables_layout_value(),
-            empty_layout(),
+            self.devices_layout_value(shop),
             wgtk::pickle!([]),
             empty_layout(),
             Value::from(VEHICLE_SETTINGS),
             Value::from(0),
         ]
 
+    }
+
+    /// The slot that its player chose, if any, in the [`CHOSEN_SLOT_TABLE`].
+    fn chosen_slot_entry(&self) -> Option<(Value, Value)> {
+        Some((Value::from(self.descr.int_descr().to_int()), Value::from(u32::from(self.chosen_slot_id?))))
+    }
+
+    /// Its field modifications in the [`FIELD_MODIFICATION_TABLE`], if its player can choose a slot: only that one is unlocked,
+    /// for free, this server not having the others. They are the steps unlocked, the choices made in some, the features that
+    /// they give, and the setups switched off.
+    fn field_modifications_entry(&self, shop: &Shop) -> Option<(Value, Value)> {
+        let vehicle_descr = self.descr.int_descr();
+        let step_id = shop.slot_choice_step_id(vehicle_descr)?;
+        Some((Value::from(vehicle_descr.to_int()), Value::List(vec![
+            Value::Set(BTreeSet::from([Value::from(u32::from(step_id))])),
+            Value::Dict(BTreeMap::new()),
+            Value::Set(BTreeSet::from([Value::from(SLOT_CHOICE_FEATURE)])),
+            Value::List(Vec::new()),
+        ])))
     }
 
     /// Its layout of shells, those it is filled up with, by its turret and gun: the shells it has.
@@ -940,14 +1083,27 @@ impl GarageVehicle {
     }
 
     /// The vehicle's setups, as the battle gives them to its vehicle: its loadouts of
-    /// shells, equipment, optional devices and boosters, only of shells and consumables for now.
-    pub fn setups(&self) -> Value {
+    /// shells, equipment, optional devices in its `device_slot_count` slots, and boosters, of which there are none yet.
+    pub fn setups(&self, device_slot_count: usize) -> Value {
         wgtk::pickle!({
             "boostersSetups": [[]],
-            "devicesSetups": [[]],
+            "devicesSetups": [(self.devices_value(device_slot_count))],
             "eqsSetups": [(self.consumables_value())],
             "shellsSetups": [(self.shells_value())],
         })
+    }
+
+    /// Its layout of optional devices, in its slots as this shop knows them: those that it has.
+    fn devices_layout_value(&self, shop: &Shop) -> Value {
+        let slot_count = shop.device_slot_count(self.descr.int_descr());
+        Value::List(vec![self.devices_value(slot_count)])
+    }
+
+    /// The optional devices that it has as the account lists them, in each of its `slot_count` slots, 0 in an empty one.
+    fn devices_value(&self, slot_count: usize) -> Value {
+        Value::List(self.descr.device_int_descrs(slot_count).into_iter()
+            .map(|device_descr| Value::from(device_descr.map_or(0, |device_descr| device_descr.to_int())))
+            .collect())
     }
 
     /// The consumables that it has as the account lists them, by place, 0 in an empty one.
@@ -1149,6 +1305,8 @@ mod tests {
             class: VehicleClass::HeavyTank,
             reserved: false,
             locked: true,
+            device_slot_count: 3,
+            slot_choice_step_id: Some(6),
         });
         let shop = Shop::new(&prices).unwrap();
         prices.vehicles[0].locked = false;
@@ -1263,6 +1421,70 @@ mod tests {
 
     }
 
+    /// A slot chosen is told by the vehicle's type, as is the only field modification that it has.
+    #[test]
+    fn chosen_slot() {
+
+        let mut garage = Garage { money: Money::of_credits(100), ..Garage::default() };
+        let vehicle_id = garage.buy(DeliveredVehicle::sample(1), Money::default());
+        let vehicle_descr = garage.vehicle(vehicle_id).unwrap().descr.int_descr();
+        let mut prices = ItemPrices::default();
+        prices.vehicles.push(ListedVehicle {
+            descr: vehicle_descr,
+            class: VehicleClass::TankDestroyer,
+            reserved: false,
+            locked: false,
+            device_slot_count: 3,
+            slot_choice_step_id: Some(6),
+        });
+        let shop = Shop::new(&prices).unwrap();
+        let vehicle = garage.vehicle(vehicle_id).unwrap();
+        assert_eq!(vehicle.chosen_slot_entry(), None);
+        assert_eq!(vehicle.field_modifications_entry(&shop).unwrap().1, Value::List(vec![
+            Value::Set(BTreeSet::from([Value::from(6)])),
+            wgtk::pickle!({}),
+            Value::Set(BTreeSet::from([Value::from(3)])),
+            wgtk::pickle!([]),
+        ]));
+
+        garage.choose_slot(vehicle_id, 4, Money::of_credits(30));
+        assert_eq!(garage.money, Money::of_credits(70));
+        let vehicle = garage.vehicle(vehicle_id).unwrap();
+        assert_eq!(vehicle.chosen_slot_entry(), Some((Value::from(vehicle_descr.to_int()), Value::from(4))));
+
+    }
+
+    /// Optional devices mounted come from the depot first, one only moved to another slot neither bought nor kept, and those
+    /// taken off go to the depot unless destroyed.
+    #[test]
+    fn refitted_devices() {
+
+        let [first, second, third] = [77, 82, 87].map(|id| IntCompactDescr { item_type: ItemType::OptionalDevice, nation: 15, id });
+        let mut garage = Garage { money: Money::of_credits(100), ..Garage::default() };
+        let vehicle_id = garage.buy(DeliveredVehicle::sample(1), Money::default());
+        garage.depot_devices.insert(first, 1);
+        assert_eq!(garage.device_refit(vehicle_id + 1, &[Some(first)], None), None);
+
+        let refit = garage.device_refit(vehicle_id, &[Some(first), None, Some(second)], None).unwrap();
+        assert_eq!((&refit.depot_devices[..], &refit.bought_descrs[..]), (&[(first, 0)][..], &[second][..]));
+        garage.refit(&refit, Money::of_credits(30));
+        assert_eq!(garage.money, Money::of_credits(70));
+        assert!(garage.depot_devices.is_empty());
+        let vehicle = garage.vehicle(vehicle_id).unwrap();
+        assert_eq!(vehicle.devices_value(3), wgtk::pickle!([(first.to_int()), 0, (second.to_int())]));
+
+        let refit = garage.device_refit(vehicle_id, &[Some(second), Some(third), None], None).unwrap();
+        assert_eq!((&refit.depot_devices[..], &refit.bought_descrs[..]), (&[(first, 1)][..], &[third][..]));
+        garage.refit(&refit, Money::NONE);
+
+        let refit = garage.device_refit(vehicle_id, &[None, Some(third), None], Some(second)).unwrap();
+        assert!(refit.depot_devices.is_empty() && refit.bought_descrs.is_empty());
+        garage.refit(&refit, Money::NONE);
+        assert_eq!(garage.depot_devices, HashMap::from([(first, 1)]));
+        assert_eq!(garage.vehicle(vehicle_id).unwrap().descr.optional_devices, [None, Some(87)]);
+
+    }
+
     /// A garage is told what a battle took from it once settled: the last spare of the depot gone, the money paid. Its vehicle,
     /// locked until then, no longer is.
     #[test]
@@ -1314,7 +1536,7 @@ mod tests {
         garage.depot_shells.insert(shell_descr, 30);
         assert_eq!(garage.crewed_vehicle(vehicle_id).unwrap().crew_descrs.len(), 1);
 
-        let Value::Dict(inventory) = garage.inventory() else { panic!("not a dict") };
+        let Value::Dict(inventory) = garage.inventory(&Shop::new(&ItemPrices::default()).unwrap()) else { panic!("not a dict") };
         assert_eq!(
             inventory[&Value::from(ItemType::Shell as i64)],
             Value::Dict(BTreeMap::from([(Value::from(shell_descr.to_int()), Value::from(30))])),

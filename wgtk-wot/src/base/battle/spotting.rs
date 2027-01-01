@@ -68,8 +68,9 @@
 //! # A team's sightings
 //!
 //! A vehicle that spots an enemy tells its allies alive in radio contact with it, which know of it then as it does, still
-//! for LINGER once last told. Two are in contact within both of their radios' ranges added, on the ground plane, see
-//! `Vehicle::radio_range`, and none passes on what it is told:
+//! for LINGER once last told, longer or shorter by the optional devices of the one spotting and of the one spotted. Two are
+//! in contact within both of their radios' ranges added, on the ground plane, see `Vehicle::radio_range`, and none passes on
+//! what it is told:
 //!
 //! ```text
 //!   A, 300 m        B, 300 m        C, 300 m       A spots an enemy: B knows of it, C doesn't,
@@ -167,7 +168,8 @@ const DEBUG_HIDDEN_SHADE: f32 = 0.6;
 #[derive(Debug)]
 pub struct Spotting {
     /// For each of the battle's vehicles, by index, the game time that each of them, by index, last spotted it or was told
-    /// of it at: none for its allies, nor once it is destroyed.
+    /// of it at: none for its allies, nor once it is destroyed. It is later than it was by as long as their optional devices
+    /// have it linger more, or earlier.
     sightings: Vec<Vec<Option<f64>>>,
     /// The same for its allies, itself among them: when each last saw it, was told of it, or was in contact with it.
     ally_sightings: Vec<Vec<Option<f64>>>,
@@ -298,7 +300,7 @@ struct SpottingEye {
     /// How far it sees, in metres.
     view_range: f32,
     /// What the camouflage the foliage gives its target is multiplied by: 1, but within
-    /// its infrared scanner's sector.
+    /// its infrared scanner's sector, or with some optional devices.
     foliage_factor: f32,
 }
 
@@ -409,6 +411,7 @@ impl Spotting {
             let mut spotted_unscanned = false;
             for observer_index in observers {
 
+                let device_effects = vehicles[observer_index].device_effects();
                 let near = near_look(vehicles[observer_index].view_range(), &viewed[observer_index], &viewed[target_index], camouflage);
                 let sector = self.sectors[observer_index].as_ref().filter(|sector| near.is_none() && sector.covers(center));
                 let look = near.unwrap_or_else(|| {
@@ -416,9 +419,15 @@ impl Spotting {
                         port: viewed[observer_index].ports[self.ports[observer_index]],
                         gun: viewed[observer_index].sight,
                         view_range: sector.map_or(vehicles[observer_index].view_range(), |sector| sector.range),
-                        foliage_factor: sector.map_or(1.0, |sector| sector.foliage_factor),
+                        foliage_factor: sector.map_or(1.0, |sector| sector.foliage_factor) * device_effects.enemy_foliage_factor,
                     };
-                    let moving_factor = sector.filter(|_| moving).map_or(1.0, |sector| sector.moving_factor);
+                    let moving_factor =
+                        if moving {
+                            sector.map_or(1.0, |sector| sector.moving_factor) * device_effects.enemy_moving_factor
+                        } else {
+                            1.0
+                        };
+
                     look_at_vehicle(world, from, &viewed[target_index], camouflage * moving_factor, revealed)
                 });
 
@@ -433,7 +442,11 @@ impl Spotting {
                     Some(sector) => scanner = scanner.or(Some((observer_index, sector.self_reveal_time))),
                     None => spotted_unscanned = true,
                 }
-                tell_contacts(&mut self.sightings[target_index], &self.contacts[observer_index], now);
+
+                // Lingering longer or shorter, by the optional devices of both.
+                let linger_change = device_effects.enemy_spotting_increase - target.device_effects().own_spotting_decrease;
+                let sighted_at = now + f64::from(linger_change);
+                tell_contacts(&mut self.sightings[target_index], &self.contacts[observer_index], sighted_at);
 
             }
             self.looks[target_index] = best;
@@ -696,12 +709,12 @@ fn viewed(world: &World, history: &ShotTargetHistory, now: f64, vehicle: &Vehicl
 
 }
 
-/// A vehicle sighted at game time `now` is by all those in contact with who sights it: when each last did, and which are
-/// in contact, by index.
-fn tell_contacts(sightings: &mut [Option<f64>], contacts: &[bool], now: f64) {
+/// A vehicle sighted at game time `sighted_at` is by all those in contact with who sights it: when each last did, and which
+/// are in contact, by index.
+fn tell_contacts(sightings: &mut [Option<f64>], contacts: &[bool], sighted_at: f64) {
     for (sighting, &in_contact) in sightings.iter_mut().zip(contacts) {
         if in_contact {
-            *sighting = Some(now);
+            *sighting = Some(sighting.map_or(sighted_at, |last_sighted_at| last_sighted_at.max(sighted_at)));
         }
     }
 }

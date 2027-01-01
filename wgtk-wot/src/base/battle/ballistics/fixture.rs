@@ -91,6 +91,7 @@ pub fn vehicle(plates: Vec<ArmorGroup>) -> (VehicleCollision, [Affine3A; 4]) {
         external_modules: Vec::new(),
         track_zones: None,
         outer_track_zones: None,
+        explosion_absorption_factor: 1.0,
     };
     (collision, [Affine3A::IDENTITY; 4])
 }

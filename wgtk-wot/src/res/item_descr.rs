@@ -13,6 +13,9 @@ use std::fmt;
 use wgtk::net::codec::{Codec, SimpleCodec};
 
 
+/// The nation of the items that are of none, the optional devices and the equipment, `nations.NONE_INDEX`.
+pub const NO_NATION: u8 = 15;
+
 /// An item's type, numbered as the clients know it, its index in `ITEM_TYPE_NAMES`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ItemType {
@@ -246,6 +249,27 @@ impl VehicleDescr {
             item_type: ItemType::Vehicle,
             nation: self.nation,
             id: self.type_id,
+        }
+    }
+
+    /// The optional device in each of its `slot_count` slots, from the first.
+    pub fn device_int_descrs(&self, slot_count: usize) -> Vec<Option<IntCompactDescr>> {
+        (0..slot_count).rev()
+            .map(|place| {
+                let id = self.optional_devices.get(place).copied().flatten()?;
+                Some(IntCompactDescr { item_type: ItemType::OptionalDevice, nation: NO_NATION, id })
+            })
+            .collect()
+    }
+
+    /// Have these optional devices in its slots, from the first, all of them given.
+    pub fn set_devices(&mut self, device_descrs: &[Option<IntCompactDescr>]) {
+        self.optional_devices = device_descrs.iter()
+            .rev()
+            .map(|device_descr| device_descr.map(|device_descr| device_descr.id))
+            .collect();
+        while let Some(None) = self.optional_devices.last() {
+            self.optional_devices.pop();
         }
     }
 
@@ -557,6 +581,24 @@ mod tests {
         assert_eq!((descr.turret, descr.gun), (88, 308));
         assert_eq!(descr.optional_devices, [Some(102), Some(82), Some(77)]);
         assert_eq!(descr.encode(), raw);
+    }
+
+    /// Optional devices are counted from the last slot in a descriptor, and given from the first.
+    #[test]
+    fn vehicle_devices() {
+
+        let raw = b"!3g\x00\xa3\x00\xcd\x00\x0b\x00X\x004\x01\x07f\x00R\x00M\x00";
+        let mut descr = VehicleDescr::decode(raw).unwrap();
+        let mut device_descrs = descr.device_int_descrs(3);
+        let ids = device_descrs.iter().map(|device_descr| device_descr.unwrap().id).collect::<Vec<_>>();
+        assert_eq!(ids, [77, 82, 102]);
+
+        device_descrs[0] = None;
+        descr.set_devices(&device_descrs);
+        assert_eq!(descr.optional_devices, [Some(102), Some(82)]);
+        assert_eq!(descr.device_int_descrs(3), device_descrs);
+        assert_eq!(VehicleDescr::decode(&descr.encode()).unwrap(), descr);
+
     }
 
     #[test]

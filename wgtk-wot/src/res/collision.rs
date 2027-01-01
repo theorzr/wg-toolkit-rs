@@ -63,6 +63,8 @@ pub struct VehicleCollision {
     pub track_zones: Option<TrackZones>,
     /// Where its outer tracks do, if it has some.
     pub outer_track_zones: Option<TrackZones>,
+    /// What its armour absorbs of explosions is multiplied by, 1 without a spall liner.
+    pub explosion_absorption_factor: f32,
 }
 
 /// A part's collision model, in the part's own frame.

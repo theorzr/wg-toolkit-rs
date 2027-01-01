@@ -16,16 +16,19 @@ use wgtk::script_dict;
 
 use crate::res::account_command::{
     command_name, CMD_ADD_INT_USER_SETTINGS, CMD_BUY_VEHICLE, CMD_DEL_INT_USER_SETTINGS, CMD_DEQUEUE_FROM_BATTLE_QUEUE,
-    CMD_ENQUEUE_IN_BATTLE_QUEUE, CMD_EQUIP, CMD_LOG_CLIENT_XMPP_EVENTS, CMD_SELL_MULTIPLE_ITEMS,
+    CMD_ENQUEUE_IN_BATTLE_QUEUE, CMD_EQUIP, CMD_EQUIP_OPTDEV, CMD_EQUIP_OPT_DEVS_SEQUENCE,
+    CMD_LOG_CLIENT_XMPP_EVENTS, CMD_SELL_MULTIPLE_ITEMS,
     CMD_PRB_ASSIGN, CMD_PRB_CH_ARENA, CMD_PRB_CH_ARENAVOIP, CMD_PRB_CH_COMMENT, CMD_PRB_CH_ROUND, CMD_PRB_JOIN, CMD_PRB_KICK,
     CMD_PRB_LEAVE, CMD_PRB_NOT_READY, CMD_PRB_OPEN, CMD_PRB_READY, CMD_PRB_SWAP_TEAM, CMD_PRB_TEAM_NOT_READY, CMD_PRB_TEAM_READY,
     CMD_REQ_PREBATTLES, CMD_REQ_QUEUE_INFO, CMD_REQ_SERVER_STATS, CMD_RESET_SESSION_STAT, CMD_SET_ACTIVE_VEH_SEASON, CMD_SET_AND_FILL_LAYOUTS,
+    CMD_SET_CUSTOM_ROLE_SLOT,
     CMD_SYNC_DATA, CMD_SYNC_DOSSIERS, CMD_SYNC_SHOP, REQUEST_ID_NO_RESPONSE, RES_CACHE, RES_FAILURE, RES_STREAM, RES_SUCCESS,
     TOKEN_TYPE_XMPPCS,
 };
 use crate::res::item_def::{VehicleClass, VehicleDef};
 use crate::res::item_descr::IntCompactDescr;
 use crate::res::consumable::ConsumableDef;
+use crate::res::device::DeviceDef;
 
 use super::prebattle::{
     Prebattle, PrebattleArenaVoip, PrebattleCommand, PrebattleJoinFailure, PrebattleRoster, PrebattleSettingChange, PrebattleSettings,
@@ -38,7 +41,7 @@ use super::random_queue::{queue_info, RandomQueue, RANDOM_QUEUE_TYPE};
 use super::{invalid_data, pickle_dict, popup_notification, BaseState};
 use super::garage::setting::{ClientSettingChanges, ClientSettings};
 use super::messenger::{ChatAction, ChatArgs, BROADCAST_UNIT_MESSAGE, FIND_USERS_BY_NAME};
-use super::garage::shop::{Shop, VehicleLayoutRequest, VehiclePurchase};
+use super::garage::shop::{DeviceRequest, Shop, VehicleLayoutRequest, VehiclePurchase};
 use super::battle::avatar::Avatar;
 use super::battle::{Battle, Team};
 use super::garage::player::Player;
@@ -100,8 +103,8 @@ const UNPLACED_BATTLE_TEXT: &str = "No server could host your battle: try again 
 /// Why a vehicle can neither be changed nor fight, in a battle that its player left. Our choice.
 const VEHICLE_IN_BATTLE_REFUSAL: &str = "This vehicle is still in battle";
 /// The commands changing a player's garage, from `CMD_EQUIP` to `CMD_SELL_MULTIPLE_ITEMS`:
-/// its vehicles, its crews, what it buys and sells. Those refused are told in its
-/// notification center too, see [`Account::refuse_command`].
+/// its vehicles, its crews, what it buys and sells, [`CMD_EQUIP_OPT_DEVS_SEQUENCE`] and [`CMD_SET_CUSTOM_ROLE_SLOT`] aside.
+/// Those refused are told in its notification center too, see [`Account::refuse_command`].
 const GARAGE_COMMANDS: RangeInclusive<i16> = CMD_EQUIP..=CMD_SELL_MULTIPLE_ITEMS;
 
 
@@ -644,7 +647,7 @@ impl Account {
         if request_id != REQUEST_ID_NO_RESPONSE {
             ctx.call(ctx.me(), Self::ON_CMD_RESPONSE, (request_id, RES_FAILURE, why.to_string()));
         }
-        if GARAGE_COMMANDS.contains(&cmd) {
+        if GARAGE_COMMANDS.contains(&cmd) || matches!(cmd, CMD_EQUIP_OPT_DEVS_SEQUENCE | CMD_SET_CUSTOM_ROLE_SLOT) {
             self.notify(ctx, "Not done", why);
         }
     }
@@ -694,6 +697,10 @@ impl Account {
             CMD_SYNC_DOSSIERS => {
                 let synced = self.sync_dossiers(ctx, request_id);
                 self.end_command(ctx, request_id, cmd, synced);
+            }
+            // `[shop's revision, vehicle's inventory id, slot]`.
+            CMD_SET_CUSTOM_ROLE_SLOT => {
+                self.change_slot(ctx, request_id, arg1, arg2);
             }
             CMD_REQ_QUEUE_INFO if arg0 == i64::from(RANDOM_QUEUE_TYPE) => {
                 ctx.call(ctx.global::<RandomQueue>(), RandomQueue::INFO, (ctx.me(),));
@@ -835,6 +842,8 @@ impl Account {
             CMD_DEL_INT_USER_SETTINGS => self.change_settings_command(ctx, request_id, cmd, &args),
             CMD_BUY_VEHICLE => self.buy_vehicle(ctx, request_id, &args),
             CMD_SET_AND_FILL_LAYOUTS => self.fill_vehicle(ctx, request_id, &args),
+            CMD_EQUIP_OPTDEV => self.change_devices(ctx, request_id, cmd, DeviceRequest::from_slot_args(&args)),
+            CMD_EQUIP_OPT_DEVS_SEQUENCE => self.change_devices(ctx, request_id, cmd, DeviceRequest::from_sequence_args(&args)),
             CMD_ENQUEUE_IN_BATTLE_QUEUE => self.enqueue(ctx, &args),
             CMD_REQ_PREBATTLES => return self.list_prebattles(ctx, request_id, args),
             _ => return self.refuse_unknown(ctx, request_id, cmd),
@@ -1122,6 +1131,188 @@ impl Account {
     fn refuse_refill(&self, ctx: &mut Ctx<Self>, request_id: i16, vehicle_id: i64, refusal: &str) {
         info!(account_id = %self.player.id, vehicle_id, "Refused to fill a vehicle: {refusal}");
         self.refuse_command(ctx, request_id, CMD_SET_AND_FILL_LAYOUTS, refusal);
+    }
+
+    /// It changes the optional devices of one of its vehicles, as this command asks, none if its arguments are invalid. The
+    /// definitions of the vehicle and of the devices are read apart, then it is done by [`Self::refit_vehicle`].
+    fn change_devices(&mut self, ctx: &mut Ctx<Self>, request_id: i16, cmd: i16, request: Option<DeviceRequest>) -> io::Result<()> {
+
+        let request = request.ok_or_else(|| invalid_data("Changing the optional devices with nothing known"))?;
+        let Some(vehicle) = self.garage.vehicle(request.vehicle_id) else {
+            self.refuse_refit(ctx, request_id, cmd, request.vehicle_id, "You don't have this vehicle");
+            return Ok(());
+        };
+
+        let vehicle_descr = vehicle.descr.int_descr();
+        ctx.run_apart(
+            move |state| {
+                let vehicle_def = VehicleDef::load_by_id(&state.fs, vehicle_descr.nation, vehicle_descr.id)?;
+                let device_defs = DeviceDef::load_all(&state.fs)?;
+                Ok((vehicle_def, device_defs))
+            },
+            move |account, ctx, loaded: io::Result<_>| {
+                let refitted = loaded.and_then(|(vehicle_def, device_defs)| {
+                    account.refit_vehicle(ctx, request_id, cmd, request, &vehicle_def, &device_defs)
+                });
+                account.end_command(ctx, request_id, cmd, refitted);
+            },
+        );
+
+        Ok(())
+
+    }
+
+    /// Change the optional devices of its vehicle, now that its definition is read, buying those it doesn't have, and save it in
+    /// the database: all of it, or nothing if something is refused.
+    fn refit_vehicle(
+        &mut self,
+        ctx: &mut Ctx<Self>,
+        request_id: i16,
+        cmd: i16,
+        request: DeviceRequest,
+        vehicle_def: &VehicleDef,
+        device_defs: &[DeviceDef],
+    ) -> io::Result<()> {
+
+        let vehicle_id = request.vehicle_id;
+        let vehicle = self.garage.vehicle(vehicle_id)
+            .ok_or_else(|| invalid_data("this vehicle is gone"))?;
+
+        if self.garage.battles.contains_key(&vehicle_id) {
+            self.refuse_refit(ctx, request_id, cmd, vehicle_id, VEHICLE_IN_BATTLE_REFUSAL);
+            return Ok(());
+        }
+
+        let mounted_descrs = vehicle.descr.device_int_descrs(vehicle_def.device_slot_defs.len());
+        let planned = request.change.plan(&mounted_descrs, device_defs)
+            .and_then(|plan| match vehicle_def.devices_refusal(&plan.device_descrs, device_defs) {
+                Some(refusal) => Err(refusal),
+                None => Ok(plan),
+            });
+
+        let plan = match planned {
+            Ok(plan) => {
+                plan
+            }
+            Err(refusal) => {
+                self.refuse_refit(ctx, request_id, cmd, vehicle_id, refusal);
+                return Ok(());
+            }
+        };
+
+        let refit = self.garage.device_refit(vehicle_id, &plan.device_descrs, plan.destroyed)
+            .ok_or_else(|| invalid_data("this vehicle is gone"))?;
+        let unsold = device_defs.iter()
+            .any(|def| !def.sold && refit.bought_descrs.contains(&def.compact_descr));
+        if unsold {
+            self.refuse_refit(ctx, request_id, cmd, vehicle_id, "This equipment isn't sold");
+            return Ok(());
+        }
+
+        let mut price = plan.removal_price;
+        for &device_descr in &refit.bought_descrs {
+            price += ctx.state().shop.item_price(device_descr)
+                .ok_or_else(|| invalid_data("this equipment has no price in credits, gold or bonds"))?;
+        }
+        if !self.garage.money.covers(price) {
+            self.refuse_refit(ctx, request_id, cmd, vehicle_id, "You don't have enough money for this");
+            return Ok(());
+        }
+
+        let account_id = self.player.id;
+        self.garage.refit(&refit, price);
+        let diff = self.garage.refitted_value(&refit, &ctx.state().shop);
+        info!(
+            %account_id,
+            vehicle_id,
+            ?price,
+            devices = ?refit.vehicle_descr.optional_devices,
+            "Changed the optional devices of a vehicle: {}", vehicle_def.name,
+        );
+
+        ctx.run_apart(
+            move |state| state.database.garage_refit(account_id, &refit, price),
+            |account, _, refitted| account.log_saved("vehicle's optional devices", refitted),
+        );
+
+        self.update_client(ctx, diff);
+        self.accept_command(ctx, request_id);
+        Ok(())
+
+    }
+
+    /// Answer that the optional devices of a vehicle don't change, with why.
+    fn refuse_refit(&self, ctx: &mut Ctx<Self>, request_id: i16, cmd: i16, vehicle_id: i64, refusal: &str) {
+        info!(account_id = %self.player.id, vehicle_id, "Refused to change the optional devices of a vehicle: {refusal}");
+        self.refuse_command(ctx, request_id, cmd, refusal);
+    }
+
+    /// It chooses this slot for optional devices for its vehicle of this inventory id. The definition of the vehicle is read
+    /// apart, then it is done by [`Self::choose_slot`].
+    fn change_slot(&mut self, ctx: &mut Ctx<Self>, request_id: i16, vehicle_id: i64, slot_id: i64) {
+
+        let Some(vehicle) = self.garage.vehicle(vehicle_id) else {
+            self.refuse_slot(ctx, request_id, vehicle_id, "You don't have this vehicle");
+            return;
+        };
+
+        let vehicle_descr = vehicle.descr.int_descr();
+        ctx.run_apart(
+            move |state| VehicleDef::load_by_id(&state.fs, vehicle_descr.nation, vehicle_descr.id),
+            move |account, ctx, loaded: io::Result<_>| {
+                let chosen = loaded.map(|vehicle_def| account.choose_slot(ctx, request_id, vehicle_id, slot_id, &vehicle_def));
+                account.end_command(ctx, request_id, CMD_SET_CUSTOM_ROLE_SLOT, chosen);
+            },
+        );
+
+    }
+
+    /// Choose this slot for its vehicle, now that its definition is read, and save it in the database: the first choice is free,
+    /// another one is paid for.
+    fn choose_slot(&mut self, ctx: &mut Ctx<Self>, request_id: i16, vehicle_id: i64, slot_id: i64, vehicle_def: &VehicleDef) {
+
+        let Some(vehicle) = self.garage.vehicle(vehicle_id) else {
+            self.refuse_slot(ctx, request_id, vehicle_id, "You don't have this vehicle");
+            return;
+        };
+        let Some(option_def) = vehicle_def.slot_option_defs.iter().find(|def| i64::from(def.id) == slot_id) else {
+            self.refuse_slot(ctx, request_id, vehicle_id, "This vehicle can't have this category");
+            return;
+        };
+        if self.garage.battles.contains_key(&vehicle_id) {
+            self.refuse_slot(ctx, request_id, vehicle_id, VEHICLE_IN_BATTLE_REFUSAL);
+            return;
+        }
+
+        let price = match vehicle.chosen_slot_id {
+            Some(chosen_slot_id) if chosen_slot_id != option_def.id => Shop::slot_change_price(vehicle_def.level),
+            _ => Money::NONE,
+        };
+        if !self.garage.money.covers(price) {
+            self.refuse_slot(ctx, request_id, vehicle_id, "You don't have enough money for this");
+            return;
+        }
+
+        let account_id = self.player.id;
+        let slot_id = option_def.id;
+        self.garage.choose_slot(vehicle_id, slot_id, price);
+        let diff = self.garage.chosen_slot_value(vehicle_id);
+        info!(%account_id, vehicle_id, slot_id, ?price, "Chose a slot of a vehicle: {}", vehicle_def.name);
+
+        ctx.run_apart(
+            move |state| state.database.garage_choose_slot(account_id, vehicle_id, slot_id, price),
+            |account, _, chosen| account.log_saved("vehicle's slot", chosen),
+        );
+
+        self.update_client(ctx, diff);
+        self.accept_command(ctx, request_id);
+
+    }
+
+    /// Answer that no slot of a vehicle is chosen, with why.
+    fn refuse_slot(&self, ctx: &mut Ctx<Self>, request_id: i16, vehicle_id: i64, refusal: &str) {
+        info!(account_id = %self.player.id, vehicle_id, "Refused to choose a slot of a vehicle: {refusal}");
+        self.refuse_command(ctx, request_id, CMD_SET_CUSTOM_ROLE_SLOT, refusal);
     }
 
     /// Enter this queue, to fight in its vehicle of this inventory id, `[queue type, vehicle
@@ -2295,6 +2486,12 @@ fn server_settings() -> Pickle {
         "umgEvents": {"weights": []},
         "umgMissions": {"weights": []},
         "veh_playlists_config": {"isVehPlaylistsEnabled": true},
+        "vehicle_post_progression_config": {
+            "isPostProgressionEnabled": true,
+            "enabledFeatures": (PickleValue::Set(BTreeSet::from([PickleValue::from("roleSlot")]))),
+            "forbiddenVehicles": (PickleValue::Set(BTreeSet::new())),
+            "enabledRentedVehicles": (PickleValue::Set(BTreeSet::new())),
+        },
         "isTrainingBattleEnabled": true,
         "weekly_quests_config": {"enabled": true, "rerollTimeout": 14400},
     }))

@@ -161,6 +161,7 @@ pub fn chieftain_aiming() -> AimingDef {
         dispersion_after_shot: 4.0,
         dispersion_movement: 0.14 * 3.6,
         dispersion_rotation: 0.14f32.to_degrees(),
+        added_dispersion_factor: 1.0,
         yaw_limits: None,
         min_pitch: pitch_curve(&[(0.0, -20.0), (1.0, -20.0)]),
         // 10° of depression at the front, -1° over the engine deck at the back.

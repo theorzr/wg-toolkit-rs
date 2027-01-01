@@ -472,7 +472,7 @@ fn absorbed_damage(
             if material.collide_once_only && !seen.insert((hit.part, hit.group)) {
                 continue;
             }
-            absorbed += EXPLOSION_DAMAGE_ABSORPTION_FACTOR * material.armor;
+            absorbed += EXPLOSION_DAMAGE_ABSORPTION_FACTOR * collision.explosion_absorption_factor * material.armor;
         }
         if reaches(&hit) {
             return Some((absorbed, hit));

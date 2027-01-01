@@ -15,6 +15,7 @@ use crate::res::item_def::{
 use crate::res::item_descr::{IntCompactDescr, TankmanDescr};
 use crate::base::garage::account::CrewedVehicle;
 use crate::res::collision::VehicleCollision;
+use crate::res::device::{DeviceDef, DeviceEffects};
 use crate::res::consumable::ConsumableDef;
 use crate::res::crew::CrewMemberDef;
 
@@ -61,6 +62,10 @@ pub struct VehicleLoadout {
     pub collision: Arc<VehicleCollision>,
     /// Its consumables, in the order of its slots.
     pub consumable_defs: Vec<ConsumableDef>,
+    /// What its optional devices do together, its health in full aside, which has it already.
+    pub device_effects: DeviceEffects,
+    /// The slot for optional devices that its player chose for it, if any.
+    pub chosen_slot_id: Option<u8>,
     /// Its siege mode, if it has one.
     pub siege_def: Option<SiegeDef>,
     /// Its rocket boosters, if it has some.
@@ -87,6 +92,9 @@ impl VehicleLoadout {
         let def = VehicleDef::load_by_id(fs, vehicle.descr.nation, vehicle.descr.type_id)?;
         info!("Read the battle vehicle: {}, {} health", def.name, def.max_health);
 
+        let device_effects = DeviceEffects::of_vehicle(&def, &vehicle.descr, vehicle.chosen_slot_id, &DeviceDef::load_all(fs)?);
+        let device_slot_count = def.device_slot_defs.len();
+
         // In the order its player has them, its gun loading the first one it has.
         let mut shot_defs = def.shot_defs;
         shot_defs.sort_by_key(|shot_def| {
@@ -107,13 +115,16 @@ impl VehicleLoadout {
             .cloned()
             .collect();
 
+        let mut collision = def.collision;
+        Arc::make_mut(&mut collision).explosion_absorption_factor = device_effects.explosion_absorption_factor;
+
         Ok(Self {
             vehicle_id: crewed.vehicle_id,
             descr: vehicle.descr.encode(),
             class: def.class,
-            max_health: def.max_health,
+            max_health: device_effects.max_health(def.max_health),
             crew: crewed.crew_descrs.iter().map(TankmanDescr::encode).collect(),
-            setups: vehicle.setups(),
+            setups: vehicle.setups(device_slot_count),
             setup_indexes: wgtk::pickle!({}),
             mobility_def: def.mobility_def,
             crew_defs: def.crew_defs,
@@ -125,8 +136,10 @@ impl VehicleLoadout {
             type_descr: vehicle.descr.int_descr(),
             gun_prefab: def.gun_prefab,
             vision_def: def.vision_def,
-            collision: def.collision,
+            collision,
             consumable_defs,
+            device_effects,
+            chosen_slot_id: vehicle.chosen_slot_id,
             siege_def: def.siege_def,
             rocket_acceleration_def: def.rocket_acceleration_def,
             rechargeable_nitro_def: def.rechargeable_nitro_def,

@@ -19,6 +19,7 @@ use wgtk::enum_codec;
 use super::collision::{ArmorMaterial, CollisionModel, VehicleCollision, VehiclePart};
 use super::item_descr::{IntCompactDescr, ItemType, VehicleDescr};
 use super::external::{ExternalModule, TrackZones};
+use super::device::{self, DeviceDef, DeviceSlotDef, SupplySlotDefs};
 use super::consumable::{ConsumableDef, ConsumableKind};
 use super::module::VehicleModuleKind;
 use super::internal::InternalModule;
@@ -115,8 +116,16 @@ pub struct VehicleDef {
     pub class: VehicleClass,
     /// Its tags, `heavyTank` or `builtinRepairkit_user` say.
     pub tags: Vec<String>,
+    /// Its level, `level` in its nation's list.
+    pub level: i64,
     /// How many consumables it carries at most: none for the first vehicles of a nation.
     pub consumable_places: usize,
+    /// Its slots for optional devices, in their order.
+    pub device_slot_defs: Vec<DeviceSlotDef>,
+    /// The slots that its player can choose one of in place of its first slot about nothing, none for the lowest levels.
+    pub slot_option_defs: Vec<DeviceSlotDef>,
+    /// The camouflage that optional devices give it instead of their own, see [`device::read_camouflage_increases`].
+    pub camouflage_increases: HashMap<String, [f32; 2]>,
     /// Its descriptor, with its default modules.
     pub descr: VehicleDescr,
     /// Its crew members, in crew order.
@@ -1418,6 +1427,9 @@ pub struct AimingDef {
     pub dispersion_after_shot: f32,
     pub dispersion_movement: f32,
     pub dispersion_rotation: f32,
+    /// What the dispersion that these four add is multiplied by, 1 without optional devices: its client knows it by those
+    /// of its vehicle, and isn't told.
+    pub added_dispersion_factor: f32,
     /// The turret's yaw limits relative to the hull, in radians, positive rightward:
     /// None when it turns all around, as `turretYawLimits` has it within ±179°.
     pub yaw_limits: Option<(f32, f32)>,
@@ -2610,12 +2622,12 @@ impl VehicleDef {
         let nation_id = NATIONS.iter().position(|n| *n == nation)
             .ok_or_else(|| invalid(format!("unknown nation {nation}")))? as u8;
 
-        let (dir, type_id, tags) = vehicle_dirs(fs, nation).into_iter()
+        let (dir, type_id, level, tags) = vehicle_dirs(fs, nation).into_iter()
             .find_map(|dir| {
                 let list = read_xml(fs, &format!("{dir}/list.xml")).ok()?;
                 let entry = list.get_child_element(name)?;
                 let tags = entry.get_child_string("tags").unwrap_or_default().to_string();
-                Some((dir, entry.get_child_integer("id")?, tags))
+                Some((dir, entry.get_child_integer("id")?, entry.get_child_integer("level")?, tags))
             })
             .ok_or_else(|| invalid(format!("no vehicle {name} in {nation}")))?;
         let tags = tags.split_whitespace().collect::<Vec<_>>();
@@ -2929,11 +2941,17 @@ impl VehicleDef {
                 .ok_or_else(|| invalid(format!("{name} has no radio distance")))?,
         };
 
+        let slot_defs = SupplySlotDefs::load(fs)?;
+
         Ok(Self {
             name: name.to_string(),
             class,
             tags: tags.into_iter().map(str::to_string).collect(),
+            level,
             consumable_places,
+            device_slot_defs: slot_defs.device_slots(&vehicle).cloned().collect(),
+            slot_option_defs: slot_defs.slot_options(&vehicle).cloned().collect(),
+            camouflage_increases: device::read_camouflage_increases(&vehicle),
             descr,
             crew_defs,
             shells,
@@ -3022,6 +3040,54 @@ impl VehicleDef {
                 return Some("This vehicle can't carry two fuels");
             }
             has_fuel |= def.kind == ConsumableKind::Fuel;
+
+        }
+
+        None
+
+    }
+
+    /// Its slots for optional devices, in their order, its player having chosen this one of its options if any.
+    pub fn chosen_device_slots(&self, chosen_slot_id: Option<u8>) -> impl Iterator<Item = &DeviceSlotDef> {
+        let option_def = self.slot_option_defs.iter().find(|def| Some(def.id) == chosen_slot_id);
+        let replaced_index = self.device_slot_defs.iter().position(DeviceSlotDef::is_universal);
+        self.device_slot_defs.iter()
+            .enumerate()
+            .map(move |(slot_index, slot_def)| match option_def {
+                Some(option_def) if replaced_index == Some(slot_index) => option_def,
+                _ => slot_def,
+            })
+    }
+
+    /// Why it can't have these optional devices mounted, one in each of its slots, if it can't, all those there are being
+    /// these.
+    pub fn devices_refusal(
+        &self,
+        device_descrs: &[Option<IntCompactDescr>],
+        device_defs: &[DeviceDef],
+    ) -> Option<&'static str> {
+
+        if device_descrs.iter().skip(self.device_slot_defs.len()).any(Option::is_some) {
+            return Some("This vehicle has no such equipment slot");
+        }
+
+        for (slot_index, device_descr) in device_descrs.iter().enumerate() {
+
+            let Some(device_descr) = device_descr else { continue };
+            let Some(def) = device_defs.iter().find(|def| def.compact_descr == *device_descr) else {
+                return Some("There is no such equipment");
+            };
+            if !def.suits(self) {
+                return Some("This equipment can't be mounted on this vehicle");
+            }
+
+            let suits_others = device_descrs[..slot_index].iter()
+                .flatten()
+                .filter_map(|other_descr| device_defs.iter().find(|other| other.compact_descr == *other_descr))
+                .all(|other| def.suits_device(other));
+            if !suits_others {
+                return Some("Two pieces of equipment doing the same can't be mounted together");
+            }
 
         }
 
@@ -3653,6 +3719,7 @@ fn read_collision(
         external_modules,
         track_zones,
         outer_track_zones,
+        explosion_absorption_factor: 1.0,
     }))
 
 }
@@ -3832,6 +3899,7 @@ fn aiming(
         dispersion_after_shot: gun_float(own_gun, gun_def, gun_name, &["shotDispersionFactors", "afterShot"])?,
         dispersion_movement: chassis_float(chassis, name, &["shotDispersionFactors", "vehicleMovement"])? * 3.6,
         dispersion_rotation: chassis_float(chassis, name, &["shotDispersionFactors", "vehicleRotation"])?.to_degrees(),
+        added_dispersion_factor: 1.0,
         yaw_limits: yaw_limits(own_gun, gun_def, gun_name)?,
         min_pitch: pitch_limit(own_gun, gun_def, gun_name, "minPitch")?,
         max_pitch: pitch_limit(own_gun, gun_def, gun_name, "maxPitch")?,
